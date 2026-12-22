@@ -85,7 +85,7 @@ pub fn resolve_ref(cfg: &Config, state_dir: &Path, image_ref: &str) -> Result<Re
 pub fn resolved_from_dir(dir: &Path) -> ResolvedImage {
     let config = std::fs::read(dir.join("runner.ext4.json"))
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
+        .and_then(|b| vk_core::runcfg::RunConfig::from_image(&b).ok());
     ResolvedImage::Disk {
         rootfs: dir.join("runner.ext4"),
         config,
@@ -97,7 +97,7 @@ pub fn resolved_from_dir(dir: &Path) -> ResolvedImage {
 pub fn resolved_in(dir: &Dir, guard: crate::cachelock::Guard) -> Result<ResolvedImage> {
     let sidecar = dir.at("runner.ext4.json");
     let config = match sidecar.read() {
-        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Ok(bytes) => vk_core::runcfg::RunConfig::from_image(&bytes).ok(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {sidecar}")),
     };

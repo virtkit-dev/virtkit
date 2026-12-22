@@ -1,0 +1,48 @@
+#!/bin/sh
+# login-check <expected environment> <hook|no-hook|bare> <image PATH>
+#
+# Check PATH order and variable values from a clean environment with bash -l, su - and sshd.
+# The bare baseline skips sshd and uses only the login files, without vk's mounts.
+set -eu
+want=$1 hook=$2 image=$3
+
+if [ "$hook" != bare ]; then
+    # vk exec and the published environment do not depend on what login shells recover.
+    test "$PATH $LD_LIBRARY_PATH $IMAGE_ONLY $MARK" = "$image /opt/image/lib from-image set"
+    test "$(image-tool)" = image-path-ok
+    published=$(env -i /run/vk/bin/vk-agent env --print0 | tr '\0' '\n')
+    for var in "PATH=$image" LD_LIBRARY_PATH=/opt/image/lib IMAGE_ONLY=from-image MARK=set; do
+        echo "$published" | grep -qxF "$var"
+    done
+    env -i /run/vk/bin/vk-agent env --export --login | grep -qF "$image"
+fi
+case $hook in
+hook) test -f /etc/profile.d/zz-virtkit-env.sh ;;
+no-hook)
+    test ! -e /etc/profile.d/zz-virtkit-env.sh
+    test ! -e /run/vk/profile.d
+    if grep ' /etc/profile.d ' /proc/self/mountinfo; then exit 1; fi
+    ;;
+esac
+
+cat >/tmp/probe <<'EOF'
+echo "PATH=$PATH LD_LIBRARY_PATH=${LD_LIBRARY_PATH-} IMAGE_ONLY=${IMAGE_ONLY-} MARK=${MARK-}"
+EOF
+same() {
+    [ "$2" = "$want" ] && return
+    printf '%s:\n  has  %s\n  want %s\n' "$1" "$2" "$want" >&2
+    exit 1
+}
+same 'bash -l' "$(env -i HOME=/root bash -l /tmp/probe)"
+same 'su -' "$(env -i /usr/bin/su - -c '. /tmp/probe' </dev/null)"
+if [ "$hook" != bare ]; then
+    # A real sshd, on its client's standard input and output.
+    rm -f /tmp/key /tmp/key.pub
+    ssh-keygen -q -t ed25519 -N '' -f /tmp/key
+    mkdir -p -m 700 /root/.ssh /run/sshd
+    cp /tmp/key.pub /root/.ssh/authorized_keys
+    got=$(env -i /usr/bin/ssh -T -i /tmp/key -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        -o ProxyCommand='/usr/sbin/sshd -i -o PrintMotd=no' root@guest </tmp/probe | tail -n 1)
+    same sshd "$got"
+fi

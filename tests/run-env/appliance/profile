@@ -1,0 +1,10 @@
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+export LD_LIBRARY_PATH=/opt/appliance/lib
+for i in /etc/profile.d/*.sh; do
+    if [ -r "$i" ]; then
+        . "$i"
+    fi
+done
+unset i
+PATH=$PATH:/opt/appliance/bin

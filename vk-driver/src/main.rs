@@ -2226,6 +2226,20 @@ enum Cmd {
         /// Default rw. Overrides the --primary service's `x-virtkit.root`.
         #[arg(long, value_enum, value_name = "MODE", help_heading = "Guest")]
         root: Option<run::RootMode>,
+        /// Which of the run's variables login shells recover: names (`A,B`) or `all`
+        ///
+        /// A login profile may reset the image's ENV and the run's --env. Default `all` when
+        /// vk-agent is PID 1, and nothing with `--init image` or `entrypoint`, whose login
+        /// shells are the image's own; an empty list (`--login-env=`) is nothing too. The
+        /// commands vk runs always get the whole environment. Overrides the --primary
+        /// service's `x-virtkit.login_env`.
+        #[arg(
+            long,
+            value_name = "NAMES",
+            value_parser = vk_core::runcfg::LoginEnv::from_flag,
+            help_heading = "Guest"
+        )]
+        login_env: Option<vk_core::runcfg::LoginEnv>,
         /// share a host dir read-write into the guest at /work and run the command there
         ///
         /// The command's outputs then land back on the host.
@@ -2414,7 +2428,8 @@ enum Cmd {
         /// Per-service `x-virtkit:` sets `cpus`, `mem`, `nested`, `nics`, `init`
         /// (default|image|entrypoint), `kernel` (default|image|<path>, or
         /// `{from: <image>, path: <file>}` for a kernel in the service image or another),
-        /// `kernel_args` (as --kernel-arg) and `persist_root` (keep `/` across restarts).
+        /// `kernel_args` (as --kernel-arg), `login_env` (all or a list, as --login-env) and
+        /// `persist_root` (keep `/` across restarts).
         /// Volume modes:
         /// `ro`, `rw`, `overlay` (writes in RAM), `overlay,persist[,size=]` (writes kept on
         /// disk) and `disk[,size=]` (a private filesystem); `ro`/`overlay` take `,immutable`
@@ -4818,6 +4833,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
         init_argv,
         prepare,
         root,
+        login_env,
         image_command,
         shell,
         tty,
@@ -4897,15 +4913,16 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 || inactivity_timeout.is_some()
                 || init_argv.is_some()
                 || prepare.is_some()
-                || root.is_some())
+                || root.is_some()
+                || login_env.is_some())
         {
             return fail(
                 &anyhow::anyhow!(
                     "--compose without an image/-f/--primary is services-only (compose up) — \
                      there is no primary VM for a command, --shell, -t, --ssh, --workdir, \
                      --volume, --symlink, --env, --env-file, --host-exec, \
-                     --inactivity-timeout, --init-argv, --prepare or --root (a service \
-                     takes x-virtkit.init_argv, prepare and root)"
+                     --inactivity-timeout, --init-argv, --prepare, --root or --login-env (a \
+                     service takes x-virtkit.init_argv, prepare, root and login_env)"
                 ),
                 2,
             );
@@ -5095,6 +5112,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             init_argv,
             prepare,
             root: *root,
+            login_env: login_env.clone(),
             image_command: *image_command,
             shell: *shell,
             tty: *tty,
@@ -9309,6 +9327,31 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn run_login_env_takes_all_or_names() {
+        use vk_core::runcfg::LoginEnv;
+        let parse = |args: &[&str]| {
+            let args = ["vk", "run"].iter().chain(args).chain(&["debian:12"]);
+            Cli::try_parse_from(args).map(|cli| match cli.cmd {
+                Cmd::Run { login_env, .. } => login_env,
+                _ => panic!("not a run"),
+            })
+        };
+        let names = |n: &[&str]| Some(LoginEnv::Names(n.iter().map(|n| n.to_string()).collect()));
+        assert_eq!(parse(&[]).unwrap(), None);
+        for (args, want) in [
+            (&["--login-env", "all"][..], Some(LoginEnv::All)),
+            (&["--login-env", "A,PATH"], names(&["A", "PATH"])),
+            (&["--login-env="], names(&[])),
+        ] {
+            assert_eq!(parse(args).unwrap(), want, "{args:?}");
+        }
+        for bad in ["A,", "A,,B", "A B", "1A"] {
+            let err = parse(&["--login-env", bad]).unwrap_err().to_string();
+            assert!(err.contains("--login-env") && err.contains(bad), "{err}");
+        }
     }
 
     #[test]

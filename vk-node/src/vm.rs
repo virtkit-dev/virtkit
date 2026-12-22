@@ -1231,6 +1231,7 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     refuse_handoff(unit, "a Windows guest")?;
     refuse_windows_nics(unit)?;
     refuse_windows_kernel(unit)?;
+    refuse_windows_login_env(unit)?;
     if dockerfiles.len() > 1 || !build_contexts.is_empty() || !args.is_empty() {
         bail!(
             "service {}: a Windows build takes one Dockerfile, without build args or \
@@ -3863,6 +3864,18 @@ fn refuse_windows_kernel(unit: &crate::compose::Unit) -> Result<()> {
         "service {}: {key}: a Windows service has no Linux kernel",
         unit.name
     );
+}
+
+/// Windows lacks the login profile hook that restores variables. Compose already rejects
+/// this setting for bundle services.
+fn refuse_windows_login_env(unit: &crate::compose::Unit) -> Result<()> {
+    if unit.login_env.is_some() {
+        bail!(
+            "service {}: x-virtkit.login_env: a Windows service has no login profile",
+            unit.name
+        );
+    }
+    Ok(())
 }
 
 /// Size a Windows service as its compose file says, else as its bundle records (`cpus`, `mem`:
@@ -7020,6 +7033,12 @@ mod tests {
                 err.contains(&format!("{key}: a Windows service has no Linux kernel")),
                 "{err}"
             );
+        }
+        assert!(refuse_windows_login_env(&service("")).is_ok());
+        for value in ["all", "[]", "[MARK]"] {
+            let yaml = format!("    x-virtkit: {{ login_env: {value} }}\n");
+            let err = refuse_windows_login_env(&service(&yaml)).unwrap_err();
+            assert!(err.to_string().contains("x-virtkit.login_env"), "{err}");
         }
     }
 

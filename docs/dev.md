@@ -909,6 +909,11 @@ editor, rsync or an `Include` in your own SSH config. It refers to keys and sock
 in the state directory, so removing that state invalidates it. Use `shell` when
 you want an interactive session that also starts the environment.
 
+With `x-virtkit.init: image` or `entrypoint`, the image's profiles control the login environment.
+Set `x-virtkit.login_env` to `all` or a list of names to restore image and environment variables
+at login. Include `PATH` to restore the SSH session's override. Run `vk dev refresh` to apply
+changes.
+
 ## Lifecycle hooks
 
 | Hook | Where and when |

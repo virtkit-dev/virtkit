@@ -51,6 +51,31 @@ fn effective_handoff(
     Ok(handoff)
 }
 
+/// `--login-env` overrides the primary service's `x-virtkit.login_env`.
+/// If both are absent, the agent chooses the default based on PID 1.
+fn effective_login_env(
+    args: &RunArgs,
+    primary: Option<&crate::compose::Unit>,
+) -> Option<vk_core::runcfg::LoginEnv> {
+    args.login_env
+        .clone()
+        .or_else(|| primary.and_then(|u| u.login_env.clone()))
+}
+
+/// All primary boot modes pass the session environment, user and login selection.
+fn session_config(
+    env: &[(String, String)],
+    user: &str,
+    login_env: &Option<vk_core::runcfg::LoginEnv>,
+) -> vk_core::runcfg::RunConfig {
+    vk_core::runcfg::RunConfig {
+        env: env.to_vec(),
+        user: user.to_string(),
+        login_env: login_env.clone(),
+        ..Default::default()
+    }
+}
+
 /// How `/` is mounted for the primary's `init: image` handoff: `--root` over the --primary
 /// service's `x-virtkit.root`. Read-only needs that image init to hand to.
 fn effective_root(
@@ -525,6 +550,9 @@ pub struct RunArgs {
     /// `--root`: how `/` is mounted when `init: image` hands PID 1 over; `None` = the --primary
     /// service's `x-virtkit.root`, else rw
     pub root: Option<RootMode>,
+    /// `--login-env` overrides the primary service's `x-virtkit.login_env`, which defaults
+    /// to the policy for its init.
+    pub login_env: Option<vk_core::runcfg::LoginEnv>,
     /// `--image-command` runs the image's ENTRYPOINT and CMD in place of the boot
     /// probe when there's no trailing command, as in `docker run`. It requires at
     /// least one of the two and rejects init modes that give the image PID 1.
@@ -722,6 +750,7 @@ impl Default for RunArgs {
             init_argv: Vec::new(),
             prepare: Vec::new(),
             root: None,
+            login_env: None,
             image_command: false,
             shell: false,
             tty: false,
@@ -2488,6 +2517,7 @@ async fn build_and_boot(
     let primary_unit = primary_idx.map(|i| &compose_units[i]);
     let eff_init = primary_init(args, primary_unit);
     let eff_handoff = effective_handoff(args, primary_unit, eff_init)?;
+    let eff_login_env = effective_login_env(args, primary_unit);
     let eff_root = effective_root(args, primary_unit, eff_init)?;
     // The guest's ~/.ssh/config is written over the exec channel once that answers, which can
     // be after the agent remounted `/` read-only and before the image's init remounts it rw.
@@ -2794,13 +2824,11 @@ async fn build_and_boot(
             let disk = std::fs::canonicalize(disk)
                 .with_context(|| format!("--boot-disk {}: cannot access", disk.display()))?;
             let boot_cfg = vk_core::runcfg::RunConfig {
-                env: image_env.clone(),
-                user: primary_user.clone(),
                 workdir: image_workdir.clone(),
                 entrypoint: image_entrypoint.clone(),
                 cmd: image_cmd.clone(),
                 handoff: eff_handoff.clone(),
-                ..Default::default()
+                ..session_config(&image_env, &primary_user, &eff_login_env)
             };
             let vk_cpio = medium("vk.cpio")?;
             crate::bootdisk::build_vk_cpio(agent, &boot_cfg, &vk_cpio)?;
@@ -2884,13 +2912,11 @@ async fn build_and_boot(
             // `--init entrypoint` execs as PID 1 (the other axes exec /sbin/init and ignore
             // them), and the argv `--init image` execs instead of a bare /sbin/init.
             let boot_cfg = vk_core::runcfg::RunConfig {
-                env: image_env.clone(),
-                user: primary_user.clone(),
                 workdir: image_workdir.clone(),
                 entrypoint: image_entrypoint.clone(),
                 cmd: image_cmd.clone(),
                 handoff: eff_handoff.clone(),
-                ..Default::default()
+                ..session_config(&image_env, &primary_user, &eff_login_env)
             };
             let kernel_medium = medium("vmlinuz")?;
             let preinit = medium("initramfs.cpio")?;
@@ -2990,11 +3016,7 @@ async fn build_and_boot(
                 rootfs
             };
             let cpio = medium("initramfs.cpio")?;
-            let boot_cfg = vk_core::runcfg::RunConfig {
-                env: image_env.clone(),
-                user: primary_user.clone(),
-                ..Default::default()
-            };
+            let boot_cfg = session_config(&image_env, &primary_user, &eff_login_env);
             crate::initramfs::build_agent_initramfs_with_config(agent, Some(&boot_cfg), &cpio)?;
             // The root disk, as on the image-axis path above: persistent for a `persist_root`
             // primary, else a throwaway qcow2 CoW over the read-only backing (writable raw
@@ -3024,7 +3046,8 @@ async fn build_and_boot(
             // injected into it. The agent unlinks the config once read; nothing here is on a
             // disk.
             crate::quiet::note!("virtkit: building cpio initramfs");
-            let env_config = scratch_boot_config(work, &image_env, &primary_user)?;
+            let boot_cfg = session_config(&image_env, &primary_user, &eff_login_env);
+            let env_config = scratch_boot_config(work, &boot_cfg)?;
             let injects: [(&str, &Path, u16); 2] = [
                 (crate::initramfs::CMDRUNNER_PATH, agent, 0o755),
                 (vk_core::runcfg::INITRAMFS_PATH, &env_config.path, 0o600),
@@ -6265,18 +6288,11 @@ async fn ssh_greets(addr: &SocketAddr, budget: Duration) -> Result<()> {
 /// off the kernel cmdline).
 fn scratch_boot_config(
     work: &Path,
-    env: &[(String, String)],
-    user: &str,
+    cfg: &vk_core::runcfg::RunConfig,
 ) -> Result<crate::scratch::ScratchFile> {
     let mut scratch = crate::scratch::scratch(work, "env.json")?;
-    let text = vk_core::runcfg::RunConfig {
-        env: env.to_vec(),
-        user: user.to_string(),
-        ..Default::default()
-    }
-    .to_json();
     use std::io::Write;
-    scratch.file.write_all(text.as_bytes())?;
+    scratch.file.write_all(cfg.to_json().as_bytes())?;
     Ok(scratch)
 }
 
@@ -9622,6 +9638,56 @@ mod tests {
             err.contains("x-virtkit.init_argv needs `init: image`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn login_env_ranks_the_flag_over_the_primary_service_marker() {
+        use vk_core::runcfg::LoginEnv;
+        let units = crate::compose::parse(
+            "services:\n\
+             \x20 appliance:\n    image: a\n    x-virtkit: { init: image, login_env: [MARK] }\n\
+             \x20 web:\n    image: w\n    x-virtkit: { init: image }\n",
+            Path::new("/b"),
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        let unit = |n: &str| units.iter().find(|u| u.name == n);
+        let args = |login_env| RunArgs {
+            login_env,
+            ..RunArgs::default()
+        };
+        let mark = Some(LoginEnv::Names(vec!["MARK".into()]));
+        let none = Some(LoginEnv::Names(Vec::new()));
+        let all = Some(LoginEnv::All);
+        let silent = args(None);
+        assert_eq!(effective_login_env(&silent, unit("appliance")), mark);
+        assert_eq!(effective_login_env(&silent, unit("web")), None);
+        assert_eq!(effective_login_env(&silent, None), None);
+        for flag in [all, none] {
+            let args = args(flag.clone());
+            for primary in [unit("appliance"), unit("web"), None] {
+                assert_eq!(effective_login_env(&args, primary), flag);
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_config_holds_what_login_shells_recover() {
+        use vk_core::runcfg::{LoginEnv, RunConfig};
+        let env = [("PATH".to_string(), "/image/bin".to_string())];
+        let login_env = Some(LoginEnv::Names(vec!["MARK".into()]));
+        let cfg = session_config(&env, "app", &login_env);
+        assert_eq!((&cfg.env[..], &*cfg.user), (&env[..], "app"));
+        assert_eq!(cfg.login_env, login_env);
+        // As the --ram boot writes it for the guest.
+        let dir = std::env::temp_dir().join(format!("vk-session-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = scratch_boot_config(&dir, &cfg).unwrap();
+        let written = std::fs::read_to_string(&scratch.path).unwrap();
+        assert_eq!(RunConfig::from_json(&written).unwrap(), cfg);
+        drop(scratch);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

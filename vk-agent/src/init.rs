@@ -136,7 +136,7 @@ use log::{info, warn};
 
 use vk_core::addr::SocketAddr;
 use vk_core::exec::server::{ResolvedUser, drop_to, resolve_user};
-use vk_core::runcfg::{ImageInit, RunConfig};
+use vk_core::runcfg::{ImageInit, LoginEnv, RunConfig};
 
 use crate::tools::{SharedRunner, ToolsScan};
 
@@ -245,7 +245,8 @@ pub fn run_init(socket: &SocketAddr, inactivity_timeout: Option<u64>) -> Result<
             install_agent_bin();
         }
     }
-    publish_env(boot_config.as_ref(), legacy_env, &cmdline); // the merged env, for login shells
+    // the merged env, for login shells
+    publish_env(boot_config.as_ref(), legacy_env, &cmdline, Pid1::Agent);
     // Filesystems to freeze clean at poweroff: disk volumes and any persistent overlay uppers
     // (both host-backed ext4); see [`DISK_MOUNTS`].
     let image_dirs = disk_image_dirs(&cmdline);
@@ -670,7 +671,7 @@ fn run_full_vm(
     // Before the shares: a volume under /run must land on that tmpfs. Before the environment
     // is published there, too.
     claim_run_tmpfs(cmdline, cfg.is_some());
-    publish_env(cfg, legacy_env, cmdline);
+    publish_env(cfg, legacy_env, cmdline, Pid1::Image);
     let image_dirs = disk_image_dirs(cmdline);
     let mut disk_freeze = mount_virtiofs(cmdline)?;
     disk_freeze.extend(mount_disks(cmdline, image_dirs)?);
@@ -2297,16 +2298,35 @@ fn root_is_initramfs() -> bool {
     fs == RAMFS_MAGIC || fs == libc::TMPFS_MAGIC
 }
 
+/// Which program runs as PID 1 after boot.
+#[derive(Clone, Copy)]
+enum Pid1 {
+    Agent,
+    /// The image's init or entrypoint controls logins by default.
+    Image,
+}
+
+/// Use the boot configuration if set. Otherwise restore all eligible variables when the agent
+/// is PID 1 and none when the image supplies PID 1.
+fn login_env(cfg: &RunConfig, pid1: Pid1) -> LoginEnv {
+    match (&cfg.login_env, pid1) {
+        (Some(asked), _) => asked.clone(),
+        (None, Pid1::Agent) => LoginEnv::All,
+        (None, Pid1::Image) => LoginEnv::Names(Vec::new()),
+    }
+}
+
 /// Publish the run's environment — any legacy capture with the boot config's env over it —
-/// under /run/vk for login shells, whose profile resets PATH, and hook `/etc/profile.d` up to
-/// re-apply it (see `runenv`). Readable by root, the run user and the SSH user, each through a
-/// file of their own. A boot without config or legacy env publishes nothing.
-/// Best effort — a failure costs
-/// login shells the run's env, which every command the agent starts still inherits.
+/// under `/run/vk`. Root, the run user and the SSH user each get a separate file. Without
+/// either source there is nothing to publish. Login profiles can reset PATH, so install a hook
+/// in `/etc/profile.d` for the variables `login_env` selects (see `runenv`). An empty selection
+/// leaves the directory untouched. Publication is best effort. If it fails, commands the agent
+/// starts still inherit the environment, but login shells lose it.
 fn publish_env(
     cfg: Option<&RunConfig>,
     legacy: Vec<(String, String)>,
     cmdline: &HashMap<String, String>,
+    pid1: Pid1,
 ) {
     if cfg.is_none() && legacy.is_empty() {
         return;
@@ -2362,7 +2382,8 @@ fn publish_env(
         return;
     }
     install_agent_bin();
-    if let Err(e) = crate::runenv::hook_login_shells(base, Path::new("/etc/profile.d")) {
+    let profile_d = Path::new("/etc/profile.d");
+    if let Err(e) = crate::runenv::hook_login_shells(base, profile_d, &login_env(cfg, pid1)) {
         warn!("vk-agent init: login shells will not get the run's environment: {e:#}");
     }
 }
@@ -5707,6 +5728,20 @@ mod tests {
     }
 
     #[test]
+    fn login_shells_are_the_images_own_under_its_init_unless_asked() {
+        let mut cfg = RunConfig::default(); // also what a legacy capture alone boots with
+        let none = LoginEnv::Names(Vec::new());
+        assert_eq!(login_env(&cfg, Pid1::Agent), LoginEnv::All);
+        assert_eq!(login_env(&cfg, Pid1::Image), none);
+        for asked in [LoginEnv::All, none, LoginEnv::Names(vec!["PORT".into()])] {
+            cfg.login_env = Some(asked.clone());
+            for pid1 in [Pid1::Agent, Pid1::Image] {
+                assert_eq!(login_env(&cfg, pid1), asked);
+            }
+        }
+    }
+
+    #[test]
     fn boot_config_parses_the_runcfg_json() {
         let cfg = RunConfig {
             env: vec![("PORT".into(), "6379".into())],
@@ -5719,6 +5754,7 @@ mod tests {
                 init: vec!["/sbin/init".into(), "--log-level=info".into()],
                 prepare: vec!["/setup.sh".into()],
             },
+            login_env: Some(LoginEnv::Names(vec!["PORT".into()])),
         };
         assert_eq!(RunConfig::from_json(&cfg.to_json()).unwrap(), cfg);
     }

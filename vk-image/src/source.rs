@@ -21,9 +21,8 @@ pub fn config_sidecar(out: &Path) -> PathBuf {
 /// image without config.
 pub fn read_config_sidecar(image: &Path) -> Result<vk_core::runcfg::RunConfig> {
     let sidecar = config_sidecar(image);
-    vk_core::runcfg::RunConfig::from_json(
-        &std::fs::read_to_string(&sidecar)
-            .with_context(|| format!("reading {}", sidecar.display()))?,
+    vk_core::runcfg::RunConfig::from_image(
+        &std::fs::read(&sidecar).with_context(|| format!("reading {}", sidecar.display()))?,
     )
     .with_context(|| format!("parsing {}", sidecar.display()))
 }

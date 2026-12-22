@@ -4,9 +4,9 @@
 //!
 //! PID 1 publishes it at boot under `/run/vk` (a tmpfs: the values may be secrets, so they never
 //! touch the root filesystem), one file per user allowed to read it, and `vk-agent env` prints
-//! or applies the caller's own. A login-shell hook in `/etc/profile.d` runs that command; the
-//! hook and a copy of the image's profile snippets live in `/run/vk`; the directory is
-//! bind-mounted over `/etc/profile.d`, without writing to the rootfs.
+//! or applies the caller's own. If [`LoginEnv`] selects any variables, a hook runs that command
+//! at login. We copy the image's profile snippets to `/run/vk`, add the hook and bind-mount
+//! the directory over `/etc/profile.d` without writing to the root filesystem.
 //!
 //! Each reader's file is `/run/vk/env/<uid>.json`, mode 0400, owned by that uid, in a directory
 //! only root may write. Owning it lets a user change only what they themselves read back;
@@ -20,6 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use vk_core::runcfg::{LoginEnv, is_env_name};
 
 /// Where PID 1 publishes the environment, the login-shell hook and the agent binary the hook
 /// runs. On the `/run` tmpfs, never in the image.
@@ -33,17 +34,26 @@ const PROFILE_D_NAME: &str = "zz-virtkit-env.sh";
 /// The largest environment file read back: far beyond what any `execve` accepts.
 const MAX_FILE: u64 = 64 << 20;
 
-/// What a login shell sources. Silent and side-effect free when the agent or the caller's file
-/// is missing: `vk-agent env` prints nothing at all unless it can print everything.
-const HOOK_SCRIPT: &str = "\
+/// Generate the login hook for `login` using shell variable names. A missing agent or user
+/// file leaves the shell unchanged and silent. `vk-agent env` prints nothing unless it can
+/// print every export.
+fn hook_script(login: &LoginEnv) -> String {
+    let only = match login {
+        LoginEnv::All => String::new(),
+        LoginEnv::Names(names) => format!("={}", names.join(",")),
+    };
+    format!(
+        "\
 # Restore the run environment after /etc/profile, only on a successful read.
 if [ -x /run/vk/bin/vk-agent ]; then
-    if _vk_env=$(/run/vk/bin/vk-agent env --export --login 2>/dev/null); then
+    if _vk_env=$(/run/vk/bin/vk-agent env --export --login{only} 2>/dev/null); then
         eval \"$_vk_env\"
     fi
     unset _vk_env
 fi
-";
+"
+    )
+}
 
 /// Variables a login or the shell itself owns: replacing them with the image's would make the
 /// session lie about who and where it is.
@@ -135,8 +145,12 @@ pub fn publish(base: &Path, file: &EnvFile, readers: &[(u32, u32)]) -> Result<()
 }
 
 /// Copy the image's profile snippets to tmpfs, add our hook, and bind the directory
-/// over the original. No placeholder or hook is written to the root disk.
-pub fn hook_login_shells(base: &Path, profile_d: &Path) -> Result<bool> {
+/// over the original. This writes no placeholder or hook to the root disk. Skip the entire
+/// operation for an empty selection.
+pub fn hook_login_shells(base: &Path, profile_d: &Path, login: &LoginEnv) -> Result<bool> {
+    if login.is_empty() {
+        return Ok(false);
+    }
     let base_fd = ensure_dir(base, None, 0o755)?;
     let pd = match vk_fs::open_dir_nofollow(profile_d) {
         Ok(fd) => fd,
@@ -153,7 +167,7 @@ pub fn hook_login_shells(base: &Path, profile_d: &Path) -> Result<bool> {
     write_fresh(
         copy_fd.as_fd(),
         PROFILE_D_NAME,
-        HOOK_SCRIPT.as_bytes(),
+        hook_script(login).as_bytes(),
         0o644,
         None,
     )?;
@@ -347,11 +361,11 @@ pub fn load(base: &Path, euid: u32) -> Result<EnvFile> {
 }
 
 /// What `vk-agent env` leaves out unless asked for, and how it treats what is already set.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Policy {
-    /// Login-shell mode: leave a variable the caller already has alone, except `PATH`, which
-    /// becomes the run's entries followed by any of the caller's it lacks.
-    pub login: bool,
+    /// Restore only selected variables that are unset. For `PATH`, put the run's entries first
+    /// and append any missing session entries unless the SSH session overrides it.
+    pub login: Option<LoginEnv>,
 }
 
 /// The variables to apply for the caller `euid`, whose current environment `current` reads.
@@ -360,7 +374,7 @@ pub struct Policy {
 pub fn select(
     file: &EnvFile,
     euid: u32,
-    policy: Policy,
+    policy: &Policy,
     current: &dyn Fn(&str) -> Option<OsString>,
 ) -> Vec<(String, String)> {
     let trusted = file.run_uid == Some(euid);
@@ -372,7 +386,10 @@ pub fn select(
         if !trusted && steers_execution(k) {
             continue;
         }
-        if policy.login {
+        if let Some(login) = &policy.login {
+            if !login.selects(k) {
+                continue;
+            }
             if k == "PATH" {
                 let path = match current("VIRTKIT_SSH_PATH") {
                     Some(session) => match session.into_string() {
@@ -408,21 +425,13 @@ fn merge_path(run: &str, current: Option<&str>) -> String {
     entries.join(":")
 }
 
-/// Whether a POSIX shell can assign `name`: `[A-Za-z_][A-Za-z0-9_]*`.
-fn is_shell_name(name: &str) -> bool {
-    let mut b = name.bytes();
-    b.next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-}
-
 /// `vars` as `export NAME='value'` lines for `eval`. A value is single-quoted, its own `'`
 /// written `'\''`, so nothing in it is expanded and newlines stay part of it. An invalid name or NUL value
 /// rejects the whole output before anything reaches stdout.
 fn render_export(vars: &[(String, String)]) -> Result<String> {
     let mut out = String::new();
     for (k, v) in vars {
-        if !is_shell_name(k) {
+        if !is_env_name(k) {
             bail!("{k:?} is not a shell variable name");
         }
         if v.contains('\0') {
@@ -450,13 +459,14 @@ fn render_print0(vars: &[(String, String)]) -> Vec<u8> {
 }
 
 const USAGE: &str = "\
-usage: vk-agent env [--login] (--export | --print0 | --exec CMD [ARG]...)
+usage: vk-agent env [--login[=NAME,...]] (--export | --print0 | --exec CMD [ARG]...)
 
 The virtkit run's environment (image ENV plus --env), as published for the calling user.
   --export    print `export NAME='value'` lines, for eval \"$(vk-agent env --export)\"
   --print0    print NAME=value records, each ended by a NUL
   --exec      run CMD with the environment applied
-  --login     keep variables already set, and put the run's PATH entries first
+  --login     keep variables already set, and put the run's PATH entries first; with names,
+              for those variables alone
 Prints nothing on stdout, and exits non-zero, unless it can print everything.";
 
 #[derive(Debug, PartialEq)]
@@ -473,7 +483,12 @@ fn parse_args(args: &[String]) -> Result<(Mode, Policy), String> {
     while let Some(a) = it.next() {
         let next = match a.as_str() {
             "--login" => {
-                policy.login = true;
+                policy.login = Some(LoginEnv::All);
+                continue;
+            }
+            names if names.starts_with("--login=") => {
+                let names = LoginEnv::from_list(&names["--login=".len()..]);
+                policy.login = Some(names.map_err(|e| format!("--login: {e}"))?);
                 continue;
             }
             "--export" => Mode::Export,
@@ -517,7 +532,7 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let vars = select(&file, euid, policy, &|k| std::env::var_os(k));
+    let vars = select(&file, euid, &policy, &|k| std::env::var_os(k));
     let out = match mode {
         Mode::Export => match render_export(&vars) {
             Ok(text) => text.into_bytes(),
@@ -616,6 +631,19 @@ mod tests {
         None
     }
 
+    fn all() -> Policy {
+        Policy {
+            login: Some(LoginEnv::All),
+        }
+    }
+
+    fn only(names: &[&str]) -> Policy {
+        let names = names.iter().map(|n| n.to_string()).collect();
+        Policy {
+            login: Some(LoginEnv::names(names).unwrap()),
+        }
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("vk-runenv-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -673,12 +701,6 @@ mod tests {
         assert_eq!(render_export(&vars[..1]).unwrap(), "export A='x'\\''y'\n");
         assert!(render_export(&vars).is_err());
         assert!(render_export(&[("A".into(), "nul\0".into())]).is_err());
-        for good in ["A", "_", "a_1", "PATH"] {
-            assert!(is_shell_name(good), "{good}");
-        }
-        for bad in ["", "1A", "A-B", "A.B", "é", "A B"] {
-            assert!(!is_shell_name(bad), "{bad}");
-        }
     }
 
     #[test]
@@ -706,16 +728,16 @@ mod tests {
         let names = |v: Vec<(String, String)>| v.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
         let p = Policy::default();
         assert_eq!(
-            names(select(&f, 1000, p, &none)),
+            names(select(&f, 1000, &p, &none)),
             ["PATH", "LD_PRELOAD", "BASH_ENV", "TOKEN"]
         );
-        assert_eq!(names(select(&f, 0, p, &none)), ["TOKEN"]);
-        assert_eq!(names(select(&f, 1001, p, &none)), ["TOKEN"]);
+        assert_eq!(names(select(&f, 0, &p, &none)), ["TOKEN"]);
+        assert_eq!(names(select(&f, 1001, &p, &none)), ["TOKEN"]);
         let root = file(Some(0), &[("PATH", "/opt/bin:/usr/bin")]);
-        assert!(select(&root, 1000, p, &none).is_empty());
+        assert!(select(&root, 1000, &p, &none).is_empty());
         // A run user the image cannot resolve is nobody's to trust.
         let unknown = file(None, &[("PATH", "/x")]);
-        assert!(select(&unknown, 0, p, &none).is_empty());
+        assert!(select(&unknown, 0, &p, &none).is_empty());
     }
 
     /// `--login` keeps what the session already set and restores PATH ahead of what the
@@ -730,7 +752,7 @@ mod tests {
                 ("NEW", "image"),
             ],
         );
-        let login = Policy { login: true };
+        let login = &all();
         let env = |path: &'static str| {
             move |k: &str| match k {
                 "PATH" => Some(OsString::from(path)),
@@ -770,8 +792,75 @@ mod tests {
             "TOKEN" => Some(OsString::from("session")),
             _ => None,
         };
-        let selected = select(&f, 1000, Policy { login: true }, &current);
+        let selected = select(&f, 1000, &all(), &current);
         assert_eq!(selected, [("PATH".into(), "/session/bin:/usr/bin".into())]);
+    }
+
+    /// Selection leaves other variables alone, including PATH with an SSH override.
+    /// Selected variables still follow the usual login rules.
+    #[test]
+    fn login_recovers_the_selected_variables_alone() {
+        let f = file(
+            Some(1000),
+            &[
+                ("PATH", "/image/bin:/usr/bin"),
+                ("LD_LIBRARY_PATH", "/image/lib"),
+                ("HOME", "/image"),
+                ("MARK", "image"),
+                ("SET", "image"),
+                ("EMPTY", "image"),
+            ],
+        );
+        let current = |k: &str| match k {
+            "PATH" => Some(OsString::from("/usr/bin:/bin")),
+            "VIRTKIT_SSH_PATH" => Some(OsString::from("/session/bin")),
+            "SET" => Some(OsString::from("session")),
+            "EMPTY" => Some(OsString::new()),
+            _ => None,
+        };
+        let pick = |names: &[&str], uid, current: &dyn Fn(&str) -> Option<OsString>| {
+            select(&f, uid, &only(names), current)
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+        };
+        let every = ["PATH", "LD_LIBRARY_PATH", "HOME", "MARK", "SET", "EMPTY"];
+        assert!(pick(&[], 1000, &none).is_empty());
+        assert_eq!(pick(&["MARK", "ABSENT"], 1000, &current), ["MARK=image"]);
+        assert!(pick(&["SET", "EMPTY"], 1000, &current).is_empty());
+        assert_eq!(pick(&["PATH"], 1000, &current), ["PATH=/session/bin"]);
+        assert_eq!(pick(&["PATH"], 1000, &none), ["PATH=/image/bin:/usr/bin"]);
+        // Naming them all is `all`, for the run user and for another.
+        for uid in [1000, 0] {
+            let named = select(&f, uid, &only(&every), &current);
+            assert_eq!(named, select(&f, uid, &all(), &current));
+        }
+        // Naming PATH or loader variables cannot restore them for another UID.
+        // Login identity variables are excluded for everyone.
+        assert_eq!(
+            pick(&every, 0, &none),
+            ["MARK=image", "SET=image", "EMPTY=image"]
+        );
+    }
+
+    #[test]
+    fn the_hook_asks_for_the_selected_variables() {
+        let script = |p: Policy| hook_script(&p.login.unwrap());
+        assert!(script(all()).contains("vk-agent env --export --login 2>/dev/null"));
+        let named = script(only(&["MARK", "PATH"]));
+        assert!(named.contains("vk-agent env --export --login=MARK,PATH 2>/dev/null"));
+    }
+
+    #[test]
+    fn nothing_to_recover_leaves_the_profiles_alone() {
+        let dir = scratch("no-hook");
+        let base = dir.join("vk");
+        let profile_d = dir.join("profile.d");
+        std::fs::create_dir(&profile_d).unwrap();
+        assert!(!hook_login_shells(&base, &profile_d, &LoginEnv::Names(Vec::new())).unwrap());
+        assert!(!base.exists());
+        assert_eq!(std::fs::read_dir(&profile_d).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -833,7 +922,19 @@ mod tests {
         assert_eq!(a(&["--export"]).unwrap().0, Mode::Export);
         let (mode, p) = a(&["--login", "--exec", "sh", "--export"]).unwrap();
         assert_eq!(mode, Mode::Exec(vec!["sh".into(), "--export".into()]));
-        assert!(p.login);
+        assert_eq!(p.login, Some(LoginEnv::All));
+        let login = |arg: &str| a(&[arg, "--export"]).map(|(_, p)| p.login);
+        let names = |n: &[&str]| LoginEnv::Names(n.iter().map(|n| n.to_string()).collect());
+        assert_eq!(
+            login("--login=A,PATH").unwrap(),
+            Some(names(&["A", "PATH"]))
+        );
+        assert_eq!(login("--login=all").unwrap(), Some(names(&["all"])));
+        assert_eq!(login("--login=").unwrap(), Some(names(&[])));
+        assert_eq!(a(&["--export"]).unwrap().1.login, None);
+        for bad in ["--login=A,", "--login=A B", "--login=$(id)", "--logins"] {
+            assert!(login(bad).is_err(), "{bad}");
+        }
         assert!(a(&[]).is_err());
         assert!(a(&["--export", "--print0"]).is_err());
         assert!(a(&["--exec"]).is_err());
@@ -906,14 +1007,17 @@ mod tests {
 
     #[test]
     fn the_hook_script_is_posix_and_guards_on_the_agent() {
-        assert!(HOOK_SCRIPT.contains(AGENT_BIN));
-        let out = std::process::Command::new("sh")
-            .arg("-n")
-            .arg("-c")
-            .arg(HOOK_SCRIPT)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
+        for policy in [all(), only(&["MARK", "PATH"])] {
+            let script = hook_script(&policy.login.unwrap());
+            assert!(script.contains(AGENT_BIN));
+            let out = std::process::Command::new("sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
     }
 
     /// Without the profile.d directory there is nothing to hook; with one, the hook file is
@@ -922,7 +1026,7 @@ mod tests {
     fn no_profile_d_means_no_hook() {
         let dir = scratch("hook");
         let base = dir.join("vk");
-        assert!(!hook_login_shells(&base, &dir.join("absent")).unwrap());
+        assert!(!hook_login_shells(&base, &dir.join("absent"), &LoginEnv::All).unwrap());
         assert!(!base.join("profile.d").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

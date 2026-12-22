@@ -97,6 +97,98 @@ pub struct RunConfig {
     /// image's own config, so the build's sidecar leaves it out.
     #[serde(default, skip_serializing_if = "Handoff::is_empty")]
     pub handoff: Handoff,
+    /// Boot-time selection of `env` variables to restore at login. `None` defaults to all
+    /// with vk-agent as PID 1 and none with the image's own init ([`ImageInit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_env: Option<LoginEnv>,
+}
+
+/// Variables the login profile hook restores from the run environment.
+/// Compose `x-virtkit.login_env` accepts `"all"` or a list of names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "LoginEnvRepr", into = "LoginEnvRepr")]
+pub enum LoginEnv {
+    All,
+    /// Restore only these names. An empty list disables the hook.
+    Names(Vec<String>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum LoginEnvRepr {
+    Word(String),
+    Names(Vec<String>),
+}
+
+impl TryFrom<LoginEnvRepr> for LoginEnv {
+    type Error = String;
+
+    fn try_from(repr: LoginEnvRepr) -> Result<LoginEnv, String> {
+        match repr {
+            LoginEnvRepr::Word(word) if word == LoginEnv::ALL => Ok(LoginEnv::All),
+            LoginEnvRepr::Word(word) => Err(format!(
+                "expected {:?} or a list of variable names, got {word:?}",
+                LoginEnv::ALL
+            )),
+            LoginEnvRepr::Names(names) => LoginEnv::names(names),
+        }
+    }
+}
+
+impl From<LoginEnv> for LoginEnvRepr {
+    fn from(login_env: LoginEnv) -> LoginEnvRepr {
+        match login_env {
+            LoginEnv::All => LoginEnvRepr::Word(LoginEnv::ALL.into()),
+            LoginEnv::Names(names) => LoginEnvRepr::Names(names),
+        }
+    }
+}
+
+impl LoginEnv {
+    const ALL: &str = "all";
+
+    /// Validate that each name is a shell variable name.
+    pub fn names(names: Vec<String>) -> Result<LoginEnv, String> {
+        match names.iter().find(|name| !is_env_name(name)) {
+            Some(bad) => Err(format!("{bad:?} is not a variable name")),
+            None => Ok(LoginEnv::Names(names)),
+        }
+    }
+
+    /// Parse comma-separated names. An empty string selects nothing.
+    pub fn from_list(list: &str) -> Result<LoginEnv, String> {
+        if list.is_empty() {
+            return Ok(LoginEnv::Names(Vec::new()));
+        }
+        LoginEnv::names(list.split(',').map(str::to_string).collect())
+    }
+
+    /// Parse `all` or a comma-separated list ([`LoginEnv::from_list`]).
+    pub fn from_flag(value: &str) -> Result<LoginEnv, String> {
+        if value == LoginEnv::ALL {
+            return Ok(LoginEnv::All);
+        }
+        LoginEnv::from_list(value)
+    }
+
+    pub fn selects(&self, name: &str) -> bool {
+        match self {
+            LoginEnv::All => true,
+            LoginEnv::Names(names) => names.iter().any(|n| n == name),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, LoginEnv::Names(names) if names.is_empty())
+    }
+}
+
+/// Whether a POSIX shell can assign `name`: `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn is_env_name(name: &str) -> bool {
+    let mut b = name.bytes();
+    b.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 /// What [`ImageInit::Init`] runs when the agent hands PID 1 over (compose `x-virtkit`).
@@ -130,6 +222,29 @@ impl RunConfig {
 
     pub fn from_json(json: &str) -> Result<RunConfig, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    /// The config an image's sidecar holds. `login_env` belongs to a boot: here it is ignored,
+    /// whatever its value, so that a bad one does not lose the image's user.
+    pub fn from_image(json: &[u8]) -> Result<RunConfig, serde_json::Error> {
+        RunConfig::from_image_fields(serde_json::from_slice(json)?)
+    }
+
+    fn from_image_fields(
+        mut fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<RunConfig, serde_json::Error> {
+        fields.remove("login_env");
+        serde_json::from_value(fields.into())
+    }
+
+    /// [`RunConfig::from_image`] as a field's `deserialize_with`.
+    pub fn image_field<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<RunConfig>, D::Error> {
+        Option::deserialize(deserializer)?
+            .map(RunConfig::from_image_fields)
+            .transpose()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -169,5 +284,80 @@ mod tests {
         let c: RunConfig = serde_json::from_str(r#"{"user":"app"}"#).unwrap();
         assert_eq!(c.user, "app");
         assert!(c.env.is_empty() && c.argv().is_empty());
+        assert_eq!(c.login_env, None);
+        // Older agents ignore unknown settings.
+        assert!(RunConfig::from_json(r#"{"not_yet_known":["x"]}"#).is_ok());
+    }
+
+    #[test]
+    fn an_images_config_has_no_login_env() {
+        for login_env in ["\"all\"", "[\"A\"]", "\"none\"", "7"] {
+            let json = format!(r#"{{"user":"app","login_env":{login_env}}}"#);
+            let config = RunConfig::from_image(json.as_bytes()).unwrap();
+            assert_eq!((config.user.as_str(), config.login_env), ("app", None));
+        }
+        assert!(RunConfig::from_image(b"{").is_err());
+        assert!(RunConfig::from_image(b"[]").is_err());
+    }
+
+    #[test]
+    fn login_env_is_all_or_a_list_of_names() {
+        assert!(!RunConfig::default().to_json().contains("login_env"));
+        let names = |n: &[&str]| LoginEnv::Names(n.iter().map(|n| n.to_string()).collect());
+        for (json, want) in [
+            (r#""all""#, LoginEnv::All),
+            ("[]", names(&[])),
+            (r#"["A","_b1"]"#, names(&["A", "_b1"])),
+            // A list names variables, whatever they are called.
+            (r#"["all"]"#, names(&["all"])),
+        ] {
+            assert_eq!(serde_json::from_str::<LoginEnv>(json).unwrap(), want);
+            assert_eq!(serde_json::to_string(&want).unwrap(), json);
+            let c = RunConfig {
+                login_env: Some(want),
+                ..Default::default()
+            };
+            assert_eq!(RunConfig::from_json(&c.to_json()).unwrap(), c);
+        }
+        for bad in [
+            r#""none""#,
+            r#""""#,
+            "true",
+            r#"["A B"]"#,
+            r#"[""]"#,
+            "[1]",
+            "{}",
+        ] {
+            assert!(serde_json::from_str::<LoginEnv>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_login_env_list_selects_its_names_alone() {
+        assert_eq!(LoginEnv::from_flag("all").unwrap(), LoginEnv::All);
+        assert_eq!(
+            LoginEnv::from_list("all").unwrap(),
+            LoginEnv::Names(vec!["all".into()])
+        );
+        let none = LoginEnv::from_flag("").unwrap();
+        assert!(none.is_empty() && !none.selects("A"));
+        let some = LoginEnv::from_flag("A,B,A").unwrap();
+        assert!(some.selects("A") && some.selects("B"));
+        assert!(!some.is_empty() && !some.selects("a") && !some.selects("PATH"));
+        assert!(LoginEnv::All.selects("PATH") && !LoginEnv::All.is_empty());
+        for bad in ["A,", ",A", "A,,B", "A, B", "1A", "A=1", "PATH;id"] {
+            let err = LoginEnv::from_flag(bad).unwrap_err();
+            assert!(err.contains("is not a variable name"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn env_names_are_what_a_shell_can_assign() {
+        for good in ["A", "_", "a_1", "PATH"] {
+            assert!(is_env_name(good), "{good}");
+        }
+        for bad in ["", "1A", "A-B", "A.B", "é", "A B"] {
+            assert!(!is_env_name(bad), "{bad}");
+        }
     }
 }

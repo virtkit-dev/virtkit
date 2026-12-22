@@ -142,12 +142,24 @@ and distroless images can run without a shell. The boot-info probe still needs `
 Without an ENTRYPOINT, `vk run` treats a single trailing argument as a `sh` one-liner.
 
 The image's `ENV`, with `--env` and `--env-file` over it, reaches commands the agent
-starts. Its `USER` sets their default identity. Login shells recover the environment
-through `/etc/profile.d/zz-virtkit-env.sh`, mounted from `/run` without writing the
-hook to the root disk. The hook preserves session values and restores the image's
-`PATH` ahead of the login profile's additions; SSH session PATH overrides take precedence.
-It excludes login identity variables, and excludes `PATH` and loader variables for a
-UID other than the run user's. Images without `/etc/profile.d` get no automatic hook.
+starts. Its `USER` sets their default identity. When `vk-agent` is PID 1, login shells restore
+the environment by default through `/etc/profile.d/zz-virtkit-env.sh`. vk mounts the hook
+from `/run` without writing it to the root disk. The hook preserves session values and puts
+the image's `PATH` before any directories the profile adds. An SSH session's `PATH` override
+takes precedence. The hook skips login identity variables for everyone and skips `PATH` and
+loader variables for UIDs other than the run user's. Images without `/etc/profile.d` get no hook.
+
+With `--init image` or `--init entrypoint`, vk leaves `/etc/profile.d` untouched by default.
+The image's profiles control the login environment. Use `--login-env A,B` to restore just those
+variables under the rules above, `--login-env all` to restore all eligible variables, or
+`--login-env=` to disable the hook even when `vk-agent` is PID 1. Services accept
+`x-virtkit.login_env: all` or a list of names. Restart the run or use `vk dev refresh` to apply
+changes at boot. The setting restores variables a login shell lacks: those it inherits, as from
+`vk ssh`, stay unless a profile changes them. `vk exec` always gets the full run environment.
+
+Older `--agent` versions ignore the setting and still install the hook where they can. Older
+`vk` versions with a newer `--agent` get its defaults. Nodes older than 0.142.0 refuse a compose
+file with `x-virtkit.login_env`.
 
 Other processes can use `/run/vk/bin/vk-agent env --export`, `--print0`, or `--exec CMD`.
 The environment lives on tmpfs: `/run/vk/env.json` is root-only, with private copies
@@ -502,6 +514,8 @@ reports where that handoff stands: `pending` while the agent still holds PID 1, 
 `failed` and why. A boot is up once the guest answers and does not wait for the handoff, so a
 `prepare` can itself wait for something the host does after the boot. `persist_root` keeps the root
 filesystem across restarts (see [Volumes and persistent state](#volumes-and-persistent-state)).
+`login_env` (`vk run --login-env`) accepts `all` or a list of variables to restore at login.
+The default is `all` with `vk-agent` as PID 1 and none with `init: image` or `entrypoint`.
 
 Guests give idle memory back. Pages one frees return to the host through the balloon, and a
 guest not under memory pressure also evicts the file cache it has not touched for a minute or

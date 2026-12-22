@@ -136,6 +136,9 @@ pub struct Unit {
     /// What `init: image` hands PID 1 to (compose `x-virtkit.init_argv`), applied identically
     /// primary or sibling; empty = the image's `/sbin/init`. Rides the boot config.
     pub handoff: vk_core::runcfg::Handoff,
+    /// `x-virtkit.login_env` selects variables to restore at login for primaries and siblings
+    /// alike. `None` uses the default for this unit's `init`.
+    pub login_env: Option<vk_core::runcfg::LoginEnv>,
     /// How `/` is mounted when `init: image` hands PID 1 over (compose `x-virtkit.root`),
     /// applied identically primary or sibling.
     pub root: crate::fullvm::RootMode,
@@ -368,6 +371,7 @@ pub fn merged_config(image: &RunConfig, unit: &Unit) -> RunConfig {
         // The readiness port gate is an image property; compose overrides never change it.
         exposed_ports: image.exposed_ports.clone(),
         handoff: unit.handoff.clone(),
+        login_env: unit.login_env.clone(),
     }
 }
 
@@ -847,15 +851,6 @@ pub fn resolve_env_files(unit: &mut Unit) -> Result<()> {
     Ok(())
 }
 
-/// A name a shell could export: a letter or `_`, then letters, digits and `_`.
-fn is_env_name(k: &str) -> bool {
-    let mut chars = k.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Read one `KEY=VALUE` file. `required` says whether its absence is an error; the parsing
 /// is the `.env` / `--env-file` convention — comments and blanks skipped, one matching pair
 /// of quotes stripped, no escapes and no `$VAR` expansion. A `#` inside a value is part of
@@ -883,7 +878,7 @@ fn read_env_file(path: &Path, required: bool) -> Result<Vec<(String, String)>> {
                 // These pairs now reach the guest environment, so reject names its shell
                 // cannot export instead of passing unusable entries through.
                 let k = k.trim();
-                if !is_env_name(k) {
+                if !vk_core::runcfg::is_env_name(k) {
                     bail!(
                         "{}:{}: {k:?} is not a usable variable name",
                         path.display(),
@@ -1675,6 +1670,7 @@ fn map_service(
         persist_root,
         tap,
         handoff,
+        login_env,
         root,
         machine,
     ) = match svc.x_virtkit {
@@ -1692,6 +1688,7 @@ fn map_service(
             x.persist_root()?,
             x.tap()?,
             x.handoff()?,
+            x.login_env()?,
             x.root()?,
             x.machine()?,
         ),
@@ -1709,6 +1706,7 @@ fn map_service(
             false,
             None,
             vk_core::runcfg::Handoff::default(),
+            None,
             crate::fullvm::RootMode::Rw,
             false,
         ),
@@ -1780,6 +1778,7 @@ fn map_service(
                 (nested, "x-virtkit.nested"),
                 (nics != 1, "x-virtkit.nics"),
                 (persist_root, "x-virtkit.persist_root"),
+                (login_env.is_some(), "x-virtkit.login_env"),
             ];
             if let Some((_, key)) = unsupported.iter().find(|(set, _)| *set) {
                 bail!("service {name:?} boots a bundle, which takes no `{key}`");
@@ -1844,6 +1843,7 @@ fn map_service(
         persist_root_backing,
         tap,
         handoff,
+        login_env,
         root,
         secrets,
         healthcheck,
@@ -2921,6 +2921,8 @@ struct ComposeService {
 /// `tap` attaches eth0 to a host tap, and `machine` makes a bundle service the bundle's machine.
 /// `persist_root` keeps the root across starts. With `init: image`, the guest runs `prepare`,
 /// applies the `root` mount mode, then executes `init_argv` (default `/sbin/init`) as PID 1.
+/// `login_env` selects the variables login shells recover, by default all unless the image is
+/// PID 1.
 /// Missing settings default to `Default`/unset/off/rw, and to one NIC.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2964,9 +2966,20 @@ struct XVirtkit {
     prepare: Option<Cmd>,
     #[serde(default)]
     root: Option<String>,
+    /// Keep `all`, a list of names or even an explicit null so [`XVirtkit::login_env`] can
+    /// report invalid values by key.
+    #[serde(default, deserialize_with = "as_written")]
+    login_env: Option<serde_json::Value>,
     /// scalar, not bool, for the same reason as `nested`
     #[serde(default)]
     machine: Option<Scalar>,
+}
+
+/// Preserve explicit nulls so they remain distinguishable from missing keys.
+fn as_written<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// `x-virtkit.tap`: the same spec as `vk run --tap`/`--tap-mac`/`--tap-ip`/`--tap-gw`/
@@ -3087,6 +3100,21 @@ impl XVirtkit {
             Some("ro") => Ok(crate::fullvm::RootMode::Ro),
             Some(other) => bail!("x-virtkit.root: expected \"rw\" or \"ro\", got {other:?}"),
         }
+    }
+
+    /// `login_env: all|[<name>…]` → [`vk_core::runcfg::LoginEnv`] (absent = `None`).
+    fn login_env(&self) -> Result<Option<vk_core::runcfg::LoginEnv>> {
+        let Some(value) = &self.login_env else {
+            return Ok(None);
+        };
+        let refused = || {
+            format!(
+                "x-virtkit.login_env: expected \"all\" or a list of variable names, got {value}"
+            )
+        };
+        serde_json::from_value(value.clone())
+            .map(Some)
+            .with_context(refused)
     }
 
     /// `kernel: default|image|<path>|{from: <image>, path: <path in that image>}` →
@@ -3839,6 +3867,11 @@ mod tests {
                 "x-virtkit.persist_root",
                 "    x-virtkit:\n      persist_root: true\n",
             ),
+            (
+                "x-virtkit.login_env",
+                "    x-virtkit:\n      login_env: all\n",
+            ),
+            ("x-virtkit.login_env", "    x-virtkit: { login_env: [] }\n"),
         ] {
             let err = parse(
                 &format!("services:\n  dc:\n    image: ./win\n{yaml}"),
@@ -5552,6 +5585,76 @@ mod tests {
     }
 
     #[test]
+    fn login_env_reaches_the_boot_config() {
+        use vk_core::runcfg::LoginEnv;
+        let names = |n: &[&str]| Some(LoginEnv::Names(n.iter().map(|n| n.to_string()).collect()));
+        // Even if an image supplied a login policy, the service would ignore it.
+        let image = RunConfig {
+            env: vec![("PATH".into(), "/image/bin".into())],
+            login_env: Some(LoginEnv::All),
+            ..Default::default()
+        };
+        for (x_virtkit, want) in [
+            // Absent stays unresolved: the agent knows which init it boots.
+            ("{}", None),
+            ("{ init: image }", None),
+            ("{ login_env: all }", Some(LoginEnv::All)),
+            ("{ login_env: [] }", names(&[])),
+            ("{ login_env: [MARK, PATH] }", names(&["MARK", "PATH"])),
+            ("{ login_env: [all], init: image }", names(&["all"])),
+            ("{ login_env: all, init: entrypoint }", Some(LoginEnv::All)),
+        ] {
+            let yaml = format!("services:\n  s:\n    image: x\n    x-virtkit: {x_virtkit}\n");
+            let cfg = merged_config(&image, &one(&yaml));
+            assert_eq!(cfg.login_env, want, "{x_virtkit}");
+            // The commands vk runs keep the whole environment.
+            assert_eq!(cfg.env, image.env, "{x_virtkit}");
+        }
+        assert_eq!(one("services:\n  s:\n    image: x\n").login_env, None);
+
+        for (value, want) in [
+            ("\"${A}\"", Some(LoginEnv::All)),
+            ("[\"${N}\"]", names(&["MARK"])),
+        ] {
+            let units = super::parse(
+                &format!(
+                    "services:\n  s:\n    image: x\n    x-virtkit: {{ login_env: {value} }}\n"
+                ),
+                Path::new("/base"),
+                &|name| match name {
+                    "A" => Some("all".to_string()),
+                    "N" => Some("MARK".to_string()),
+                    _ => None,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(units[0].login_env, want, "{value}");
+        }
+
+        for (value, got) in [
+            ("none", "\"none\""),
+            ("''", "\"\""),
+            ("null", "null"),
+            ("", "null"),
+            ("true", "true"),
+            ("{ A: 1 }", "{\"A\":1}"),
+            ("[1]", "[1]"),
+            ("[A, 'B C']", "[\"A\",\"B C\"]"),
+            ("['']", "[\"\"]"),
+        ] {
+            let yaml = format!(
+                "services:\n  s:\n    image: x\n    x-virtkit:\n      login_env: {value}\n"
+            );
+            let err = format!("{:#}", parse(&yaml, Path::new("/base")).unwrap_err());
+            let want = format!(
+                "x-virtkit.login_env: expected \"all\" or a list of variable names, got {got}"
+            );
+            assert!(err.contains(&want), "{value}: {err}");
+        }
+    }
+
+    #[test]
     fn x_virtkit_kernel_args_are_split_checked_and_interpolated() {
         assert!(
             one("services:\n  s:\n    image: x\n")
@@ -6123,6 +6226,10 @@ mod tests {
         assert_eq!(app.init, crate::fullvm::InitSource::Image);
         assert_eq!(app.kernel, crate::fullvm::KernelSource::IMAGE);
         assert_eq!((app.cpus, app.nics), (Some(4), 2));
+        assert_eq!(
+            app.login_env,
+            Some(vk_core::runcfg::LoginEnv::Names(vec!["LANG".into()]))
+        );
         assert_eq!(
             app.persist_root_backing.as_deref(),
             Some(Path::new("/proj/.virtkit/roots/app.qcow2"))

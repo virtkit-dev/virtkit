@@ -59,6 +59,11 @@ All notable changes to virtkit will be documented in this file.
   subdirectories, as from a store from before; a store sharded under a running VM stays
   readable. A lazy image naming a chunk layout this release does not know is refused instead
   of read as another.
+- **Guests that boot their own init or entrypoint use their own login profiles.** By default,
+  vk no longer restores unset image or run variables, merges the image `PATH` or restores the
+  SSH session's `PATH` at login. Set `x-virtkit.login_env: all` or `vk run --login-env all` to
+  keep the previous behaviour, or list the variables to restore. `vk exec` and guests using
+  the default init are unchanged.
 
 ### Fixed
 

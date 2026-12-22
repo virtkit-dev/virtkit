@@ -37,6 +37,8 @@ services:
       mem: 4G
       nics: 2                            # eth0 + eth1, each its own address on the LAN
       persist_root: true                 # / survives reboot, restart and down/up
+      login_env: [LANG]                  # variables login shells recover: all | a list of names;
+                                         # default: all, or none with init: image | entrypoint
     volumes:
       - ./config:/etc/appliance:ro
       - ./secrets.env:/etc/appliance/secrets.env:ro,optional   # skipped when absent

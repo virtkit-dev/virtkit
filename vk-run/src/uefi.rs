@@ -522,6 +522,7 @@ fn refuse_unsupported(args: &RunArgs) -> Result<()> {
         (!args.init_argv.is_empty(), "--init-argv"),
         (!args.prepare.is_empty(), "--prepare"),
         (args.root.is_some(), "--root"),
+        (args.login_env.is_some(), "--login-env"),
         (env, "--env/--env-file"),
         (args.shell, "--shell"),
         (args.tty, "--tty"),
@@ -2585,6 +2586,7 @@ mod tests {
         assert!(refuse_unsupported(&RunArgs::default()).is_ok());
         let args = RunArgs {
             command: vec!["true".into()],
+            login_env: Some(vk_core::runcfg::LoginEnv::Names(Vec::new())),
             ssh: true,
             audit_egress: true,
             registry_proxy: Some(crate::run::RegistryProxy::Upstream("10.0.2.2:5000".into())),
@@ -2594,7 +2596,7 @@ mod tests {
         let err = refuse_unsupported(&args).unwrap_err().to_string();
         assert!(
             err.contains(
-                "honour a command, --ssh, --audit-egress, --registry-proxy, --inactivity-timeout"
+                "honour a command, --login-env, --ssh, --audit-egress, --registry-proxy, --inactivity-timeout"
             ),
             "{err}"
         );

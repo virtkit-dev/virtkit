@@ -42,6 +42,7 @@ start() {
     --init-argv /usr/local/sbin/vk-handoff-probe \
     -f "$tools/boot-disk/Dockerfile" --context "$tools" --target fixture \
     --boot-disk "$WORK/disk.img" --boot-cmdline root=/dev/mapper/vg00-lvroot \
+    --login-env VK_A \
     --root ro --prepare "sh -c 'findmnt -rno OPTIONS /var > /var/lib/vk-prepared'" \
     --state-dir "$vm" -- sleep infinity
 }
@@ -62,6 +63,7 @@ settle() { # wait for systemd, and print the machine's state
     if touch /vk-rw-probe 2>/dev/null; then echo "root-now: rw"; else echo "root-now: ro"; fi
     findmnt -rno TARGET,SOURCE,FSTYPE | grep -E " (btrfs|ext2|ext4|vfat)$" | sed "s/^/mount: /"
     lsblk -rno NAME,TYPE | grep -E " (crypt|lvm)$" | sed "s/^/block: /"
+    echo "login-env: $(grep -o -- "--login[^ ]*" /etc/profile.d/zz-virtkit-env.sh || echo none)"
     echo "swap: $(swapon --noheadings --show=NAME | xargs -r -n1 readlink -f | xargs -r -n1 basename)"
     echo "swap-lv: $(readlink -f /dev/mapper/vg00-lvswap | xargs basename)"
     echo "failed-units: $(systemctl --failed --no-legend | wc -l)"
@@ -84,6 +86,7 @@ expect_machine() { # <output>
   expect "$1" '^swap-lv: dm-[0-9]+$' "no lvswap device"
   expect_line "$1" "swap: $(sed -n 's/^swap-lv: //p' <<<"$1")" "lvswap is not the active swap"
   expect "$1" '^failed-units: 0$' "units failed"
+  expect "$1" '^login-env: --login=VK_A$' "the boot did not carry --login-env"
 }
 expect_data() { # <output>
   for f in /var/data /home /var/log; do

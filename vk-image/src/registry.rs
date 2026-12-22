@@ -154,7 +154,11 @@ struct BundleConfig {
     /// the `<out>.json` sidecar. Carried so the guest boots as the image intends (e.g.
     /// drops to its `User`); the rootfs itself stays byte-clean (config applied at boot,
     /// not baked). Absent for older bundles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "vk_core::runcfg::RunConfig::image_field"
+    )]
     run_config: Option<vk_core::runcfg::RunConfig>,
     /// Build-cache metadata: a Windows layer's Administrator password and licensing
     /// (`winbuild`). Absent elsewhere.
@@ -188,7 +192,7 @@ fn bundle_config_from_dir(
     let sidecar = dir.join("runner.ext4.json");
     let run_config = match std::fs::read(&sidecar) {
         Ok(bytes) => Some(
-            serde_json::from_slice(&bytes)
+            vk_core::runcfg::RunConfig::from_image(&bytes)
                 .with_context(|| format!("parsing {} — rebuild the bundle", sidecar.display()))?,
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -7861,6 +7865,12 @@ mod tests {
         // the config blob push writes and pull reads must preserve run_config verbatim.
         let json = serde_json::to_vec(&cfg).unwrap();
         let back: BundleConfig = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.run_config, Some(rc.clone()));
+
+        // `login_env` belongs to a boot, not to an image.
+        let mut booted: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        booted["run_config"]["login_env"] = "none".into();
+        let back: BundleConfig = serde_json::from_value(booted).unwrap();
         assert_eq!(back.run_config, Some(rc));
 
         // an older bundle's config (no run_config key) still decodes, as None.
