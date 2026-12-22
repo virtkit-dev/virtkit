@@ -340,10 +340,11 @@ pub fn start(state: Arc<ServerState>, ctx: Facts) -> Result<()> {
     restore_token_keys(&dir(&state.store.root), &state, &ctx);
     tokio::spawn(async move {
         let root = state.store.root.clone();
-        let dir = dir(&root);
         let mut waiting_said = false;
         let link = loop {
-            match open(&dir, &state, &ctx) {
+            // Looked up each time: the default store keeps an enrollment an older release left
+            // in it there only while it is there, so not while `join --replace` has it aside.
+            match open(&dir(&root), &state, &ctx) {
                 Ok(Some(link)) => break Arc::new(link),
                 Ok(None) => {}
                 Err(e) => {
@@ -2364,6 +2365,45 @@ mod tests {
             "{refused:#}"
         );
         assert!(is_at(&there, &hub).unwrap());
+    }
+
+    /// An enrollment kept in the default store, aside as `serve` starts, is found once a
+    /// `join --replace` that failed put it back.
+    #[test]
+    fn an_enrollment_aside_at_the_start_is_found_once_back() {
+        // Alone: the default store is the process's.
+        if vk_testchild::rerun_alone(
+            "hub::tests::an_enrollment_aside_at_the_start_is_found_once_back",
+        ) {
+            return;
+        }
+        let _ = vk_tls::install_default();
+        let root = crate::cachehome::cache_base().unwrap().join("registry");
+        std::fs::create_dir_all(&root).unwrap();
+        let hub = root.join("hub");
+        enrolled_at(&hub);
+        assert_eq!(dir(&root), hub);
+        let aside = move_aside(&hub).unwrap();
+        // On a clock that moves only once every task waits: the link is looked for before the
+        // first sleep here ends, then once during the second.
+        let runtime = (tokio::runtime::Builder::new_current_thread().enable_all())
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            start(
+                server_state(&root),
+                facts(HubSettings::default(), Vec::new()),
+            )
+            .unwrap();
+            tokio::time::sleep(POLL / 2).await;
+            std::fs::rename(&aside, &hub).unwrap();
+            assert!(!hub.join("state.json").exists());
+            tokio::time::sleep(POLL).await;
+        });
+        runtime.shutdown_background();
+        // The link opened there saves the installed binary.
+        assert!(hub.join("state.json").exists());
     }
 
     #[test]

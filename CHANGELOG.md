@@ -47,6 +47,8 @@ All notable changes to virtkit will be documented in this file.
   place. The next update would then have replaced that release instead of the installed binary.
 - **A `vk-registry join --replace` no longer moves aside an enrollment another one made since
   it started.** The other could report success for an enrollment the registry would not use.
+- **A registry started while `join --replace` runs finds its enrollment afterwards** when it
+  is still kept inside the default store. It stayed without its hub until restarted.
 
 ## [0.141.1] - 2026-12-22
 
