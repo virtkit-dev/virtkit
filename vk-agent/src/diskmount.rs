@@ -973,7 +973,9 @@ fn lchown(path: &Path, uid: u32, gid: u32) -> Result<()> {
 }
 
 /// Parse a `--chown` value `user[:group]`: each part is a numeric id or a name resolved
-/// against the guest's passwd/group databases. A bare `user` uses that user's gid.
+/// against the guest's passwd/group databases. A bare name uses the user's primary gid.
+/// To match BuildKit, `--chown` and `WORKDIR` under a numeric `USER` use a bare uid as
+/// its own gid regardless of passwd. Processes use the passwd gid or 0 if absent.
 pub fn parse_chown(spec: &str) -> Result<(u32, u32)> {
     let (u, g) = spec
         .split_once(':')
