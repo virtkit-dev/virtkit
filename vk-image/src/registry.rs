@@ -659,8 +659,9 @@ impl BuildLease {
 pub struct LazyView {
     /// The manifest digest of the bundle.
     pub digest: String,
-    /// `false` for a view over a local store whose chunks were not leased — none was asked for,
-    /// or it could not be had — which a gc of the store may break: read it in full instead.
+    /// `false` over a local store where no view of the bundle can be relied on: its chunks were
+    /// not leased — none was asked for, or it could not be had — so a gc of the store may break
+    /// the view, or it has zstd frames, of which none is written. Restore it in full instead.
     pub protected: bool,
 }
 
@@ -671,7 +672,7 @@ pub struct LazyView {
 /// only for the ranges a guest boot actually reads. Returns `None` if the tag is absent,
 /// exactly like `try_pull_ext4`. `meter`, when set, counts the chunks in as they land; a
 /// local store reads no chunk here, so it leaves the meter alone. A view over a local store
-/// adds its chunks to `lease`.
+/// adds its chunks to `lease`; without one, a bundle of zstd frames there is an error.
 pub fn try_pull_ext4_lazy(
     rg: &Registry,
     name: &str,
@@ -4610,6 +4611,17 @@ mod local {
         };
         let layers =
             chunk_layers(manifest.layers.clone()).with_context(|| format!("{name}@{digest}"))?;
+        // Pushed over HTTP as zstd frames: the store has each frame as a blob, perhaps
+        // compressed again, and a view would have the guest read those for the image's bytes.
+        if layers.iter().any(|l| l.media_type == CHUNK_MEDIA_TYPE) {
+            if lease.is_none() {
+                bail!("{name}@{digest} has compressed chunks, which cannot be read in place");
+            }
+            return Ok(Some(super::LazyView {
+                digest,
+                protected: false,
+            }));
+        }
         let mut chunks = Vec::with_capacity(layers.len());
         for layer in &layers {
             let (offset, length) = chunk_bounds(layer, config.total_size)?;
@@ -7950,20 +7962,33 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A local restore unwraps the store's encoding before decoding a compressed-digest chunk.
+    /// A full local restore decodes a chunk named by its zstd frame, which the store may have
+    /// compressed again. A lazy restore leaves it to that one, and is refused without a lease.
     #[test]
-    fn a_local_restore_undoes_the_stores_encoding_of_a_frame() {
-        let dir = retry_tmpdir("local-frame-again");
+    fn a_local_restore_decodes_a_chunk_named_by_its_frame() {
+        for again in [false, true] {
+            local_restore_of_a_frame(again);
+        }
+    }
+
+    fn local_restore_of_a_frame(again: bool) {
+        let dir = retry_tmpdir("local-frame");
         let root = dir.join("store");
         let store = vk_registry::Store::new(root.clone()).unwrap();
         let raw = compressible(70_000, 11);
         let frame = zstd_chunk_frame(&raw).unwrap();
         let frame_digest = sha256_hex(&frame);
-        std::fs::write(
-            root.join("blobs/zstd").join(&frame_digest[7..]),
-            zstd_with_size(&frame).unwrap(),
-        )
-        .unwrap();
+        if again {
+            std::fs::write(
+                root.join("blobs/zstd").join(&frame_digest[7..]),
+                zstd_with_size(&frame).unwrap(),
+            )
+            .unwrap();
+        } else {
+            assert_eq!(store.put_blob(&frame).unwrap(), frame_digest);
+            let (_, compressed) = store.find_blob(&frame_digest[7..]).unwrap();
+            assert!(!compressed);
+        }
         let config = serde_json::to_vec(&BundleConfig {
             total_size: raw.len() as u64,
             chunk_count: 1,
@@ -7988,8 +8013,19 @@ mod tests {
             }],
         });
         plant_manifest(&root, "img", "t", &serde_json::to_vec(&manifest).unwrap());
+        let rg = local_registry(&root);
+        let (view, lease) = (dir.join("img.vk_ro_img"), BuildLease::default());
+        let lazy = try_pull_ext4_lazy(&rg, "img", "t", &view, "img", None, Some(&lease))
+            .unwrap()
+            .unwrap();
+        assert!(!lazy.protected && !view.exists());
+        let Err(err) = try_pull_ext4_lazy(&rg, "img", "t", &view, "img", None, None) else {
+            panic!("a view of frames read in place");
+        };
+        assert!(format!("{err:#}").contains("compressed chunks"), "{err:#}");
+        assert!(!view.exists());
         let out = dir.join("out.raw");
-        try_pull_ext4(&local_registry(&root), "img", "t", &out, "img")
+        try_pull_ext4(&rg, "img", &lazy.digest, &out, "img")
             .unwrap()
             .unwrap();
         assert!(std::fs::read(&out).unwrap() == raw);

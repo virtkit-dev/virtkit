@@ -11,6 +11,9 @@ All notable changes to virtkit will be documented in this file.
   published the same file meanwhile reported a conflict.
 - **An artifact chunk upload the registry acknowledged survives a power cut**, also when
   it was a retry or renewed an expired upload. A power cut could lose it.
+- **A build restores a cached stage pushed to a registry whose store it reads directly.**
+  The stage's chunks were taken for other than the zstd frames they are, and the VM on it
+  failed to read its disk.
 
 ## [0.141.1] - 2026-12-22
 
