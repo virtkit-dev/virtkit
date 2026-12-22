@@ -1542,7 +1542,8 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
         // its own cleanup (see `termclean::cancel_on_signal`).
         let _cancel_on_signal = crate::termclean::cancel_on_signal(&cancel);
         // `budget` caps concurrent guest builds — `jobs` slots, plus the host-memory
-        // ledger — not the DAG dispatch pool: a fully-cached stage never touches a guest,
+        // ledger — not the DAG dispatch pool: a fully-cached stage needs no
+        // guest (unless `end_restored` cleans its snapshot, and that boot does wait for a slot),
         // so it must not queue behind either just to restore from cache. Dispatch gets one
         // thread per node so every cache hit can proceed the moment its deps are ready;
         // total thread count (and any concurrent remote build-lock requests each node's
@@ -2335,12 +2336,13 @@ fn build_stage(
     ex.set_output_sink(progress.stage_sink(display));
     // And its registry pulls through the stage's meter, which the plain heartbeat reads.
     ex.set_transfer_meter(progress.stage_meter(display));
+    let admit = |mib: u64| budget.admit(mib, cancel, progress, display, &name);
     // The actual build attempt, isolated in a closure so any error from here on is a
     // candidate to memoize against `final_key` (just below) before it propagates — the
     // memoization guard there filters out a cascaded cancellation or an environmental
     // cause, so only this stage's own content failure actually poisons the key.
     let result: Result<Rootfs> = (|| {
-        // Fully cached: restore the final snapshot directly, nothing to probe or run.
+        // Fully cached: restore the final snapshot directly, with no step to probe or run.
         if let Some(key) = cached_final.get(&idx) {
             progress.stage_fully_cached(display);
             progress.restore_start(display, &name);
@@ -2348,7 +2350,7 @@ fn build_stage(
             let fs = restore_into(ex, &name, key)?;
             timings.record(Phase::CachePull, &name, t_restore.elapsed());
             progress.restore_done(display);
-            ex.stage_end(&fs, Some(key))?;
+            end_restored(ex, stage, &fs, key, &admit, cancel, progress)?;
             return Ok(fs);
         }
         // Build-once across runners, or with a local cache across the processes of this host:
@@ -2369,7 +2371,7 @@ fn build_stage(
                     let fs = restore_into(ex, &name, final_key)?;
                     timings.record(Phase::CachePull, &name, t_restore.elapsed());
                     progress.restore_done(display);
-                    ex.stage_end(&fs, Some(final_key))?;
+                    end_restored(ex, stage, &fs, final_key, &admit, cancel, progress)?;
                     return Ok(fs);
                 }
                 guard
@@ -2413,13 +2415,7 @@ fn build_stage(
             hint.mem = Some(held_to);
         }
         ex.set_stage_guest(&hint);
-        let admission = budget.admit(
-            ex.stage_mem_mib().unwrap_or(0),
-            cancel,
-            progress,
-            display,
-            &name,
-        );
+        let admission = admit(ex.stage_mem_mib().unwrap_or(0));
         ex.stage_admitted(admission.active);
         // Declare the stage's inputs — the source stages it copies/mounts from, and its
         // build context — so the backend can attach them before the guest boots. Read off the
@@ -2598,6 +2594,48 @@ fn build_stage(
         ex.report_build_failure(key, &e.to_string());
     }
     result
+}
+
+/// A fully cached stage can end on a snapshot saved midway through a longer stage.
+/// Boot it once to remove the build guest's files. They are harmless, so if cleanup fails,
+/// restore the original snapshot unless the build was cancelled.
+fn end_restored<'a>(
+    ex: &mut dyn Executor,
+    stage: &plan::Stage,
+    fs: &Rootfs,
+    key: &str,
+    admit: &dyn Fn(u64) -> BuildAdmission<'a>,
+    cancel: Option<&CancellationToken>,
+    progress: &Progress,
+) -> Result<()> {
+    if !ex.restored_mid_stage(fs) {
+        return ex.stage_end(fs, Some(key));
+    }
+    progress.status(&format!(
+        "virtkit: build: [{}] the cached stage still holds files of the guest that built it — \
+         booting it once to remove them",
+        fs.label
+    ));
+    // No step runs, so the stage's own sizing and sources do not matter.
+    ex.set_stage_guest(&parser::GuestHint::default());
+    let admission = admit(ex.stage_mem_mib().unwrap_or(0));
+    ex.stage_admitted(admission.active);
+    let cleaned = ex
+        .stage_sources(&[], &stage.context)
+        .and_then(|()| ex.finish_restored(fs, key))
+        .and_then(|()| ex.stage_end(fs, Some(key)));
+    match cleaned {
+        Err(e) if !cancel.is_some_and(CancellationToken::is_cancelled) => {
+            progress.warn(&format!(
+                "virtkit: build: [{}] could not clean the cached stage ({e:#}) — using it as it is",
+                fs.label
+            ));
+            // The failed boot can have written to the image.
+            ex.cache_restore(fs, key)?;
+            ex.stage_end(fs, Some(key))
+        }
+        cleaned => cleaned,
+    }
 }
 
 /// Best-effort classification of an error chain as environmental (transient infrastructure
@@ -3368,7 +3406,8 @@ fn drive_microvm(
     // its own cleanup (see `termclean::cancel_on_signal`).
     let _cancel_on_signal = crate::termclean::cancel_on_signal(&cancel);
     // `budget` caps concurrent guest builds — `jobs` slots, plus the host-memory ledger —
-    // not the DAG dispatch pool: a fully-cached stage never touches a guest, so it must not
+    // not the DAG dispatch pool: a fully-cached stage needs no guest (unless
+    // `end_restored` cleans its snapshot, and that boot does wait for a slot), so it must not
     // queue behind either just to restore from cache. Dispatch gets one thread per
     // needed stage so every cache hit can proceed the moment its deps are ready; total
     // thread count (and any concurrent remote build-lock requests each node's uncached
@@ -5745,9 +5784,24 @@ mod tests {
         /// if true, a successful `run` cancels the captured token as a side effect, so the
         /// *next* step's between-steps check sees a cascaded cancellation.
         cancel_after_run: bool,
+        /// answer for `restored_mid_stage`
+        mid_stage: bool,
+        /// force `finish_restored` to fail
+        finish_fails: bool,
     }
 
     impl Executor for CachedDry {
+        fn restored_mid_stage(&mut self, _fs: &Rootfs) -> bool {
+            self.mid_stage
+        }
+        fn finish_restored(&mut self, fs: &Rootfs, _key: &str) -> Result<()> {
+            let line = format!("finish-restored {}", fs.label);
+            self.inner.transcript.push(line);
+            if self.finish_fails {
+                bail!("the guest did not boot");
+            }
+            Ok(())
+        }
         fn from_image(&mut self, stage: &str, image: &str) -> Result<Rootfs> {
             self.inner.from_image(stage, image)
         }
@@ -5840,6 +5894,71 @@ mod tests {
             self.fail_reports
                 .push((key.to_string(), reason.to_string()));
         }
+    }
+
+    /// Its guest is booted once to clean it. If that fails, the snapshot is used as cached,
+    /// unless the build was cancelled.
+    #[test]
+    fn a_stage_restored_from_a_mid_stage_snapshot_is_finished() {
+        let ba = Vars::new();
+        let build = |ex: &mut CachedDry, src: &str| {
+            let plan = plan_one(src, &ba);
+            let order = plan.all_order().unwrap();
+            ex.inner.transcript.clear();
+            drive(
+                &plan,
+                &order,
+                &ba,
+                ex,
+                false,
+                BuildCache::Instructions,
+                &Progress::disabled(),
+                &Arc::new(Timings::new()),
+            )
+            .unwrap();
+            ex.inner.transcript.clone()
+        };
+        let mut ex = CachedDry::default();
+        build(&mut ex, "FROM alpine\nRUN one\nRUN two\n");
+        for mid_stage in [true, false] {
+            ex.mid_stage = mid_stage;
+            let t = build(&mut ex, "FROM alpine\nRUN one\n");
+            assert!(!t.iter().any(|l| l.starts_with("run ")), "{t:#?}");
+            let finish = t.iter().position(|l| l.starts_with("finish-restored "));
+            let end = t.iter().position(|l| l.starts_with("stage-end "));
+            assert_eq!(finish.is_some(), mid_stage, "{t:#?}");
+            assert!(end.is_some() && finish < end, "{t:#?}");
+        }
+        ex.mid_stage = true;
+        ex.finish_fails = true;
+        let t = build(&mut ex, "FROM alpine\nRUN one\n");
+        let last: Vec<_> = t
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|l| l.split(' ').next())
+            .collect();
+        let want = ["finish-restored", "cache-restore", "stage-end"].map(Some);
+        assert_eq!(last, want, "{t:#?}");
+
+        let plan = plan_one("FROM alpine\n", &ba);
+        let fs = Rootfs { label: "s".into() };
+        let budget = BuildBudget::new(1, None);
+        let progress = Progress::disabled();
+        let admit = |mib| budget.admit(mib, None, &progress, 0, "s");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let ended = end_restored(
+            &mut ex,
+            &plan.stages[0],
+            &fs,
+            "k",
+            &admit,
+            Some(&cancel),
+            &progress,
+        );
+        assert!(ended.is_err());
     }
 
     /// Every `stage_end` is handed the key of that stage's own last cache push. The microVM

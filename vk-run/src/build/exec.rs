@@ -221,6 +221,14 @@ pub trait Executor {
     fn cache_restore(&mut self, _fs: &Rootfs, _key: &str) -> Result<()> {
         Ok(())
     }
+    /// Whether the restored `fs` still has the build guest's files from a mid-stage snapshot.
+    fn restored_mid_stage(&mut self, _fs: &Rootfs) -> bool {
+        false
+    }
+    /// Boot `fs` so `stage_end` can remove the guest's files and cache the result under `key`.
+    fn finish_restored(&mut self, _fs: &Rootfs, _key: &str) -> Result<()> {
+        Ok(())
+    }
     /// Save `fs`'s current state under `key` (best-effort).
     fn cache_save(&mut self, _fs: &Rootfs, _key: &str) -> Result<()> {
         Ok(())
@@ -3067,6 +3075,29 @@ impl Executor for MicroVm {
         self.parent_digest = Some(digest);
         Ok(())
     }
+    fn restored_mid_stage(&mut self, fs: &Rootfs) -> bool {
+        // What the agent's `cleanup` removes last (its `EPHEMERAL_REGISTRY`).
+        let found = self.stage_image(fs).and_then(|image| {
+            crate::ext4_read::Ext4Reader::open(&image)?.lookup("/.virtkit-ephemeral")
+        });
+        match found {
+            Ok(ino) => ino.is_some(),
+            Err(e) => {
+                eprintln!(
+                    "virtkit: build: could not check whether the cached stage {} is complete \
+                     ({e:#})",
+                    fs.label
+                );
+                false
+            }
+        }
+    }
+    fn finish_restored(&mut self, fs: &Rootfs, key: &str) -> Result<()> {
+        // `stage_end` replaces only a snapshot known to be this stage's last.
+        self.last_saved_key
+            .insert(fs.label.clone(), key.to_string());
+        self.ensure_session_with(fs, &[], false)
+    }
     fn cache_save(&mut self, fs: &Rootfs, key: &str) -> Result<()> {
         // Don't cache a `--disk` key: restoring it would skip disk-writing RUNs. The stage map
         // may retain an older digest, which is safe because `--disk` only marks target-stage
@@ -3314,9 +3345,8 @@ impl Executor for MicroVm {
         // The shutdown just dropped the ephemeral mountpoints and stubs from the image, so the
         // snapshot pushed for the last step — captured mid-stage, while they still had to exist —
         // no longer matches what this stage hands on. Re-push that key from the finished image:
-        // a fully-cached restore ships its snapshot verbatim without ever booting a guest that
-        // could clean it, so leaving the mid-stage one there is what made a cached build's
-        // artifact differ from a cold build's. `repushable` pinned this to the key the last step
+        // a fully-cached restore would otherwise have to boot a guest to clean the mid-stage
+        // one. `repushable` pinned this to the key the last step
         // already saved, so this can never publish content under a key not meant to hold it.
         if cleanup_changes_image && let Some(key) = final_key {
             // The mid-stage push for this key may still be uploading; let it land first so its

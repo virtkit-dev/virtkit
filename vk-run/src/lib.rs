@@ -56,9 +56,7 @@ use vk_compose::{compose, health};
 use vk_config::config;
 #[cfg(test)]
 use vk_config::registry_access;
-#[cfg(test)]
-use vk_disk::ext4_read;
-use vk_disk::{ext4, initramfs, qcow2, vmdk};
+use vk_disk::{ext4, ext4_read, initramfs, qcow2, vmdk};
 use vk_guest::{qga, sshagent, sshconf, wineval, winexec};
 use vk_host::{
     blockrt, cachelock, consolelog, detach, exec, hostpolicy, prio, quiet, scratch, shell, spawn,

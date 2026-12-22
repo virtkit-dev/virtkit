@@ -104,6 +104,10 @@ All notable changes to virtkit will be documented in this file.
   export. Invalid environment names and values fail the build before the step runs.
 - **Images without `/etc`, such as `FROM scratch` ones, have DNS** and a `localhost` entry
   in `vk run` and in `RUN` steps.
+- **`vk` now tries to clean up cached images after you shorten a stage.** If the last
+  remaining step was cached midway through a longer stage, `vk` tries to remove
+  `/.virtkit-ephemeral` and the empty `/proc`, `/sys`, `/dev`, `/run` and `/tmp` directories
+  it created for the build.
 - **A built image no longer ships the `/etc/hosts` and `/etc/resolv.conf` that `vk` writes
   for its `RUN` steps.** As in Docker, it keeps the base image's or has none. It also keeps
   what a `RUN` writes to them, including any of `vk`'s own lines the `RUN` changed. Layers
