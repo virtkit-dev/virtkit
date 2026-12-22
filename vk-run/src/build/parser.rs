@@ -202,13 +202,14 @@ pub fn parse(src: &str) -> Result<Dockerfile> {
     let escape = declared.unwrap_or(DEFAULT_ESCAPE);
     let mut instructions = Vec::new();
     for line in logical {
-        let mut instr = parse_instruction(&line.text, escape)?;
+        let mut parsed = parse_instruction(&line.text, escape)?;
+        let instr = parsed.first_mut().context("internal: no instruction")?;
         if !line.heredocs.is_empty() {
-            attach_heredocs(&mut instr, &line.heredocs)?;
+            attach_heredocs(instr, &line.heredocs)?;
         }
         if !line.hints.is_empty() {
             let hint = parse_guest_hints(&line.hints)?;
-            match &mut instr {
+            match instr {
                 Instruction::From(f) => f.guest = hint,
                 // A hint can only be about a stage; reject it elsewhere instead of ignoring it.
                 other => bail!(
@@ -218,7 +219,7 @@ pub fn parse(src: &str) -> Result<Dockerfile> {
                 ),
             }
         }
-        instructions.push(instr);
+        instructions.append(&mut parsed);
     }
     if !trailing.is_empty() {
         bail!("`# {HINT_PREFIX}` at the end of the file is about no stage");
@@ -363,24 +364,19 @@ fn attach_heredocs(instr: &mut Instruction, docs: &[Heredoc]) -> Result<()> {
     Ok(())
 }
 
-/// Split `<KEYWORD> <rest>` and dispatch. Keyword match is case-insensitive.
-fn parse_instruction(line: &str, escape: char) -> Result<Instruction> {
+/// Match `<KEYWORD> <rest>` case-insensitively on the keyword. `ARG` yields one instruction
+/// per variable. Other keywords yield one instruction each.
+fn parse_instruction(line: &str, escape: char) -> Result<Vec<Instruction>> {
     let (kw, rest) = match line.split_once(char::is_whitespace) {
         Some((k, r)) => (k, r.trim()),
         None => (line, ""),
     };
-    Ok(match kw.to_ascii_uppercase().as_str() {
+    Ok(vec![match kw.to_ascii_uppercase().as_str() {
         "FROM" => Instruction::From(parse_from(rest)?),
         "RUN" => Instruction::Run(parse_run(rest)?),
         "COPY" => Instruction::Copy(parse_copy_as(rest, "COPY", escape)?),
         "ADD" => Instruction::Copy(parse_add(rest, escape)?),
-        "ARG" => {
-            let (name, default) = match rest.split_once('=') {
-                Some((n, v)) => (n.trim().to_string(), Some(v.trim().to_string())),
-                None => (rest.trim().to_string(), None),
-            };
-            Instruction::Arg { name, default }
-        }
+        "ARG" => return parse_arg(rest, escape),
         "ENV" => Instruction::Env(parse_kv(rest, "ENV", escape)?),
         "LABEL" => Instruction::Label(parse_kv(rest, "LABEL", escape)?),
         "WORKDIR" => Instruction::Workdir(rest.to_string()),
@@ -392,7 +388,7 @@ fn parse_instruction(line: &str, escape: char) -> Result<Instruction> {
             args: rest.to_string(),
         },
         _ => bail!("unknown instruction: {kw}"),
-    })
+    }])
 }
 
 /// Known instructions passed to each build as [`Instruction::Other`]. Builds handle
@@ -736,8 +732,30 @@ fn parse_kv(rest: &str, keyword: &str, escape: char) -> Result<Vec<(String, Stri
         .collect()
 }
 
-/// Split at unquoted whitespace, retaining quotes and escapes as BuildKit does for ENV
-/// and LABEL. Outside single quotes, `escape` keeps the next character in the word; at the
+/// `ARG <name>[=<default>]...`, in order: a default can use the variables before it.
+fn parse_arg(rest: &str, escape: char) -> Result<Vec<Instruction>> {
+    let words = raw_words(rest, escape);
+    if words.is_empty() {
+        bail!("ARG needs at least one name");
+    }
+    words
+        .into_iter()
+        .map(|word| match word.split_once('=') {
+            Some(("", _)) => bail!("ARG {word}: the name is empty"),
+            Some((name, default)) => Ok(Instruction::Arg {
+                name: name.to_string(),
+                default: Some(default.to_string()),
+            }),
+            None => Ok(Instruction::Arg {
+                name: word,
+                default: None,
+            }),
+        })
+        .collect()
+}
+
+/// Split at unquoted whitespace, retaining quotes and escapes as BuildKit does for ENV,
+/// LABEL and ARG. Outside single quotes, `escape` keeps the next character in the word; at the
 /// end it stays for the lexer to drop. Inside single quotes it is literal. vk also uses this
 /// split for COPY/ADD so quoted paths can contain spaces. BuildKit splits those paths at any
 /// whitespace outside JSON arrays.
@@ -860,6 +878,7 @@ mod tests {
         let Instruction::From(f) =
             parse_instruction("FROM base --kernel=image --platform=linux/arm64 AS x", '\\')
                 .unwrap()
+                .remove(0)
         else {
             unreachable!()
         };
@@ -1046,7 +1065,8 @@ mod tests {
             "RUN --reboot=never --timeout=30m --network=none echo hi",
             '\\',
         )
-        .unwrap() else {
+        .unwrap()
+        .remove(0) else {
             unreachable!()
         };
         assert_eq!(
@@ -1060,7 +1080,9 @@ mod tests {
         assert_eq!(r.cmd, Cmdline::Shell("echo hi".into()));
         // a quoted value with a space is one flag, not the start of the command
         let Instruction::Run(r) =
-            parse_instruction("RUN --timeout=\"30 m\" --network=none echo hi", '\\').unwrap()
+            parse_instruction("RUN --timeout=\"30 m\" --network=none echo hi", '\\')
+                .unwrap()
+                .remove(0)
         else {
             unreachable!()
         };
@@ -1460,10 +1482,29 @@ mod tests {
             ("ENV X\n", "needs a value"),
             ("ENV A=1 B\n", "expected name=value"),
             ("LABEL =v\n", "the name is empty"),
+            ("ARG\n", "at least one name"),
+            ("ARG A =1\n", "the name is empty"),
         ] {
             let err = format!("{:#}", parse(src).unwrap_err());
             assert!(err.contains(want), "{src}: {err}");
         }
+    }
+
+    #[test]
+    fn arg_yields_one_instruction_per_word() {
+        let df = parse("ARG A=1 B=\"x y\" C D=\\\n  E=a\\ b\n").unwrap();
+        let want = [
+            ("A", Some("1")),
+            ("B", Some(r#""x y""#)),
+            ("C", None),
+            ("D", Some("")),
+            ("E", Some(r"a\ b")),
+        ]
+        .map(|(name, default)| Instruction::Arg {
+            name: name.into(),
+            default: default.map(str::to_string),
+        });
+        assert_eq!(df.instructions, want);
     }
 
     #[test]

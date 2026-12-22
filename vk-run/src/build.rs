@@ -5539,6 +5539,32 @@ mod tests {
         );
     }
 
+    /// Every word of an ARG is a declaration, which later words and instructions can use.
+    #[test]
+    fn an_arg_declares_each_of_its_words() {
+        let src = "ARG G=g1 H=\"h  $G\"\nFROM scratch\n\
+                   ARG A=1 B='x y' C=\"$A-$B\" G H U\nENV OUT=\"$A|$B|$C|$G|$H|$U\"\nRUN true\n";
+        let resolve = |ba: &Vars| {
+            let plan = plan_one(src, ba);
+            let order = plan.all_order().unwrap();
+            let r = resolve_stages(&plan, &order, ba, &mut DryRun::new(), None).unwrap();
+            let step = r[&0].steps.last().unwrap();
+            (step.state.clone(), step.key.clone())
+        };
+        let (state, key) = resolve(&Vars::new());
+        assert_eq!(
+            state.env,
+            [("OUT".into(), "1|x y|1-x y|g1|h  g1|".to_string())]
+        );
+        let args: Vec<&str> = state.build_args.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(args, ["A", "B", "C", "G", "H", "U"]);
+        // Overriding the second variable with --build-arg changes the RUN cache key.
+        let ba: Vars = [("B".to_string(), "z".to_string())].into();
+        let (state, other) = resolve(&ba);
+        assert_eq!(state.env[0].1, "1|z|1-z|g1|h  g1|");
+        assert_ne!(key, other);
+    }
+
     /// ENV and ARG values lose their quotes. A malformed ARG default fails the build
     /// unless --build-arg overrides it.
     #[test]

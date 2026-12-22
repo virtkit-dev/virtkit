@@ -73,6 +73,9 @@ All notable changes to virtkit will be documented in this file.
   share now has a 4G window instead of 8G. `--dax 8G` restores the former size.
 - **`${state}/volumes` is reserved for compose named volumes.** Move `[dev.mounts]` sources
   and custom disks out of it.
+- **`ARG A=1 B=2` declares both variables**, as `docker build` does, even before the first
+  `FROM`. Previously `A` took the value `1 B=2`. Quote defaults containing spaces
+  (`ARG A="x y"`) or escape the spaces.
 
 ### Fixed
 
