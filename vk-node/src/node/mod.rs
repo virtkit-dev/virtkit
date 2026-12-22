@@ -427,7 +427,8 @@ fn make_room(dir: &Path, replace: bool) -> Result<(vk_fs::LockFile, Option<PathB
         "vk node: {} still lists that node; remove it there: `vk-hub nodes remove {}`",
         existing.hub, existing.node_id
     );
-    // The old lock moved with its dir; a node starting meanwhile finds the new one taken.
+    // The old lock moved with its directory. Lock the new directory before releasing the
+    // old lock so waiters and new arrivals contend for the same lock during enrollment.
     create_dir(dir)?;
     let new = self::lock(dir)?;
     drop(lock);
@@ -1243,6 +1244,46 @@ concurrent = 4
         lock_tries(&dir, 1).unwrap();
         drop(copy);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A node waiting through `join --replace` must lock the new directory or fail if
+    /// the directory disappears.
+    #[test]
+    fn a_node_waiting_for_the_lock_follows_a_replaced_directory() {
+        let parent = scratch("lock-replaced");
+        let dir = parent.join("node");
+        let wait_for_lock = |tries, wait: &mut dyn FnMut()| {
+            vk_peer::net::lock_tries_with(&dir, LOCK_FILE, tries, "vk node", wait)
+        };
+        create_dir(&dir).unwrap();
+        let mut old = Some(lock_tries(&dir, 1).unwrap());
+        let mut new = None;
+        // Simulate `make_room` and keep the new lock through enrollment.
+        let err = wait_for_lock(3, &mut || {
+            if let Some(old) = old.take() {
+                std::fs::rename(&dir, parent.join("aside")).unwrap();
+                create_dir(&dir).unwrap();
+                new = Some(lock_tries(&dir, 1).unwrap());
+                drop(old);
+            }
+        })
+        .unwrap_err();
+        assert!(err.is::<Locked>(), "{err:#}");
+
+        // The join finishes between attempts, so the waiting node gets the lock.
+        let held = wait_for_lock(2, &mut || drop(new.take())).unwrap();
+        assert!(lock_tries(&dir, 1).unwrap_err().is::<Locked>());
+
+        let mut held = Some(held);
+        let err = wait_for_lock(LOCK_TRIES, &mut || {
+            std::fs::remove_dir_all(&dir).unwrap();
+            drop(held.take().expect("no try once the directory is gone"));
+        })
+        .unwrap_err();
+        assert!(is_not_found(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("removed meanwhile"), "{err:#}");
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     /// A job no hub placed takes the Fallback its node applied at prepare, keeps it in its job

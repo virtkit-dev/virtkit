@@ -151,6 +151,10 @@ All notable changes to virtkit will be documented in this file.
   their job.
 - **A compose primary with `persist_root` or an `overlay,persist` volume** is asked to power
   off when its run ends, as one with a disk volume is.
+- **`vk node run` now locks the new state directory when `vk node join --replace` moves
+  the old one aside.** Previously, another node or `join --replace` could use the same
+  state concurrently. Startup retries until it gets the lock and fails if the lock
+  stays busy for about ten seconds.
 - **Windows build cache cleanup warns and skips a cache if it cannot list its layers,
   settled bases or installs.** A dangling link to an unmounted disk can hide a layer
   that still needs a base that looks idle.

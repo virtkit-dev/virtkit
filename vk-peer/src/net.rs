@@ -72,8 +72,10 @@ impl std::fmt::Display for Locked {
 impl std::error::Error for Locked {}
 
 /// Try to lock `<dir>/<file>` up to `tries` times, 100 ms apart. On contention, [`Locked`]
-/// reports `who` as the holder. Dropping the [`vk_fs::LockFile`] releases the lock even if a
-/// forked child still has the descriptor open.
+/// reports `who` as the holder. If the locked file has moved, release its lock and use any
+/// remaining tries on the replacement. If the path is missing on reopen, the root cause is
+/// an `io::Error` of kind `NotFound`. Dropping the [`vk_fs::LockFile`] releases the lock
+/// even if a forked child still has the descriptor open.
 pub fn lock_tries(dir: &Path, file: &str, tries: u32, who: &str) -> Result<vk_fs::LockFile> {
     lock_tries_with(dir, file, tries, who, || {
         std::thread::sleep(Duration::from_millis(100))
@@ -89,23 +91,32 @@ pub fn lock_tries_with(
     mut wait: impl FnMut(),
 ) -> Result<vk_fs::LockFile> {
     let path = dir.join(file);
-    let file = std::fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map(vk_fs::LockFile::new)
-        .map_err(|e| anyhow::Error::new(e).context(format!("opening {}", path.display())))?;
+    let open = |create| {
+        std::fs::File::options()
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map(vk_fs::LockFile::new)
+    };
+    let mut file = open(true).with_context(|| format!("opening {}", path.display()))?;
     for attempt in 0..tries {
         // SAFETY: the fd is owned by `file`, which outlives the call; flock returns 0 or -1.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(e).with_context(|| format!("locking {}", path.display()));
+            if is_at(&file, &path)? {
+                return Ok(file);
+            }
+            // Reopen without creating. `join --replace` creates the new lock file before
+            // releasing the old lock.
+            file = open(false)
+                .with_context(|| format!("{} was replaced or removed meanwhile", path.display()))?;
+        } else {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
         }
         if attempt + 1 < tries {
             wait();
@@ -115,6 +126,18 @@ pub fn lock_tries_with(
         "another `{who}` is running on {} — one at a time per state dir",
         dir.display()
     ))))
+}
+
+/// Whether `path` still names `file`. Keeping the file open prevents inode reuse.
+fn is_at(file: &std::fs::File, path: &Path) -> Result<bool> {
+    let opened = file
+        .metadata()
+        .with_context(|| format!("statting {}", path.display()))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(now) => Ok((now.dev(), now.ino()) == (opened.dev(), opened.ino())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("statting {}", path.display())),
+    }
 }
 
 /// The certificates of a PEM bundle, refusing one that holds none.
