@@ -4443,6 +4443,7 @@ dependencies = [
  "vk-testchild",
  "vk-testtmp",
  "vk-tls",
+ "vk-uefi-vars",
  "vk-vmm",
  "zstd",
 ]

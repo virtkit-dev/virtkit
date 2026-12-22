@@ -109,7 +109,10 @@ runtime cache, which that client refuses, as OVMF's own `QEMU_PV_VARS` build doe
   VarCheckUefiLib's checks of the global variables' attributes and sizes are not made.
 - MorLock is not supported: its variable is read-only, so the OS cannot create it and take it
   as supported. MOR itself is a plain variable (edk2's TCG MOR driver creates it).
-- `VIRTKIT_UEFI_FIRMWARE` naming a firmware built for the flash boots without variables.
+- The firmware requires the variable device. If a new machine needs an empty store and
+  `vk` has no embedded or installed template, `vk` generates one.
+- `VIRTKIT_UEFI_FIRMWARE` must point to firmware built for the device. New machines have
+  no flash for firmware variables.
 
 ## Tests
 

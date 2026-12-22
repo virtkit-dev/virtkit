@@ -132,6 +132,8 @@ All notable changes to virtkit will be documented in this file.
   `accounts_db`. Only that database holds accounts created since the move. Move everything
   in `registry-server/accounts` or `registry-server/hub` back to the matching directory in
   the store, then remove the empty source directory.
+- **UEFI guests no longer hang with a blank console** when `vk` was built without
+  firmware and `VIRTKIT_UEFI_FIRMWARE` supplies it.
 
 ## [0.140.1] - 2026-12-21
 

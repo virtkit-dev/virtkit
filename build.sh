@@ -313,8 +313,8 @@ if [ -n "$DO_ASSEMBLE" ]; then
   if [ -e "$OUT/CLOUDHV.fd" ]; then
     EMBED_FIRMWARE=1
     EMBED_ARGS+=("CLOUDHV.fd=$OUT/CLOUDHV.fd")
-    # Its variable store templates (empty, and with Microsoft's Secure Boot keys): without
-    # them a UEFI guest's variables live in RAM and are lost at each boot.
+    # vk can generate the empty store. Secure Boot requires the template with Microsoft's
+    # keys only when neither the disks nor the bundle supply a store.
     for vars in CLOUDHV_VARS.fd CLOUDHV_VARS.ms.fd; do
       if [ -e "$OUT/$vars" ]; then
         EMBED_ARGS+=("$vars=$OUT/$vars")

@@ -712,18 +712,53 @@ pub fn remove_files<N: AsRef<Path>>(dir: &Path, names: impl IntoIterator<Item = 
     Ok(())
 }
 
-/// The UEFI variable store of the disks in `work`, made on their first boot from the firmware's
-/// empty template unless [`seed_uefi_vars`] gave them one, and kept with them. None when vk has
-/// no template (built without one): the firmware then keeps its variables in RAM.
-fn uefi_vars(work: &Path) -> Result<Option<PathBuf>> {
+/// Keep the variable store with the disks in `work`. Unless [`seed_uefi_vars`] supplied one,
+/// create an empty store on first boot, generating it if no template is available.
+/// Without a store the firmware hangs before the first console output.
+fn uefi_vars(work: &Path) -> Result<PathBuf> {
     let path = work.join(UEFI_VARS);
     if !path.exists() {
-        let Some(template) = vars_template(crate::embed::Asset::UefiVars)? else {
-            return Ok(None);
-        };
-        write_vars(&path, &template)?;
+        let store = vars_template(crate::embed::Asset::UefiVars)?.unwrap_or_else(empty_vars);
+        write_vars(&path, &store)?;
     }
-    Ok(Some(path))
+    Ok(path)
+}
+
+/// An empty variable store, byte for byte the firmware build's template (`CLOUDHV_VARS.fd`):
+/// erased flash but for three headers.
+fn empty_vars() -> Vec<u8> {
+    /// EFI_FIRMWARE_VOLUME_HEADER, its checksum included, with a block map of 132 blocks of
+    /// 4 KiB ([`UEFI_VARS_LEN`]).
+    const VOLUME: [u8; 0x48] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // ZeroVector
+        0x8d, 0x2b, 0xf1, 0xff, 0x96, 0x76, 0x8b, 0x4c, // gEfiSystemNvDataFvGuid
+        0xa9, 0x85, 0x27, 0x47, 0x07, 0x5b, 0x4f, 0x50, //
+        0x00, 0x40, 0x08, 0, 0, 0, 0, 0, // FvLength
+        b'_', b'F', b'V', b'H', 0xff, 0xfe, 0x04, 0x00, // Signature, Attributes
+        0x48, 0x00, 0xaf, 0xb8, 0x00, 0x00, 0x00, 0x02, // HeaderLength, Checksum, Revision
+        0x84, 0, 0, 0, 0x00, 0x10, 0, 0, // BlockMap: 132 * 4 KiB
+        0, 0, 0, 0, 0, 0, 0, 0, // its end
+    ];
+    /// VARIABLE_STORE_HEADER, right after the volume's: 0x3ffb8 bytes, formatted and healthy.
+    const STORE: [u8; 28] = [
+        0x78, 0x2c, 0xf3, 0xaa, 0x7b, 0x94, 0x9a, 0x43, // gEfiAuthenticatedVariableGuid
+        0xa1, 0x80, 0x2e, 0x14, 0x4e, 0xc3, 0x77, 0x92, //
+        0xb8, 0xff, 0x03, 0x00, 0x5a, 0xfe, 0, 0, // Size, Format, State, Reserved
+        0, 0, 0, 0, // Reserved1
+    ];
+    /// EFI_FAULT_TOLERANT_WORKING_BLOCK_HEADER, past the store and the event log.
+    const WORKING_AT: usize = 0x41000;
+    const WORKING: [u8; 32] = [
+        0x2b, 0x29, 0x58, 0x9e, 0x68, 0x7c, 0x7d, 0x49, // gEdkiiWorkingBlockSignatureGuid
+        0xa0, 0xce, 0x65, 0x00, 0xfd, 0x9f, 0x1b, 0x95, //
+        0x2c, 0xaf, 0x2c, 0x64, 0xfe, 0xff, 0xff, 0xff, // Crc, State
+        0xe0, 0x0f, 0, 0, 0, 0, 0, 0, // WriteQueueSize
+    ];
+    let mut flash = vec![0xff; UEFI_VARS_LEN as usize];
+    flash[..VOLUME.len()].copy_from_slice(&VOLUME);
+    flash[VOLUME.len()..][..STORE.len()].copy_from_slice(&STORE);
+    flash[WORKING_AT..][..WORKING.len()].copy_from_slice(&WORKING);
+    flash
 }
 
 /// Seed the disks in `work` with `bundle`'s variable store unless they already have one. Copy
@@ -929,7 +964,7 @@ pub fn guest_spec(
     let uefi_vars = match (firmware, restore) {
         (None, _) => None,
         (Some(_), Some(_)) => Some(work.join(UEFI_VARS)).filter(|p| p.exists()),
-        (Some(_), None) => uefi_vars(work)?,
+        (Some(_), None) => Some(uefi_vars(work)?),
     };
     if let Some(vars) = &uefi_vars {
         check_vars_len(vars)?;
@@ -2140,6 +2175,23 @@ mod tests {
                 assert!(!work.join(UEFI_VARS).exists());
             }
         }
+    }
+
+    #[test]
+    fn a_uefi_guest_has_a_variable_store_whether_or_not_vk_carries_a_template() {
+        let tmp = Scratch::new("vars-empty");
+        let path = uefi_vars(tmp.path()).unwrap();
+        check_vars_len(&path).unwrap();
+        let image = vk_uefi_vars::edk2::Image::parse(std::fs::read(&path).unwrap()).unwrap();
+        assert!(image.variables().unwrap().is_empty());
+        // The store vk makes stands in for the firmware build's.
+        if let Some(template) = vars_template(crate::embed::Asset::UefiVars).unwrap() {
+            assert!(empty_vars() == template, "it differs from CLOUDHV_VARS.fd");
+        }
+        // One the machine already has is kept.
+        std::fs::write(&path, store(b'm')).unwrap();
+        uefi_vars(tmp.path()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), store(b'm'));
     }
 
     #[test]
