@@ -1727,6 +1727,11 @@ fn resolve_stages(
             // `key` is already a `snap-` key; re-salting it just re-roots the chain.
             key = hash_key(&format!("{key}\nKERNEL=image"));
         }
+        // What was cached of a stage whose name is another's too, or of one that uses it, may
+        // have been made with the files of the other: those stages are keyed anew.
+        if shares_name(plan, idx) {
+            key = hash_key(&format!("{key}\nSTAGE NAME=shared"));
+        }
         // Seed the shell state: a stage inherits its base — a prior stage's final
         // state, or (for FROM <image>) the image config's ENV/USER/WORKDIR/
         // ENTRYPOINT/CMD — so RUNs get the base PATH etc. and the runtime config
@@ -2252,13 +2257,12 @@ fn stage_inits(
         .filter(|i| needed.contains(i))
         .map(|&idx| {
             let stage = &plan.stages[idx];
-            let base_name = stage.name.clone().unwrap_or_else(|| format!("stage{idx}"));
             StageInit {
                 // `id_offset`/`name_prefix` namespace a unified multi-service build so its
                 // stages get globally-unique progress ids and per-service row labels; a
                 // single build passes `0`/`""`, leaving ids = plan indices, names unchanged.
                 id: id_offset + idx,
-                name: format!("{name_prefix}{base_name}"),
+                name: format!("{name_prefix}{}", stage_label(plan, idx)),
                 base_label: base_label(plan, &stage.base),
                 steps: resolved[&idx]
                     .steps
@@ -2268,6 +2272,31 @@ fn stage_inits(
             }
         })
         .collect()
+}
+
+/// The name of stage `idx` of `plan`, or `stage<idx>` without one.
+fn stage_name(plan: &Plan, idx: usize) -> String {
+    let name = plan.stages[idx].name.clone();
+    name.unwrap_or_else(|| format!("stage{idx}"))
+}
+
+/// Whether another stage of `plan` has the name of stage `idx`: a Dockerfile may give one
+/// twice, or an unnamed stage's to another.
+fn shares_name(plan: &Plan, idx: usize) -> bool {
+    let own = stage_name(plan, idx);
+    (0..plan.stages.len()).any(|i| i != idx && stage_name(plan, i) == own)
+}
+
+/// What a build knows stage `idx` of `plan` by — its dashboard row, image, scratch files and
+/// pushes: its name, after `stage<idx>/` if another has it too. No name has a `/`
+/// ([`Plan::check_reserved_names`]), and what is before it is neither `image` nor `context`,
+/// which the sources that are no stage are known by.
+fn stage_label(plan: &Plan, idx: usize) -> String {
+    let own = stage_name(plan, idx);
+    match shares_name(plan, idx) {
+        true => format!("stage{idx}/{own}"),
+        false => own,
+    }
 }
 
 /// The `FROM …` line label for a stage's base.
@@ -2319,8 +2348,8 @@ fn build_stage(
     // is this `name`. A unified multi-service build prefixes it per service so same-named
     // stages across services (two `AS build`s, or two unnamed `stage0`s) stay distinct;
     // `display` is likewise a globally-unique progress id (a single build passes "" + idx).
-    let base_name = stage.name.clone().unwrap_or_else(|| format!("stage{idx}"));
-    let name = format!("{name_prefix}{base_name}");
+    let base_name = stage_name(plan, idx);
+    let name = format!("{name_prefix}{}", stage_label(plan, idx));
     let steps = &resolved
         .get(&idx)
         .context("internal: stage not resolved")?
@@ -2568,8 +2597,8 @@ fn build_stage(
     // Report OOM kills beside peak memory, including for a stage that just failed with
     // signal 9. Keep this outside the closure so failure does not suppress the diagnostic.
     // `base_name`, not `name`: a unified multi-service build prefixes the label with its
-    // service, but `--stage-mem` matches the bare stage name, so the prefixed form would be
-    // rejected by the suggested command.
+    // service, and one of two stages of a name has its index in it, but `--stage-mem` matches
+    // the bare stage name, so those forms would be rejected by the suggested command.
     if let Some(line) = crate::oomkills::summary(
         &timings.stage_oom(&name),
         &format!("raise it with `# vk: mem=`, --stage-mem {base_name}=SIZE or [build] mem"),
@@ -5401,6 +5430,69 @@ mod tests {
         assert!(
             t.iter().any(|l| l.contains("run [") && l.contains(" r")),
             "{t:#?}"
+        );
+    }
+
+    /// Two stages of a Dockerfile with one name, or one named as an unnamed one is called, are
+    /// two images, neither known as a build context is, and each is copied from as itself.
+    #[test]
+    fn stages_of_one_name_are_two_images() {
+        let transcript = |src: &str| {
+            let out = Some(PathBuf::from("/out/app.ext4"));
+            build_units_dry(&[("", src, vec![("app", None, out)])]).0
+        };
+        let made = |t: &[String]| -> Vec<String> {
+            let made = |l: &String| l.strip_prefix("from-scratch ").map(str::to_string);
+            t.iter().filter_map(made).collect()
+        };
+        for (src, stages) in [
+            (
+                "FROM scratch\nRUN a\nFROM scratch AS stage0\nRUN b\n\
+                 FROM scratch AS app\nCOPY --from=0 /a /a\nCOPY --from=stage0 /b /b\n",
+                ["stage0/stage0", "stage1/stage0", "app"],
+            ),
+            (
+                "FROM scratch AS context\nRUN a\nFROM scratch AS context\nRUN b\n\
+                 FROM scratch AS app\nCOPY --from=0 /a /a\nCOPY --from=context /b /b\n",
+                ["stage0/context", "stage1/context", "app"],
+            ),
+        ] {
+            let t = transcript(src);
+            assert_eq!(made(&t), stages, "{t:#?}");
+            let sources = format!("stage-sources {:?}", &stages[..2]);
+            assert!(t.contains(&sources), "{sources}: {t:#?}");
+        }
+    }
+
+    /// Stages of one name, and what is made from them, are not taken from what was cached
+    /// before they were kept apart. The keys of other stages stay.
+    #[test]
+    fn stages_of_one_name_are_keyed_anew() {
+        let keys = |src: &str| -> Vec<String> {
+            let ba = Vars::new();
+            let plan = plan_one(src, &ba);
+            let order: Vec<usize> = (0..plan.stages.len()).collect();
+            let resolved = resolve_all(&plan, &order, &ba, &mut DryRun::new(), &order).unwrap();
+            order
+                .iter()
+                .map(|i| resolved[i].final_key.clone())
+                .collect()
+        };
+        let build = |second: &str| {
+            keys(&format!(
+                "FROM scratch AS x\nRUN a\nFROM scratch AS {second}\nRUN b\n\
+                 FROM scratch AS app\nCOPY --from=1 /b /b\n\
+                 FROM scratch AS other\nRUN c\n"
+            ))
+        };
+        let (apart, shared) = (build("y"), build("x"));
+        for (i, same) in [false, false, false, true].into_iter().enumerate() {
+            assert_eq!(apart[i] == shared[i], same, "stage {i}");
+        }
+        let key = hash_key(&format!("{}\nSTAGE NAME=shared", hash_key("FROM scratch")));
+        assert_eq!(
+            keys("FROM scratch AS x\nFROM scratch AS x\n"),
+            [&*key, &*key]
         );
     }
 

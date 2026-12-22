@@ -53,6 +53,9 @@ All notable changes to virtkit will be documented in this file.
   two paths**, such as a symlinked state directory. One could remove the image the other had
   just finished. While a `vk` up to 0.141.1 still pulls into the same cache, give both its
   absolute path, through no symlink: by another they do not wait for each other.
+- **Two stages of a Dockerfile with one name stay apart**, be it given twice or `stage0`
+  where the first stage has none. A `COPY --from` of one could read the other's files, and
+  what it built was cached: such stages, and what is made from them, are built again.
 
 ## [0.141.1] - 2026-12-22
 
