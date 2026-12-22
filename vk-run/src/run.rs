@@ -6426,6 +6426,44 @@ async fn run_shell(addr: &SocketAddr) -> Result<()> {
     Ok(())
 }
 
+/// Estimate the Linux boot minimum in MiB as 40 MiB plus 125% of `initramfs` bytes.
+/// With vk's kernel, the release agent (8 MiB initramfs) failed at 48M and booted at 50M.
+/// The debug agent (45 MiB) failed at 94M and booted at 96M. With too little memory the
+/// kernel can panic or reset while unpacking, leaving vk to wait for the boot timeout.
+fn min_boot_mib(initramfs: u64) -> u64 {
+    40 + ((initramfs * 5 / 4) >> 20)
+}
+
+/// Enforce [`min_boot_mib`] for vk's kernel, identified by its modules trailer.
+/// Other kernels may need less memory, so only warn.
+fn check_boot_mem(spec: &crate::vmm::VmSpec) -> Result<()> {
+    let Some(initramfs) = &spec.initramfs else {
+        return Ok(());
+    };
+    let size = std::fs::metadata(initramfs)
+        .with_context(|| format!("reading {}", initramfs.display()))?
+        .len();
+    let need = min_boot_mib(size);
+    if parse_mem_mib(&spec.mem).is_none_or(|mib| mib >= need) {
+        return Ok(());
+    }
+    let own_kernel = matches!(crate::kmods::image_span(&spec.kernel), Ok(Some(_)));
+    let (mem, size) = (&spec.mem, size >> 20);
+    let raise = "raise it (`--mem`, a service's `x-virtkit.mem`, `[build] mem`, \
+                 `[executor.vm] mem`)";
+    if own_kernel {
+        bail!(
+            "{mem} of memory is too little to boot: the guest's kernel and its {size} MiB \
+             initramfs need at least {need}M, before what it runs — {raise}"
+        );
+    }
+    crate::quiet::enote!(
+        "virtkit: warning: {mem} of memory may be too little to boot: vk's kernel would need at \
+         least {need}M with this {size} MiB initramfs — if the guest does not come up, {raise}"
+    );
+    Ok(())
+}
+
 pub fn spawn_vmm(
     vmm: &dyn Vmm,
     spec: &crate::vmm::VmSpec,
@@ -6441,6 +6479,7 @@ pub fn spawn_vmm(
              (kvm_intel.nested / kvm_amd.nested)"
         );
     }
+    check_boot_mem(spec)?;
     let log = std::fs::File::create(spec.serial_log.with_extension("vmm.log"))?;
     let mut cmd = vmm.command(spec);
     cmd.stdin(Stdio::null())
@@ -10394,20 +10433,13 @@ mod tests {
         }
     }
 
-    // A scratch fd listed in pass_fds must survive the exec at the same number, so the
-    // spawned VMM can open its /proc/self/fd/<n> path (the fd is CLOEXEC otherwise).
-    #[test]
-    fn pass_fds_survive_exec() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("vk-passfd-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut medium = crate::scratch::scratch(&dir, "medium").unwrap();
-        medium.file.write_all(b"boot medium").unwrap();
-        let spec = crate::vmm::VmSpec {
+    /// The spec of a [`CatVmm`] in `dir` whose first disk is `medium`.
+    fn cat_spec(dir: &Path, medium: &Path) -> crate::vmm::VmSpec {
+        crate::vmm::VmSpec {
             kernel: "/dev/null".into(),
             cmdline: String::new(),
             disks: vec![crate::vmm::Disk {
-                path: medium.path.clone(),
+                path: medium.to_path_buf(),
                 format: crate::vmm::DiskFormat::Raw,
                 readonly: true,
                 dirty_control_socket: None,
@@ -10426,7 +10458,7 @@ mod tests {
             console_serial: false,
             pmu: false,
             nested: false,
-            pass_fds: vec![medium.fd()],
+            pass_fds: Vec::new(),
             proc_name: "vk:test".into(),
             reboot: false,
             numa: crate::numa::Numa::Auto,
@@ -10439,14 +10471,62 @@ mod tests {
             tpm_state: None,
             usb: Vec::new(),
             serial_input: None,
-            control: crate::vmm::vm_control_socket(&dir),
+            control: crate::vmm::vm_control_socket(dir),
             restore_from: None,
             boot_disk: None,
             bios: false,
             bios_cdroms: Vec::new(),
             bios_cdroms_kept: false,
             bios_nt5: false,
+        }
+    }
+
+    #[test]
+    fn a_guest_with_too_little_memory_for_its_initramfs_is_refused() {
+        let dir = vk_testtmp::Scratch::dir("boot-mem");
+        let medium = dir.join("initramfs.cpio");
+        let size = |mib: u64| {
+            let file = std::fs::File::create(&medium).unwrap();
+            file.set_len(mib << 20).unwrap();
         };
+        let boot_on = |kernel: &Path, mem: &str| {
+            let mut spec = cat_spec(&dir, Path::new("/dev/null"));
+            spec.kernel = kernel.into();
+            spec.initramfs = Some(medium.clone());
+            spec.mem = mem.into();
+            spawn_vmm(&CatVmm, &spec, crate::prio::Prio::Normal)
+                .map(|mut child| child.wait().unwrap())
+        };
+        // An empty modules trailer identifies vk's kernel.
+        let own = dir.join("vmlinux");
+        std::fs::write(&own, format!("VKMODULES2 {:016x} {:016x}\n", 0, 0)).unwrap();
+        let boot = |mem: &str| boot_on(&own, mem);
+        // Test the measured failure and boot thresholds for release and debug agents.
+        size(8);
+        let err = format!("{:#}", boot("48M").unwrap_err());
+        assert!(err.contains("at least 50M"), "{err}");
+        assert!(boot("50M").unwrap().success());
+        size(45);
+        let err = format!("{:#}", boot("94M").unwrap_err());
+        assert!(err.contains("at least 96M"), "{err}");
+        assert!(boot("96M").unwrap().success());
+        // Another kernel may need less.
+        let other = dir.join("vmlinuz");
+        std::fs::write(&other, "another kernel").unwrap();
+        assert!(boot_on(&other, "94M").unwrap().success());
+    }
+
+    // A scratch fd listed in pass_fds must survive the exec at the same number, so the
+    // spawned VMM can open its /proc/self/fd/<n> path (the fd is CLOEXEC otherwise).
+    #[test]
+    fn pass_fds_survive_exec() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("vk-passfd-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut medium = crate::scratch::scratch(&dir, "medium").unwrap();
+        medium.file.write_all(b"boot medium").unwrap();
+        let mut spec = cat_spec(&dir, &medium.path);
+        spec.pass_fds = vec![medium.fd()];
         let mut child = spawn_vmm(&CatVmm, &spec, crate::prio::Prio::Normal).unwrap();
         assert!(child.wait().unwrap().success());
         let out = std::fs::read(spec.serial_log.with_extension("vmm.log")).unwrap();

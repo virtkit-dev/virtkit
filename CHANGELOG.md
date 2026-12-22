@@ -142,6 +142,9 @@ All notable changes to virtkit will be documented in this file.
   off when its run ends, as one with a disk volume is.
 - **`vk stop NAME/SERVICE` explains why it killed a guest**. It distinguishes an
   unreachable agent, common during boot, from a guest that took too long to power off.
+- **vk rejects guests with too little memory before they time out** and reports the
+  minimum for vk's kernel, about 50M with the release agent. Other kernels may need less,
+  so vk only warns.
 
 ## [0.140.1] - 2026-12-21
 
