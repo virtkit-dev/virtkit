@@ -759,23 +759,69 @@ fn remove_entry(dir: &Path) -> Result<()> {
     removed
 }
 
-/// Remove the entry `dir` now, as [`gc`] would, unless someone references it: for a build that
-/// made it and found it unusable. Returns whether it is gone; one still referenced is left for
-/// [`gc`] to take once idle.
-pub fn discard(dir: &Path) -> Result<bool> {
-    let (lock, used) = sidecars(dir);
+/// What [`discard`] did with an entry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Discarded {
+    /// The entry its caller used is gone.
+    Gone,
+    /// Someone references it, so it stays, for [`gc`] to take once idle.
+    Referenced,
+    /// This published entry stands on it, so it stays, as [`gc`] would keep it.
+    Under(PathBuf),
+}
+
+/// Remove the entry `dir` of the cache at `root` now, as [`gc`] would, for a build that found it
+/// unusable: the one it holds open as `used`, none made there since, and only if nobody
+/// references it and no published entry stands on it. When what one stands on cannot be read,
+/// it stays and that is an error.
+pub fn discard(root: &Path, dir: &Path, used: &std::fs::File) -> Result<Discarded> {
+    let (lock, marker) = sidecars(dir);
     let Some(held) = crate::cachelock::try_exclusive(&lock) else {
-        return Ok(false);
+        return Ok(Discarded::Referenced);
     };
     if dir.exists() {
+        if !crate::cachelock::same_file(used, dir)? {
+            return Ok(Discarded::Gone);
+        }
+        // Looked for under the lock: whoever builds on the entry references it until what it
+        // makes is published.
+        if let Some(over) = stands_on(root, dir)? {
+            return Ok(Discarded::Under(over));
+        }
         remove_entry(dir)?;
     } else {
         // A sweep took it meanwhile: the lock just taken is a sidecar of nothing.
-        remove_sidecars(&lock, &used);
+        remove_sidecars(&lock, &marker);
     }
     // Released only once the entry and its sidecars are gone.
     drop(held);
-    Ok(true)
+    Ok(Discarded::Gone)
+}
+
+/// A published entry of the cache at `root` whose backing chain the entry `dir` is in, if any.
+/// One hidden, or whose chain cannot be read, is an error: it may be such an entry.
+fn stands_on(root: &Path, dir: &Path) -> Result<Option<PathBuf>> {
+    let dir = entry_of(&chained_kinds(root), &dir.join(BUILT_DISK))?
+        .with_context(|| format!("{} is no entry of this cache", dir.display()))?;
+    for (kind, entries) in list_chained(root)? {
+        // Keys only, as a sweep looks at.
+        let keys = entries
+            .into_iter()
+            .filter(|(name, is_dir)| *is_dir && !name.as_encoded_bytes().contains(&b'.'));
+        for over in keys.map(|(name, _)| kind.join(name)).filter(|o| *o != dir) {
+            let mut chain = Vec::new();
+            match walk_chain(root, &layer_disk(&over), &mut chain, |_| Ok(())) {
+                // Whatever the state of its disk.
+                _ if chain.contains(&dir) => return Ok(Some(over)),
+                // One whose disk is gone ends the chain there.
+                Err(e) if !crate::cachelock::is_not_found(&e) => {
+                    return Err(e.context(format!("reading what {} stands on", over.display())));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Remove an entry's sidecars, `lock` last; one already gone is no matter. Best effort, with a
@@ -1936,24 +1982,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A build discards an entry it made only once its own reference is gone and nobody else
-    /// holds it, taking its sidecars with it; one another build holds stays.
+    /// A build discards an install it could not use only once its own reference is gone, nobody
+    /// else holds it and nothing published stands on it, taking its sidecars with it.
     #[test]
-    fn a_discarded_entry_goes_unless_referenced() {
-        let root = std::env::temp_dir().join(format!("vk-wincache-discard-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (install, _) = install_and_step(&root);
+    fn a_discarded_entry_goes_unless_referenced_or_stood_on() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-discard");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        let used = std::fs::File::open(&install).unwrap();
         let refs = Refs::default();
         refs.reference(&install).unwrap();
         let other = reference(&install).unwrap();
         refs.release(&install);
         assert!(!refs.holds(&install));
-        assert!(!discard(&install).unwrap());
-        assert!(install.exists(), "an entry another build holds stays");
+        let discard = || super::discard(&root, &install, &used);
+        assert_eq!(discard().unwrap(), Discarded::Referenced);
         drop(other);
-        assert!(discard(&install).unwrap());
+        assert_eq!(discard().unwrap(), Discarded::Under(step.clone()));
+        // A layer that may stand on it: hidden, or of an unreadable disk.
+        with_link(&step, &tmp.join("nowhere"), || assert!(discard().is_err()));
+        let aside = step.join("aside");
+        std::fs::rename(step.join(BUILT_DISK), &aside).unwrap();
+        std::fs::write(step.join(BUILT_DISK), b"QFI\xfb, cut short").unwrap();
+        assert!(discard().is_err());
+        std::fs::rename(&aside, step.join(BUILT_DISK)).unwrap();
+        assert!(install.join(BUILT_DISK).exists());
+        // Another layer keeps nothing of it.
+        std::fs::remove_dir_all(&step).unwrap();
+        let apart = root.join("layers").join(key(3));
+        std::fs::create_dir(&apart).unwrap();
+        std::fs::write(apart.join(BUILT_DISK), [0; 512]).unwrap();
+        assert_eq!(discard().unwrap(), Discarded::Gone);
         let (lock, used) = sidecars(&install);
         assert!(!install.exists() && !lock.exists() && !used.exists());
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(apart.exists());
+    }
+
+    /// An install made since where a build's was is not the one it could not use.
+    #[test]
+    fn an_install_made_since_is_not_discarded() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-discard-other");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        std::fs::remove_dir_all(&step).unwrap();
+        let used = std::fs::File::open(&install).unwrap();
+        std::fs::rename(&install, tmp.join("theirs")).unwrap();
+        let (install, step) = install_and_step(&root);
+        std::fs::remove_dir_all(&step).unwrap();
+        assert_eq!(discard(&root, &install, &used).unwrap(), Discarded::Gone);
+        assert!(install.join(BUILT_DISK).exists() && sidecars(&install).1.exists());
     }
 }

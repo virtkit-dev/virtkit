@@ -31,6 +31,9 @@ All notable changes to virtkit will be documented in this file.
 - **Windows builds in containers sharing one cache each make a layer apart.** Two at one layer
   whose processes had the same number shared a directory, and could cache the layer without
   its disk.
+- **A Windows build that fails to finish an install no longer removes it from under the cached
+  layers made on it.** Of two builds of one install at once, the one that failed could leave
+  the other's layers without their disk.
 
 ## [0.141.1] - 2026-12-22
 

@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::build::hex;
 use crate::qga::Client;
 use crate::vmm::Disk;
-use crate::wincache::{Lookup, scratch_beside};
+use crate::wincache::{Discarded, Lookup, scratch_beside};
 
 /// The image scheme of a Windows install stage.
 pub const SCHEME: &str = "winiso:";
@@ -1176,6 +1176,9 @@ fn make_base(
     refs: &crate::wincache::Refs,
 ) -> Result<Base> {
     let dir = cache.join("settled").join(key);
+    let root = cache
+        .parent()
+        .context("a Windows install cache with no parent")?;
 
     let install_dir = cache.join("install").join(install_key);
     let installed_disk = install_dir.join("disk.qcow2");
@@ -1194,6 +1197,9 @@ fn make_base(
         std::fs::write(tmp.join("installed"), "")?;
         publish(&tmp, &install_dir)?;
     }
+    // To tell it from an install made there once this attempt has let go of it.
+    let installed = std::fs::File::open(&install_dir)
+        .with_context(|| format!("opening {}", install_dir.display()))?;
 
     let tmp = scratch_beside(&dir)?;
     let disk = tmp.join("disk.qcow2");
@@ -1205,18 +1211,7 @@ fn make_base(
             // and a transient failure costs one reinstall. The settle's logs stay. Best effort:
             // the overlay is unpublished scratch, and an install that stays is the sweep's.
             let _ = std::fs::remove_file(&disk);
-            refs.release(&install_dir);
-            match crate::wincache::discard(&install_dir) {
-                Ok(true) => {}
-                Ok(false) => eprintln!(
-                    "virtkit: warning: install {}: another build uses it, so it stays",
-                    &install_key[..12]
-                ),
-                Err(e) => eprintln!(
-                    "virtkit: warning: install {}: discarding it: {e:#}",
-                    &install_key[..12]
-                ),
-            }
+            discard_install(root, &install_dir, &installed, refs);
             return Err(e);
         }
     };
@@ -1235,6 +1230,29 @@ fn make_base(
     // What is in place, which is another build's base if it placed one first: its disk was
     // given that build's password, not this one's.
     read_base(&dir, key)?.context("the base just placed has no record")
+}
+
+/// Remove the install `dir` of the cache at `root`, open as `installed`, which this build could
+/// not use. One that a base or layer in the cache stands on stays, as that would not boot
+/// without it: the next build tries it again. Best effort, with a warning.
+fn discard_install(
+    root: &Path,
+    dir: &Path,
+    installed: &std::fs::File,
+    refs: &crate::wincache::Refs,
+) {
+    refs.release(dir);
+    let why = match crate::wincache::discard(root, dir, installed) {
+        Ok(Discarded::Gone) => return,
+        Ok(Discarded::Referenced) => "another build uses it, so it stays".to_string(),
+        Ok(Discarded::Under(over)) => format!(
+            "{} stands on it, so it stays; if it keeps failing, `vk build --reinstall` installs \
+             again",
+            over.display()
+        ),
+        Err(e) => format!("not discarded: {e:#}"),
+    };
+    eprintln!("virtkit: warning: install {}: {why}", dir.display());
 }
 
 /// What Setup runs from.
