@@ -1000,9 +1000,11 @@ fn join_push(
 /// barrier the process crosses before it exits so the cache is fully populated. Shared across
 /// the parallel driver's per-stage workers; the base executor holds the last reference, so the
 /// drain runs once, when it drops at build end (before the scratch dir is removed).
-#[derive(Default)]
 struct PushPool {
     inflight: Mutex<HashMap<String, PushSlot>>,
+    /// [`MicroVm::lease`], on the blobs a push may still read under its snapshot: let go once
+    /// the pool has drained.
+    _lease: Arc<crate::registry::BuildLease>,
 }
 
 /// A parked push or its empty slot. The slot outlives an adopted push so its lock remains
@@ -1010,6 +1012,12 @@ struct PushPool {
 type PushSlot = Arc<Mutex<Option<PushInflight>>>;
 
 impl PushPool {
+    fn new(lease: Arc<crate::registry::BuildLease>) -> PushPool {
+        PushPool {
+            inflight: Mutex::default(),
+            _lease: lease,
+        }
+    }
     fn insert(&self, label: String, inf: PushInflight) {
         self.inflight
             .lock()
@@ -1512,6 +1520,7 @@ impl MicroVm {
         record: Option<crate::run::StageRecord>,
         timings: Arc<Timings>,
     ) -> Self {
+        let lease = Arc::<crate::registry::BuildLease>::default();
         MicroVm {
             kernel,
             agent,
@@ -1527,7 +1536,7 @@ impl MicroVm {
             base_registry: None,
             images: Arc::new(Mutex::new(HashMap::new())),
             image_locks: Arc::new(Mutex::new(HashMap::new())),
-            lease: Arc::default(),
+            lease: Arc::clone(&lease),
             session: None,
             stage_image_kernel: false,
             image_kernel_boot: None,
@@ -1547,7 +1556,7 @@ impl MicroVm {
             scratch_disk: None,
             context: None,
             inflight: None,
-            pending: Arc::new(PushPool::default()),
+            pending: Arc::new(PushPool::new(lease)),
             fork_parent: None,
             push_seq: 0,
             stage_last_digest: Arc::new(Mutex::new(HashMap::new())),
@@ -3969,7 +3978,35 @@ mod tests {
         assert_eq!(leases(), 1);
         drop(worker);
         assert_eq!(leases(), 1, "the build still holds it");
+        // A stage's last push outlives the build's backends, and may read those blobs until the
+        // pool that waits for it has it back.
+        let (tx, rx) = std::sync::mpsc::channel::<PushSlot>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let dir_of_leases = root.join("leases");
+        ex.pending.insert(
+            "s".into(),
+            PushInflight {
+                handle: std::thread::spawn(move || {
+                    // Taken out of its slot by the pool's end alone, which then waits for this.
+                    let slot = rx.recv().unwrap();
+                    while slot.lock().unwrap().is_some() {
+                        std::thread::yield_now();
+                    }
+                    let leased = std::fs::read_dir(dir_of_leases).unwrap().count();
+                    tell.send(leased).unwrap();
+                    Ok(((Vec::new(), 0), String::new()))
+                }),
+                snap: dir.join("pending"),
+                completed_stage: None,
+            },
+        );
+        let pool = Arc::clone(&ex.pending);
+        // Sent before anything can fail: the push ends once it has it, and the pool waits for it.
+        tx.send(pool.slot("s").unwrap()).unwrap();
         drop(ex);
+        assert_eq!(leases(), 1, "a push is under way");
+        drop(pool);
+        assert_eq!(told.recv(), Ok(1), "while the pool waited for it");
         assert_eq!(leases(), 0);
     }
 
