@@ -10175,6 +10175,10 @@ mod tests {
     /// run that came up uses.
     #[test]
     fn only_the_run_holding_the_dir_gives_its_name_back() {
+        // A run's lock must be free once dropped: another test's fork would still hold it.
+        if crate::testutil::rerun_alone("tests::only_the_run_holding_the_dir_gives_its_name_back") {
+            return;
+        }
         let b = base("contend");
         let dir = b.0.join("shared");
         let d = dir.to_str().unwrap();
@@ -10207,6 +10211,10 @@ mod tests {
     /// `--name` is free again for the next run.
     #[test]
     fn a_killed_or_removed_run_leaves_its_name_free() {
+        // A run's lock must be free once dropped: another test's fork would still hold it.
+        if crate::testutil::rerun_alone("tests::a_killed_or_removed_run_leaves_its_name_free") {
+            return;
+        }
         let b = base("killed");
         let (made, cmd) = prepare(&b, &["--name", "app", "alpine"]).unwrap();
         let Cmd::Run { state_dir, .. } = &cmd else {
@@ -10235,6 +10243,11 @@ mod tests {
     /// directories. A committed name survives a missing recipe while its directory exists.
     #[test]
     fn a_killed_run_gives_up_its_name_but_keeps_its_files() {
+        // A run's lock must be free once dropped: another test's fork would still hold it.
+        if crate::testutil::rerun_alone("tests::a_killed_run_gives_up_its_name_but_keeps_its_files")
+        {
+            return;
+        }
         let b = base("leftovers");
         let own = b.0.join("mine");
         let d = own.to_str().unwrap();
