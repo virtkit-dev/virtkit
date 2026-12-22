@@ -560,6 +560,12 @@ impl LazyChunkStorage {
                     format!(".vk_ro_img: overlapping chunk at offset {offset}"),
                 ));
             }
+            if length == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(".vk_ro_img: empty chunk at offset {offset}"),
+                ));
+            }
             expect_offset = offset.checked_add(length as u64).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, ".vk_ro_img: overflow")
             })?;
@@ -1468,22 +1474,21 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
-    /// The codec error must precede any chunk lookup.
+    /// The error must precede any chunk lookup.
     #[test]
-    fn rejects_an_unknown_codec_when_opened() {
-        let fx = Fixture::new("unknown-codec");
+    fn rejects_an_unknown_codec_or_an_empty_chunk_when_opened() {
+        let fx = Fixture::new("bad-chunk");
         let manifest = fx.dir.join("test.vk_ro_img");
-        write_manifest(
-            &manifest,
-            100,
-            LAYOUT_FLAT,
-            &fx.dir,
-            &[(0, 100, 3, fake_digest(1))],
-        );
-        let err =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("unknown chunk codec 3"), "{err}");
+        for (chunk, want) in [
+            ((0, 100, 3, fake_digest(1)), "unknown chunk codec 3"),
+            ((8, 0, CODEC_RAW, fake_digest(1)), "empty chunk at offset 8"),
+        ] {
+            write_manifest(&manifest, 100, LAYOUT_FLAT, &fx.dir, &[chunk]);
+            let file = std::fs::File::open(&manifest).unwrap();
+            let err = LazyChunkStorage::parse(file, manifest.clone()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(want), "{err}");
+        }
     }
 
     /// A chunk that decompresses to a different length than the manifest declared must be
@@ -1756,7 +1761,7 @@ mod tests {
         }
     }
 
-    /// An empty zstd blob is an incomplete frame, even for a chunk declared empty.
+    /// An empty zstd blob is an incomplete frame.
     #[test]
     fn an_empty_zstd_blob_is_refused() {
         let mut buf = Vec::new();
@@ -1772,10 +1777,10 @@ mod tests {
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
             &manifest,
-            0,
+            1,
             LAYOUT_FLAT,
             &fx.dir,
-            &[(0, 0, CODEC_ZSTD, digest)],
+            &[(0, 1, CODEC_ZSTD, digest)],
         );
         let storage =
             LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();

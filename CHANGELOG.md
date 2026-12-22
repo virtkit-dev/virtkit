@@ -16,6 +16,9 @@ All notable changes to virtkit will be documented in this file.
   failed to read its disk.
 - **A build whose local cache is replaced or emptied while it runs caches no broken stage.**
   The stages it cached after that named chunks only the old cache had, and failed to restore.
+- **A damaged lazy image is refused with an error** instead of ending `vk` with a panic or
+  an attempt to allocate more memory than there is. One whose chunks overlap is refused too,
+  before any of it is written.
 
 ## [0.141.1] - 2026-12-22
 

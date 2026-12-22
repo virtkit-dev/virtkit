@@ -236,7 +236,7 @@ through a reusable state of the `zstd-codec` decoder virtkit uses (built by `zst
 which picks the loops for the running CPU; keep their versions in step with virtkit's
 `Cargo.toml`) or reads raw chunks directly. Both paths reuse evicted buffers when one fits.
 Both process-wide pools limit idle counts and bytes. The device rejects manifests with any
-other codec at open. Reads within one chunk or gap go
+other codec, or an empty chunk, at open. Reads within one chunk or gap go
 directly to the guest buffers. For reads crossing a chunk boundary, each request thread
 reuses a buffer up to 4 MiB and uses a temporary buffer for larger reads. The device opens a
 manifest directly as `DiskFormat::VkLazyChunks` (= 3). In a qcow2 backing chain,

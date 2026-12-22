@@ -767,6 +767,7 @@ async fn try_pull_ext4_lazy_async(
     let config: BundleConfig =
         serde_json::from_slice(&config).context("parsing the bundle config blob")?;
     let total_size = config.total_size;
+    check_placed(&layers, total_size).with_context(|| format!("{name}@{digest}"))?;
 
     let layer_size = |l: &OciDescriptor| u64::try_from(l.size).unwrap_or(0);
     if let Some(m) = meter {
@@ -817,7 +818,7 @@ async fn try_pull_ext4_lazy_async(
         chunks.extend(landed);
     })
     .await?;
-    sort_lazy_chunks(&mut chunks).with_context(|| format!("{name}@{digest}"))?;
+    chunks.sort_unstable_by_key(|c| c.offset);
 
     write_vk_ro_img(
         dest,
@@ -2348,6 +2349,7 @@ async fn pull_into(
     image::parse_boot_kind(Some(&config.boot_kind)).with_context(|| {
         format!("registry bundle {name}@{digest}: unsupported boot.kind (legacy systemd and unmarked bundles are retired) — rebuild with vk build and re-push")
     })?;
+    check_placed(&chunks, config.total_size).with_context(|| format!("{name}@{digest}"))?;
 
     let tmp = staging_tmp(dir);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -2976,28 +2978,33 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Capped<W> {
     }
 }
 
-/// A chunk's `(offset, length)`, refused unless it is at most [`CDC_MAX`] long and lies
+/// A chunk's `(offset, length)`, refused unless it is from 1 to [`CDC_MAX`] bytes long and lies
 /// inside the `total_size` image: the registry writes both the descriptor and the blob.
 fn chunk_bounds(layer: &OciDescriptor, total_size: u64) -> Result<(u64, u64)> {
     let (offset, len) = chunk_placement(layer)?;
-    if len > CDC_MAX as u64 || offset.checked_add(len).is_none_or(|end| end > total_size) {
+    if len == 0
+        || len > CDC_MAX as u64
+        || offset.checked_add(len).is_none_or(|end| end > total_size)
+    {
         bail!(
-            "chunk {} claims {len} bytes at {offset}, outside the {total_size}-byte image",
+            "chunk {} claims {len} bytes at {offset} of the {total_size}-byte image",
             layer.digest
         );
     }
     Ok((offset, len))
 }
 
-/// Sort a lazy view's chunks by offset, refusing any two that overlap: the view itself
-/// refuses them only when it is opened.
-fn sort_lazy_chunks(chunks: &mut [LazyChunk]) -> Result<()> {
-    chunks.sort_unstable_by_key(|c| c.offset);
-    if let Some(w) = chunks
-        .windows(2)
-        .find(|w| w[0].offset + u64::from(w[0].length) > w[1].offset)
-    {
-        bail!("chunks at {} and {} overlap", w[0].offset, w[1].offset);
+/// Refuse the chunks of a `total_size` image unless each is in it ([`chunk_bounds`]) and none
+/// overlaps another: a view of them is refused only when it is opened, and an image restored in
+/// full would have the bytes of whichever was written last.
+fn check_placed(chunks: &[OciDescriptor], total_size: u64) -> Result<()> {
+    let mut at = chunks
+        .iter()
+        .map(|c| chunk_bounds(c, total_size))
+        .collect::<Result<Vec<_>>>()?;
+    at.sort_unstable();
+    if let Some(w) = at.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
+        bail!("chunks at {} and {} overlap", w[0].0, w[1].0);
     }
     Ok(())
 }
@@ -4508,6 +4515,7 @@ mod local {
             return Ok(None);
         };
         let chunks = chunk_layers(manifest.layers).with_context(|| format!("{name}@{digest}"))?;
+        check_placed(&chunks, config.total_size).with_context(|| format!("{name}@{digest}"))?;
         // tmp sibling + rename: a failed reassembly never leaves a partial file at
         // `dest` (which the caller would boot). On a fully-cached build nothing has
         // created the destination dir yet.
@@ -4611,6 +4619,7 @@ mod local {
         };
         let layers =
             chunk_layers(manifest.layers.clone()).with_context(|| format!("{name}@{digest}"))?;
+        check_placed(&layers, config.total_size).with_context(|| format!("{name}@{digest}"))?;
         // Pushed over HTTP as zstd frames: the store has each frame as a blob, perhaps
         // compressed again, and a view would have the guest read those for the image's bytes.
         if layers.iter().any(|l| l.media_type == CHUNK_MEDIA_TYPE) {
@@ -4643,7 +4652,7 @@ mod local {
                 digest: digest_bytes(&layer.digest)?,
             });
         }
-        sort_lazy_chunks(&mut chunks).with_context(|| format!("{name}@{digest}"))?;
+        chunks.sort_unstable_by_key(|c| c.offset);
         let hexes = manifest
             .layers
             .iter()
@@ -6339,7 +6348,8 @@ mod tests {
         assert!(chunk(&desc(0, 100), &frame, true, 1 << 20).is_err());
         // Short of it: refused.
         assert!(chunk(&desc(0, 8192), &frame, true, 1 << 20).is_err());
-        // Outside the image, or larger than any chunk: refused.
+        // Empty, outside the image, or larger than any chunk: refused.
+        assert!(chunk(&desc(4096, 0), &[], false, 1 << 20).is_err());
         assert!(chunk(&desc((1 << 20) - 10, 4096), &frame, true, 1 << 20).is_err());
         assert!(chunk(&desc(u64::MAX - 1, 4096), &frame, true, u64::MAX).is_err());
         let huge = CDC_MAX as u64 + 1;
@@ -6451,20 +6461,18 @@ mod tests {
         }
     }
 
-    /// A lazy view's chunks are sorted by offset; touching chunks pass, overlapping ones don't.
+    /// Touching chunks pass, in any order; overlapping ones, or one past the image, don't.
     #[test]
-    fn lazy_chunks_are_sorted_and_refused_when_they_overlap() {
-        let chunk = |offset, length| LazyChunk {
-            offset,
-            length,
-            codec: VK_RO_IMG_CODEC_RAW,
-            digest: [0; 32],
+    fn chunks_that_overlap_are_refused() {
+        let chunk = |offset, length| {
+            let digest = sha256_hex(b"chunk");
+            chunk_descriptor(CHUNK_MEDIA_TYPE_RAW, &digest, 1, offset, length)
         };
-        let mut chunks = vec![chunk(100, 50), chunk(0, 100)];
-        sort_lazy_chunks(&mut chunks).unwrap();
-        assert_eq!(chunks[0].offset, 0);
-        let mut chunks = vec![chunk(100, 50), chunk(0, 101)];
-        assert!(sort_lazy_chunks(&mut chunks).is_err());
+        let check = |first| check_placed(&[chunk(100, 50), chunk(0, first)], 150);
+        check(100).unwrap();
+        let err = check(101).unwrap_err();
+        assert!(format!("{err:#}").contains("overlap"), "{err:#}");
+        assert!(check_placed(&[chunk(100, 51)], 150).is_err());
     }
 
     /// A blob's declared size is a claim against a bound, never an allocation.
@@ -7038,10 +7046,7 @@ mod tests {
         std::thread::scope(|s| {
             for t in 0..4u64 {
                 s.spawn(move || {
-                    for (i, len) in [0, 1, 70_000, CDC_MAX, 300, 3 << 20]
-                        .into_iter()
-                        .enumerate()
-                    {
+                    for (i, len) in [1, 70_000, CDC_MAX, 300, 3 << 20].into_iter().enumerate() {
                         let raw = compressible(len, t * 16 + i as u64);
                         let frame = zstd_chunk_frame(&raw).unwrap();
                         let total = CDC_MAX as u64;
@@ -8048,6 +8053,63 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An image with chunks that overlap is refused by every restore, lazy or in full, from a
+    /// registry or a local store, before anything is written of it.
+    #[test]
+    fn an_image_of_chunks_that_overlap_is_refused_every_way() {
+        let _ = vk_tls::install_default();
+        let dir = retry_tmpdir("overlap");
+        let root = dir.join("store");
+        let store = std::sync::Arc::new(vk_registry::Store::new(root.clone()).unwrap());
+        let url = serve_store(store.clone(), vk_registry::auth::Auth::None);
+        let remote = Registry::for_share(url, true, None, String::new(), None, None, None);
+        let config = serde_json::to_vec(&BundleConfig {
+            total_size: 1 << 20,
+            chunk_count: 2,
+            boot_kind: "generic-disk".to_string(),
+            compression: "zstd".to_string(),
+            has_kernel: false,
+            has_initrd: false,
+            run_config: None,
+            meta: None,
+        })
+        .unwrap();
+        let config_digest = store.put_blob(&config).unwrap();
+        let state = dir.join("state/registry/img");
+        std::fs::create_dir_all(&state).unwrap();
+        for media in [CHUNK_MEDIA_TYPE_RAW, CHUNK_MEDIA_TYPE] {
+            // The second starts on the first's last byte.
+            let layers = [(1u64, 0u64), (2, 69_999)].map(|(seed, offset)| {
+                let raw = compressible(70_000, seed);
+                let blob = match media {
+                    CHUNK_MEDIA_TYPE => zstd_chunk_frame(&raw).unwrap(),
+                    _ => raw,
+                };
+                let digest = store.put_blob(&blob).unwrap();
+                chunk_descriptor(media, &digest, blob.len() as i64, offset, 70_000)
+            });
+            let manifest = serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_IMAGE_MEDIA_TYPE,
+                "config": {"mediaType": CONFIG_MEDIA_TYPE, "digest": config_digest, "size": config.len()},
+                "layers": layers,
+            });
+            plant_manifest(&root, "img", "t", &serde_json::to_vec(&manifest).unwrap());
+            for (where_, rg) in [("local", &local_registry(&root)), ("remote", &remote)] {
+                let (view, out) = (state.join("img.vk_ro_img"), state.join("img.ext4"));
+                let lazy = try_pull_ext4_lazy(rg, "img", "t", &view, "img", None, None).err();
+                let full = try_pull_ext4(rg, "img", "t", &out, "img").err();
+                for (how, err) in [("lazy", lazy), ("full", full)] {
+                    let err = format!("{:#}", err.expect(how));
+                    assert!(err.contains("overlap"), "{where_} {how}, {media}: {err}");
+                }
+                let left = std::fs::read_dir(&state).unwrap().count();
+                assert_eq!(left, 0, "{where_}, {media}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Chunk selection skips non-chunk layers. Local and registry restores reject
     /// unknown chunk types before writing output. Rejected registry restores request no blobs.
     #[test]
@@ -8363,7 +8425,7 @@ mod tests {
                     digest: digest_bytes(&c.digest).unwrap(),
                 });
             }
-            sort_lazy_chunks(&mut chunks).unwrap();
+            chunks.sort_unstable_by_key(|c| c.offset);
             let older = state.join("img/older.vk_ro_img");
             write_vk_ro_img(
                 &older,

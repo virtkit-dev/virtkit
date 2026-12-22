@@ -1397,6 +1397,9 @@ struct VkRoChunk {
     digest: [u8; 32],
 }
 
+/// What one chunk takes in a manifest: its offset, length, codec and digest.
+const CHUNK_ENTRY_SIZE: usize = 8 + 4 + 1 + 32;
+
 impl VkRoImg {
     pub fn open(path: &Path) -> Result<VkRoImg> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -1420,7 +1423,18 @@ impl VkRoImg {
             std::str::from_utf8(take(cache_dir_len)?)
                 .with_context(|| format!("{}: cache dir not utf-8", path.display()))?,
         );
-        let chunk_count = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
+        let chunk_count = u64::from_le_bytes(take(8)?.try_into().unwrap());
+        // Checked before room is made for them: the count is read from the file.
+        let table = 8 + 8 + 1 + 4 + cache_dir_len + 8;
+        let chunk_count = usize::try_from(chunk_count)
+            .ok()
+            .filter(|n| n.saturating_mul(CHUNK_ENTRY_SIZE) <= bytes.len() - table)
+            .with_context(|| {
+                format!(
+                    "{}: truncated .vk_ro_img, {chunk_count} chunks",
+                    path.display()
+                )
+            })?;
         let mut chunks = Vec::with_capacity(chunk_count);
         let mut expect_offset = 0u64;
         for _ in 0..chunk_count {
@@ -3655,6 +3669,42 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest that counts more chunks than it has bytes for is refused, whatever memory
+    /// the count would ask for.
+    #[test]
+    fn a_chunk_count_past_the_manifests_end_is_refused() {
+        let dir = crate::testtmp::Scratch::dir("vk-ro-img-count");
+        let manifest = dir.join("base.vk_ro_img");
+        let chunk = crate::vk_ro_img::LazyChunk {
+            offset: 0,
+            length: 1,
+            codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
+            digest: fake_digest(13),
+        };
+        // Longer than the entry of a chunk, which it is not to be counted as.
+        let cache = PathBuf::from(format!("/{}", "c".repeat(CHUNK_ENTRY_SIZE)));
+        crate::vk_ro_img::write_vk_ro_img(
+            &manifest,
+            1 << 20,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
+            &cache,
+            &[chunk],
+        )
+        .unwrap();
+        let good = std::fs::read(&manifest).unwrap();
+        let count = good.len() - CHUNK_ENTRY_SIZE - 8;
+        for (n, whole) in [(1, true), (2, false), (1 << 40, false), (u64::MAX, false)] {
+            let mut bytes = good.clone();
+            bytes[count..count + 8].copy_from_slice(&u64::to_le_bytes(n));
+            std::fs::write(&manifest, &bytes).unwrap();
+            let parsed = VkRoImg::open(&manifest);
+            assert_eq!(parsed.is_ok(), whole, "{n}");
+            if let Err(e) = parsed {
+                assert!(format!("{e:#}").contains(&format!("{n} chunks")), "{e:#}");
+            }
+        }
     }
 
     /// `vk run --state-dir ./rel` hands the overlay a cwd-relative backing, which a reader
