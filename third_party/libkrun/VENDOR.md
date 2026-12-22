@@ -902,6 +902,15 @@ The queue rejects tables with an invalid length or first entry. A bad later entr
 nested table ends the walk. The queue logs the first refusal as a warning and subsequent
 refusals at debug level. The `test_indirect_*` tests cover both chain layouts.
 
+### Queues outside guest memory
+
+`src/devices/src/virtio/{device.rs,queue.rs}` — the transport activates a device only when
+`Queue::is_valid` accepts each ready queue, and closes the others: they read as empty. Reading a
+ring outside guest memory otherwise panicked the VMM. A refused device reads as FAILED until the
+driver resets it. `is_valid` now accepts a ring that ends where guest memory does, and rejects
+one that spans a hole. Covered by `a_device_with_a_ring_outside_guest_memory_is_not_activated`,
+`a_queue_left_disabled_is_empty_wherever_its_rings_are` and `test_queue_validation`.
+
 ### KVM internal errors
 
 `src/libkrun/src/vmm/linux/vstate.rs` — on `KVM_EXIT_INTERNAL_ERROR`, libkrun logs the

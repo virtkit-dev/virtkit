@@ -76,6 +76,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **A guest can no longer crash its VM's `vk` process with a virtio queue outside its
+  memory.** The device now stays failed until the guest resets it.
 - **`vk build` creates `WORKDIR` directories and missing parents**, as `docker build`
   does. The active `USER` owns new directories. `vk run` can start the image's command
   there even if no later instruction uses the directory. A directory under `/tmp`, `/run`

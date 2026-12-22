@@ -265,8 +265,26 @@ impl VirtioTransportState {
         self.queues = Some(queues);
     }
 
+    /// Hand the queues to the device. One that has a queue it cannot use (rings outside guest
+    /// memory, say) stays inactive and failed until the driver resets it: the device reads its
+    /// rings without expecting an error. A queue the driver did not enable is empty to the
+    /// device, wherever its rings are (local patch, see VENDOR.md).
     pub(crate) fn activate(&mut self, interrupt: InterruptTransport) {
-        let Some(queues) = self.queues.take() else {
+        if self.device_status & device_status::FAILED != 0 {
+            return;
+        }
+        let Some(queues) = self.queues.take_if(|queues| {
+            queues
+                .iter()
+                .all(|queue| !queue.ready || queue.is_valid(&self.mem))
+        }) else {
+            if self.queues.is_some() {
+                error!(
+                    "virtio {}: invalid queue, the device is not activated",
+                    self.locked_device().device_name()
+                );
+                self.device_status |= device_status::FAILED;
+            }
             return;
         };
         self.activated_queues = queues.iter().map(QueueSetup::of).collect();
@@ -282,6 +300,11 @@ impl VirtioTransportState {
             (locked_device.acked_features() & (1 << VIRTIO_RING_F_EVENT_IDX)) != 0;
         for device_queue in &mut device_queues {
             device_queue.queue.set_event_idx(event_idx_enabled);
+            if !device_queue.queue.ready {
+                device_queue
+                    .queue
+                    .set_bus_master_gate(Arc::new(AtomicBool::new(false)));
+            }
         }
         locked_device
             .activate(self.mem.clone(), interrupt, device_queues)

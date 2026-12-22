@@ -751,6 +751,11 @@ pub(crate) mod tests {
             125 + (125 << 32)
         );
 
+        // No device is activated with such rings.
+        write_le_u32(&mut buf[..], 0);
+        d.write(0, 0x44, &buf[..]);
+        assert!(!d.state.queues.as_ref().unwrap()[0].ready);
+
         set_device_status(
             &mut d,
             device_status::ACKNOWLEDGE

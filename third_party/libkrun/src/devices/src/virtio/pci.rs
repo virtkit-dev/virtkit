@@ -1867,6 +1867,7 @@ mod tests {
         activated: bool,
         /// Where the first queue stood when the device was activated.
         first_queue_at: Option<(u16, u16)>,
+        queues: Vec<DeviceQueue>,
         queue_config: &'static [QueueConfig],
         shm: Option<crate::virtio::VirtioShmRegion>,
         resettable: bool,
@@ -1927,6 +1928,7 @@ mod tests {
             self.first_queue_at = queues
                 .first()
                 .map(|q| (q.queue.next_avail.0, q.queue.next_used.0));
+            self.queues = queues;
             Ok(())
         }
 
@@ -1958,6 +1960,7 @@ mod tests {
                 acked_features: 0,
                 activated: false,
                 first_queue_at: None,
+                queues: Vec::new(),
                 queue_config,
                 shm: None,
                 resettable: true,
@@ -2291,6 +2294,7 @@ mod tests {
                 acked_features: 0,
                 activated: false,
                 first_queue_at: None,
+                queues: Vec::new(),
                 queue_config: &QUEUE_CONFIG,
                 shm: Some(crate::virtio::VirtioShmRegion {
                     host_addr: 0,
@@ -2525,6 +2529,7 @@ mod tests {
                 acked_features: 1 << 32,
                 activated: true,
                 first_queue_at: None,
+                queues: Vec::new(),
                 queue_config: &QUEUE_CONFIG,
                 shm: None,
                 resettable: false,
@@ -2596,6 +2601,7 @@ mod tests {
                 acked_features: 0,
                 activated: false,
                 first_queue_at: None,
+                queues: Vec::new(),
                 queue_config: &QUEUE_CONFIG,
                 shm: None,
                 resettable: true,
@@ -2970,6 +2976,81 @@ mod tests {
     }
 
     #[test]
+    fn a_device_with_a_ring_outside_guest_memory_is_not_activated() {
+        use device_status::{ACKNOWLEDGE, DRIVER, DRIVER_OK, FAILED, FEATURES_OK};
+
+        let mut transport = transport();
+        let bar = enable_memory_bar(&mut transport);
+        let set_up = |transport: &mut VirtioPciTransport, avail_ring: Option<u64>| {
+            let mut status = 0;
+            for step in [ACKNOWLEDGE, DRIVER, FEATURES_OK, DRIVER_OK] {
+                if step == DRIVER_OK {
+                    enable_queue(transport, bar, 0);
+                    if let Some(address) = avail_ring {
+                        transport.state.with_queue_mut(0, |queue| {
+                            queue.avail_ring = GuestAddress(address);
+                        });
+                    }
+                }
+                status |= step;
+                write_bar(transport, bar, common_cfg::DEVICE_STATUS, &[status as u8]);
+            }
+        };
+
+        set_up(&mut transport, Some(TEST_GUEST_MEMORY_SIZE as u64));
+        assert!(!transport.state.locked_device().is_activated());
+        assert_ne!(transport.state.device_status & FAILED, 0);
+
+        // The driver can reset it and start over.
+        write_bar(&mut transport, bar, common_cfg::DEVICE_STATUS, &[0]);
+        assert_eq!(transport.state.device_status, device_status::INIT);
+        set_up(&mut transport, None);
+        assert!(transport.state.locked_device().is_activated());
+        assert_eq!(transport.state.device_status & FAILED, 0);
+    }
+
+    #[test]
+    fn a_queue_left_disabled_is_empty_wherever_its_rings_are() {
+        use device_status::{ACKNOWLEDGE, DRIVER, DRIVER_OK, FEATURES_OK};
+
+        let mut transport = transport_with_queue_config(&MULTI_QUEUE_CONFIG).0;
+        let bar = enable_memory_bar(&mut transport);
+        let mut status = 0;
+        for step in [ACKNOWLEDGE, DRIVER, FEATURES_OK, DRIVER_OK] {
+            if step == DRIVER_OK {
+                enable_queue(&mut transport, bar, 0);
+                transport.state.with_queue_mut(1, |queue| {
+                    queue.size = TEST_SELECTED_QUEUE_SIZE;
+                    queue.avail_ring = GuestAddress(TEST_GUEST_MEMORY_SIZE as u64);
+                });
+            }
+            status |= step;
+            write_bar(
+                &mut transport,
+                bar,
+                common_cfg::DEVICE_STATUS,
+                &[status as u8],
+            );
+        }
+        let device = transport.state.device();
+        let mut device = device.lock().unwrap();
+        assert!(device.is_activated());
+        let device = (*device)
+            .as_mut_any()
+            .downcast_mut::<DummyDevice>()
+            .unwrap();
+        let mem = transport.state.mem.clone();
+        let [enabled, disabled] = &mut device.queues[..] else {
+            panic!("two queues");
+        };
+        enabled.queue.add_used(&mem, 0, 0).unwrap();
+        assert!(disabled.queue.is_empty(&mem));
+        assert!(disabled.queue.pop(&mem).is_none());
+        assert!(disabled.queue.add_used(&mem, 0, 0).is_err());
+        assert!(!disabled.queue.enable_notification(&mem).unwrap());
+    }
+
+    #[test]
     fn a_queue_enabled_without_a_size_write_keeps_the_maximum_size() {
         let mut transport = transport();
         let bar_base = enable_memory_bar(&mut transport);
@@ -3166,6 +3247,7 @@ mod tests {
                 acked_features: 0,
                 activated: false,
                 first_queue_at: None,
+                queues: Vec::new(),
                 queue_config: &MULTI_QUEUE_CONFIG,
                 shm: None,
                 resettable: false,

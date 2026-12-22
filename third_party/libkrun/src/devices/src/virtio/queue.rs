@@ -470,7 +470,8 @@ pub struct Queue {
     /// VIRTIO_F_RING_EVENT_IDX negotiated.
     event_idx_enabled: bool,
 
-    /// PCI queue memory accesses are allowed while the Command register's master bit is set.
+    /// Guest memory accesses are allowed while this is set: a PCI function's Command register's
+    /// master bit, or never for a queue the driver did not enable.
     bus_master_gate: Option<Arc<AtomicBool>>,
 
     /// The number of descriptor chains placed in the used ring via `add_used`
@@ -594,6 +595,9 @@ impl Queue {
         min(self.size, self.max_size)
     }
 
+    /// Whether the driver set the queue up as the device can use it: rings wholly in guest memory
+    /// and aligned, their size a power of two within the device's. The transport activates a device
+    /// only when each of its ready queues is.
     pub fn is_valid(&self, mem: &GuestMemoryMmap) -> bool {
         let queue_size = u64::from(self.actual_size());
         let desc_table = self.desc_table;
@@ -609,30 +613,21 @@ impl Queue {
         {
             error!("virtio queue with invalid size: {}", self.size);
             false
-        } else if desc_table
-            .checked_add(desc_table_size)
-            .is_none_or(|v| !mem.address_in_range(v))
-        {
+        } else if !mem.check_range(desc_table, desc_table_size as usize) {
             error!(
                 "virtio queue descriptor table goes out of bounds: start:0x{:08x} size:0x{:08x}",
                 desc_table.raw_value(),
                 desc_table_size
             );
             false
-        } else if avail_ring
-            .checked_add(avail_ring_size)
-            .is_none_or(|v| !mem.address_in_range(v))
-        {
+        } else if !mem.check_range(avail_ring, avail_ring_size as usize) {
             error!(
                 "virtio queue available ring goes out of bounds: start:0x{:08x} size:0x{:08x}",
                 avail_ring.raw_value(),
                 avail_ring_size
             );
             false
-        } else if used_ring
-            .checked_add(used_ring_size)
-            .is_none_or(|v| !mem.address_in_range(v))
-        {
+        } else if !mem.check_range(used_ring, used_ring_size as usize) {
             error!(
                 "virtio queue used ring goes out of bounds: start:0x{:08x} size:0x{:08x}",
                 used_ring.raw_value(),
@@ -1529,6 +1524,24 @@ pub(crate) mod tests {
         q.used_ring = GuestAddress(0x1001);
         assert!(!q.is_valid(m));
         q.used_ring = vq.used_start();
+        assert!(q.is_valid(m));
+
+        // A ring may end where guest memory does, and not a byte later.
+        let avail_ring_size = 6 + 2 * u64::from(q.size);
+        let end = m.last_addr().0 + 1;
+        q.avail_ring = GuestAddress(end - avail_ring_size);
+        assert!(q.is_valid(m));
+        q.avail_ring = GuestAddress(end - avail_ring_size + 2);
+        assert!(!q.is_valid(m));
+
+        // Nor may it span a hole.
+        let holed = GuestMemoryMmap::from_ranges(&[
+            (GuestAddress(0), end as usize),
+            (GuestAddress(end + 2), end as usize),
+        ])
+        .unwrap();
+        q.avail_ring = GuestAddress(end - 8);
+        assert!(!q.is_valid(&holed));
     }
 
     #[test]
