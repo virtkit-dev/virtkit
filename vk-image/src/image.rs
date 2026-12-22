@@ -166,8 +166,8 @@ pub fn digest_hex(digest: &str) -> Result<&str> {
         .with_context(|| format!("digest {digest:?} is not sha256:<64 lowercase hex>"))
 }
 
-/// Binding an abstract Unix socket derived from the image directory serializes pulls.
-/// The name stays bound until the last listener descriptor closes, including inherited
+/// Binding an abstract Unix socket derived from the image directory serializes pulls: from
+/// its canonical path, so that a cache reached by two paths has one lock. The name stays bound until the last listener descriptor closes, including inherited
 /// copies. Removing `images/` during a pull cannot unlink the lock and let another prepare
 /// race it. A hash collision only serializes two unrelated pulls.
 ///
@@ -176,7 +176,21 @@ pub fn digest_hex(digest: &str) -> Result<&str> {
 /// three queries in a row could not connect to (see [`hostlock::judge`]), which turns that
 /// into a failed pull rather than a hung one; it cannot stop it.
 fn pull_lock_addr(dir: &Path) -> std::io::Result<SocketAddr> {
-    hostlock::addr("virtkit-pull", dir.as_os_str().as_bytes())
+    hostlock::addr("virtkit-pull", canonical_entry(dir)?.as_os_str().as_bytes())
+}
+
+/// `dir` made absolute, the directories above it resolved as far as they exist: a pull may make
+/// them yet. `dir` itself is not followed.
+fn canonical_entry(dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    for above in dir.ancestors().skip(1) {
+        match std::fs::canonicalize(above) {
+            Ok(real) => return Ok(real.join(dir.strip_prefix(above).unwrap_or(&dir))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(dir)
 }
 
 /// A held pull lock. It answers waiters with `vk_host::jobid::job_identity()` until dropped.
@@ -1113,9 +1127,8 @@ impl Swept {
 /// A dir is dead when nothing holds either of its locks: the pull lock of the dir it is
 /// promoted to (`acquire_pull_lock`, held from before the `.tmp` is created to after its
 /// promotion or removal) and the [`TmpGuard`] claim on the dir itself, held until it is
-/// renamed away. The pull lock is an abstract socket named after the path, so it alone
-/// misjudges a build in another network namespace, or one that reached the tier by another
-/// path; the claim is held by the open directory and alone misjudges a `vk` that predates it,
+/// renamed away. The pull lock is an abstract socket, so it alone misjudges a build in another
+/// network namespace; the claim is held by the open directory and alone misjudges a `vk` that predates it,
 /// or a filesystem without `flock`. Both are held across the removal, so a build of the same
 /// stage waits it out, and a dir that or an entry directly in it changed within
 /// [`DEAD_TMP_GRACE`] is left whatever they say. A dir another user owns is left.
@@ -1634,6 +1647,34 @@ mod tests {
         assert_eq!(read_activity(&said), Some(Activity::Other));
         let _ = std::fs::remove_dir_all(&said);
         drop((held, squatter));
+    }
+
+    /// A cache reached through a symlink has the locks it has by its own path, whose names are
+    /// made of that path, before a pull made the directories as after.
+    #[test]
+    fn a_pull_lock_is_one_however_its_cache_is_reached() {
+        use std::os::linux::net::SocketAddrExt;
+        let root = crate::testtmp::Scratch::dir("vk-lock-alias");
+        let root = root.canonicalize().unwrap();
+        std::fs::create_dir(root.join("state")).unwrap();
+        std::os::unix::fs::symlink("state", root.join("link")).unwrap();
+        let entry = Path::new("registry/team/img/cafe");
+        let name = |state: &str| {
+            let addr = pull_lock_addr(&root.join(state).join(entry)).unwrap();
+            addr.as_abstract_name().unwrap().to_vec()
+        };
+        let path = root.join("state").join(entry);
+        let own = hostlock::addr("virtkit-pull", path.as_os_str().as_bytes()).unwrap();
+        for made in [false, true] {
+            assert_eq!(name("state"), own.as_abstract_name().unwrap(), "{made}");
+            assert_eq!(name("link"), name("state"), "{made}");
+            std::fs::create_dir_all(&path).unwrap();
+        }
+        // A tier of the state directory kept elsewhere.
+        std::fs::rename(root.join("state/registry"), root.join("tier")).unwrap();
+        std::os::unix::fs::symlink(root.join("tier"), root.join("state/registry")).unwrap();
+        let there = pull_lock_addr(&root.join("tier/team/img/cafe")).unwrap();
+        assert_eq!(name("link"), there.as_abstract_name().unwrap());
     }
 
     // Asking leaves the lock as it found it.

@@ -49,6 +49,10 @@ All notable changes to virtkit will be documented in this file.
   it started.** The other could report success for an enrollment the registry would not use.
 - **A registry started while `join --replace` runs finds its enrollment afterwards** when it
   is still kept inside the default store. It stayed without its hub until restarted.
+- **Two pulls or builds of one image wait for each other also when they reach the cache by
+  two paths**, such as a symlinked state directory. One could remove the image the other had
+  just finished. While a `vk` up to 0.141.1 still pulls into the same cache, give both its
+  absolute path, through no symlink: by another they do not wait for each other.
 
 ## [0.141.1] - 2026-12-22
 
