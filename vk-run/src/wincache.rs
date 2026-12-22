@@ -354,8 +354,8 @@ impl Refs {
 /// Walk `disk`'s backing chain in the Windows cache rooted at `root`. Pass each entry under
 /// [`chained_kinds`] to `enter` before opening its disk, then add it to `entries` once.
 /// Stop at a disk with no backing, including a pulled layer, which needs only its chunks.
-/// An unreadable disk returns an error with the preceding entries retained: its backing is
-/// unknown, not absent.
+/// An unreadable disk or cache directory leaves the rest of the chain unknown.
+/// Return an error and retain the entries already found.
 fn walk_chain(
     root: &Path,
     disk: &Path,
@@ -367,14 +367,15 @@ fn walk_chain(
     let mut visited = std::collections::HashSet::new();
     let mut next = Some(disk.to_path_buf());
     while let Some(disk) = next.take() {
-        if let Some(entry) = entry_of(&kinds, &disk)
+        if let Some(entry) = entry_of(&kinds, &disk)?
             && !entries.contains(&entry)
         {
             enter(&entry)?;
             entries.push(entry);
         }
-        let meta =
-            std::fs::metadata(&disk).with_context(|| format!("opening {}", disk.display()))?;
+        let meta = look(&disk)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+            .with_context(|| format!("opening {}", disk.display()))?;
         if !visited.insert((meta.dev(), meta.ino())) {
             bail!("{}: its backing chain loops", disk.display());
         }
@@ -384,18 +385,61 @@ fn walk_chain(
 }
 
 /// The entry of one of `kinds` that `disk` lies in, named as the cache names it: matched by
-/// identity, not spelling, as a backing path may name the cache through another path. A kind
-/// that cannot be looked at matches nothing.
-fn entry_of(kinds: &[PathBuf], disk: &Path) -> Option<PathBuf> {
+/// identity because a backing path may use an alias. Missing directories never match.
+/// Other lookup failures ([`look`]) propagate.
+fn entry_of(kinds: &[PathBuf], disk: &Path) -> Result<Option<PathBuf>> {
     use std::os::unix::fs::MetadataExt;
-    let dir = disk.parent()?;
-    let (parent, name) = (dir.parent()?, dir.file_name()?);
-    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    let parent = id(parent)?;
-    kinds
-        .iter()
-        .find(|kind| id(kind) == Some(parent))
-        .map(|kind| kind.join(name))
+    let Some((parent, name)) = disk
+        .parent()
+        .and_then(|dir| Some((dir.parent()?, dir.file_name()?)))
+    else {
+        return Ok(None);
+    };
+    let id = |p: &Path| anyhow::Ok(look(p)?.map(|m| (m.dev(), m.ino())));
+    let Some(parent) = id(parent)? else {
+        return Ok(None);
+    };
+    for kind in kinds {
+        if id(kind)? == Some(parent) {
+            return Ok(Some(kind.join(name)));
+        }
+    }
+    Ok(None)
+}
+
+/// Follow symlinks and return `None` for a missing path. A dangling symlink anywhere in
+/// `path` is an error because its target may be on an unmounted filesystem.
+fn look(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    let absent = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let looking = || format!("looking at {}", path.display());
+    match std::fs::metadata(path) {
+        Ok(meta) => return Ok(Some(meta)),
+        Err(e) if absent(&e) => {}
+        Err(e) => return Err(e).with_context(looking),
+    }
+    // Check the nearest existing component, including `path` if it has since appeared.
+    for at in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(at) {
+            Ok(_) => {}
+            Err(e) if absent(&e) => continue,
+            Err(e) => return Err(e).with_context(looking),
+        }
+        return match std::fs::metadata(at) {
+            Ok(meta) => Ok((at == path).then_some(meta)),
+            Err(e) if absent(&e) && at.is_symlink() => {
+                bail!("{} is a link that leads nowhere", at.display())
+            }
+            // Removed since.
+            Err(e) if absent(&e) => Ok(None),
+            Err(e) => Err(e).with_context(looking),
+        };
+    }
+    Ok(None)
+}
+
+/// True only if [`look`] confirms that `path` is absent.
+fn gone(path: &Path) -> bool {
+    matches!(look(path), Ok(None))
 }
 
 /// Hold the chunk store of the Windows cache rooted at `root` for a pull, from before its first
@@ -419,13 +463,14 @@ pub fn hold_chunks(root: &Path) -> Result<crate::cachelock::Guard> {
 /// scope's directory stays once its entries are gone; it holds nothing then but empty kinds.
 pub fn gc_all(root: &Path, idle: std::time::Duration) {
     gc(root, idle);
-    let Ok(scopes) = std::fs::read_dir(root.join(crate::winbuild::SCOPES)) else {
-        return;
-    };
-    for scope in scopes.flatten() {
-        if scope.file_type().is_ok_and(|t| t.is_dir()) {
-            gc(&scope.path(), idle);
+    let scopes = root.join(crate::winbuild::SCOPES);
+    match list_dir(&scopes, warn_unseen) {
+        Ok(listed) => {
+            for (name, _) in listed.into_iter().filter(|(_, is_dir)| *is_dir) {
+                gc(&scopes.join(name), idle);
+            }
         }
+        Err(e) => eprintln!("virtkit: warning: Windows cache: scopes not swept: {e:#}"),
     }
 }
 
@@ -433,37 +478,50 @@ pub fn gc_all(root: &Path, idle: std::time::Duration) {
 /// references ([`reference`]), never one a kept entry stands on, then the chunks no pulled
 /// layer still reads, what a process that is gone left unpublished, and the sidecars of
 /// references to entries never made. Entries made before this sweep existed are dated now.
-/// Best effort.
+/// Cleanup is best effort. If listing layers, settled bases or installs fails, skip this
+/// cache because a hidden entry may depend on any base. An empty mount point looks empty
+/// even when its filesystem is unmounted.
 pub fn gc(root: &Path, idle: std::time::Duration) {
     let now = std::time::SystemTime::now();
     let mut freed = 0usize;
+    let mut kinds = match list_chained(root) {
+        Ok(kinds) => kinds,
+        Err(e) => {
+            eprintln!("virtkit: warning: Windows cache: not swept: {e:#}");
+            return;
+        }
+    };
+    let chained = kinds.len();
+    for kind in entry_dirs(root).into_iter().skip(chained) {
+        // Media and ISOs back no other entries, so skip only what cannot be read.
+        match list_dir(&kind, warn_unseen) {
+            Ok(entries) => kinds.push((kind, entries)),
+            Err(e) => eprintln!(
+                "virtkit: warning: Windows cache: {} alone not swept: {e:#}",
+                kind.display()
+            ),
+        }
+    }
     // First every idle entry nobody holds is locked, and stays locked to the end: a build
     // waits for the sweep before it references one, then finds it kept or gone. Every other
     // entry — held, used lately, or undated — keeps what it stands on.
     let mut candidates = Vec::new();
     let mut standing = Vec::new();
-    let chained = chained_kinds(root).len();
-    for (n, kind) in entry_dirs(root).into_iter().enumerate() {
+    for (n, (kind, entries)) in kinds.into_iter().enumerate() {
         freed = freed.saturating_add(clear_dead_scratch(&kind, None, idle, now));
-        let Ok(dir_entries) = std::fs::read_dir(&kind) else {
-            continue;
-        };
-        for entry in dir_entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
+        for (name, is_dir) in entries {
+            let dir = kind.join(&name);
+            if !is_dir {
                 // A reference to an entry that was never made (a layer that stayed in the
                 // registry) leaves its sidecars alone: they go once idle.
-                if let Some(key) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.strip_suffix(".used"))
-                    && !kind.join(key).exists()
+                if let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".used"))
+                    && gone(&kind.join(key))
                 {
                     let never = kind.join(key);
                     let (lock, used) = sidecars(&never);
                     crate::cachelock::try_reclaim(&lock, &used, idle, now, || {
                         // Looked at under the lock: an entry published since keeps its own.
-                        if !never.exists() {
+                        if gone(&never) {
                             remove_sidecars(&lock, &used);
                         }
                     });
@@ -471,18 +529,27 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
                 continue;
             }
             // Keys only: an unpublished `<key>.tmp-<pid>` is `clear_dead_scratch`'s.
-            if entry.file_name().as_encoded_bytes().contains(&b'.') {
+            if name.as_encoded_bytes().contains(&b'.') {
                 continue;
             }
             let (lock, used) = sidecars(&dir);
+            let held = crate::cachelock::try_exclusive(&lock);
+            if clear_taken(&dir, held.as_ref()) {
+                continue;
+            }
             if !used.exists() {
                 // Undated: dated now, and kept this time with what it stands on.
                 crate::cachelock::stamp(&lock, &used);
-            } else if let Some(held) = crate::cachelock::try_exclusive(&lock)
+            } else if let Some(held) = held
                 // Judged under the lock: a user dates its entry before it lets go.
                 && crate::cachelock::is_idle(&used, idle, now)
             {
-                candidates.push((dir, held));
+                let chain = if n < chained {
+                    chain_of(root, &dir)
+                } else {
+                    Some(Vec::new())
+                };
+                candidates.push((dir, held, chain));
                 continue;
             }
             if n < chained {
@@ -510,7 +577,7 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
             // unknown.
             Err(e) => {
                 eprintln!(
-                    "virtkit: warning: Windows cache: not swept: {}: {e:#}",
+                    "virtkit: warning: Windows cache: no entry reclaimed: {}: {e:#}",
                     dir.display()
                 );
                 return;
@@ -518,13 +585,26 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
         }
         kept.extend(chain);
     }
-    for (dir, held) in candidates {
+    // Remove layers before their bases so a failed removal can still protect the base.
+    candidates.sort_by_key(|(_, _, chain)| {
+        std::cmp::Reverse(chain.as_ref().map_or(usize::MAX, Vec::len))
+    });
+    for (dir, held, chain) in candidates {
         if kept.contains(&dir) {
             continue;
         }
         match remove_entry(&dir) {
             Ok(()) => freed = freed.saturating_add(1),
-            Err(e) => eprintln!("virtkit: warning: Windows cache: {e:#}"),
+            Err(e) => {
+                eprintln!("virtkit: warning: Windows cache: {e:#}");
+                // A surviving entry with an unknown chain may need any remaining candidate.
+                if !gone(&dir) {
+                    let Some(chain) = chain else {
+                        break;
+                    };
+                    kept.extend(chain);
+                }
+            }
         }
         // Released only once the entry and its sidecars are gone.
         drop(held);
@@ -536,6 +616,77 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
             idle.as_secs()
         );
     }
+}
+
+/// The backing chain including `dir`. A missing disk ends the chain. Other errors yield `None`.
+fn chain_of(root: &Path, dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut chain = Vec::new();
+    match walk_chain(root, &layer_disk(dir), &mut chain, |_| Ok(())) {
+        Err(e) if !crate::cachelock::is_not_found(&e) => None,
+        _ => Some(chain),
+    }
+}
+
+/// If another sweep removed `dir` after listing, clear its sidecars under the exclusive
+/// lock. Taking the lock may have recreated its sidecar.
+fn clear_taken(dir: &Path, held: Option<&crate::cachelock::Exclusive>) -> bool {
+    let taken = held.is_some() && gone(dir);
+    if taken {
+        let (lock, used) = sidecars(dir);
+        remove_sidecars(&lock, &used);
+    }
+    taken
+}
+
+/// A directory, and what [`list_dir`] found in it.
+type Listed = (PathBuf, Vec<(std::ffi::OsString, bool)>);
+
+/// List all [`chained_kinds`] under `root` or fail the entire listing.
+fn list_chained(root: &Path) -> Result<Vec<Listed>> {
+    chained_kinds(root)
+        .into_iter()
+        .map(|kind| Ok((kind.clone(), list_dir(&kind, Err)?)))
+        .collect()
+}
+
+/// List names and directory flags in `dir`, treating a missing directory as empty.
+/// Listing errors propagate. If [`look`] fails, `unseen` can reject or skip the name.
+/// Dotted names (sidecars and scratch) bypass `unseen`. Never flag `lost+found` as a directory.
+fn list_dir(
+    dir: &Path,
+    unseen: impl Fn(anyhow::Error) -> Result<()>,
+) -> Result<Vec<(std::ffi::OsString, bool)>> {
+    let listing = || format!("listing {}", dir.display());
+    if look(dir)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && gone(dir) => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(listing),
+    };
+    let mut listed = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(listing)?;
+        let name = entry.file_name();
+        let is_dir = match look(&entry.path()) {
+            Ok(meta) => meta.is_some_and(|m| m.is_dir()) && name != "lost+found",
+            Err(e) => {
+                if !name.as_encoded_bytes().contains(&b'.') {
+                    unseen(e)?;
+                }
+                false
+            }
+        };
+        listed.push((name, is_dir));
+    }
+    Ok(listed)
+}
+
+/// Warn and skip an unreadable entry when no other entry depends on it.
+fn warn_unseen(e: anyhow::Error) -> Result<()> {
+    eprintln!("virtkit: warning: Windows cache: passed over: {e:#}");
+    Ok(())
 }
 
 /// Remove `dir` and its sidecars under the caller's exclusive lock. Rename it first so no user
@@ -640,32 +791,14 @@ fn sweep_chunks(root: &Path, idle: std::time::Duration, now: std::time::SystemTi
         return 0;
     };
     clear_dead_scratch(&registry, None, idle, now);
-    // A view moves from a pull's staging to its entry: staging first, so it is seen in either.
-    let staged = std::fs::read_dir(&registry)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().is_some_and(|n| n != "chunks"));
-    let published = entry_dirs(root)
-        .into_iter()
-        .flat_map(|kind| std::fs::read_dir(kind).into_iter().flatten().flatten())
-        .map(|e| e.path());
-    let mut live = std::collections::HashSet::new();
-    for dir in staged.chain(published).filter(|p| p.is_dir()) {
-        match crate::qcow2::VkRoImg::open(&dir.join(PULLED_DISK)) {
-            Ok(view) => live.extend(view.digests().map(|d| crate::build::hex(d))),
-            Err(e) if crate::cachelock::is_not_found(&e) => {}
-            // A view that cannot be read reads chunks nobody can name: keep them all.
-            Err(e) => {
-                eprintln!(
-                    "virtkit: warning: Windows cache: chunks not swept: {}: {e:#}",
-                    dir.join(PULLED_DISK).display()
-                );
-                return 0;
-            }
+    let live = match live_chunks(root, &registry) {
+        Ok(live) => live,
+        // A hidden or unreadable view could reference any chunk.
+        Err(e) => {
+            eprintln!("virtkit: warning: Windows cache: chunks not swept: {e:#}");
+            return 0;
         }
-    }
+    };
     let mut removed = 0usize;
     let entries = crate::registry::chunk_cache_dirs(&registry.join("chunks"))
         .into_iter()
@@ -695,6 +828,28 @@ fn sweep_chunks(root: &Path, idle: std::time::Duration, now: std::time::SystemTi
         }
     }
     removed
+}
+
+/// Chunk names referenced by views staged in `registry` or in layers and bases under `root`.
+fn live_chunks(root: &Path, registry: &Path) -> Result<std::collections::HashSet<String>> {
+    // Scan staging first so a view moving to its entry can't escape both listings.
+    let mut dirs = vec![(registry.to_path_buf(), list_dir(registry, Err)?)];
+    dirs.extend(list_chained(root)?);
+    let mut live = std::collections::HashSet::new();
+    for (parent, entries) in dirs {
+        for (name, _) in entries.into_iter().filter(|(_, is_dir)| *is_dir) {
+            let path = parent.join(name).join(PULLED_DISK);
+            if look(&path)?.is_none() {
+                continue;
+            }
+            match crate::qcow2::VkRoImg::open(&path) {
+                Ok(view) => live.extend(view.digests().map(|d| crate::build::hex(d))),
+                Err(e) if crate::cachelock::is_not_found(&e) => {}
+                Err(e) => return Err(e.context(path.display().to_string())),
+            }
+        }
+    }
+    Ok(live)
 }
 
 #[cfg(test)]
@@ -1189,9 +1344,7 @@ mod tests {
 
     /// Set the mtime of `path` an hour back.
     fn set_old(path: &Path) {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
+        std::fs::File::open(path)
             .unwrap()
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
             .unwrap();
@@ -1287,6 +1440,216 @@ mod tests {
         assert!(!other.exists());
         assert!(step.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Allow for test stalls while keeping entries dated by [`age`] idle.
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(1800);
+
+    /// Replace `path` with a symlink to `to` while `check` runs.
+    fn with_link(path: &Path, to: &Path, check: impl FnOnce()) {
+        let aside = path.with_extension("aside");
+        std::fs::rename(path, &aside).unwrap();
+        std::os::unix::fs::symlink(to, path).unwrap();
+        check();
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(&aside, path).unwrap();
+    }
+
+    /// A looping or dangling symlink at a layer or an ancestor stops the entire sweep,
+    /// protecting the idle install under the layer.
+    #[test]
+    fn a_listing_that_fails_sweeps_nothing() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-unlisted-kind");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        // A recent reference keeps the install alive.
+        drop(reference(&step).unwrap());
+        let never = root.join("winiso/media").join(key(3));
+        drop(reference(&never).unwrap());
+        age(&never);
+        let scratch = root.join("winiso/iso").join(format!("k.tmp-{}", i32::MAX));
+        std::fs::create_dir_all(&scratch).unwrap();
+        set_old(&scratch);
+
+        let (layers, nowhere) = (root.join("layers"), tmp.join("not-mounted"));
+        for hidden in [&layers, &step] {
+            for to in [hidden, &nowhere] {
+                with_link(hidden, to, || {
+                    gc(&root, IDLE);
+                    assert!(install.join(BUILT_DISK).exists() && sidecars(&install).1.exists());
+                    assert!(sidecars(&never).1.exists() && scratch.exists());
+                });
+            }
+        }
+        // Hiding `winiso` hides the settled bases and protects even an idle layer.
+        age(&step);
+        with_link(&root.join("winiso"), &nowhere, || {
+            gc(&root, IDLE);
+            assert!(step.exists());
+        });
+        drop(reference(&step).unwrap());
+
+        // The visible step keeps its install. The sweep removes the scratch and unused sidecars.
+        gc(&root, IDLE);
+        assert!(install.join(BUILT_DISK).exists() && step.exists());
+        assert!(!sidecars(&never).1.exists() && !scratch.exists());
+    }
+
+    /// Unreadable media, ISOs and stray dotted files cannot back other entries or block
+    /// their removal.
+    #[test]
+    fn what_nothing_stands_on_does_not_stop_a_sweep() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-unlisted-media");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        let media = root.join("winiso/media");
+        std::os::unix::fs::symlink(&media, &media).unwrap();
+        let stray = root.join("layers/stray.link");
+        std::os::unix::fs::symlink(tmp.join("nowhere"), &stray).unwrap();
+        std::fs::create_dir(root.join("layers/lost+found")).unwrap();
+        // A dangling ISO link leaves other ISOs eligible for removal.
+        let iso = root.join("winiso/iso").join(key(4));
+        std::fs::create_dir_all(&iso).unwrap();
+        drop(reference(&iso).unwrap());
+        age(&iso);
+        std::os::unix::fs::symlink(tmp.join("nowhere"), iso.with_file_name(key(5))).unwrap();
+        gc(&root, IDLE);
+        assert!(!install.exists() && !step.exists() && !iso.exists());
+        assert!(!sidecars(&root.join("layers/lost+found")).0.exists());
+    }
+
+    /// Each scope is swept independently of the unscoped cache and other scopes.
+    #[test]
+    fn a_scope_is_swept_when_the_unscoped_cache_cannot_be() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-unlisted-root");
+        let root = tmp.join("root");
+        let (install, _) = install_and_step(&root);
+        let (scoped, _) = install_and_step(&crate::winbuild::scope_root(&root, "s"));
+        let unseen = crate::winbuild::scope_root(&root, "unseen");
+        std::os::unix::fs::symlink(&unseen, &unseen).unwrap();
+        let layers = root.join("layers");
+        with_link(&layers, &layers, || gc_all(&root, IDLE));
+        assert!(install.exists() && !scoped.exists());
+    }
+
+    /// Referencing a chain fails if a cache directory cannot be inspected.
+    #[test]
+    fn a_kind_that_cannot_be_looked_at_fails_a_reference() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-unseen-reference");
+        let root = tmp.join("root");
+        let (install, _) = install_and_step(&root);
+        let layers = root.join("layers");
+        for to in [layers.clone(), tmp.join("nowhere")] {
+            with_link(&layers, &to, || {
+                let refs = Refs::default();
+                let e = refs
+                    .reference_chain(&root, &install.join(BUILT_DISK))
+                    .unwrap_err();
+                assert!(!crate::cachelock::is_not_found(&e), "{e:#}");
+                assert!(format!("{e:#}").contains("layers"), "{e:#}");
+            });
+        }
+    }
+
+    /// An idle layer that cannot be removed keeps the idle install it stands on.
+    #[test]
+    fn a_layer_that_cannot_be_removed_keeps_its_install() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-unremovable");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        // Block the sweep's rename with a file at the destination.
+        let taken = step.with_file_name(format!("{}.tmp-{}", key(2), std::process::id()));
+        std::fs::write(&taken, b"").unwrap();
+        gc(&root, IDLE);
+        assert!(step.exists() && install.join(BUILT_DISK).exists());
+        std::fs::remove_file(&taken).unwrap();
+        gc(&root, IDLE);
+        assert!(!step.exists() && !install.exists());
+    }
+
+    /// Remove layers top down regardless of listing order so a layer that survives
+    /// keeps the layers below it.
+    #[test]
+    fn a_layer_that_cannot_be_removed_keeps_the_layer_under_it() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-unremovable-top");
+        let root = tmp.join("root");
+        let (_, base) = install_and_step(&root);
+        // Exercise removal order across a long chain of layers.
+        let mut tops = Vec::new();
+        let mut under = base;
+        for n in 10..26 {
+            let top = root.join("layers").join(key(n));
+            std::fs::create_dir_all(&top).unwrap();
+            crate::qcow2::create_overlay(&top.join(BUILT_DISK), &under.join(BUILT_DISK)).unwrap();
+            drop(reference(&top).unwrap());
+            age(&top);
+            tops.push(top.clone());
+            under = top;
+        }
+        let taken = root
+            .join("layers")
+            .join(format!("{}.tmp-{}", key(25), std::process::id()));
+        std::fs::write(&taken, b"").unwrap();
+        gc(&root, IDLE);
+        assert!(tops.iter().all(|top| top.exists()));
+        std::fs::remove_file(&taken).unwrap();
+        gc(&root, IDLE);
+        assert!(!tops.iter().any(|top| top.exists()));
+    }
+
+    /// Clear sidecars if another sweep removed the entry after listing, unless a rebuild
+    /// holds a reference.
+    #[test]
+    fn an_entry_taken_since_it_was_listed_leaves_no_sidecar() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-taken");
+        let dir = tmp.join("layers").join(key(1));
+        let (lock, used) = sidecars(&dir);
+        let made = reference(&dir).unwrap();
+        let held = crate::cachelock::try_exclusive(&lock);
+        assert!(!clear_taken(&dir, held.as_ref()));
+        assert!(lock.exists() && used.exists());
+        drop(made);
+        let held = crate::cachelock::try_exclusive(&lock);
+        assert!(clear_taken(&dir, held.as_ref()));
+        assert!(!lock.exists() && !used.exists());
+    }
+
+    /// A dangling symlink at any path component is a lookup error.
+    #[test]
+    fn a_link_that_leads_nowhere_is_not_nothing() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-look");
+        let link = tmp.join("link");
+        std::os::unix::fs::symlink(tmp.join("nowhere"), &link).unwrap();
+        assert!(gone(&tmp.join("a/b/c")));
+        assert!(look(&link).is_err() && look(&link.join("a/b")).is_err());
+        std::fs::create_dir(tmp.join("nowhere")).unwrap();
+        assert!(look(&link).unwrap().is_some());
+        assert!(gone(&link.join("a/b")));
+    }
+
+    /// Keep all chunks if a layer, a base directory or a view may be hidden.
+    #[test]
+    fn chunks_stay_while_a_view_may_be_hidden() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-hidden-view");
+        let root = tmp.join("root");
+        let (_, step) = install_and_step(&root);
+        let chunks = root.join("registry/chunks");
+        std::fs::create_dir_all(&chunks).unwrap();
+        let chunk = chunks.join(key(1));
+        std::fs::write(&chunk, b"chunk").unwrap();
+        set_old(&chunk);
+        let sweep = || sweep_chunks(&root, IDLE, std::time::SystemTime::now());
+        let nowhere = tmp.join("nowhere");
+        for hidden in [&root.join("layers"), &step, &root.join("winiso")] {
+            with_link(hidden, &nowhere, || assert_eq!(sweep(), 0));
+        }
+        let view = step.join(PULLED_DISK);
+        std::os::unix::fs::symlink(&nowhere, &view).unwrap();
+        assert_eq!(sweep(), 0);
+        std::fs::remove_file(&view).unwrap();
+        assert!(chunk.exists());
+        assert_eq!(sweep(), 1);
+        assert!(!chunk.exists());
     }
 
     /// The chunk store is swept only while no pull holds it, and then only of chunks idle and

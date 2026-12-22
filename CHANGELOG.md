@@ -151,6 +151,11 @@ All notable changes to virtkit will be documented in this file.
   their job.
 - **A compose primary with `persist_root` or an `overlay,persist` volume** is asked to power
   off when its run ends, as one with a disk volume is.
+- **Windows build cache cleanup warns and skips a cache if it cannot list its layers,
+  settled bases or installs.** A dangling link to an unmounted disk can hide a layer
+  that still needs a base that looks idle.
+- **A Windows build or job fails if it cannot identify the cache entries its disk depends
+  on**, instead of leaving that disk's base for a cleanup to remove.
 - **`vk stop NAME/SERVICE` explains why it killed a guest**. It distinguishes an
   unreachable agent, common during boot, from a guest that took too long to power off.
 - **vk rejects guests with too little memory before they time out** and reports the

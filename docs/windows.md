@@ -272,12 +272,15 @@ refused, as a build drops its reference to the install under a layer it is publi
 (layers, installs, media, fetched ISOs), never one a kept layer stands on, then the chunks no
 remaining pulled layer reads, and what a process that is gone left half made and has not
 touched for as long. The sweep first locks every idle entry nobody references, and keeps the
-chain of every other one. A build references each entry before it reads it, waiting behind
+chain of every other one. If listing layers, settled bases or installs fails, the sweep warns
+and skips that cache. A dangling symlink can hide a layer on an unmounted disk. An empty
+mount point looks like an empty cache, so link to a directory inside the mount when storing
+part of the cache on another disk. A build references each entry before it reads it, waiting behind
 the sweep's lock, and fails with "gone from the Windows build cache; build again" when the
-sweep took it; it holds its references to the end, and a CI job holds its service's whole
-chain for as long as it runs. A pull holds the chunk store until its layer is in place, and
-the sweep leaves the chunks alone while one does. A bundle `vk build` wrote holds nothing once
-the build ends: on a CI host it stops booting once its layers are reclaimed.
+sweep took it. The build holds its references until it finishes. A CI job holds its service's
+whole chain for the life of the job. A pull blocks chunk cleanup until it publishes its layer.
+A `vk build` bundle holds no references after the build ends. On a CI host it can no longer
+boot once the sweep reclaims its layers.
 
 ## Tests
 
