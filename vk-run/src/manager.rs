@@ -637,13 +637,14 @@ impl Manager {
         };
         let was_running = state_of(st) == "running";
         st.stops += 1;
-        let mut killed = Vec::new();
+        // Why the guest was killed, if it was.
+        let mut killed = None;
         if let Some(mut child) = st.child.take() {
             // SIGTERM resumes a bundle unit before the power-button press.
             // The agent needs a running guest.
             if let crate::compose::Source::Bundle { .. } = &st.unit.source {
                 if !crate::winsvc::stop(name, &mut child, &st.dir) {
-                    killed.push(name.to_string());
+                    killed = Some("the guest did not power off".to_string());
                 }
             } else {
                 crate::vmmctl::thaw(&crate::vmm::vm_control_socket(&st.dir));
@@ -651,7 +652,9 @@ impl Manager {
                     name,
                     &unit_addr(&st.dir),
                     &mut child,
-                )]);
+                )])
+                .pop()
+                .map(|(_, why)| why);
             }
         }
         // tear down the unit's socket forwards, if any
@@ -664,10 +667,10 @@ impl Manager {
         st.kernel_guard = None;
         st.firmware = None;
         st.locks.clear();
-        Reply::ok(match (was_running, killed.is_empty()) {
+        Reply::ok(match (was_running, killed) {
             (false, _) => format!("{name} not running"),
-            (true, true) => format!("stopped {name}"),
-            (true, false) => format!("stopped {name} (killed: the guest did not power off)"),
+            (true, None) => format!("stopped {name}"),
+            (true, Some(why)) => format!("stopped {name} (killed: {why})"),
         })
     }
 

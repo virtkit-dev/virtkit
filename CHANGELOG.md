@@ -140,6 +140,8 @@ All notable changes to virtkit will be documented in this file.
   their job.
 - **A compose primary with `persist_root` or an `overlay,persist` volume** is asked to power
   off when its run ends, as one with a disk volume is.
+- **`vk stop NAME/SERVICE` explains why it killed a guest**. It distinguishes an
+  unreachable agent, common during boot, from a guest that took too long to power off.
 
 ## [0.140.1] - 2026-12-21
 

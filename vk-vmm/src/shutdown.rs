@@ -36,9 +36,8 @@ const REQUEST_BUDGET: Duration = Duration::from_secs(10);
 /// deadline, and a guest that turns out to have rebooted instead is asked again. A refused
 /// request is retried if the guest answers within [`REFUSED_WAIT`] — a guest caught between
 /// two boots has no agent to ask — and the VMM is killed otherwise. Kill and reap every
-/// remaining VMM, returning the names still alive when killed; those guests suffered a power
-/// cut.
-pub fn power_off_then_kill(vmms: &mut [(&str, &SocketAddr, &mut Child)]) -> Vec<String> {
+/// remaining VMM. Return the name of each guest that lost power and the reason.
+pub fn power_off_then_kill(vmms: &mut [(&str, &SocketAddr, &mut Child)]) -> Vec<(String, String)> {
     power_off_then_kill_within(vmms, REFUSED_WAIT)
 }
 
@@ -50,7 +49,7 @@ const REFUSED_WAIT: Duration = Duration::from_secs(10);
 fn power_off_then_kill_within(
     vmms: &mut [(&str, &SocketAddr, &mut Child)],
     refused_wait: Duration,
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     let deadline = Instant::now() + STOP_GRACE;
     // A watcher that cannot be spawned drops its closure, so the child is reached through a
     // lock rather than moved in: the kill that replaces the watcher needs it back.
@@ -66,26 +65,24 @@ fn power_off_then_kill_within(
                     watch_stop(name, addr, &mut lock(child), deadline, refused_wait)
                 });
                 // Without a watcher, kill it now rather than after the others are joined.
-                if let Err(e) = &watcher {
-                    kill_for(
-                        name,
-                        &mut lock(child),
-                        &format!("no thread to stop it ({e})"),
-                    );
-                }
-                (*name, child, watcher.ok())
+                let watcher = watcher.map_err(|e| {
+                    let why = format!("no thread to stop it ({e})");
+                    kill_for(name, &mut lock(child), why)
+                });
+                (*name, child, watcher)
             })
             .collect();
         watchers
             .into_iter()
             .filter_map(|(name, child, watcher)| {
-                let killed = watcher.is_none_or(|watcher| {
-                    watcher.join().unwrap_or_else(|_| {
-                        kill_for(name, &mut lock(child), "its stop watcher panicked");
-                        true
-                    })
-                });
-                killed.then(|| name.to_string())
+                let killed = match watcher {
+                    Ok(watcher) => watcher.join().unwrap_or_else(|_| {
+                        let why = "its stop watcher panicked".to_string();
+                        Some(kill_for(name, &mut lock(child), why))
+                    }),
+                    Err(why) => Some(why),
+                };
+                killed.map(|why| (name.to_string(), why))
             })
             .collect()
     })
@@ -97,32 +94,34 @@ fn lock<'a, 'c>(child: &'a Mutex<&'c mut Child>) -> MutexGuard<'a, &'c mut Child
     child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn kill_for(name: &str, child: &mut Child, why: &str) {
+/// Report `why` service `name` is killed, kill it, and return the reason.
+fn kill_for(name: &str, child: &mut Child, why: String) -> String {
     eprintln!("virtkit: service {name}: {why} — killing the VM");
     kill_and_reap(child);
+    why
 }
 
 /// Ask guest `name` at `addr` to power off, then retry after each reset until its VMM exits
-/// or its [`Watch`] expires. Return whether the VMM had to be killed.
+/// or its [`Watch`] expires. Return why the VMM had to be killed, if it had to.
 fn watch_stop(
     name: &str,
     addr: &SocketAddr,
     child: &mut Child,
     deadline: Instant,
     refused_wait: Duration,
-) -> bool {
+) -> Option<String> {
     // An unreadable status counts as alive; the kill below settles it.
     if child.try_wait().ok().flatten().is_some() {
         // Exited on its own before it could be asked.
         kill_and_reap(child);
-        return false;
+        return None;
     }
     // This thread is the guest's own, so it blocks on a runtime of its own.
     let rt = match own_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            kill_for(name, child, &format!("no runtime to stop it ({e})"));
-            return true;
+            let why = format!("no runtime to stop it ({e})");
+            return Some(kill_for(name, child, why));
         }
     };
     let ask = |budget| rt.block_on(agent_command(addr, "poweroff", budget));
@@ -143,13 +142,10 @@ fn watch_stop(
             Action::Ask => watch.asked(ask(
                 REQUEST_BUDGET.min(watch.until.saturating_duration_since(now))
             )),
-            Action::Kill(why) => {
-                kill_for(name, child, &why);
-                return true;
-            }
+            Action::Kill(why) => return Some(kill_for(name, child, why)),
             Action::Reaped => {
                 kill_and_reap(child);
-                return false;
+                return None;
             }
         }
     }
@@ -245,7 +241,7 @@ fn refusal(outcome: Result<bool>) -> Option<String> {
     match outcome {
         Ok(true) => None,
         Ok(false) => Some("poweroff refused".to_string()),
-        Err(e) => Some(format!("poweroff request failed ({e:#})")),
+        Err(e) => Some(format!("could not ask its agent ({e:#})")),
     }
 }
 
@@ -693,7 +689,11 @@ mod tests {
         let started = Instant::now();
         let wait = Duration::from_millis(500);
         let killed = power_off_then_kill_within(&mut [("db", &addr, &mut child)], wait);
-        assert_eq!(killed, ["db"]);
+        let [(name, why)] = &killed[..] else {
+            panic!("{killed:?}");
+        };
+        assert_eq!(name, "db");
+        assert!(why.starts_with("could not ask its agent"), "{why}");
         assert!(started.elapsed() >= wait);
         // A refusal should trigger the kill before the shared deadline for accepted requests.
         assert!(started.elapsed() < STOP_GRACE);
@@ -757,7 +757,7 @@ mod tests {
         assert_eq!(w.until, t0 + WAIT);
         assert_eq!(
             kill_reason(w.step(t0 + WAIT, false, None)),
-            "poweroff request failed (reset)"
+            "could not ask its agent (reset)"
         );
     }
 
@@ -782,7 +782,7 @@ mod tests {
         assert_eq!(w.step(at(t0, 5), false, Some(false)), Action::Keep);
         assert_eq!(
             kill_reason(w.step(t0 + WAIT, false, Some(false))),
-            "poweroff request failed (no agent)"
+            "could not ask its agent (no agent)"
         );
     }
 
@@ -819,7 +819,7 @@ mod tests {
             (Ok(false), "poweroff refused"),
             (
                 Err(anyhow::anyhow!("reset")),
-                "poweroff request failed (reset)",
+                "could not ask its agent (reset)",
             ),
         ];
         for (outcome, why) in cases {
