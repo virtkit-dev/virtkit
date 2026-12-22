@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.141.1] - 2026-12-22
+
 ### Fixed
 
 - **A VM no longer fills the disk with logs if its network process dies.** Guest traffic
@@ -7325,7 +7327,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.141.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.141.1...HEAD
+[0.141.1]: https://github.com/virtkit-dev/virtkit/compare/v0.141.0...v0.141.1
 [0.141.0]: https://github.com/virtkit-dev/virtkit/compare/v0.140.1...v0.141.0
 [0.140.1]: https://github.com/virtkit-dev/virtkit/compare/v0.140.0...v0.140.1
 [0.140.0]: https://github.com/virtkit-dev/virtkit/compare/v0.139.0...v0.140.0
