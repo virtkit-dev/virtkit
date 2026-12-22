@@ -318,7 +318,25 @@ impl Refs {
     /// an error: a later build of its key could make a disk over it read other bytes. For a
     /// bundle a job boots, or a disk a build builds on.
     pub fn reference_chain(&self, root: &Path, disk: &Path) -> Result<()> {
-        walk_chain(root, disk, &mut Vec::new(), |entry| {
+        self.reference_under(&chained_kinds(root), disk)
+    }
+
+    /// [`Self::reference_chain`] for a disk that may have nothing to do with the cache, which
+    /// need not be whole then ([`reached_kinds`]). Calls `looked` once its kinds are looked at.
+    fn reference_reached(&self, root: &Path, disk: &Path, mut looked: impl FnMut()) -> Result<()> {
+        loop {
+            let kinds = reached_kinds(root)?;
+            looked();
+            let walked = self.reference_under(&kinds, disk);
+            // One mounted since may hold what was walked, and one unmounted fail the walk.
+            if reached_kinds(root)? == kinds {
+                return walked;
+            }
+        }
+    }
+
+    fn reference_under(&self, kinds: &[PathBuf], disk: &Path) -> Result<()> {
+        walk_chain(kinds, disk, &mut Vec::new(), |entry| {
             self.reference(entry)?;
             match std::fs::metadata(entry) {
                 Ok(_) => Ok(()),
@@ -348,23 +366,54 @@ impl Refs {
     }
 }
 
-/// Walk `disk`'s backing chain in the Windows cache rooted at `root`. Pass each entry under
-/// [`chained_kinds`] to `enter` before opening its disk, then add it to `entries` once.
+/// The entries of the host's Windows cache that `disks` stand on, referenced
+/// ([`Refs::reference_reached`]) for a VM over them: none for disks no build here made. A local
+/// scope's are its job's to hold.
+pub fn reference_disks(disks: &[PathBuf]) -> Result<Vec<crate::cachelock::Guard>> {
+    let root = crate::run::located_windows_cache()?;
+    let refs = Refs::default();
+    for disk in disks {
+        refs.reference_reached(&root, disk, || {})?;
+    }
+    Ok(refs.into_guards())
+}
+
+/// Those of the [`chained_kinds`] of `root` that can be reached. A disk that opens by its path in
+/// the cache lies in no other, be its link one that leads nowhere, as to a disk not mounted, or
+/// a directory on its way one this user may not search. A sweep, which removes what it does not
+/// see used, passes over none.
+fn reached_kinds(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut kinds = Vec::new();
+    for kind in chained_kinds(root) {
+        match std::fs::metadata(&kind) {
+            Ok(_) => kinds.push(kind),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES)
+                ) => {}
+            Err(e) => return Err(e).with_context(|| format!("looking at {}", kind.display())),
+        }
+    }
+    Ok(kinds)
+}
+
+/// Walk `disk`'s backing chain in a Windows cache whose [`chained_kinds`] are `kinds`. Pass each
+/// entry under one to `enter` before opening its disk, then add it to `entries` once.
 /// Stop at a disk with no backing, including a pulled layer, which needs only its chunks.
 /// An unreadable disk or cache directory leaves the rest of the chain unknown.
 /// Return an error and retain the entries already found.
 fn walk_chain(
-    root: &Path,
+    kinds: &[PathBuf],
     disk: &Path,
     entries: &mut Vec<PathBuf>,
     mut enter: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let kinds = chained_kinds(root);
     let mut visited = std::collections::HashSet::new();
     let mut next = Some(disk.to_path_buf());
     while let Some(disk) = next.take() {
-        if let Some(entry) = entry_of(&kinds, &disk)?
+        if let Some(entry) = place_of(kinds, &disk)?
             && !entries.contains(&entry)
         {
             enter(&entry)?;
@@ -381,27 +430,64 @@ fn walk_chain(
     Ok(())
 }
 
-/// The entry of one of `kinds` that `disk` lies in, named as the cache names it: matched by
-/// identity because a backing path may use an alias. Missing directories never match.
-/// Other lookup failures ([`look`]) propagate.
+/// The entry of one of `kinds` that `disk` lies in, named as the cache names it. A link to it
+/// from outside the cache is followed, link by link.
+fn place_of(kinds: &[PathBuf], disk: &Path) -> Result<Option<PathBuf>> {
+    /// As many as the kernel follows.
+    const LINKS: usize = 40;
+    let looking = || format!("looking at {}", disk.display());
+    let mut at = std::path::absolute(disk).with_context(looking)?;
+    for _ in 0..=LINKS {
+        if let Some(entry) = entry_of(kinds, &at)? {
+            return Ok(Some(entry));
+        }
+        match std::fs::read_link(&at) {
+            Ok(to) => at = at.parent().unwrap_or(Path::new("/")).join(to),
+            // No link, or nothing there.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::EINVAL) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e).with_context(looking),
+        }
+    }
+    bail!("{}: too many symbolic links", disk.display())
+}
+
+/// The entry of one of `kinds` whose directory holds the name `disk`, as the cache names it. The
+/// kind is matched by identity, as the path may use an alias of it, or of the entry: so by the
+/// path as it is, then with its links resolved. Missing directories never match. Other lookup
+/// failures ([`look`]) propagate.
 fn entry_of(kinds: &[PathBuf], disk: &Path) -> Result<Option<PathBuf>> {
     use std::os::unix::fs::MetadataExt;
-    let Some((parent, name)) = disk
-        .parent()
-        .and_then(|dir| Some((dir.parent()?, dir.file_name()?)))
-    else {
+    let Some(dir) = disk.parent() else {
         return Ok(None);
     };
     let id = |p: &Path| anyhow::Ok(look(p)?.map(|m| (m.dev(), m.ino())));
-    let Some(parent) = id(parent)? else {
-        return Ok(None);
-    };
-    for kind in kinds {
-        if id(kind)? == Some(parent) {
-            return Ok(Some(kind.join(name)));
+    let entry = |dir: &Path| -> Result<Option<PathBuf>> {
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return Ok(None);
+        };
+        let Some(parent) = id(parent)? else {
+            return Ok(None);
+        };
+        for kind in kinds {
+            if id(kind)? == Some(parent) {
+                return Ok(Some(kind.join(name)));
+            }
         }
+        Ok(None)
+    };
+    if let Some(found) = entry(dir)? {
+        return Ok(Some(found));
     }
-    Ok(None)
+    match dir.canonicalize() {
+        Ok(dir) => entry(&dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("looking at {}", dir.display())),
+    }
 }
 
 /// Follow symlinks and return `None` for a missing path. A dangling symlink anywhere in
@@ -576,7 +662,7 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
     for dir in &standing {
         let disk = layer_disk(dir);
         let mut chain = Vec::new();
-        match walk_chain(root, &disk, &mut chain, |_| Ok(())) {
+        match walk_chain(&chained_kinds(root), &disk, &mut chain, |_| Ok(())) {
             Ok(()) => {}
             // What it stands on is gone already: nothing under it is left to keep.
             Err(e) if crate::cachelock::is_not_found(&e) => {
@@ -630,7 +716,9 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
 /// The backing chain including `dir`. A missing disk ends the chain. Other errors yield `None`.
 fn chain_of(root: &Path, dir: &Path) -> Option<Vec<PathBuf>> {
     let mut chain = Vec::new();
-    match walk_chain(root, &layer_disk(dir), &mut chain, |_| Ok(())) {
+    match walk_chain(&chained_kinds(root), &layer_disk(dir), &mut chain, |_| {
+        Ok(())
+    }) {
         Err(e) if !crate::cachelock::is_not_found(&e) => None,
         _ => Some(chain),
     }
@@ -810,7 +898,9 @@ fn stands_on(root: &Path, dir: &Path) -> Result<Option<PathBuf>> {
             .filter(|(name, is_dir)| *is_dir && !name.as_encoded_bytes().contains(&b'.'));
         for over in keys.map(|(name, _)| kind.join(name)).filter(|o| *o != dir) {
             let mut chain = Vec::new();
-            match walk_chain(root, &layer_disk(&over), &mut chain, |_| Ok(())) {
+            match walk_chain(&chained_kinds(root), &layer_disk(&over), &mut chain, |_| {
+                Ok(())
+            }) {
                 // Whatever the state of its disk.
                 _ if chain.contains(&dir) => return Ok(Some(over)),
                 // One whose disk is gone ends the chain there.
@@ -1379,6 +1469,93 @@ mod tests {
         assert!(refs.holds(&step) && refs.holds(&install));
         assert_eq!(refs.into_guards().len(), 2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A disk outside the cache that leads to a layer by a link, or names one as its backing,
+    /// holds the layer, with the layers on another disk as well: whatever spells the way there.
+    #[test]
+    fn a_layer_is_held_whatever_leads_to_it() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-aliases");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        let (layers, volume) = (root.join("layers"), tmp.join("volume"));
+        std::fs::rename(&layers, &volume).unwrap();
+        std::os::unix::fs::symlink(&volume, &layers).unwrap();
+        let bundle = tmp.join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let link = |to: &Path, name: &str| {
+            let link = bundle.join(name);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            link
+        };
+        let over = |backing: &Path, name: &str| {
+            let disk = bundle.join(name);
+            crate::qcow2::create_overlay(&disk, backing).unwrap();
+            disk
+        };
+        let physical = volume.join(key(2));
+        let direct = link(
+            &Path::new("../volume").join(key(2)).join(BUILT_DISK),
+            "direct",
+        );
+        let twice = link(&direct, "twice");
+        let by_entry = link(&physical, "entry").join(BUILT_DISK);
+        for disk in [
+            &physical.join(BUILT_DISK),
+            &direct,
+            &twice,
+            &by_entry,
+            &over(&direct, "over-direct"),
+            &over(&by_entry, "over-entry"),
+            &over(&step.join(BUILT_DISK), "over-step"),
+        ] {
+            let refs = Refs::default();
+            refs.reference_chain(&root, disk).unwrap();
+            assert!(refs.holds(&step) && refs.holds(&install), "{disk:?}");
+            gc(&root, IDLE);
+            assert!(step.exists() && install.exists());
+        }
+        let endless = link(&bundle.join("endless"), "endless");
+        assert!(Refs::default().reference_chain(&root, &endless).is_err());
+    }
+
+    /// A part of the cache behind a link that leads nowhere concerns only the disks standing on
+    /// it, and is looked at again once a disk was walked: mounted meanwhile, it may hold it.
+    #[test]
+    fn a_part_that_leads_nowhere_holds_no_disk_elsewhere() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-unmounted");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        let (elsewhere, raw) = (tmp.join("elsewhere"), tmp.join("raw"));
+        std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();
+        crate::qcow2::create_overlay(&elsewhere, &raw).unwrap();
+        let over = tmp.join("over");
+        crate::qcow2::create_overlay(&over, &step.join(BUILT_DISK)).unwrap();
+        let (layers, volume) = (root.join("layers"), tmp.join("volume"));
+        for to in [&tmp.join("nowhere"), &layers] {
+            with_link(&layers, to, || {
+                let refs = Refs::default();
+                refs.reference_reached(&root, &elsewhere, || {}).unwrap();
+                assert_eq!(refs.into_guards().len(), 0);
+                let refs = Refs::default();
+                assert!(refs.reference_reached(&root, &over, || {}).is_err());
+            });
+        }
+
+        std::fs::rename(&layers, &volume).unwrap();
+        std::os::unix::fs::symlink(tmp.join("nowhere"), &layers).unwrap();
+        let refs = Refs::default();
+        let mut mounted = false;
+        let physical = volume.join(key(2)).join(BUILT_DISK);
+        refs.reference_reached(&root, &physical, || {
+            if !mounted {
+                std::fs::remove_file(&layers).unwrap();
+                std::os::unix::fs::symlink(&volume, &layers).unwrap();
+                mounted = true;
+            }
+        })
+        .unwrap();
+        assert!(refs.holds(&step) && refs.holds(&install));
     }
 
     /// A sweep never takes what a kept layer stands on, however long ago it was used itself;

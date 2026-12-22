@@ -133,6 +133,8 @@ pub struct Booted {
     pub firmware: Option<crate::embed::Resolved>,
     /// Hold disk locks until the VMM exits. A new machine has none.
     pub locks: Vec<std::fs::File>,
+    /// Hold what the disks stand on in the host's Windows cache until the VMM exits.
+    pub entries: Vec<crate::cachelock::Guard>,
     /// Memory assigned at boot.
     pub mem: String,
 }
@@ -201,11 +203,15 @@ fn boot_as(
     let usb =
         crate::uefi::usb_devices(&bundle.manifest, &svc.usb).with_context(|| label.clone())?;
     // Last, as it may merge a kept overlay into its disk for good.
-    let (disks, locks) = if machine {
+    let crate::uefi::MachineFiles {
+        disks,
+        locks,
+        entries,
+    } = if machine {
         crate::winbuild::warn_evaluation(&svc.ext4, &label);
         kept_machine(dir, &bundle).with_context(|| label.clone())?
     } else {
-        (new_machine(dir, &bundle)?, Vec::new())
+        new_machine(dir, &bundle)?
     };
     let mut spec = crate::uefi::guest_spec(
         firmware.as_ref(),
@@ -250,18 +256,16 @@ fn boot_as(
         child,
         firmware,
         locks,
+        entries,
         mem,
     })
 }
 
-/// Return the machine's disks and locks. On first start, write the marker before
+/// Return the machine's files. On first start, write the marker before
 /// creating disks so [`crate::uefi::check_machine`] accepts them after a failed boot.
 /// On later starts, update the marker only after validating the bundle path
 /// against the disks.
-fn kept_machine(
-    dir: &Path,
-    bundle: &Bundle,
-) -> Result<(Vec<crate::vmm::Disk>, Vec<std::fs::File>)> {
+fn kept_machine(dir: &Path, bundle: &Bundle) -> Result<crate::uefi::MachineFiles> {
     crate::uefi::check_machine(dir, bundle)?;
     if !crate::uefi::has_machine_state(dir) {
         crate::uefi::keep_machine(dir, bundle)?;
@@ -274,7 +278,7 @@ fn kept_machine(
 /// Start a new machine every start: remove the previous overlays, generation ID, UUID, UEFI
 /// variables and TPM state from `dir`, then recreate the overlays and variable store from
 /// `bundle`, unless `dir` keeps a machine ([`check_new_machine`]).
-fn new_machine(dir: &Path, bundle: &Bundle) -> Result<Vec<crate::vmm::Disk>> {
+fn new_machine(dir: &Path, bundle: &Bundle) -> Result<crate::uefi::MachineFiles> {
     check_new_machine(dir)?;
     crate::uefi::remove_files(
         dir,
@@ -286,7 +290,9 @@ fn new_machine(dir: &Path, bundle: &Bundle) -> Result<Vec<crate::vmm::Disk>> {
         ],
     )?;
     // A persistent bundle is refused: its disks are one machine's.
-    crate::uefi::machine_files(dir, bundle, true).map(|(disks, _)| disks)
+    let mut files = crate::uefi::machine_files(dir, bundle, true)?;
+    files.locks.clear();
+    Ok(files)
 }
 
 /// What one start's provisioning runs, gathered so it can run without the units lock.
@@ -946,8 +952,8 @@ mod tests {
         ] {
             std::fs::write(dir.join(kept), "last start's").unwrap();
         }
-        let disks = new_machine(&dir, &Bundle::open(&img).unwrap()).unwrap();
-        assert_eq!(disks.len(), 1);
+        let files = new_machine(&dir, &Bundle::open(&img).unwrap()).unwrap();
+        assert_eq!(files.disks.len(), 1);
         // The bundle has no store of its own: the boot makes one from the empty template.
         assert!(!dir.join(crate::uefi::UEFI_VARS).exists());
         assert!(!dir.join(crate::uefi::GENERATION_ID).exists());

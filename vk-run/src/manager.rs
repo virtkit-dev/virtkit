@@ -40,6 +40,8 @@ struct UnitState {
     firmware: Option<crate::embed::Resolved>,
     /// The locks on a machine unit's disks, held while its VMM runs.
     locks: Vec<std::fs::File>,
+    /// What a bundle unit's disks stand on in the host's Windows cache, held as `locks` are.
+    entries: Vec<crate::cachelock::Guard>,
     /// Memory assigned at the last bundle boot. `vm.json` may change while the VMM runs.
     booted_mem: Option<String>,
     /// Bundle boot count: provisioning runs without the units lock and must not drive
@@ -58,6 +60,7 @@ impl UnitState {
         self.exited = None;
         self.firmware = booted.firmware;
         self.locks = booted.locks;
+        self.entries = booted.entries;
         self.booted_mem = Some(booted.mem);
         self.healthy = false;
         self.boots += 1;
@@ -185,6 +188,7 @@ impl Manager {
                                 kernel_guard: None,
                                 firmware: None,
                                 locks: Vec::new(),
+                                entries: Vec::new(),
                                 booted_mem: None,
                                 boots: 0,
                                 healthy: false,
@@ -729,6 +733,7 @@ impl Manager {
         st.kernel_guard = None;
         st.firmware = None;
         st.locks.clear();
+        st.entries.clear();
         Reply::ok(match (was_running, killed) {
             (false, _) => format!("{name} not running"),
             (true, None) => format!("stopped {name}"),
@@ -822,6 +827,7 @@ impl Manager {
             st.kernel_guard = None;
             st.firmware = None;
             st.locks.clear();
+            st.entries.clear();
         }
     }
 
@@ -968,6 +974,7 @@ fn state_of(st: &mut UnitState) -> &'static str {
             st.firmware = None;
             // Release the disks for a restart or another run of the persistent bundle.
             st.locks.clear();
+            st.entries.clear();
             "stopped"
         }
         None => "stopped",
@@ -1626,6 +1633,7 @@ mod tests {
                 child,
                 firmware: None,
                 locks: Vec::new(),
+                entries: Vec::new(),
                 mem: "5G".into(),
             });
         assert_eq!(

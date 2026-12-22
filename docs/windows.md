@@ -280,9 +280,10 @@ part of the cache on another disk. A build references each entry before it reads
 the sweep's lock, and fails with "gone from the Windows build cache; build again" when the
 sweep took it. The build holds its references until it finishes. A CI job holds its service's
 whole chain for the life of the job. A pull blocks chunk cleanup until it publishes its layer.
-`vk build` releases its references when the build ends. `vk run` holds none. On a CI host,
-the bundle cannot boot once the sweep reclaims its layers. A running VM can also get read
-errors if it needs a reclaimed chunk of a pulled layer.
+`vk build` releases its references when the build ends; `vk run` holds those of the bundles it
+runs, from its start until their VMs end, if they stand on the cache of its own environment
+(`XDG_CACHE_HOME`). On a CI host, a bundle nobody runs cannot boot once
+the sweep has reclaimed its layers.
 
 ## Tests
 

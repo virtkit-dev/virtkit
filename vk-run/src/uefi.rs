@@ -547,13 +547,24 @@ fn refuse_unsupported(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// What [`machine_files`] prepared.
+pub struct MachineFiles {
+    pub disks: Vec<Disk>,
+    /// Locks on the writable disks. A VMM reusing disks must hold them through shutdown even
+    /// if the run dies.
+    pub locks: Vec<File>,
+    /// The entries of the host's Windows cache the disks stand on, for as long as the machine
+    /// runs.
+    pub entries: Vec<crate::cachelock::Guard>,
+}
+
 /// Prepare `bundle`'s disk overlays ([`overlays`]), or its own disks if it is persistent
-/// ([`persistent_disks`]), and variable store ([`seed_uefi_vars`]) in `work`. Return locks
-/// on the writable disks. A VMM reusing disks must hold them through shutdown even if the
-/// run dies. `fresh` discards old overlays, variables and TPM state before booting from
-/// the bundle with a new TPM or the snapshot's TPM state. Persistent bundles reject `fresh`.
-pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<(Vec<Disk>, Vec<File>)> {
+/// ([`persistent_disks`]), and variable store ([`seed_uefi_vars`]) in `work`. `fresh` discards
+/// old overlays, variables and TPM state before booting from the bundle with a new TPM or the
+/// snapshot's TPM state. Persistent bundles reject `fresh`.
+pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<MachineFiles> {
     let bundle_disks = bundle.disks()?;
+    let entries = crate::wincache::reference_disks(&bundle_disks)?;
     if bundle.manifest.persistent {
         if fresh {
             bail!(
@@ -561,9 +572,13 @@ pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<(Vec<D
                 bundle.dir.display()
             );
         }
-        let disks = persistent_disks(&bundle_disks, work)?;
+        let (disks, locks) = persistent_disks(&bundle_disks, work)?;
         seed_uefi_vars(work, bundle)?;
-        return Ok(disks);
+        return Ok(MachineFiles {
+            disks,
+            locks,
+            entries,
+        });
     }
     if fresh {
         let kept = (0..bundle_disks.len()).map(|i| format!("disk{i}.qcow2"));
@@ -585,7 +600,11 @@ pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<(Vec<D
         })
         .collect::<Result<_>>()?;
     seed_uefi_vars(work, bundle)?;
-    Ok((disks, locks))
+    Ok(MachineFiles {
+        disks,
+        locks,
+        entries,
+    })
 }
 
 /// A [`MACHINE`] marker alone can survive a failed start. Look for disks or
@@ -1417,8 +1436,13 @@ pub async fn run(
     record_tap(work, args.tap.as_ref())?;
     // A snapshot's memory goes with its disks, variable store and TPM state as they were:
     // never with a previous run's.
-    // Held until the VMM, which inherits them, is gone too.
-    let (disks, disk_locks) = machine_files(work, &bundle, restore)?;
+    let MachineFiles {
+        disks,
+        // Held until the VMM, which inherits them, is gone too.
+        locks: disk_locks,
+        // Held until the VM is gone, so no sweep takes what its disks stand on.
+        entries: _entries,
+    } = machine_files(work, &bundle, restore)?;
     let name = bundle.name();
     let cpus = args.cpus.or(bundle.manifest.cpus).unwrap_or(2);
     let mem = args
@@ -2076,6 +2100,107 @@ mod tests {
         );
     }
 
+    /// A machine's files hold the entries of the host's Windows cache its disks stand on: no
+    /// sweep takes them, however idle, until they are dropped.
+    #[test]
+    fn a_machine_holds_the_cached_layers_it_stands_on() {
+        let homes = crate::testutil::Homes::new("machine-layers");
+        let layer = homes
+            .dir()
+            .join("XDG_CACHE_HOME/virtkit/windows/layers")
+            .join("a".repeat(64));
+        let disk = layer.join("disk.qcow2");
+        for (n, persistent) in [false, true].into_iter().enumerate() {
+            std::fs::create_dir_all(&layer).unwrap();
+            // Dated, as a sweep leaves an undated entry once.
+            drop(crate::wincache::reference(&layer).unwrap());
+            let tmp = Scratch::new(&format!("machine-layers-{n}"));
+            let raw = tmp.path().join("raw");
+            std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();
+            crate::qcow2::create_overlay(&disk, &raw).unwrap();
+            let bundle = vars_bundle(
+                &tmp,
+                &format!(r#"{{"firmware": "uefi", "disks": ["d"], "persistent": {persistent}}}"#),
+            );
+            let of_bundle = bundle.dir.join("d");
+            std::fs::remove_file(&of_bundle).unwrap();
+            crate::qcow2::create_overlay(&of_bundle, &disk).unwrap();
+            let files = machine_files(&tmp.path().join("run"), &bundle, false).unwrap();
+            let sweep = || {
+                crate::wincache::gc_all(
+                    &crate::run::located_windows_cache().unwrap(),
+                    Duration::ZERO,
+                )
+            };
+            sweep();
+            assert!(disk.exists(), "held: persistent={persistent}");
+            drop(files);
+            sweep();
+            assert!(!layer.exists());
+        }
+    }
+
+    /// A machine of a bundle elsewhere starts with parts of the host's Windows cache behind links
+    /// that lead nowhere, as to a disk not mounted, or closed to this user. One of a bundle
+    /// standing on them says so.
+    #[test]
+    fn a_machine_needs_no_cache_its_bundle_does_not_stand_on() {
+        // The cache's place is the process's.
+        if crate::testutil::rerun_alone(
+            "uefi::tests::a_machine_needs_no_cache_its_bundle_does_not_stand_on",
+        ) {
+            return;
+        }
+        let homes = crate::testutil::Homes::new("machine-unmounted");
+        let cache = homes.dir().join("XDG_CACHE_HOME/virtkit/windows");
+        let layer = cache.join("layers").join("a".repeat(64));
+        std::fs::create_dir_all(&layer).unwrap();
+        let tmp = Scratch::new("machine-unmounted");
+        let raw = tmp.path().join("raw");
+        std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();
+        let disk = layer.join("disk.qcow2");
+        crate::qcow2::create_overlay(&disk, &raw).unwrap();
+        let bundle = vars_bundle(&tmp, r#"{"firmware": "uefi", "disks": ["d"]}"#);
+        let of_bundle = bundle.dir.join("d");
+        let start = |work| {
+            let work = tmp.path().join(work);
+            std::fs::create_dir(&work).unwrap();
+            machine_files(&work, &bundle, false)
+        };
+        std::fs::remove_file(&of_bundle).unwrap();
+        crate::qcow2::create_overlay(&of_bundle, &disk).unwrap();
+        // Root enters it whatever its mode.
+        let winiso = cache.join("winiso");
+        let mode = |m| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&winiso, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let install = winiso.join("install").join("b".repeat(64));
+        std::fs::create_dir_all(&install).unwrap();
+        let installed = install.join("disk.qcow2");
+        crate::qcow2::create_overlay(&installed, &raw).unwrap();
+        std::fs::rename(cache.join("layers"), tmp.path().join("volume")).unwrap();
+        for part in ["layers", "registry"] {
+            let nowhere = tmp.path().join("not-mounted").join(part);
+            std::os::unix::fs::symlink(nowhere, cache.join(part)).unwrap();
+        }
+        let Err(err) = start("on-it") else {
+            panic!("a machine started without the layers it stands on");
+        };
+        let err = format!("{err:#}");
+        assert!(err.contains("layers is a link that leads nowhere"), "{err}");
+        std::fs::remove_file(&of_bundle).unwrap();
+        crate::qcow2::create_overlay(&of_bundle, &installed).unwrap();
+        mode(0);
+        let closed = std::fs::metadata(&install).is_err();
+        assert_eq!(start("on-a-closed-one").is_err(), closed);
+        std::fs::remove_file(&of_bundle).unwrap();
+        crate::qcow2::create_overlay(&of_bundle, &raw).unwrap();
+        let started = start("elsewhere");
+        mode(0o700);
+        started.unwrap();
+    }
+
     #[test]
     fn a_fresh_machine_replaces_the_variable_store_its_run_kept() {
         // As a snapshot's restore does: its memory goes with the snapshot's store only.
@@ -2516,7 +2641,7 @@ mod tests {
             r#"{"firmware": "uefi", "disks": ["d"], "persistent": true}"#,
         );
         let work = tmp.path().join("run");
-        let (disks, locks) = machine_files(&work, &bundle, false).unwrap();
+        let MachineFiles { disks, locks, .. } = machine_files(&work, &bundle, false).unwrap();
         assert_eq!(disks.len(), 1);
         assert_eq!(disks[0].path, bundle.dir.join("d"));
         assert!(disks[0].format == crate::vmm::DiskFormat::Raw);
@@ -2532,7 +2657,7 @@ mod tests {
         };
         assert!(format!("{err:#}").contains("in use"), "{err:#}");
         drop(locks);
-        let (_, locks) = machine_files(&other, &bundle, false).unwrap();
+        let MachineFiles { locks, .. } = machine_files(&other, &bundle, false).unwrap();
         drop(locks);
 
         let Err(err) = machine_files(&work, &bundle, true) else {
@@ -2550,7 +2675,7 @@ mod tests {
         )
         .unwrap();
         let bundle = Bundle::open(&bundle.dir).unwrap();
-        let (disks, locks) = machine_files(&work, &bundle, false).unwrap();
+        let MachineFiles { disks, locks, .. } = machine_files(&work, &bundle, false).unwrap();
         assert_eq!(disks[0].path, work.join("disk0.qcow2"));
         assert!(!work.join(PERSISTENT).exists());
         // Nor do two VMs write one overlay.

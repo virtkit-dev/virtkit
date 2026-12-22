@@ -37,6 +37,9 @@ All notable changes to virtkit will be documented in this file.
 - **A cached Windows install whose disk is missing or damaged is removed by the build that
   finds it**, unless cached layers stand on it. That build fails, and the next one installs
   Windows again. Every build failed on it.
+- **A sweep of the Windows cache no longer takes layers a `vk run` VM stands on.** On a host
+  running CI too, layers idle for `windows_cache_idle_secs` were reclaimed under the running VM,
+  which then failed to read its disk or to boot again.
 
 ## [0.141.1] - 2026-12-22
 

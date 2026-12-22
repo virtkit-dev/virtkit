@@ -1866,7 +1866,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             for svc in &services {
                 let dir = ctx.job_dir.join(format!("svc-{}", svc.name));
                 if let Some(provisioning) = windows.remove(&svc.name) {
-                    // A new machine holds no disk locks.
+                    // A new machine holds no disk locks, and the job its layers itself.
                     let crate::winsvc::Booted {
                         child, firmware, ..
                     } = crate::winsvc::boot(svc, &dir, cfg.net.net_port, gateway)
