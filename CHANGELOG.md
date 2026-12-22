@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.141.0] - 2026-12-22
+
 ### Added
 
 - **Name a compose project without a primary VM.** `vk run --compose FILE --name NAME`
@@ -7311,7 +7313,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.140.1...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.141.0...HEAD
+[0.141.0]: https://github.com/virtkit-dev/virtkit/compare/v0.140.1...v0.141.0
 [0.140.1]: https://github.com/virtkit-dev/virtkit/compare/v0.140.0...v0.140.1
 [0.140.0]: https://github.com/virtkit-dev/virtkit/compare/v0.139.0...v0.140.0
 [0.139.0]: https://github.com/virtkit-dev/virtkit/compare/v0.138.0...v0.139.0
