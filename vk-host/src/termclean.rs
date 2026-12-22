@@ -152,6 +152,14 @@ pub fn cancel_on_signal(token: &tokio_util::sync::CancellationToken) -> Registra
     Registration(id)
 }
 
+/// Remove remaining registered dirs before exit. `std::process::exit` skips destructors,
+/// including those on threads still running.
+pub fn remove_left() {
+    let mut state = lock();
+    remove_all(&state, "removing");
+    state.dirs.clear();
+}
+
 /// After build cleanup, remove remaining registered dirs and exit with the signal that
 /// cancelled the build. Return if no signal cancelled it (see [`cancel_on_signal`]).
 pub fn end_if_interrupted() {
@@ -160,7 +168,7 @@ pub fn end_if_interrupted() {
         return;
     }
     let state = lock();
-    remove_all(&state);
+    remove_all(&state, "interrupted; removing");
     die(signal);
 }
 
@@ -345,17 +353,17 @@ fn remover(read: OwnedFd) {
         }
         // Held to the end, so no registration comes or goes meanwhile. The signal ends the
         // process even when the last registration went since it arrived.
-        remove_all(&state);
+        remove_all(&state, "interrupted; removing");
         die(signal);
     }
 }
 
-/// Remove every registered dir. A panic in the removal is caught, so the caller still ends the
+/// Remove registered dirs, prefixing each path with `saying`. Catch panics so the caller can still end the
 /// process with its signal.
-fn remove_all(state: &State) {
+fn remove_all(state: &State, saying: &str) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for (_, target) in &state.dirs {
-            say(&format!("interrupted; removing {}", target.path.display()));
+            say(&format!("{saying} {}", target.path.display()));
             remove(target);
         }
     }));

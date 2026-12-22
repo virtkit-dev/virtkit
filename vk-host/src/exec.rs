@@ -85,6 +85,7 @@ pub async fn run(
 /// code, or re-raise the remote's terminating signal so `vk` dies the same way the
 /// command did. A result carrying neither (e.g. a backgrounded command) is success.
 pub fn exit(result: CmdResult) -> ExitCode {
+    crate::termclean::remove_left();
     if let Some(code) = result.code {
         std::process::exit(code);
     }

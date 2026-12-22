@@ -735,10 +735,7 @@ impl Manager {
             for (name, dir, child) in windows {
                 scope.spawn(move || {
                     if !crate::winsvc::stop(name, child, dir) {
-                        eprintln!(
-                            "virtkit: {name}: ended (the guest did not power off within {}s)",
-                            crate::winsvc::STOP_GRACE.as_secs()
-                        );
+                        eprintln!("virtkit: {name}: ended (the guest did not power off)");
                     }
                 });
             }

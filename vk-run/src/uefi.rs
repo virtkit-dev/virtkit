@@ -1106,8 +1106,16 @@ pub fn tap_net(tap: Option<&TapNet>) -> Net {
 
 /// Stop the guest behind `ch`, with run directory `work`: press the ACPI power button, then
 /// request qemu-ga shutdown after [`BUTTON_GRACE`]. Return the elapsed time since the button,
-/// or `None` after `grace` if still running; the caller then ends it ([`force_off`]).
+/// or `None` if still running after `grace` or [`crate::shutdown::end_now`]; the caller then
+/// ends it ([`force_off`]).
 async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Duration> {
+    tokio::select! {
+        off = power_off_within(ch, work, grace) => off,
+        () = crate::shutdown::ended_now() => None,
+    }
+}
+
+async fn power_off_within(ch: &mut Child, work: &Path, grace: Duration) -> Option<Duration> {
     // On SIGTERM the VMM resumes the guest before pressing the power button.
     let pressed = Instant::now();
     let deadline = pressed + grace;
@@ -1205,11 +1213,14 @@ pub fn power_off_blocking(
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                Ok(tokio::runtime::Builder::new_current_thread()
+                let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .context("starting a runtime to stop the guest")?
-                    .block_on(power_off(ch, work, grace)))
+                    .context("starting a runtime to stop the guest")?;
+                let off = rt.block_on(power_off(ch, work, grace));
+                // Do not wait for a pending qemu-ga request: the guest is about to be ended.
+                rt.shutdown_background();
+                Ok(off)
             })
             .join()
             .map_err(|_| anyhow::anyhow!("stopping the guest panicked"))?

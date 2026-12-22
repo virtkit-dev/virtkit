@@ -10,6 +10,7 @@
 
 use std::os::fd::RawFd;
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -124,10 +125,20 @@ fn watch_stop(
             return Some(kill_for(name, child, why));
         }
     };
-    let ask = |budget| rt.block_on(agent_command(addr, "poweroff", budget));
+    let ask = |budget| {
+        rt.block_on(async {
+            tokio::select! {
+                asked = agent_command(addr, "poweroff", budget) => asked,
+                () = ended_now() => Ok(false),
+            }
+        })
+    };
     let mut watch = Watch::new(ask(REQUEST_BUDGET), Instant::now(), deadline, refused_wait);
     let mut next_probe = Instant::now();
     loop {
+        if ending_now() {
+            return Some(kill_for(name, child, "asked again to stop".into()));
+        }
         let now = Instant::now();
         let answers = (now >= next_probe).then(|| {
             next_probe = now + REBOOT_PROBE_EVERY;
@@ -343,6 +354,56 @@ pub fn cut_power_all(children: &mut [Child]) {
     children.iter_mut().for_each(cut_power);
 }
 
+/// Before exit, end child processes and their VMs as [`kill_and_reap`] does, including
+/// children other threads are still starting. Parent death alone leaves VMs running if
+/// guests ignore the power button. Child owners remain responsible for reaping them.
+pub fn end_children() {
+    let deadline = Instant::now() + END_GRACE;
+    let mut asked = std::collections::HashSet::new();
+    loop {
+        let left = children();
+        if left.is_empty() {
+            return;
+        }
+        let late = Instant::now() >= deadline;
+        for &pid in &left {
+            // SAFETY: kill(2) on a child; an owner reaping it meanwhile leaves its pid free for
+            // microseconds, too short for the kernel to hand it out again.
+            if late {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            } else if asked.insert(pid) {
+                unsafe { libc::kill(pid, libc::SIGUSR2) };
+            }
+        }
+        if late {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The pids of this process's children that have not exited.
+fn children() -> Vec<libc::pid_t> {
+    let me = std::process::id().to_string();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    procs
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|pid: &libc::pid_t| {
+            // `pid (comm) state ppid …`, and a comm may hold spaces and parentheses.
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                let mut rest = stat
+                    .rsplit_once(')')
+                    .map_or("", |(_, r)| r)
+                    .split_ascii_whitespace();
+                rest.next().is_some_and(|state| !matches!(state, "Z" | "X"))
+                    && rest.next() == Some(&me)
+            })
+        })
+        .collect()
+}
+
 fn end_and_reap(child: &mut Child, sig: libc::c_int) {
     // An unreadable status counts as alive. Once reaped, its pid may be another process's.
     if child.try_wait().ok().flatten().is_none() && signal_child(child, sig) {
@@ -539,12 +600,41 @@ fn signal_child(child: &Child, sig: libc::c_int) -> bool {
     }
 }
 
+/// Set by [`end_now`].
+static ENDING_NOW: AtomicBool = AtomicBool::new(false);
+
+/// On a second stop request, cancel current and future poweroff waits so callers can
+/// end the VMs.
+pub fn end_now() {
+    ENDING_NOW.store(true, Ordering::SeqCst);
+}
+
+fn ending_now() -> bool {
+    ENDING_NOW.load(Ordering::SeqCst)
+}
+
+/// Resolve once [`end_now`] was called.
+pub async fn ended_now() {
+    while !ending_now() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until `deadline`, or [`end_now`], for the guest of the VMM `child` to power off.
+pub fn wait_power_off(child: &mut Child, deadline: Instant) {
+    wait_exit_while(child, || !ending_now() && Instant::now() < deadline);
+}
+
 /// Wait until `deadline` for the VMM `child` to exit.
 pub fn wait_exit(child: &mut Child, deadline: Instant) {
+    wait_exit_while(child, || Instant::now() < deadline);
+}
+
+fn wait_exit_while(child: &mut Child, waiting: impl Fn() -> bool) {
     // Short at first: a VM ended rather than powered off is gone in milliseconds.
     let mut step = Duration::from_millis(1);
-    while Instant::now() < deadline {
-        // An unreadable status is taken as alive: keep waiting, the deadline bounds it.
+    while waiting() {
+        // An unreadable status is taken as alive: keep waiting, `waiting` bounds it.
         if child.try_wait().ok().flatten().is_some() {
             return;
         }
@@ -697,6 +787,50 @@ mod tests {
         assert!(started.elapsed() >= wait);
         // A refusal should trigger the kill before the shared deadline for accepted requests.
         assert!(started.elapsed() < STOP_GRACE);
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    /// In a process of its own: it ends every child of the one it runs in.
+    #[test]
+    fn an_exiting_process_ends_every_child() {
+        if crate::testchild::rerun_alone("shutdown::tests::an_exiting_process_ends_every_child") {
+            return;
+        }
+        let mut left: Vec<_> = (0..2).map(|_| spawn("sleep", &["3600"])).collect();
+        end_children();
+        assert!(children().is_empty());
+        for child in &mut left {
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    /// In a process of its own: nothing takes [`end_now`] back.
+    #[test]
+    fn a_second_stop_request_ends_every_wait_for_a_power_off() {
+        if crate::testchild::rerun_alone(
+            "shutdown::tests::a_second_stop_request_ends_every_wait_for_a_power_off",
+        ) {
+            return;
+        }
+        let dir = vk_testtmp::Scratch::dir("end-now");
+        let addr = crate::vmm::exec_addr(&dir.join("vsock.sock"), EXEC_PORT);
+        let mut child = spawn("sleep", &["3600"]);
+        let (waiting, reached) = std::sync::mpsc::channel();
+        let far = Instant::now() + Duration::from_secs(3600);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                waiting.send(()).unwrap();
+                wait_power_off(&mut child, far);
+            });
+            reached.recv().unwrap();
+            end_now();
+        });
+        assert!(Instant::now() < far);
+        assert!(child.try_wait().unwrap().is_none(), "only the wait ends");
+        // The refused poweroff would be waited on for an hour.
+        let wait = Duration::from_secs(3600);
+        let killed = power_off_then_kill_within(&mut [("db", &addr, &mut child)], wait);
+        assert_eq!(killed, [("db".into(), "asked again to stop".into())]);
         assert!(child.try_wait().unwrap().is_some());
     }
 

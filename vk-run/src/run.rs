@@ -3293,7 +3293,7 @@ async fn build_and_boot(
             &start_deps,
             args.require_cached,
             signalled.as_mut(),
-            signals(false),
+            || signals(false),
         )
         .await
     {
@@ -3966,10 +3966,12 @@ async fn build_and_boot(
     let stopping = CancellationToken::new();
     let power_off = std::cell::Cell::new(PowerOff::of(persistent, &addr, &control));
     let interrupted = std::cell::Cell::new(false);
+    let again = std::cell::Cell::new(None);
     let stop = async {
         let Stopped(signal) = signalled.await;
         interrupted.set(signal == libc::SIGINT && !crate::detach::is_child());
         crate::quiet::note!("virtkit: stopping ...");
+        again.set(Some(end_on_ctrl_c()));
         stopping.cancel();
         if !persistent {
             return;
@@ -3978,7 +3980,11 @@ async fn build_and_boot(
         crate::vmmctl::thaw(&control);
         // Power off while `run` still holds the command's session: the guest SIGKILLs a
         // command whose client goes away, where its shutdown sends SIGTERM first.
-        if !crate::shutdown::ask_poweroff(&addr).await {
+        let accepted = tokio::select! {
+            accepted = crate::shutdown::ask_poweroff(&addr) => accepted,
+            () = crate::shutdown::ended_now() => false,
+        };
+        if !accepted {
             power_off.set(PowerOff::Refused);
             return;
         }
@@ -3991,7 +3997,10 @@ async fn build_and_boot(
         });
         power_off.set(PowerOff::Accepted { at, services });
         // `run` ends as the VMM exits; the teardown takes over if it has not by the grace.
-        tokio::time::sleep(crate::shutdown::STOP_GRACE).await;
+        tokio::select! {
+            () = tokio::time::sleep(crate::shutdown::STOP_GRACE) => {}
+            () = crate::shutdown::ended_now() => {}
+        }
     };
     let run = async {
         let result = drive(
@@ -4034,6 +4043,9 @@ async fn build_and_boot(
     {
         eprintln!("virtkit: {line}");
     }
+    // A command that ended by itself armed no Ctrl-C: do it now where its default action is gone
+    // (`detach::interrupt`).
+    let _again = again.into_inner().or_else(|| machines.then(end_on_ctrl_c));
     teardown_run(
         &mut ch,
         power_off.into_inner(),
@@ -4082,17 +4094,18 @@ async fn build_and_boot(
 /// resolving meanwhile, stops the services rather than leaving them to its signal's default
 /// action. `Ok` only once every start completed; a stop ends in its [`Stopped`] error, a
 /// failed start in its own. On any error the caller must call `stop_all` again: a start under
-/// way at this function's own `stop_all` may boot its guest after it. `again`, a further
-/// signal during that stop, exits at once — a Windows guest takes up to three minutes to power
-/// off — and leaves the VMMs to their parent-death signal. `cached` starts only what is built:
+/// way at this function's own `stop_all` may boot its guest after it. `again` waits for a
+/// further signal, from that stop on: the guests are then ended rather than waited for — a
+/// Windows one takes up to three minutes to power off — and the process exits, leaving no VM
+/// behind. `cached` starts only what is built:
 /// a service whose image is not fails with a [`crate::build::NotBuilt`].
-async fn start_eager(
+async fn start_eager<A: std::future::Future<Output = Stopped>>(
     mgr: &std::sync::Arc<crate::manager::Manager>,
     names: &[String],
     deps: &std::collections::HashMap<String, Vec<String>>,
     cached: bool,
     stop: impl std::future::Future<Output = Stopped>,
-    again: impl std::future::Future<Output = Stopped>,
+    again: impl FnOnce() -> A,
 ) -> Result<()> {
     let boot = std::sync::Arc::new(Boot::default());
     let mut starts = tokio::task::spawn_blocking({
@@ -4124,16 +4137,39 @@ async fn start_eager(
     boot.stop();
     // The start under way ends once its guest is stopped (a Windows provisioning gives up as
     // its guest goes).
-    let mgr = mgr.clone();
-    let stop_all = async move {
-        let _ = tokio::task::spawn_blocking(move || mgr.stop_all()).await;
-        let _ = starts.await;
+    let mut stop_all = tokio::task::spawn_blocking({
+        let mgr = mgr.clone();
+        move || mgr.stop_all()
+    });
+    let again = tokio::select! {
+        _ = async { let _ = (&mut stop_all).await; starts.await } => return Err(stopped.into()),
+        again = again() => again,
     };
-    tokio::select! {
-        () = stop_all => {}
-        again = again => std::process::exit(again.exit_code()),
+    eprintln!("virtkit: stopped again; ending the guests");
+    crate::shutdown::end_now();
+    // Not the starts: one may be pulling an image or building it.
+    if !stop_all.is_finished() {
+        let _ = tokio::time::timeout(crate::shutdown::END_GRACE, stop_all).await;
     }
-    Err(stopped.into())
+    // A start under way may have booted its guest since, or be building in one.
+    let _ = tokio::task::spawn_blocking(crate::shutdown::end_children).await;
+    crate::termclean::remove_left();
+    std::process::exit(again.exit_code())
+}
+
+/// Until dropped, a Ctrl-C ends the guests of a run already stopping instead of leaving them
+/// their grace, up to three minutes for a bundle's. A task, as the teardown blocks its thread.
+fn end_on_ctrl_c() -> crate::task::AbortOnDrop<()> {
+    // Heard from here on, not from the task's first poll.
+    let again = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    crate::task::AbortOnDrop(tokio::spawn(async {
+        if let Ok(mut again) = again
+            && again.recv().await.is_some()
+        {
+            eprintln!("virtkit: Ctrl-C; ending the guests");
+            crate::shutdown::end_now();
+        }
+    }))
 }
 
 /// The primary's power-off state when [`teardown_run`] takes over.
@@ -4216,7 +4252,7 @@ fn teardown_run(
         mgr.stop_all();
     }
     if powering_off {
-        crate::shutdown::wait_exit(ch, deadline);
+        crate::shutdown::wait_power_off(ch, deadline);
     }
     if throwaway {
         crate::shutdown::cut_power(ch);
@@ -5049,7 +5085,7 @@ async fn compose_up(
         &start_deps,
         args.require_cached,
         stop.as_mut(),
-        signals(false),
+        || signals(false),
     )
     .await
     {
@@ -5104,6 +5140,7 @@ async fn compose_up(
     }
     stop.await;
     crate::quiet::note!("virtkit: stopping ...");
+    let _again = end_on_ctrl_c();
     drop(control);
     mgr.stop_all();
     stop_switch(switch);
@@ -8298,7 +8335,7 @@ mod tests {
                 &Default::default(),
                 false,
                 std::future::ready(Stopped(signal)),
-                std::future::pending(),
+                std::future::pending::<Stopped>,
             )
             .await
             .unwrap_err();
@@ -8311,7 +8348,7 @@ mod tests {
             &Default::default(),
             false,
             std::future::pending(),
-            std::future::pending(),
+            std::future::pending::<Stopped>,
         )
         .await
         .expect("every start completed");

@@ -110,7 +110,7 @@ pub fn is_child() -> bool {
 /// and leave the guests to the VMM's parent-death signal. Any other run keeps SIGINT's
 /// default action: there, the helpers share the terminal's group and take the Ctrl-C too. If
 /// the handler cannot be installed, wait forever and leave the default in place. Once
-/// installed the handler stays, as SIGTERM's does: a second Ctrl-C during teardown is ignored.
+/// installed, the handler stays in place like SIGTERM's. The run must handle a second Ctrl-C.
 pub async fn interrupt(isolated: bool) {
     if !is_child() && !isolated {
         return std::future::pending().await;
