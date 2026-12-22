@@ -16,10 +16,12 @@
 //! While a host makes a layer it holds the registry's build lock on its key, so the others
 //! wait for its push instead of installing Windows again, for up to [`LOCK_WAIT`].
 
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use vk_fs::LockFile;
 
 use crate::config::Registry;
 
@@ -155,12 +157,7 @@ pub fn pull(
 ) -> Result<Option<serde_json::Value>> {
     // The chunk cache is `<staging>/../chunks` (see `registry::chunks_cache_dir`): one cache for
     // every Windows layer, whichever directory the layer itself ends up in.
-    let staging = root
-        .join("registry")
-        .join(format!("{key}.tmp-{}", std::process::id()));
-    // A leftover of an earlier pull by a process that had this pid.
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
+    let staging = scratch_beside(&root.join("registry").join(key))?;
     let result = (|| -> Result<Option<serde_json::Value>> {
         let view = staging.join(PULLED_DISK);
         let label = format!("Windows layer {}", &key[..12]);
@@ -546,7 +543,7 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
                 }
                 continue;
             }
-            // Keys only: an unpublished `<key>.tmp-<pid>` is `clear_dead_scratch`'s.
+            // Keys only: an unpublished directory ([`scratch_beside`]) is `clear_dead_scratch`'s.
             if name.as_encoded_bytes().contains(&b'.') {
                 continue;
             }
@@ -793,10 +790,86 @@ fn remove_sidecars(lock: &Path, used: &Path) {
     }
 }
 
-/// Remove unpublished `<key>.tmp-<pid>` directories in `kind` whose process is gone and which
-/// have been untouched for `idle`; restrict to `key` when given. The idle window preserves
-/// failed attempts' logs for readers of their errors. Return the removal count; failures stay
-/// for the next sweep.
+/// An unpublished directory to make a cache entry in ([`scratch_beside`]), claimed by a lock on
+/// it for as long as this lives: a pid says nothing to a process in another pid namespace, as
+/// that of a container sharing the cache.
+pub struct Scratch {
+    path: PathBuf,
+    /// `None` where the filesystem has no such lock.
+    _claim: Option<LockFile>,
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// A fresh directory beside `dir` to make its entry in, no other attempt's:
+/// `<key>.tmp-<pid>.<nonce>`. Up to 0.141.1 it was `<key>.tmp-<pid>`, which a sweep there takes
+/// for a dead process's by the pid alone; it passes over a longer name.
+pub fn scratch_beside(dir: &Path) -> Result<Scratch> {
+    use std::io::ErrorKind::{AlreadyExists, NotFound, WouldBlock};
+    let key = dir.file_name().context("a cache entry with no name")?;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    loop {
+        let mut name = key.to_os_string();
+        let nonce = crate::scratch::random_nonce()?;
+        name.push(format!(".tmp-{}.{nonce}", std::process::id()));
+        let path = dir.with_file_name(name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+        match claim(&path) {
+            Ok(_claim) => return Ok(Scratch { path, _claim }),
+            // A sweep took it for a dead process's before it was claimed.
+            Err(e) if matches!(e.kind(), NotFound | WouldBlock) => {}
+            Err(e) => {
+                // Best effort: a sweep takes it.
+                let _ = std::fs::remove_dir(&path);
+                return Err(e).with_context(|| format!("claiming {}", path.display()));
+            }
+        }
+    }
+}
+
+/// Lock the unpublished directory `path`, without waiting: `WouldBlock` when it is claimed,
+/// `NotFound` when it went meanwhile, `None` where the filesystem has no such lock.
+fn claim(path: &Path) -> std::io::Result<Option<LockFile>> {
+    let file = LockFile::new(std::fs::File::open(path)?);
+    // SAFETY: the fd is owned by `file`, which outlives the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        // `EBADF`: NFS locks exclusively only what is open for writing, which no directory is.
+        return match e.raw_os_error() {
+            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EBADF) => Ok(None),
+            _ => Err(e),
+        };
+    }
+    match crate::cachelock::same_file(&file, path) {
+        Ok(true) => Ok(Some(file)),
+        Ok(false) => Err(std::io::ErrorKind::NotFound.into()),
+        Err(e) => Err(std::io::Error::other(e)),
+    }
+}
+
+/// Remove unpublished directories ([`scratch_beside`]) in `kind` which nobody claims, whose
+/// process is gone and which have been untouched for `idle`; restrict to `key` when given. One
+/// made up to 0.141.1, which nobody claims, stays while its entry is referenced, as its maker
+/// does. The idle window preserves failed attempts' logs for readers of their errors. Return the
+/// removal count; failures stay for the next sweep.
 pub fn clear_dead_scratch(
     kind: &Path,
     key: Option<&str>,
@@ -806,8 +879,12 @@ pub fn clear_dead_scratch(
     let mut removed = 0usize;
     for entry in std::fs::read_dir(kind).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let Some((of, pid)) = name.to_str().and_then(|n| n.rsplit_once(".tmp-")) else {
+        let Some((of, pid)) = name.to_str().and_then(|n| n.split_once(".tmp-")) else {
             continue;
+        };
+        let (pid, claimed) = match pid.split_once('.') {
+            Some((pid, _)) => (pid, true),
+            None => (pid, false),
         };
         // A pid is positive: `kill` reads 0 and the negatives as process groups.
         let Some(pid) = pid
@@ -818,15 +895,30 @@ pub fn clear_dead_scratch(
         else {
             continue;
         };
-        if key.is_some_and(|k| k != of) || crate::spawn::pid_alive(pid) {
+        if key.is_some_and(|k| k != of) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // Held while it goes. An error is its maker's claim, or says nothing of it.
+        let Ok(claim) = claim(&entry.path()) else {
+            continue;
+        };
+        // This process claims all of its own: unclaimed, it is of one that had the pid before,
+        // as each does that starts a container.
+        let before = claimed && claim.is_some() && pid == std::process::id();
+        if !before && crate::spawn::pid_alive(pid) {
+            continue;
+        }
+        // Held while it goes, too. A pull's staging has none: the chunk store's lock covers it.
+        let lock = sidecars(&kind.join(of)).0;
+        let entry_lock = (!claimed && !gone(&lock)).then(|| crate::cachelock::try_exclusive(&lock));
+        if matches!(entry_lock, Some(None)) {
             continue;
         }
         let quiet = entry
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|t| now.duration_since(t).unwrap_or_default() >= idle);
-        let dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if quiet && dir && std::fs::remove_dir_all(entry.path()).is_ok() {
+        if quiet && std::fs::remove_dir_all(entry.path()).is_ok() {
             removed = removed.saturating_add(1);
         }
     }
@@ -1635,7 +1727,7 @@ mod tests {
         for path in [left(3).0, left(3).1, left(5).0] {
             std::fs::write(path, b"").unwrap();
         }
-        let scratch = crate::winiso::scratch_beside(&step).unwrap();
+        let scratch = scratch_beside(&step).unwrap();
         let held = reference(&root.join("layers").join(key(4))).unwrap();
         gc(&root, IDLE);
         assert!(!step.exists() && !install.exists());
@@ -1760,6 +1852,68 @@ mod tests {
         assert!(!old.exists());
         assert!(new.exists(), "a chunk written lately stays");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two attempts at one entry never share a directory, though their processes have one pid;
+    /// the first published stays. One under way is not cleared where its process is not seen,
+    /// and one left by an earlier process of this pid is.
+    #[test]
+    fn attempts_at_one_entry_are_apart() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-attempts");
+        let layers = tmp.join("layers");
+        let entry = layers.join(key(1));
+        let (first, second) = (
+            scratch_beside(&entry).unwrap(),
+            scratch_beside(&entry).unwrap(),
+        );
+        for (scratch, content) in [(&first, "first"), (&second, "second")] {
+            std::fs::write(scratch.join("f"), content).unwrap();
+        }
+        crate::winiso::publish(&first, &entry).unwrap();
+        crate::winiso::publish(&second, &entry).unwrap();
+        assert!(!first.exists() && !second.exists());
+        assert_eq!(std::fs::read_to_string(entry.join("f")).unwrap(), "first");
+
+        let clear = || {
+            let now = std::time::SystemTime::now();
+            clear_dead_scratch(&layers, Some(&key(1)), std::time::Duration::ZERO, now)
+        };
+        // As a process in another pid namespace finds it.
+        let third = scratch_beside(&entry).unwrap();
+        // Where the filesystem has no such lock, only the pid tells.
+        let locks = third._claim.is_some();
+        let foreign = layers.join(format!("{}.tmp-{}.0", key(1), i32::MAX));
+        std::fs::rename(&third, &foreign).unwrap();
+        assert_eq!(clear(), usize::from(!locks));
+        drop(third);
+        assert_eq!(clear(), usize::from(locks));
+        assert!(!foreign.exists());
+
+        let left = scratch_beside(&entry).unwrap().to_path_buf();
+        let live = scratch_beside(&entry).unwrap();
+        assert_eq!(clear(), usize::from(locks));
+        assert_eq!(left.exists(), !locks);
+        assert!(live.exists() && entry.exists());
+
+        // An earlier release's, whose process is not seen: what it holds is its entry.
+        let old = layers.join(format!("{}.tmp-{}", key(1), i32::MAX));
+        std::fs::create_dir(&old).unwrap();
+        let held = reference(&entry).unwrap();
+        assert_eq!(clear(), 0);
+        drop(held);
+        assert_eq!(clear(), 1);
+        assert!(!old.exists());
+    }
+
+    /// A sweep of 0.141.1 looks for `<key>.tmp-<pid>`, and takes a name with no dot for a key.
+    #[test]
+    fn an_earlier_release_passes_over_an_attempt() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-attempt-name");
+        let made = scratch_beside(&tmp.join(key(1))).unwrap();
+        let name = made.file_name().unwrap().to_str().unwrap();
+        let (_, pid) = name.rsplit_once(".tmp-").unwrap();
+        assert!(pid.parse::<i32>().is_err(), "{name}");
+        assert!(name.contains('.'), "{name}");
     }
 
     /// A backing chain that loops is an error, not a hang.

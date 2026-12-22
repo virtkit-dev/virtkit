@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::build::hex;
 use crate::qga::Client;
 use crate::vmm::Disk;
-use crate::wincache::Lookup;
+use crate::wincache::{Lookup, scratch_beside};
 
 /// The image scheme of a Windows install stage.
 pub const SCHEME: &str = "winiso:";
@@ -411,20 +411,6 @@ pub fn publish(tmp: &Path, dir: &Path) -> Result<()> {
         }
         Err(e) => Err(e).with_context(|| format!("renaming {} into place", tmp.display())),
     }
-}
-
-/// A fresh directory beside `dir` to make its entry in, named after this process.
-pub fn scratch_beside(dir: &Path) -> Result<PathBuf> {
-    let mut name = dir
-        .file_name()
-        .context("a cache entry with no name")?
-        .to_os_string();
-    name.push(format!(".tmp-{}", std::process::id()));
-    let tmp = dir.with_file_name(name);
-    // A leftover of an earlier build by a process that had this pid.
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    Ok(tmp)
 }
 
 /// What a `FROM winiso:` stage installs.
@@ -1168,7 +1154,7 @@ pub fn pull_base(
         publish(&tmp, &dir)
     })();
     if placed.is_err() {
-        // Best effort: a leftover is cleared by the next build of the key (`scratch_beside`).
+        // Best effort: a sweep clears a leftover.
         let _ = std::fs::remove_dir_all(&tmp);
     }
     placed

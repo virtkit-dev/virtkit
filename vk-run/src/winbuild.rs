@@ -1550,7 +1550,7 @@ fn step(
     } else {
         ensure(layer, steps.cache, steps.registry, steps.refs)?;
         clear_attempts(&steps.cache.join("layers"), &key);
-        let tmp = crate::winiso::scratch_beside(&dir)?;
+        let tmp = crate::wincache::scratch_beside(&dir)?;
         let work = tmp.join("run");
         std::fs::create_dir_all(&work)?;
         let disk = tmp.join("disk.qcow2");
@@ -1618,7 +1618,7 @@ fn step(
 /// Boot the cached `layer` without a network to query Windows' licensing and record the answer
 /// in its directory `dir`. Later builds reuse it: the answer is a date.
 fn evaluate_cached(layer: &Layer, dir: &Path, steps: &Steps) -> Result<()> {
-    let tmp = crate::winiso::scratch_beside(dir)?;
+    let tmp = crate::wincache::scratch_beside(dir)?;
     let work = tmp.join("run");
     std::fs::create_dir_all(&work)?;
     let disk = tmp.join("disk.qcow2");
@@ -1695,7 +1695,7 @@ fn pull_step(
     dir: &Path,
 ) -> Result<bool> {
     let _chunks = crate::wincache::hold_chunks(cache)?;
-    let tmp = crate::winiso::scratch_beside(dir)?;
+    let tmp = crate::wincache::scratch_beside(dir)?;
     let pulled = (|| -> Result<bool> {
         let Some(meta) = crate::wincache::pull(rg, cache, key, Some(digest), &tmp)? else {
             return Ok(false);
@@ -1716,7 +1716,7 @@ fn pull_step(
         Ok(true)
     })();
     if !matches!(pulled, Ok(true)) {
-        // Best effort: a leftover is cleared by the next build of the key (`scratch_beside`).
+        // Best effort: a sweep clears a leftover.
         let _ = std::fs::remove_dir_all(&tmp);
     }
     Ok(pulled.unwrap_or_else(|e| {
@@ -2473,7 +2473,13 @@ mod tests {
         let layers = std::env::temp_dir().join(format!("vk-winbuild-tmp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&layers);
         let live = format!("k.tmp-{}", std::process::id());
-        for dir in ["k.tmp-999999999", live.as_str(), "other.tmp-999999999", "k"] {
+        for dir in [
+            "k.tmp-999999999",
+            "k.tmp-999999999.0",
+            live.as_str(),
+            "other.tmp-999999999",
+            "k",
+        ] {
             std::fs::create_dir_all(layers.join(dir).join("run")).unwrap();
         }
         clear_attempts(&layers, "k");

@@ -28,6 +28,9 @@ All notable changes to virtkit will be documented in this file.
 - **`image_cache_idle_secs = 0` no longer evicts an image as soon as it is pulled**, which
   failed the job or run that pulled it. A resolved image is referenced before any sweep can
   take it.
+- **Windows builds in containers sharing one cache each make a layer apart.** Two at one layer
+  whose processes had the same number shared a directory, and could cache the layer without
+  its disk.
 
 ## [0.141.1] - 2026-12-22
 
