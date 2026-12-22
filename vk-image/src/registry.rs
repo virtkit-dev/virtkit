@@ -4706,9 +4706,22 @@ mod local {
         // holes, re-chunk the dirty ones from the captured overlay, then chunk writes into
         // former holes.
         let mut q = crate::qcow2::Qcow2::open(disk)?;
+        let touched = touched_ranges(dirty, holes);
+        // The parent was found before: the store may since be another one, or have lost a
+        // chunk. A manifest that names it would never be restored, so the image is pushed whole
+        // then, or refused below if only what the diff needs of it can be read.
+        let mut parent_layers = parent_layers;
+        for layer in parent_layers {
+            let (offset, length) = chunk_placement(layer)?;
+            if !chunk_regenerates(offset, length, &touched)
+                && !store.has_blob(image::digest_hex(&layer.digest)?)
+            {
+                parent_layers = &[];
+                break;
+            }
+        }
         let mut layers: Vec<OciDescriptor> = Vec::with_capacity(parent_layers.len());
         let mut covered: Vec<(u64, u64)> = Vec::with_capacity(parent_layers.len());
-        let touched = touched_ranges(dirty, holes);
         for layer in parent_layers {
             let (offset, length) = chunk_placement(layer)?;
             covered.push((offset, length));
@@ -4739,7 +4752,10 @@ mod local {
         }
         let new_regions = if parent_layers.is_empty() {
             ensure_readable(readable, 0, q.virtual_size(), disk)?;
-            q.chain_data_extents()?
+            // What was freed may still read as the parent's bytes, not zeroed in the overlay.
+            let mut holes_sorted = holes.to_vec();
+            holes_sorted.sort_unstable();
+            subtract_extents(&q.chain_data_extents()?, &holes_sorted)
         } else {
             covered.sort_unstable();
             let mut dirty_sorted = dirty.to_vec();
@@ -9029,6 +9045,45 @@ mod tests {
             std::fs::read(&base).unwrap(),
             "an untouched overlay's child must equal the base"
         );
+    }
+
+    /// A diff over a parent whose chunks the store no longer has is pushed whole, what was freed
+    /// since left out, or not at all from a snapshot of what the diff alone needs.
+    #[test]
+    fn a_diff_over_chunks_the_store_lacks_is_pushed_whole_or_refused() {
+        let root = crate::testtmp::Scratch::dir("vk-localreg-replaced");
+        let store = root.join("store");
+        let rg = local_registry(&store);
+        let (base, overlay) = (root.join("base.ext4"), root.join("ovl.qcow2"));
+        let mut content = pseudo_random(16 << 20, 0x4321);
+        std::fs::write(&base, &content).unwrap();
+        push_ext4(&rg, "cache", "parent", &base, "generic-disk").unwrap();
+        let (parent, total) = fetch_chunks(&rg, "cache", "parent").unwrap().unwrap();
+        crate::qcow2::create_overlay(&overlay, &base).unwrap();
+        std::fs::rename(&store, root.join("away")).unwrap();
+
+        let dirty = [(0u64, 1u64 << 20)];
+        // Freed since the parent, in no order; the overlay still reads the parent's bytes there.
+        let holes = [(9u64 << 20, 64u64 << 10), (4 << 20, 64 << 10)];
+        let reads = diff_push_reads(&parent, &dirty, &holes).unwrap().unwrap();
+        let kind = "generic-disk";
+        push_ext4_diff_partial(
+            &rg, "cache", "partial", &overlay, kind, total, &dirty, &holes, &parent, &reads,
+        )
+        .unwrap_err();
+        assert!(fetch_chunks(&rg, "cache", "partial").unwrap().is_none());
+        push_ext4_diff(
+            &rg, "cache", "whole", &overlay, kind, total, &dirty, &holes, &parent,
+        )
+        .unwrap();
+        let dest = root.join("whole.ext4");
+        try_pull_ext4(&rg, "cache", "whole", &dest, "cache")
+            .unwrap()
+            .unwrap();
+        for (start, len) in holes {
+            content[start as usize..][..len as usize].fill(0);
+        }
+        assert!(std::fs::read(&dest).unwrap() == content);
     }
 
     /// A write into a parent hole needs only the new region. Check the resulting layer

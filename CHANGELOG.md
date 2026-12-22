@@ -14,6 +14,8 @@ All notable changes to virtkit will be documented in this file.
 - **A build restores a cached stage pushed to a registry whose store it reads directly.**
   The stage's chunks were taken for other than the zstd frames they are, and the VM on it
   failed to read its disk.
+- **A build whose local cache is replaced or emptied while it runs caches no broken stage.**
+  The stages it cached after that named chunks only the old cache had, and failed to restore.
 
 ## [0.141.1] - 2026-12-22
 
