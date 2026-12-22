@@ -1,7 +1,7 @@
 //! An acknowledged write must survive power loss. File contents are synced before the rename
 //! that publishes them and directory entries afterward, every directory on the way included.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
@@ -15,23 +15,73 @@ use log::Event;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Directories this process synced into their parents: another writer finding one there need
-/// not sync it again. Bounded: past it, the set starts over, which costs syncs, never safety.
-static SYNCED_DIRS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
-const SYNCED_DIRS_MAX: usize = 1 << 16;
+/// Directories this process synced into their parents, by path, each held open: another
+/// writer finding the same directory there need not sync it again. Held open, a directory
+/// keeps its inode even once removed, so one made there again, by any process, is told apart.
+/// Bounded: past it, the set starts over, which costs syncs, never safety.
+static SYNCED_DIRS: Mutex<Option<HashMap<PathBuf, Held>>> = Mutex::new(None);
 
-fn synced_before(dir: &Path) -> bool {
-    let set = SYNCED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-    set.as_ref().is_some_and(|s| s.contains(dir))
+/// The directories [`SYNCED_DIRS`] holds open at most.
+pub(crate) const SYNCED_DIRS_MAX: usize = 64;
+
+/// What [`SYNCED_DIRS`] keeps of a directory: the directory, held open. Tests keep its
+/// identity only, and never start over: tests side by side would otherwise run out of
+/// descriptors, or change what the others sync, which their crash points count.
+#[cfg(not(test))]
+type Held = std::fs::File;
+#[cfg(test)]
+type Held = (u64, u64);
+
+#[cfg(not(test))]
+const KEPT_MAX: usize = SYNCED_DIRS_MAX;
+#[cfg(test)]
+const KEPT_MAX: usize = 1 << 20;
+
+fn identity(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
 }
 
-fn note_synced(dir: &Path) {
+/// The identity of the directory `held` is.
+fn held_identity(held: &Held) -> Option<(u64, u64)> {
+    #[cfg(not(test))]
+    return held.metadata().ok().map(|m| identity(&m));
+    #[cfg(test)]
+    Some(*held)
+}
+
+fn synced_before(dir: &Path) -> bool {
+    let held = {
+        let set = SYNCED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        set.as_ref()
+            .and_then(|s| s.get(dir))
+            .and_then(held_identity)
+    };
+    let Some(held) = held else { return false };
+    std::fs::symlink_metadata(dir).is_ok_and(|m| identity(&m) == held)
+}
+
+/// `dir` itself, held without reading it.
+fn hold(dir: &Path) -> Option<Held> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .ok()?;
+    #[cfg(not(test))]
+    return Some(file);
+    #[cfg(test)]
+    file.metadata().ok().map(|m| identity(&m))
+}
+
+fn note_synced(dir: &Path, held: Held) {
     let mut set = SYNCED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-    let set = set.get_or_insert_with(HashSet::new);
-    if set.len() >= SYNCED_DIRS_MAX {
+    let set = set.get_or_insert_with(HashMap::new);
+    if set.len() >= KEPT_MAX {
         set.clear();
     }
-    set.insert(dir.to_path_buf());
+    set.insert(dir.to_path_buf(), held);
 }
 
 /// Make `rel`'s directories under `base`, whose own entry is durable, each synced into its
@@ -50,8 +100,12 @@ pub(crate) fn mkdirs(base: &Path, rel: &Path) -> Result<()> {
             }
             Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
         }
+        // Held before the sync: whatever directory it is, its entry is synced after.
+        let held = hold(&dir);
         sync_dir(&parent)?;
-        note_synced(&dir);
+        if let Some(held) = held {
+            note_synced(&dir, held);
+        }
     }
     Ok(())
 }
@@ -212,6 +266,8 @@ pub(crate) mod log {
         Renamed(PathBuf),
         /// A name no longer leads to any.
         Removed(PathBuf),
+        /// A file's times changed.
+        Touched(PathBuf),
         SyncedDir(PathBuf),
         MadeDir(PathBuf),
     }
@@ -270,5 +326,35 @@ pub(crate) mod log {
     #[cfg(test)]
     pub(crate) fn crash_after(n: usize) {
         CRASH.with(|c| c.set(Some(n)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log::{self, Event};
+    use super::*;
+
+    /// A directory found where one was synced is synced into its parent again unless it is the
+    /// same directory.
+    #[test]
+    fn a_directory_made_again_is_synced_again() {
+        let base = crate::testtmp::root().join("artifact-durable-mkdirs");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (a, b) = (base.join("a"), base.join("a/b"));
+        let rel = Path::new("a/b");
+        mkdirs(&base, rel).unwrap();
+        // Removed, by gc in this process or another, and made again by a writer that has not
+        // synced it yet: never the inode held, so synced again. Tests hold no directory
+        // open, so this one holds it as the store would.
+        let held = std::fs::File::open(&b).unwrap();
+        std::fs::remove_dir(&b).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        log::start();
+        mkdirs(&base, rel).unwrap();
+        let events = log::take();
+        assert!(events.contains(&Event::SyncedDir(a)), "{events:?}");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

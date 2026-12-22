@@ -441,15 +441,23 @@ impl Artifacts {
     /// Record `hex` in `repository`, durably: mark it, or mark again what was marked too long
     /// ago to count. When the marker this call made counts from, to be charged by the hour of
     /// that time; `None` if it counted already. Renewals are serialized, so two never both
-    /// charge one marker.
+    /// charge one marker. A marker found counting is synced all the same: the writer that made
+    /// or renewed it may not have synced it yet, or may have crashed before it did.
     pub(crate) fn mark(&self, repository: &str, hex: &str) -> Result<Option<u64>> {
         let path = self.store.repo_blob_path(repository, hex);
+        let markers = Path::new("repos").join(repository).join("blobs");
         let now = vk_peer::now_secs();
         let made = match self.marked(repository, hex, now) {
-            Some(true) => false,
+            Some(true) => {
+                durable::mkdirs(&self.store.root, &markers)?;
+                durable::sync_existing(&path)?;
+                false
+            }
             Some(false) => {
                 let _renewing = self.renewing.lock().unwrap_or_else(|e| e.into_inner());
+                durable::mkdirs(&self.store.root, &markers)?;
                 if self.marked(repository, hex, now) != Some(false) {
+                    durable::sync_existing(&path)?;
                     return Ok(None);
                 }
                 let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
@@ -458,10 +466,11 @@ impl Artifacts {
                     .open(&path)
                     .and_then(|f| f.set_modified(at))
                     .with_context(|| format!("marking {} again", path.display()))?;
+                durable::log::event(durable::log::Event::Touched(path.clone()))?;
+                durable::sync_existing(&path)?;
                 true
             }
             None => {
-                let markers = Path::new("repos").join(repository).join("blobs");
                 durable::mkdirs(&self.store.root, &markers)?;
                 durable::create(&path)?
             }
@@ -646,6 +655,87 @@ mod tests {
             let hex = digest_hex(&d).unwrap();
             assert_eq!(a.store.get_blob(hex).unwrap().unwrap(), chunk);
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A chunk staged again is acknowledged only once its marker is durable: after a crash
+    /// just past the marker's creation, the retry syncs the marker the crash left unsynced,
+    /// and a marker renewed is synced with its new time.
+    #[test]
+    fn a_retry_acknowledges_only_a_durable_marker() {
+        use crate::artifacts::dirs::tests::{Durability, open_at};
+        use crate::artifacts::durable::log::{self, Event};
+        let chunk = b"a chunk staged again".repeat(50);
+        let d = digest(&chunk);
+        let hex = digest_hex(&d).unwrap();
+        let base = crate::testtmp::root().join("artifact-files-marker-retry");
+        let fresh = |tag: &str| {
+            let dir = base.join(tag);
+            let _ = std::fs::remove_dir_all(&dir);
+            crate::Store::new(dir.join("image")).unwrap();
+            let a = open_at(&dir);
+            let marker = (a.store).repo_blob_path(&staging(1).repository().unwrap(), hex);
+            (a, dir, marker)
+        };
+        // Where staging the chunk creates its marker.
+        let (a, _, marker) = fresh("steps");
+        log::start();
+        a.put_chunk(&staging(1), &d, &chunk).unwrap().unwrap();
+        let made = (log::take().iter())
+            .position(|e| *e == Event::Renamed(marker.clone()))
+            .unwrap();
+        let (a, dir, marker) = fresh("retried");
+        log::start();
+        log::crash_after(made + 1);
+        let e = a.put_chunk(&staging(1), &d, &chunk).unwrap_err();
+        assert!(format!("{e:#}").contains(log::CRASHED), "{e:#}");
+        let mut events = log::take();
+        assert_eq!(events.last(), Some(&Event::Renamed(marker.clone())));
+        log::start();
+        a.put_chunk(&staging(1), &d, &chunk).unwrap().unwrap();
+        let retried = log::take();
+        assert!(
+            retried.contains(&Event::Synced(marker.clone())),
+            "{retried:?}"
+        );
+        events.extend(retried);
+        drop(a);
+        for p in (Durability { events }).lost() {
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p).unwrap();
+            } else {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+        let a = open_at(&dir);
+        assert_eq!(
+            a.staged(&staging(1), std::slice::from_ref(&d)).unwrap(),
+            [true]
+        );
+
+        // Renewed: synced with its new time.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        log::start();
+        a.put_chunk(&staging(1), &d, &chunk).unwrap().unwrap();
+        let events = log::take();
+        let at = |e: Event| events.iter().position(|x| *x == e);
+        let touched = at(Event::Touched(marker.clone())).unwrap();
+        assert!(
+            at(Event::Synced(marker.clone())) > Some(touched),
+            "{events:?}"
+        );
+        let dir = marker.parent().unwrap().to_path_buf();
+        assert!(at(Event::SyncedDir(dir)) > Some(touched), "{events:?}");
+        assert_eq!(
+            a.staged(&staging(1), std::slice::from_ref(&d)).unwrap(),
+            [true]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

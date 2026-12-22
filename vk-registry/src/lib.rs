@@ -4649,8 +4649,9 @@ impl RefusalLog {
 /// them fails accepts and store reads alike. The `install-service` unit sets `LimitNOFILE` well
 /// above any cap; a server started by hand gets the shell's soft limit, commonly 1024.
 fn raise_nofile_limit(connections: usize) {
-    // Store files, the listener, upstream and admin sockets, beside the connections.
-    const HEADROOM: u64 = 256;
+    // Store files, the listener, upstream and admin sockets, the directories the artifact store
+    // keeps open, beside the connections.
+    const HEADROOM: u64 = 256 + artifacts::durable::SYNCED_DIRS_MAX as u64;
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

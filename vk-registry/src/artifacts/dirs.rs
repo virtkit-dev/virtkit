@@ -2271,22 +2271,25 @@ pub(crate) mod tests {
     fn crash_everywhere(first: bool) {
         let base = crate::testtmp::root().join(format!("artifact-dirs-crash-{first}"));
         let dir = publish("delivery");
-        let fresh = |n: usize| {
-            let d = base.join(n.to_string());
+        // A directory of its own for each run: the directories this process synced are
+        // remembered by path and inode, and one made again at a path a run before used may
+        // get that inode back, which would skip its sync.
+        let fresh = |n: usize, power_cut: bool| {
+            let d = base.join(format!("{n}-{power_cut}"));
             let _ = std::fs::remove_dir_all(&d);
             crate::Store::new(d.join("image")).unwrap();
             let a = open_at(&d);
             let old = (!first).then(|| change(&a, &dir, b"the release before").unwrap());
             (d, a, old)
         };
-        let (_, a, _) = fresh(0);
+        let (_, a, _) = fresh(0, false);
         log::start();
         change(&a, &dir, b"the new release").unwrap();
         let points = log::take().len();
         assert!(points > 30, "{points}");
         drop(a);
         for (n, power_cut) in (1..=points).flat_map(|n| [(n, false), (n, true)]) {
-            let (d, a, old) = fresh(n);
+            let (d, a, old) = fresh(n, power_cut);
             let tag = a.store.tag_path(&dir.repository().unwrap(), CURRENT);
             log::start();
             log::crash_after(n);

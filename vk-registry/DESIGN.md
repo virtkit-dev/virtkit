@@ -1086,7 +1086,9 @@ a refused release leaves the lock held until its lease runs out.
 
 Each connection holds a file descriptor, beside the store files being read and written.
 `serve` raises its soft open-file limit to the hard limit (at most `fs.nr_open`) and warns
-when that is still below `max_connections` plus 256. The unit `install-service` writes sets
+when that is still below its connections, `max_connections` and the distribution
+listeners', plus 320: 256 for store files and sockets, 64 for the directories the artifact
+store keeps open. The unit `install-service` writes sets
 `LimitNOFILE=1048576`; a server started by hand gets the shell's limits.
 
 ## Pipeline artifacts
@@ -1234,7 +1236,8 @@ compressed formats and otherwise uses zstd only if it saves space. Each chunk is
 durably with a membership marker in `staging/<gitlab>/<project>/<pipeline>` and refused with
 507 if the reservation exceeds the cap or 507 `QUOTA` if staging exceeds the pipeline or
 project quota (below). A stored chunk reserves zero bytes, but even that reservation can
-fail if the store is already over its cap. At most 8
+fail if the store is already over its cap. A chunk staged already, or whose marker is
+renewed, is answered only once its marker is synced, whichever writer made it. At most 8
 chunk bodies are held in memory at once. A probe checks only the pipeline's unexpired
 staging markers and the named bases. It holds the shared store lock through lookup and
 refresh so gc cannot intervene. It restarts each present chunk's grace period and reports
