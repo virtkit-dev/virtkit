@@ -181,8 +181,9 @@ extern "C" fn forward_term(_sig: libc::c_int) {
 /// in the foreground). Both share the foreground group, so the terminal delivers Ctrl-C /
 /// Ctrl-Z to the child directly and the parent reacts to them by default. A failed pipe/fork
 /// degrades to a foreground run. `own_start_ticks` is this process's start time, from procfs,
-/// recorded beside its pid for the child's [`parent`].
-pub fn fork(own_start_ticks: Option<u64>) -> Forked {
+/// recorded beside its pid for the child's [`parent`]. The parent prints `report` (e.g.
+/// `VM ready`) when the child signals readiness.
+pub fn fork(own_start_ticks: Option<u64>, report: &str) -> Forked {
     // Before the fork, so both sides end up with the same value in their own memory.
     let _ = boot_nonce();
     let parent = (std::process::id(), own_start_ticks);
@@ -240,7 +241,7 @@ pub fn fork(own_start_ticks: Option<u64>) -> Forked {
         // Detached and running: a SIGTERM here now ends this process's own post-boot work
         // (`vk dev` steps) rather than tearing the VM down.
         stop_forwarding_term();
-        eprintln!("virtkit: dev VM ready — detached (pid {pid}), still running in the background");
+        eprintln!("virtkit: {report} — detached (pid {pid}), still running in the background");
         return Forked::Parent {
             code: ExitCode::SUCCESS,
             ok: true,

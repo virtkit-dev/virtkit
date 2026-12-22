@@ -3443,6 +3443,28 @@ fn wants_detach(cmd: &Cmd) -> bool {
     }
 }
 
+/// Whether the command boots compose services alone, with no primary VM.
+fn services_only(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Run {
+            image,
+            file,
+            primary,
+            ..
+        } => boots_no_primary(image.as_deref(), file, primary.as_deref()),
+        _ => false,
+    }
+}
+
+/// What a detaching command reports once it is up.
+fn ready_message(cmd: &Cmd) -> &'static str {
+    match cmd {
+        Cmd::Dev(_) => "dev VM ready",
+        _ if services_only(cmd) => "compose services started",
+        _ => "VM ready",
+    }
+}
+
 fn main() -> ExitCode {
     // Raise this process's soft open-file limit toward its hard cap (≤1M) before anything
     // else: vk serves each guest's virtio-fs shares in-process (libkrun's built-in fs opens
@@ -3506,7 +3528,8 @@ fn main() -> ExitCode {
     // is undefined behavior): the child continues as the background daemon, the parent
     // supervises the foreground build/boot.
     if wants_detach(&cli.cmd)
-        && let detach::Forked::Parent { code, ok } = detach::fork(vms::own_start_ticks())
+        && let detach::Forked::Parent { code, ok } =
+            detach::fork(vms::own_start_ticks(), ready_message(&cli.cmd))
     {
         // For `vk dev` the boot is only the first half: the parent is released the moment
         // the guest is ready, which is where the steps *around* the boot belong — the child
@@ -3517,7 +3540,8 @@ fn main() -> ExitCode {
         }
         // Report the final name, including any automatic collision suffix.
         if let (true, Cmd::Run { name: Some(n), .. }) = (ok, &cli.cmd) {
-            quiet::enote!("virtkit: the VM is named {n}");
+            let what = if services_only(&cli.cmd) { "run" } else { "VM" };
+            quiet::enote!("virtkit: the {what} is named {n}");
         }
         return code;
     }
@@ -10633,6 +10657,17 @@ mod tests {
         assert!(quiet(&["vk", "run", "-q", "--", "true"]));
         assert!(quiet(&["vk", "run", "--quiet"]));
         assert!(!quiet(&["vk", "run", "--", "grep", "-q", "x"]));
+    }
+
+    #[test]
+    fn a_detached_command_reports_what_it_started() {
+        let report = |parts: &[&str]| ready_message(&Cli::parse_from(parts).cmd);
+        let compose = ["vk", "run", "--detach", "--compose", "c.yml"];
+        assert_eq!(report(&compose), "compose services started");
+        let primary = [&compose[..], &["--primary", "web"]].concat();
+        assert_eq!(report(&primary), "VM ready");
+        assert_eq!(report(&["vk", "run", "--detach", "alpine"]), "VM ready");
+        assert_eq!(report(&["vk", "dev", "up"]), "dev VM ready");
     }
 
     #[test]

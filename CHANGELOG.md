@@ -134,6 +134,7 @@ All notable changes to virtkit will be documented in this file.
   the store, then remove the empty source directory.
 - **UEFI guests no longer hang with a blank console** when `vk` was built without
   firmware and `VIRTKIT_UEFI_FIRMWARE` supplies it.
+- **`vk run --detach`** reports whether it started a VM or just compose services.
 
 ## [0.140.1] - 2026-12-21
 
