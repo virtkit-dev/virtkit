@@ -385,6 +385,13 @@ pub fn file(chunks: &[Chunk], info: &FileInfo) -> Result<Vec<Object>> {
     Ok(parts)
 }
 
+/// How a tree names the file whose objects [`file`] built: an index of its parts when it has
+/// any, else a manifest.
+pub fn file_ref(built: &[Object]) -> Result<ObjectRef> {
+    let root = built.last().context("a file has a root")?;
+    Ok(root.at(if built.len() > 1 { INDEX } else { MANIFEST }))
+}
+
 fn part(chunks: &[Chunk], size: u64) -> Result<Object> {
     manifest(
         FILE_PART,
@@ -1904,6 +1911,9 @@ pub(crate) mod tests {
         };
         let objects = file(&small, &info).unwrap();
         assert_eq!(objects.len(), 1);
+        let (built, root) = crate::artifacts::files::file_objects(&small, &info).unwrap();
+        assert_eq!(built[1..], objects);
+        assert_eq!(root, objects[0].at(MANIFEST));
         let (got, body) = parse_file(&objects[0].bytes).unwrap();
         assert_eq!((got, body), (info.clone(), FileBody::Chunks(small.clone())));
         assert!(file(&small, &FileInfo { size: 1, ..info }).is_err());
@@ -1920,6 +1930,9 @@ pub(crate) mod tests {
         };
         let objects = file(&many, &info).unwrap();
         assert!(objects.len() > 2, "{}", objects.len());
+        let (built, root) = crate::artifacts::files::file_objects(&many, &info).unwrap();
+        assert_eq!(built[1..], objects);
+        assert_eq!(root, objects.last().unwrap().at(INDEX));
         assert!(objects.iter().all(|o| o.bytes.len() <= MAX_OBJECT));
         let (got, body) = parse_file(&objects.last().unwrap().bytes).unwrap();
         assert_eq!(got, info);

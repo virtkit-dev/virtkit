@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
-use super::super::objects::{Chunk, FileInfo, MANIFEST, ObjectRef};
+use super::super::objects::{Chunk, FileInfo, ObjectRef};
 use super::super::{Artifacts, Reservation, WriteRefused, files};
 use super::source::{Anchor, Item, Opened, Skip};
 use crate::{LockGuard, digest_hex};
@@ -262,7 +262,7 @@ impl<'a, 'c> Ingest<'a, 'c> {
             size: chunks.iter().map(|c| c.size).sum(),
             sha256: crate::hex_of(&hash.finalize()),
         };
-        let objects = files::file_objects(&chunks, &info)?;
+        let (objects, object) = files::file_objects(&chunks, &info)?;
         let mut closure: Vec<String> = chunks.iter().map(|c| c.digest.clone()).collect();
         closure.extend(objects.iter().map(|o| o.digest.clone()));
         let hexes: Vec<&str> = objects
@@ -274,7 +274,6 @@ impl<'a, 'c> Ingest<'a, 'c> {
         })? {
             return Ok(Got::Stopped(stop));
         }
-        let object = objects.last().context("a file has a root")?.at(MANIFEST);
         Ok(Got::Stored(Ingested {
             object,
             info,

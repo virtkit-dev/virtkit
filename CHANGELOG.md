@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A registry import labels a file too large for one file object as an index.** It
+  labelled it a manifest, so the tree misdescribed the file, and an import racing a job that
+  published the same file meanwhile reported a conflict.
+
 ## [0.141.1] - 2026-12-22
 
 ### Fixed
