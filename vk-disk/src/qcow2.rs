@@ -1347,17 +1347,24 @@ pub enum ImageKind {
 /// magic never collides with it (a `VkRoImg::open` on real qcow2 bytes would just fail its own
 /// magic check anyway).
 pub fn sniff_kind(f: &File) -> ImageKind {
+    read_kind(f).unwrap_or(ImageKind::Raw)
+}
+
+/// [`sniff_kind`], but an error reading the magic is one. A file too short for one is raw.
+fn read_kind(f: &File) -> std::io::Result<ImageKind> {
     let mut magic8 = [0u8; 8];
-    if f.read_exact_at(&mut magic8, 0).is_err() {
-        return ImageKind::Raw;
+    match f.read_exact_at(&mut magic8, 0) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(ImageKind::Raw),
+        Err(e) => return Err(e),
     }
-    if &magic8 == crate::vk_ro_img::VK_RO_IMG_MAGIC {
+    Ok(if &magic8 == crate::vk_ro_img::VK_RO_IMG_MAGIC {
         ImageKind::Lazy
     } else if be32(&magic8, 0) == MAGIC {
         ImageKind::Qcow2
     } else {
         ImageKind::Raw
-    }
+    })
 }
 
 fn open_backing(path: &Path) -> Result<Backing> {
@@ -1865,7 +1872,8 @@ fn read_backing_name(file: &File, h: &[u8], path: &Path) -> Result<Option<PathBu
 /// [`Qcow2::open`] it opens nothing down the chain, so a caller walks it one link at a time.
 pub fn backing_name(path: &Path) -> Result<Option<PathBuf>> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    if sniff_kind(&file) != ImageKind::Qcow2 {
+    let kind = read_kind(&file).with_context(|| format!("reading {}", path.display()))?;
+    if kind != ImageKind::Qcow2 {
         return Ok(None);
     }
     // Up to the backing file name's length: magic, version, its offset, its length.
@@ -3705,6 +3713,18 @@ mod tests {
                 assert!(format!("{e:#}").contains(&format!("{n} chunks")), "{e:#}");
             }
         }
+    }
+
+    /// An image whose first bytes cannot be read may have a backing; one too short for a magic
+    /// has none.
+    #[test]
+    fn an_unreadable_image_is_not_the_end_of_a_chain() {
+        let dir = crate::testtmp::Scratch::dir("vk-qcow2-unreadable");
+        // A directory opens as a file does, and fails each read.
+        assert!(backing_name(&dir).is_err());
+        let short = dir.join("short.img");
+        std::fs::write(&short, b"QFI").unwrap();
+        assert_eq!(backing_name(&short).unwrap(), None);
     }
 
     /// `vk run --state-dir ./rel` hands the overlay a cwd-relative backing, which a reader

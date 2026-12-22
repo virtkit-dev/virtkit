@@ -19,6 +19,8 @@ All notable changes to virtkit will be documented in this file.
 - **A damaged lazy image is refused with an error** instead of ending `vk` with a panic or
   an attempt to allocate more memory than there is. One whose chunks overlap is refused too,
   before any of it is written.
+- **Sweeping the Windows cache removes no layer when it cannot read what a layer it keeps
+  stands on.** A read error on a disk passed for a disk standing on none.
 
 ## [0.141.1] - 2026-12-22
 
