@@ -3581,11 +3581,15 @@ pub(crate) mod tests {
             project_id: 7,
             pipeline,
         };
-        // 15 bytes another pipeline staged, which a base of the next ones holds.
-        let bytes = [5u8; 15];
-        let c = format!("sha256:{}", crate::sha256_hex_raw(&bytes));
-        a.put_chunk(&staging(9), &c, &bytes).unwrap().unwrap();
-        let base = [std::sync::Arc::new(ChunkSet::of(std::slice::from_ref(&c)))];
+        // Two chunks of 15 bytes another pipeline staged, which a base of the next ones holds.
+        let chunk = |byte| {
+            let bytes = [byte; 15];
+            let c = format!("sha256:{}", crate::sha256_hex_raw(&bytes));
+            a.put_chunk(&staging(9), &c, &bytes).unwrap().unwrap();
+            c
+        };
+        let (c, d) = (chunk(5u8), chunk(6u8));
+        let base = [std::sync::Arc::new(ChunkSet::of(&[c.clone(), d.clone()]))];
         let complete = |a: &Artifacts, pipeline, digests: &[String]| {
             a.complete_file(&staging(pipeline), digests, &base).unwrap()
         };
@@ -3629,11 +3633,13 @@ pub(crate) mod tests {
         assert!(holds(&fresh, 1, 10) && !holds(&fresh, 1, 11));
         complete(&a, 1, std::slice::from_ref(&c)).unwrap();
         assert!(holds(&a, 1, 10) && !holds(&a, 1, 11));
-        // Two completions at once in another pipeline: 30 each, one fits.
+        // Two completions at once in another pipeline: 30 each, one fits. Two files, so
+        // neither is a retry of the other whichever order they run in.
         let done = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
-            for _ in 0..2 {
-                s.spawn(|| match complete(&a, 2, std::slice::from_ref(&c)) {
+            for chunk in [&c, &d] {
+                let (a, done, complete) = (&a, &done, &complete);
+                s.spawn(move || match complete(a, 2, std::slice::from_ref(chunk)) {
                     Ok(_) => {
                         done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }

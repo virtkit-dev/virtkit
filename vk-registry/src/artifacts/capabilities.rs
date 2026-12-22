@@ -536,23 +536,16 @@ pub(crate) mod tests {
         let now = vk_peer::now_secs();
         let far = now + 30 * 86_400;
         // An export that expires before the capability does.
-        let mut ttl = 2;
-        let (short, expires) = loop {
-            let (tree, origin, expires) = sealed(&a, &ci, Some(ttl));
-            let made = a.mint_capability(
-                &ci,
-                (&tree, "export:x/"),
-                (origin, None),
-                Some(600),
-                (vk_peer::now_secs(), far),
-            );
-            let made = made.unwrap().unwrap().handle;
-            if a.capability(&made, vk_peer::now_secs()).unwrap().is_some() {
-                break (made, expires);
-            }
-            ttl *= 2;
-            assert!(ttl < 120, "never read in time");
-        };
+        let (short_tree, short_origin, expires) = sealed(&a, &ci, Some(600));
+        let short = a.mint_capability(
+            &ci,
+            (&short_tree, "export:x/"),
+            (short_origin, None),
+            Some(3600),
+            (now, far),
+        );
+        let short = short.unwrap().unwrap().handle;
+        assert_eq!(a.capability(&short, expires - 1).unwrap(), Some(short_tree));
         // A publication directory, and a path below it.
         let grants = [grant("release:scratch/")];
         let dir = top("scratch");
@@ -665,10 +658,7 @@ pub(crate) mod tests {
         a.undelegate(all, &ci).unwrap().unwrap();
         assert_eq!(reads(&a, &through), None);
         // And the export expired.
-        while vk_peer::now_secs() < expires {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert_eq!(reads(&a, &short), None);
+        assert_eq!(a.capability(&short, expires).unwrap(), None);
     }
 
     /// A capability's row holding a field this registry does not know reads nothing, and is

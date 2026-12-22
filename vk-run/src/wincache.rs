@@ -1271,9 +1271,8 @@ mod tests {
         drop(reference(&step).unwrap());
 
         // What a dead process left: an unpublished entry, and a pull's staging with its view.
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
+        // No process has this pid, past the largest pid_max.
+        let dead = i32::MAX;
         let unpublished = root.join("layers").join(format!("{}.tmp-{dead}", key(3)));
         std::fs::create_dir_all(&unpublished).unwrap();
         let chunks = root.join("registry/chunks");

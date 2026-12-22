@@ -2586,10 +2586,8 @@ mod tests {
         // producer and its parser still agree; one is a dead writer's, to be reclaimed; the
         // last three cover every way the parser can fail to name a writer at all, each of
         // which must be read as live.
-        // A guaranteed-dead pid: spawn a child and reap it.
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
+        // No process has this pid, past the largest pid_max: a writer gone for good.
+        let dead = i32::MAX;
         let live_tmp = staging_chunk_name("ccc");
         let dead_tmp = format!("ddd.{dead}-0.tmp");
         let no_seq_tmp = format!("fff.{dead}.tmp");

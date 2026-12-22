@@ -10121,6 +10121,10 @@ mod tests {
     /// corrected command that follows gets the name.
     #[test]
     fn a_failed_run_gives_back_only_what_it_made() {
+        // A run's lock must be free once dropped: another test's fork would still hold it.
+        if crate::testutil::rerun_alone("tests::a_failed_run_gives_back_only_what_it_made") {
+            return;
+        }
         let b = base("settle");
         let dir = b.0.join("mine");
         std::fs::create_dir(&dir).unwrap();
