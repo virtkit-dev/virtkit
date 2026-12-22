@@ -59,7 +59,7 @@ use vk_accounting::{admit, atop_report, atop_view, atoplog, numa};
 // The guest agent clients and the ssh-agent forward, reachable as `crate::qga` and so on.
 use vk_guest::{sshagent, winexec};
 // The host-side plumbing, reachable as `crate::spawn` and so on.
-use vk_host::{consolelog, detach, exec, hostpolicy, outrelay, quiet, statefile, term};
+use vk_host::{consolelog, detach, exec, hostpolicy, outrelay, quiet, statefile, term, termclean};
 // The disk image formats, reachable as `crate::qcow2` and so on.
 use vk_disk::{ext4, iso9660, qcow2, vmdk};
 
@@ -3549,8 +3549,14 @@ fn main() -> ExitCode {
     let code = on_runtime(cli);
     // Only the process that ran the VM knows whether it became ready.
     prepared.settle();
+    if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+        run::exit_stopped(128 + libc::SIGINT);
+    }
     code
 }
+
+/// Ctrl-C stopped the run. `main` handles the interrupt after cleanup.
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Resources to release if the VM never becomes ready. A leftover provisional name
 /// would block a retry until reclaimed.
@@ -3852,6 +3858,8 @@ fn on_runtime(cli: Cli) -> ExitCode {
     {
         Ok(rt) => {
             let code = rt.block_on(cli_main(cli));
+            // Remove scratch directories left by unfinished service starts.
+            termclean::remove_left();
             if leave_blocking {
                 rt.shutdown_background();
             }
@@ -5154,6 +5162,8 @@ async fn cli_main(cli: Cli) -> ExitCode {
             Err(e) if build::not_cached(&e) => fail(&e, 3),
             // Returned rather than exited on, so `main` still gives back a name it made.
             Err(e) if let Some(code) = run::stop_code(&e) => {
+                let interrupted = code == 128 + libc::SIGINT;
+                INTERRUPTED.store(interrupted, std::sync::atomic::Ordering::Relaxed);
                 ExitCode::from(u8::try_from(code).unwrap_or(1))
             }
             Err(e) => match run::guest_exit(&e) {

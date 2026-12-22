@@ -148,6 +148,14 @@ All notable changes to virtkit will be documented in this file.
 - **A second Ctrl-C skips the wait for compose guests to power off**, up to three minutes
   for Windows or other bundle guests that ignore the power button. During service startup,
   it also stops VMs that could previously outlive the run.
+- **Ctrl-C gives guests time to save pending writes.** If any guest keeps a named volume,
+  another writable disk or a persistent root, foreground `vk run` shuts down the services
+  and any persistent primary. Compose runs without a primary always shut down their services.
+  A persistent primary still booting gets three seconds to answer. After the command exits,
+  the first Ctrl-C only reports shutdown.
+- **Stopping a run cancels service builds**, including those requested by `vk start NAME/SERVICE`.
+  The run waits up to five seconds for a build still pulling its base image or waiting for
+  another run to build the same image.
 - **Build progress shows exec-form `RUN` as a JSON array** so arguments containing spaces
   stay distinct.
 

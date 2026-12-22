@@ -368,9 +368,19 @@ pub fn stop_code(e: &anyhow::Error) -> Option<i32> {
 pub async fn run_or_exit_on_stop(args: &RunArgs, cfg: &crate::config::Config) -> Result<()> {
     let result = run(args, cfg).await;
     if let Some(code) = result.as_ref().err().and_then(stop_code) {
-        std::process::exit(code);
+        exit_stopped(code);
     }
     result
+}
+
+/// Exit with a [`stop_code`]. Re-raise SIGINT on Ctrl-C because a shell loop can continue
+/// after exit 130. The `--detach` child returns the code for its parent to read.
+pub fn exit_stopped(code: i32) -> ! {
+    crate::termclean::remove_left();
+    if code == Stopped(libc::SIGINT).exit_code() && !crate::detach::is_child() {
+        crate::exec::reraise(libc::SIGINT);
+    }
+    std::process::exit(code)
 }
 
 /// What a run's registry proxy lends its guest ([`RunArgs::registry_proxy`]).
@@ -3146,10 +3156,17 @@ async fn build_and_boot(
     // NICs; the agent takes the static address from the cmdline fragment.
     // With services it also pre-listens on their sockets and answers their aliases.
     let mut net_attach: Option<crate::vmm::SwitchAttach> = None;
-    // Keep Ctrl-C away from the VMMs and switch so `signals` can shut them down in
-    // order and the VMMs can finish writing the machines' disks.
-    let machines = (planned.units.iter()).any(|(_, _, unit)| unit.source.is_machine());
-    if machines {
+    // Request poweroff for writable `disk` and `overlay,persist` volumes, `--disk` images
+    // and persistent roots. Throwaway overlays discard writes and host shares already
+    // belong to the host, so those alone need no poweroff.
+    let persistent = primary_volumes.iter().chain(&args.volumes).any(keeps_disk)
+        || primary_persist_root.is_some()
+        || args.extra_disks.iter().any(|(_, readonly)| !readonly)
+        || boot_disk.is_some();
+    // Keep SIGINT away from the VMMs and switch so `signals` can shut down guests
+    // before they lose pending writes.
+    let orderly = persistent || planned.units.iter().any(|(_, _, unit)| keeps_disks(unit));
+    if orderly {
         crate::spawn::isolate_helpers();
     }
     let mut switch = if args.net {
@@ -3277,11 +3294,16 @@ async fn build_and_boot(
     // here on, through the services' starts, and routed through teardown, as is an output whose
     // reader has gone (`output_closed`).
     // The output only once: still closed, it would end the second wait at once.
-    let signals = |watch_output: bool| async move {
-        tokio::select! {
-            _ = crate::shutdown::terminate_signal() => Stopped(libc::SIGTERM),
-            _ = crate::detach::interrupt(machines) => Stopped(libc::SIGINT),
-            _ = crate::shutdown::output_closed_if(watch_output) => Stopped(libc::SIGPIPE),
+    let signals = |watch_output: bool| {
+        // Register now so signals during boot are pending when this future is polled.
+        let terminate = crate::shutdown::terminate_signal();
+        let interrupt = crate::detach::interrupt(orderly);
+        async move {
+            tokio::select! {
+                _ = terminate => Stopped(libc::SIGTERM),
+                _ = interrupt => Stopped(libc::SIGINT),
+                _ = crate::shutdown::output_closed_if(watch_output) => Stopped(libc::SIGPIPE),
+            }
         }
     };
     let signalled = signals(true);
@@ -3297,11 +3319,13 @@ async fn build_and_boot(
         )
         .await
     {
+        let _again = orderly.then(|| end_on_ctrl_c(stop_code(&e).is_some()));
         mgr.stop_all();
         if let Some(mut c) = switch.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+        mgr.finish_starts();
         return Err(e);
     }
 
@@ -3641,17 +3665,6 @@ async fn build_and_boot(
             .with_context(|| format!("--disk {}: cannot access", path.display()))?;
         disks.push(crate::vmm::Disk::raw(abs, *readonly));
     }
-    // Writable `disk` and `overlay,persist` volumes, `--disk` images and a persistent root
-    // outlive the VM, so request guest poweroff before ending it. Runs backed only by the
-    // throwaway overlay or host shares retain immediate teardown; overlay writes are discarded
-    // and share writes are already host-owned.
-    let persistent = primary_volumes
-        .iter()
-        .chain(&args.volumes)
-        .any(|v| (v.disk && !v.read_only) || v.persist)
-        || primary_persist_root.is_some()
-        || args.extra_disks.iter().any(|(_, readonly)| !readonly)
-        || boot_disk.is_some();
     let usb_selectors: Vec<String> = primary_idx
         .into_iter()
         .flat_map(|i| compose_units[i].usb.iter())
@@ -3741,6 +3754,9 @@ async fn build_and_boot(
             for mut child in aux_children.drain(..).chain(switch.take()) {
                 let _ = child.kill();
                 let _ = child.wait();
+            }
+            if let Some(mgr) = &manager {
+                mgr.finish_starts();
             }
             return Err(e);
         }
@@ -3865,7 +3881,7 @@ async fn build_and_boot(
             Err(e) => {
                 teardown_run(
                     &mut ch,
-                    PowerOff::of(persistent, &addr, &control),
+                    PowerOff::of(persistent, &addr, &control, run_vm(false, None)),
                     &manager,
                     &mut aux_children,
                     &mut switch,
@@ -3898,7 +3914,7 @@ async fn build_and_boot(
         Err(e) => {
             teardown_run(
                 &mut ch,
-                PowerOff::of(persistent, &addr, &control),
+                PowerOff::of(persistent, &addr, &control, run_vm(false, None)),
                 &manager,
                 &mut aux_children,
                 &mut switch,
@@ -3939,7 +3955,7 @@ async fn build_and_boot(
             Err(e) => {
                 teardown_run(
                     &mut ch,
-                    PowerOff::of(persistent, &addr, &control),
+                    PowerOff::of(persistent, &addr, &control, run_vm(false, None)),
                     &manager,
                     &mut aux_children,
                     &mut switch,
@@ -3964,16 +3980,20 @@ async fn build_and_boot(
     // The signals heard since the services' starts (see `signalled`) end the run through
     // teardown.
     let stopping = CancellationToken::new();
-    let power_off = std::cell::Cell::new(PowerOff::of(persistent, &addr, &control));
+    let power_off = std::cell::Cell::new(None);
+    let up = std::cell::Cell::new(false);
     let interrupted = std::cell::Cell::new(false);
+    let stopped_by = std::cell::Cell::new(None);
     let again = std::cell::Cell::new(None);
     let stop = async {
         let Stopped(signal) = signalled.await;
         interrupted.set(signal == libc::SIGINT && !crate::detach::is_child());
+        stopped_by.set(Some(signal));
         crate::quiet::note!("virtkit: stopping ...");
-        again.set(Some(end_on_ctrl_c()));
+        again.set(Some(end_on_ctrl_c(true)));
         stopping.cancel();
-        if !persistent {
+        // The teardown powers off a guest whose agent has yet to answer ([`run_vm`]).
+        if !persistent || !up.get() {
             return;
         }
         // A paused guest would not answer the poweroff.
@@ -3985,7 +4005,7 @@ async fn build_and_boot(
             () = crate::shutdown::ended_now() => false,
         };
         if !accepted {
-            power_off.set(PowerOff::Refused);
+            power_off.set(Some(PowerOff::Ask(&addr, crate::shutdown::RunVm::Refused)));
             return;
         }
         let at = Instant::now();
@@ -3995,7 +4015,7 @@ async fn build_and_boot(
                 .spawn(move || mgr.stop_all())
                 .ok()
         });
-        power_off.set(PowerOff::Accepted { at, services });
+        power_off.set(Some(PowerOff::Accepted { at, services }));
         // `run` ends as the VMM exits; the teardown takes over if it has not by the grace.
         tokio::select! {
             () = tokio::time::sleep(crate::shutdown::STOP_GRACE) => {}
@@ -4016,6 +4036,7 @@ async fn build_and_boot(
             &fallback_argv,
             &timings,
             &stopping,
+            &up,
         )
         .await;
         if !stopping.is_cancelled() {
@@ -4033,6 +4054,11 @@ async fn build_and_boot(
         r = run => r,
         () = stop => Ok(()),
     };
+    // If the command exited on its own, `stop` never armed the shutdown handler and
+    // `detach::interrupt` already replaced SIGINT's default action.
+    let _again = again
+        .into_inner()
+        .or_else(|| orderly.then(|| end_on_ctrl_c(false)));
     // Fetch kills before power-off. Skip the bounded diagnostic after an explicit stop so an
     // unresponsive guest cannot delay teardown.
     if !stopping.is_cancelled()
@@ -4043,12 +4069,12 @@ async fn build_and_boot(
     {
         eprintln!("virtkit: {line}");
     }
-    // A command that ended by itself armed no Ctrl-C: do it now where its default action is gone
-    // (`detach::interrupt`).
-    let _again = again.into_inner().or_else(|| machines.then(end_on_ctrl_c));
     teardown_run(
         &mut ch,
-        power_off.into_inner(),
+        power_off.into_inner().unwrap_or_else(|| {
+            let was = run_vm(up.get(), stopped_by.get());
+            PowerOff::of(persistent, &addr, &control, was)
+        }),
         &manager,
         &mut aux_children,
         &mut switch,
@@ -4089,16 +4115,14 @@ async fn build_and_boot(
 }
 
 /// Start the eager services `names` through `mgr`, each once those it depends on (`deps`)
-/// have started ([`start_services`]). The starts run on blocking threads — a Windows
+/// have started ([`start_services`]). The starts run on threads of their own — a Windows
 /// service's start waits for its provisioning, minutes — so that `stop`,
 /// resolving meanwhile, stops the services rather than leaving them to its signal's default
 /// action. `Ok` only once every start completed; a stop ends in its [`Stopped`] error, a
-/// failed start in its own. On any error the caller must call `stop_all` again: a start under
-/// way at this function's own `stop_all` may boot its guest after it. `again` waits for a
-/// further signal, from that stop on: the guests are then ended rather than waited for — a
-/// Windows one takes up to three minutes to power off — and the process exits, leaving no VM
-/// behind. `cached` starts only what is built:
-/// a service whose image is not fails with a [`crate::build::NotBuilt`].
+/// failed start in its own, without waiting for other starts. On error, call `Manager::stop_all`
+/// then `Manager::finish_starts` to wait for pending starts. A second signal via `again`
+/// skips the poweroff grace (up to three minutes for Windows), ends the VMs and exits.
+/// With `cached`, a missing service image returns [`crate::build::NotBuilt`].
 async fn start_eager<A: std::future::Future<Output = Stopped>>(
     mgr: &std::sync::Arc<crate::manager::Manager>,
     names: &[String],
@@ -4108,64 +4132,90 @@ async fn start_eager<A: std::future::Future<Output = Stopped>>(
     again: impl FnOnce() -> A,
 ) -> Result<()> {
     let boot = std::sync::Arc::new(Boot::default());
-    let mut starts = tokio::task::spawn_blocking({
-        let (mgr, names, deps, boot) = (mgr.clone(), names.to_vec(), deps.clone(), boot.clone());
+    // Notify the caller after the first failure stops the services.
+    let failed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut starts = crate::manager::on_thread({
+        let (mgr, names, deps) = (mgr.clone(), names.to_vec(), deps.clone());
+        let (boot, failed) = (boot.clone(), failed.clone());
         move || -> Result<()> {
             let started = start_services(
                 &names,
                 &deps,
                 &boot,
                 |name| mgr.start_streamed(name, None, cached),
-                || mgr.stop_all(),
+                || {
+                    mgr.stop_all();
+                    failed.notify_one();
+                },
             );
-            match started {
-                Ok(()) => Ok(()),
-                Err((name, message, true)) => {
-                    Err(crate::build::NotBuilt(format!("booting service {name}: {message}")).into())
-                }
-                Err((name, message, false)) => bail!("booting service {name}: {message}"),
-            }
+            started.map_err(start_failure)
         }
     });
+    // Report failure while another start is still pulling a base image. Once all starts
+    // finish, `starts` holds the error.
+    let failure = async {
+        failed.notified().await;
+        let failure = boot.progress.lock().unwrap().failure.clone();
+        match failure {
+            Some(failure) => start_failure(failure),
+            None => std::future::pending().await,
+        }
+    };
     // Biased: a stop that comes with the last start still reports the stop.
     let stopped = tokio::select! {
         biased;
         stopped = stop => stopped,
         started = &mut starts => return started.context("starting the services")?,
+        failure = failure => return Err(failure),
     };
     crate::quiet::note!("virtkit: stopping ...");
     boot.stop();
-    // The start under way ends once its guest is stopped (a Windows provisioning gives up as
-    // its guest goes).
+    // Stopping the guest ends Windows provisioning. A cancelled build may still be pulling
+    // an image, so the caller bounds the wait in `Manager::finish_starts`.
     let mut stop_all = tokio::task::spawn_blocking({
         let mgr = mgr.clone();
         move || mgr.stop_all()
     });
     let again = tokio::select! {
-        _ = async { let _ = (&mut stop_all).await; starts.await } => return Err(stopped.into()),
+        _ = &mut stop_all => return Err(stopped.into()),
         again = again() => again,
     };
     eprintln!("virtkit: stopped again; ending the guests");
     crate::shutdown::end_now();
     // Not the starts: one may be pulling an image or building it.
-    if !stop_all.is_finished() {
-        let _ = tokio::time::timeout(crate::shutdown::END_GRACE, stop_all).await;
-    }
+    let _ = tokio::time::timeout(crate::shutdown::END_GRACE, stop_all).await;
     // A start under way may have booted its guest since, or be building in one.
-    let _ = tokio::task::spawn_blocking(crate::shutdown::end_children).await;
-    crate::termclean::remove_left();
-    std::process::exit(again.exit_code())
+    let _ = tokio::task::spawn_blocking(crate::shutdown::end_child_vms).await;
+    exit_stopped(again.exit_code())
 }
 
-/// Until dropped, a Ctrl-C ends the guests of a run already stopping instead of leaving them
-/// their grace, up to three minutes for a bundle's. A task, as the teardown blocks its thread.
-fn end_on_ctrl_c() -> crate::task::AbortOnDrop<()> {
+/// The error of the failed start `(service, message, not_built)` ([`BootProgress::failure`]).
+fn start_failure((name, message, not_built): (String, String, bool)) -> anyhow::Error {
+    let message = format!("booting service {name}: {message}");
+    match not_built {
+        true => crate::build::NotBuilt(message).into(),
+        false => anyhow::anyhow!(message),
+    }
+}
+
+/// Until dropped, let Ctrl-C cut short the shutdown grace (up to three minutes for a bundle).
+/// Unless already `stopping` on request, warn on the first Ctrl-C so an interrupt meant for
+/// a command that just exited cannot discard pending writes. Ignore the repeated SIGTERM from
+/// `vk stop --force`. Use a separate task because teardown blocks its thread.
+fn end_on_ctrl_c(stopping: bool) -> crate::task::AbortOnDrop<()> {
     // Heard from here on, not from the task's first poll.
     let again = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
-    crate::task::AbortOnDrop(tokio::spawn(async {
-        if let Ok(mut again) = again
-            && again.recv().await.is_some()
-        {
+    crate::task::AbortOnDrop(tokio::spawn(async move {
+        let Ok(mut again) = again else {
+            return;
+        };
+        if !stopping {
+            if again.recv().await.is_none() {
+                return;
+            }
+            eprintln!("virtkit: the guests are powering off; Ctrl-C again ends them now");
+        }
+        if again.recv().await.is_some() {
             eprintln!("virtkit: Ctrl-C; ending the guests");
             crate::shutdown::end_now();
         }
@@ -4176,12 +4226,8 @@ fn end_on_ctrl_c() -> crate::task::AbortOnDrop<()> {
 enum PowerOff<'a> {
     /// Skip guest shutdown when all writable disks are disposable.
     Skip,
-    /// No request yet. Thaw via the control socket, then ask the agent at this address.
-    /// Press the power button if the request fails.
-    Ask(&'a SocketAddr, &'a Path),
-    /// Asked, and the request failed or was refused: press the power button without asking
-    /// again.
-    Refused,
+    /// The primary is thawed. Its agent address and state determine how to request poweroff.
+    Ask(&'a SocketAddr, crate::shutdown::RunVm),
     /// Accepted at `at`: wait out the grace from then. `services` is the siblings' stop, begun
     /// alongside; without it, the teardown stops them itself.
     Accepted {
@@ -4191,13 +4237,28 @@ enum PowerOff<'a> {
 }
 
 impl<'a> PowerOff<'a> {
-    /// Ask the primary at `addr` to power off only when it has a writable disk to keep whole.
-    fn of(persistent: bool, addr: &'a SocketAddr, control: &'a Path) -> Self {
-        if persistent {
-            Self::Ask(addr, control)
-        } else {
-            Self::Skip
+    /// Prepare shutdown at `addr` according to the agent's state `was` for a persistent
+    /// primary. Thaw it through `control` because a paused guest cannot answer.
+    fn of(
+        persistent: bool,
+        addr: &'a SocketAddr,
+        control: &Path,
+        was: crate::shutdown::RunVm,
+    ) -> Self {
+        if !persistent {
+            return Self::Skip;
         }
+        crate::vmmctl::thaw(control);
+        Self::Ask(addr, was)
+    }
+}
+
+/// Only Ctrl-C shortens the wait before the agent first answers (`up`), since the user is
+/// waiting. Allow the full grace for `vk stop` and boot timeouts. Only the agent may be down.
+fn run_vm(up: bool, stopped_by: Option<i32>) -> crate::shutdown::RunVm {
+    match !up && stopped_by == Some(libc::SIGINT) {
+        true => crate::shutdown::RunVm::Booting,
+        false => crate::shutdown::RunVm::Up,
     }
 }
 
@@ -4206,9 +4267,8 @@ impl<'a> PowerOff<'a> {
 /// Used on both a clean exit and any error after the VMM is live, so a failed run leaks no
 /// children (a leaked `vk forward` would hold this binary's file busy for the next build).
 ///
-/// Unless `primary` is [`PowerOff::Skip`], power the primary off as far as it has not been
-/// and wait until the `shutdown::STOP_GRACE` deadline before killing it. The services power
-/// off during the same grace.
+/// Unless `primary` is [`PowerOff::Skip`], finish powering it off alongside the services.
+/// Kill it if its grace expires.
 fn teardown_run(
     ch: &mut Child,
     primary: PowerOff<'_>,
@@ -4222,42 +4282,35 @@ fn teardown_run(
         let _ = f.kill();
         let _ = f.wait();
     }
-    let mut deadline = Instant::now() + crate::shutdown::STOP_GRACE;
-    let throwaway = matches!(primary, PowerOff::Skip);
-    let (powering_off, services) = match primary {
-        PowerOff::Accepted { at, services } => {
-            deadline = at + crate::shutdown::STOP_GRACE;
-            (true, services)
+    let stop_services = || {
+        if let Some(mgr) = manager {
+            mgr.stop_all();
         }
-        PowerOff::Skip => (false, None),
-        _ if ch.try_wait().ok().flatten().is_some() => (false, None),
-        // Ask the guest's agent to power off; if it cannot be reached, press the ACPI power
-        // button (SIGTERM to the VMM) so even a hung or agent-less guest still shuts down
-        // cleanly instead of being cut. Either way, wait for the VMM below.
-        PowerOff::Ask(addr, control) => {
-            // A paused guest would not answer the poweroff.
-            crate::vmmctl::thaw(control);
-            (
-                crate::shutdown::request_poweroff(addr) || crate::shutdown::press_power_button(ch),
-                None,
-            )
-        }
-        PowerOff::Refused => (crate::shutdown::press_power_button(ch), None),
     };
-    // Join the service shutdown started during the stop. If absent or panicked, stop
-    // the services here.
-    if !services.is_some_and(|s| s.join().is_ok())
-        && let Some(mgr) = manager
-    {
-        mgr.stop_all();
-    }
-    if powering_off {
-        crate::shutdown::wait_power_off(ch, deadline);
-    }
-    if throwaway {
-        crate::shutdown::cut_power(ch);
-    } else {
-        crate::shutdown::kill_and_reap(ch);
+    match primary {
+        PowerOff::Skip => {
+            stop_services();
+            crate::shutdown::cut_power(ch);
+        }
+        PowerOff::Ask(addr, was) => {
+            std::thread::scope(|s| {
+                let primary = std::thread::Builder::new()
+                    .spawn_scoped(s, || crate::shutdown::power_off_run_vm(addr, ch, was));
+                stop_services();
+                // Without a thread, or if it panicked, the kill below ends the VM.
+                let _ = primary.map(|p| p.join());
+            });
+            crate::shutdown::kill_and_reap(ch);
+        }
+        PowerOff::Accepted { at, services } => {
+            // Join the service shutdown started during the stop. If absent or panicked, stop
+            // the services here.
+            if !services.is_some_and(|s| s.join().is_ok()) {
+                stop_services();
+            }
+            crate::shutdown::wait_power_off(ch, at + crate::shutdown::STOP_GRACE);
+            crate::shutdown::kill_and_reap(ch);
+        }
     }
     for mut child in aux_children.drain(..) {
         let _ = child.kill();
@@ -4265,6 +4318,9 @@ fn teardown_run(
     }
     if let Some(child) = switch.take() {
         stop_switch(child);
+    }
+    if let Some(mgr) = manager {
+        mgr.finish_starts();
     }
 }
 
@@ -4997,14 +5053,9 @@ async fn compose_up(
     plan_taps(&mut planned, None)?;
     let start_deps = start_deps(&planned);
 
-    // The run answers Ctrl-C by stopping its services, a Windows one with its power button, so
-    // their VMMs and switch must not take the same SIGINT and die first.
-    if units
-        .iter()
-        .any(|u| matches!(u.source, crate::compose::Source::Bundle { .. }))
-    {
-        crate::spawn::isolate_helpers();
-    }
+    // The run answers Ctrl-C by powering its services off, so their VMMs and switch must not
+    // take the same SIGINT and die first.
+    crate::spawn::isolate_helpers();
     // The switch binds every unit's socket; no VM ever dials the base socket
     // (there is no primary), it is just the switch's canonical listen path.
     let vsock = work.join("vsock.sock");
@@ -5066,9 +5117,8 @@ async fn compose_up(
             return Err(e);
         }
     };
-    // Unlike `build_and_boot`, which leaves a foreground Ctrl-C to SIGINT's default (its guest
-    // command and helpers take it too), this run hears it always: Ctrl-C is how a
-    // services-only run is ended, so it goes through `stop_all` (see `isolate_helpers` above).
+    // Ctrl-C normally ends a services-only run, so always route it through `stop_all`.
+    // Foreground `build_and_boot` runs do this only for persistent disks.
     // The output only once: still closed, it would end the second wait at once.
     let signals = |watch_output: bool| async move {
         tokio::select! {
@@ -5089,9 +5139,11 @@ async fn compose_up(
     )
     .await
     {
+        let _again = end_on_ctrl_c(stop_code(&e).is_some());
         drop(control);
         mgr.stop_all();
         stop_switch(switch);
+        mgr.finish_starts();
         return Err(e);
     }
     crate::quiet::note!(
@@ -5136,14 +5188,16 @@ async fn compose_up(
         drop(control);
         mgr.stop_all();
         stop_switch(switch);
+        mgr.finish_starts();
         return Err(e);
     }
     stop.await;
     crate::quiet::note!("virtkit: stopping ...");
-    let _again = end_on_ctrl_c();
+    let _again = end_on_ctrl_c(true);
     drop(control);
     mgr.stop_all();
     stop_switch(switch);
+    mgr.finish_starts();
     if let Some(summary) = crate::egress_report::contacts_summary(
         &work.join(AUDIT_LOG),
         "external domains contacted (audit)",
@@ -5166,6 +5220,19 @@ async fn compose_up(
         );
     }
     Ok(())
+}
+
+/// Whether the guest's writes to `volume` are on a disk that outlives it.
+fn keeps_disk(volume: &crate::compose::Volume) -> bool {
+    (volume.disk && !volume.read_only) || volume.persist
+}
+
+/// Whether the service `unit` has a disk that outlives its guest: a kept volume or root, or a
+/// machine's own disks.
+fn keeps_disks(unit: &crate::compose::Unit) -> bool {
+    unit.source.is_machine()
+        || unit.persist_root_backing.is_some()
+        || unit.volumes.iter().any(keeps_disk)
 }
 
 /// Record `<svc-dir>/vsock.sock` for each service. Only guests with vk-agent use it for exec.
@@ -6228,6 +6295,7 @@ async fn drive(
     fallback_argv: &[String],
     timings: &Timings,
     stopping: &CancellationToken,
+    up: &std::cell::Cell<bool>,
 ) -> Result<()> {
     // Reuse the command, environment and working directory across reboots. As with
     // `docker run`, the base image's PATH makes its toolchains available.
@@ -6262,6 +6330,7 @@ async fn drive(
                 .await
                 .is_ok()
             {
+                up.set(true);
                 break;
             }
             if Instant::now() >= deadline {
@@ -7308,13 +7377,15 @@ pub async fn boot_session(
         {
             break;
         }
-        if Instant::now() >= deadline {
+        let cancelled = cancel.as_ref().is_some_and(|c| c.is_cancelled());
+        if cancelled || Instant::now() >= deadline {
             let _ = ch.kill();
             let _ = ch.wait();
             if let Some(c) = switch.as_mut() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
+            ensure!(!cancelled, "stopped while its VM was booting");
             bail!(
                 "VM not ready after {boot_timeout_secs}s\n{}",
                 tail(&console, 20)
@@ -8321,6 +8392,16 @@ mod tests {
             Duration::from_secs(1),
             Vec::new(),
         ))
+    }
+
+    #[test]
+    fn only_a_ctrl_c_cuts_a_boot_short() {
+        use crate::shutdown::RunVm;
+        assert_eq!(run_vm(false, Some(libc::SIGINT)), RunVm::Booting);
+        for stopped_by in [Some(libc::SIGTERM), Some(libc::SIGPIPE), None] {
+            assert_eq!(run_vm(false, stopped_by), RunVm::Up, "{stopped_by:?}");
+        }
+        assert_eq!(run_vm(true, Some(libc::SIGINT)), RunVm::Up);
     }
 
     // A stop during the services' starts must fail the run with the signal's exit code — a

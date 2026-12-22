@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use vk_core::addr::SocketAddr;
@@ -112,7 +113,38 @@ pub struct Manager {
     /// how long a control-plane start waits for the service's agent to answer
     boot_timeout: std::time::Duration,
     units: Mutex<HashMap<String, UnitState>>,
+    /// [`Self::stop_all`] sets this to block new starts.
+    ending: AtomicBool,
+    starts: Mutex<Starts>,
+    /// Announces the end of a start.
+    start_ended: Condvar,
 }
+
+/// The starts under way ([`Manager::start_streamed`]).
+#[derive(Default)]
+struct Starts {
+    running: usize,
+    /// Cancels current and newly registered builds during shutdown.
+    cancelled: Option<crate::termclean::CancelledBuilds>,
+}
+
+/// Counts one active start until dropped.
+struct Starting<'a>(&'a Manager);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        let mut starts = self.0.starts_guard();
+        starts.running -= 1;
+        if starts.running == 0 {
+            starts.cancelled = None;
+        }
+        self.0.start_ended.notify_all();
+    }
+}
+
+/// Allow cancelled builds time to unwind after shutdown. Base image pulls and waits for
+/// another process's pull or build ignore cancellation and may outlast this grace.
+const STARTS_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Manager {
     #[allow(clippy::too_many_arguments)]
@@ -162,7 +194,24 @@ impl Manager {
                     })
                     .collect(),
             ),
+            ending: AtomicBool::new(false),
+            starts: Mutex::default(),
+            start_ended: Condvar::new(),
         }
+    }
+
+    fn starts_guard(&self) -> std::sync::MutexGuard<'_, Starts> {
+        self.starts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count a start in, unless the run is ending.
+    fn starting(&self) -> Option<Starting<'_>> {
+        let mut starts = self.starts_guard();
+        if self.ending.load(Ordering::SeqCst) {
+            return None;
+        }
+        starts.running += 1;
+        Some(Starting(self))
     }
 
     /// Lock the units map, recovering the guard even when a previous holder panicked. Every
@@ -263,9 +312,18 @@ impl Manager {
         sink: Option<crate::build::ProgressSink>,
         cached: bool,
     ) -> Reply {
+        let ending = || Reply::err(format!("starting {name}: the run is ending"));
+        let Some(_starting) = self.starting() else {
+            return ending();
+        };
         // Snapshot the unit under the lock, then release it for the (possibly long) build.
         let (unit, stops) = {
             let mut u = self.units_guard();
+            // Recheck under the lock. If shutdown took it first, the snapshot below would
+            // already include its increment of `stops`.
+            if self.ending.load(Ordering::SeqCst) {
+                return ending();
+            }
             let Some(st) = u.get_mut(name) else {
                 return Reply::err(format!("no such unit {name:?}"));
             };
@@ -320,6 +378,9 @@ impl Manager {
         let Some(st) = u.get_mut(name) else {
             return Reply::err(format!("no such unit {name:?}"));
         };
+        if st.stops != stops {
+            return Reply::err(format!("starting {name}: stopped meanwhile"));
+        }
         if state_of(st) == "running" {
             // A concurrent start won: dropping `built_image` here releases the reference this
             // one took, which is right — the winner holds its own on the same entry.
@@ -704,9 +765,17 @@ impl Manager {
         }
     }
 
-    /// Power off all guests concurrently within one `shutdown::STOP_GRACE` (`winsvc::STOP_GRACE`
-    /// for the Windows units), then kill and reap their VMMs and helpers.
+    /// Block new starts and cancel pending builds. [`Self::finish_starts`] waits for them.
+    /// Power off guests concurrently within `shutdown::STOP_GRACE` (`winsvc::STOP_GRACE`
+    /// for Windows), then kill and reap remaining VMMs and helpers.
     pub fn stop_all(&self) {
+        {
+            let mut starts = self.starts_guard();
+            self.ending.store(true, Ordering::SeqCst);
+            if starts.running > 0 && starts.cancelled.is_none() {
+                starts.cancelled = Some(crate::termclean::cancel_builds());
+            }
+        }
         let mut units = self.units_guard();
         // A start still waiting on its dependencies gives up.
         for st in units.values_mut() {
@@ -752,6 +821,29 @@ impl Manager {
             st.kernel_guard = None;
             st.firmware = None;
             st.locks.clear();
+        }
+    }
+
+    /// After [`Self::stop_all`], wait up to [`STARTS_GRACE`] for pending starts unless
+    /// `shutdown::end_now` cuts the wait short. End any remaining build VMs and release
+    /// cancellation so later builds can run. The start threads do not delay process exit.
+    pub fn finish_starts(&self) {
+        let deadline = std::time::Instant::now() + STARTS_GRACE;
+        let mut starts = self.starts_guard();
+        while starts.running > 0 {
+            if std::time::Instant::now() >= deadline || crate::shutdown::ending_now() {
+                starts.cancelled = None;
+                drop(starts);
+                crate::shutdown::end_child_vms();
+                return;
+            }
+            // Poll frequently because `ending_now` does not wake this wait.
+            let step = std::time::Duration::from_millis(50);
+            starts = self
+                .start_ended
+                .wait_timeout(starts, step)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -948,6 +1040,21 @@ async fn serve_control(
     }
 }
 
+/// Run `task` on a dedicated thread and return its result. `spawn_blocking` would delay
+/// runtime and process shutdown if the task outlived the run.
+pub fn on_thread<T: Send + 'static>(
+    task: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = Result<T>> + Unpin {
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new().spawn(move || {
+        let _ = done.send(task());
+    });
+    Box::pin(async move {
+        thread.context("starting a thread")?;
+        outcome.await.context("its thread panicked")
+    })
+}
+
 async fn handle_control(conn: tokio::net::UnixStream, mgr: Arc<Manager>) -> Result<()> {
     let (rd, mut wr) = conn.into_split();
     let mut rd = tokio::io::BufReader::new(rd);
@@ -981,8 +1088,8 @@ async fn handle_control(conn: tokio::net::UnixStream, mgr: Arc<Manager>) -> Resu
     }
 }
 
-/// Run a start or restart on a blocking thread. Drain its unbounded progress channel into
-/// `Progress` frames until the task drops its sink. If the peer disconnects, the build
+/// Run a start or restart on a thread of its own ([`on_thread`]). Drain its unbounded progress
+/// channel into `Progress` frames until it drops its sink. If the peer disconnects, the build
 /// continues. Send a successful `Done` after the agent answers within the boot timeout.
 async fn stream_start(
     wr: &mut (impl tokio::io::AsyncWriteExt + Unpin),
@@ -995,7 +1102,7 @@ async fn stream_start(
     let sink: crate::build::ProgressSink = Arc::new(move |line: &str| {
         let _ = tx.send(line.to_string());
     });
-    let task = tokio::task::spawn_blocking({
+    let task = on_thread({
         let (mgr, unit) = (Arc::clone(mgr), unit.clone());
         move || {
             if restart {
@@ -1006,16 +1113,15 @@ async fn stream_start(
             (reply, dir)
         }
     });
-    // Drain build progress until the task drops its sink (build + boot done). A write error
-    // here (peer gone) returns via `?`, dropping the receiver and detaching the build — it
-    // runs to completion, warming the store for the next start; its outcome (or a panic) is
-    // then unobserved. Only the drained path below surfaces a task panic as a `Reply::err`.
+    // A disconnected peer drops the receiver. The build can still warm the store until the
+    // run ends, but its result goes unobserved. Only draining progress through build and
+    // boot lets us report a thread panic as a `Reply::err`.
     while let Some(line) = rx.recv().await {
         vk_core::fleetctl::write_msg(wr, &Frame::Progress(line)).await?;
     }
     let (mut reply, dir) = task
         .await
-        .unwrap_or_else(|e| (Reply::err(format!("start task failed: {e}")), None));
+        .unwrap_or_else(|e| (Reply::err(format!("starting {unit}: {e:#}")), None));
     if reply.ok
         && let Some(dir) = dir
         && let Err(e) = mgr.wait_ready(&unit, &dir).await
@@ -1185,6 +1291,62 @@ mod tests {
         std::fs::write(&console, "a guest that never ran a service\n").unwrap();
         assert_eq!(service_exit_code(&console), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stopped_run_starts_nothing_more() {
+        let mgr = manager_over_two_units();
+        drop(mgr.starting().expect("a live run starts its units"));
+        mgr.stop_all();
+        let reply = mgr.start("cache");
+        assert!(!reply.ok);
+        assert!(reply.message.contains("is ending"), "{}", reply.message);
+        mgr.finish_starts();
+    }
+
+    /// Run separately because build cancellation and VM shutdown are process-wide.
+    #[test]
+    fn a_stopped_run_cancels_its_starts_builds_and_leaves_one_that_does_not_end() {
+        if crate::testutil::rerun_alone(
+            "manager::tests::a_stopped_run_cancels_its_starts_builds_and_leaves_one_that_does_not_end",
+        ) {
+            return;
+        }
+        let build = || {
+            let token = tokio_util::sync::CancellationToken::new();
+            drop(crate::termclean::cancel_on_signal(&token));
+            token
+        };
+        let mgr = manager_over_two_units();
+        let starting = mgr.starting().unwrap();
+        assert!(!build().is_cancelled());
+        mgr.stop_all();
+        assert!(
+            build().is_cancelled(),
+            "a build the start only now comes to"
+        );
+        crate::shutdown::end_now();
+        mgr.finish_starts();
+        assert!(!build().is_cancelled(), "a build after the run");
+        drop(starting);
+        mgr.finish_starts();
+    }
+
+    /// Simulate shutdown taking the units lock before a pending start.
+    #[test]
+    fn a_start_that_waited_out_the_runs_stop_does_not_boot() {
+        let mgr = manager_over_two_units();
+        let reply = std::thread::scope(|s| {
+            let units = mgr.units_guard();
+            let start = s.spawn(|| mgr.start("cache"));
+            while mgr.starts_guard().running == 0 {
+                std::thread::yield_now();
+            }
+            mgr.ending.store(true, Ordering::SeqCst);
+            drop(units);
+            start.join().unwrap()
+        });
+        assert!(reply.message.contains("is ending"), "{}", reply.message);
     }
 
     #[test]

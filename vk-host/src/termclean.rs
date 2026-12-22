@@ -80,12 +80,15 @@ struct State {
     cancels: Vec<(u64, tokio_util::sync::CancellationToken)>,
     /// The signals whose handler this installed, to restore once no dir is registered.
     installed: Vec<libc::c_int>,
+    /// Number of active [`CancelledBuilds`] guards.
+    cancelling: usize,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     dirs: Vec::new(),
     cancels: Vec::new(),
     installed: Vec::new(),
+    cancelling: 0,
 });
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -140,16 +143,38 @@ pub fn remove_on_signal_held(
 
 /// Cancel `token` on the first handled signal while the registration is live (see [`SIGNALS`]).
 /// The build must call [`end_if_interrupted`] after cleanup. It has [`UNWIND_GRACE`] to unwind.
+/// An active [`CancelledBuilds`] guard cancels `token` immediately.
 pub fn cancel_on_signal(token: &tokio_util::sync::CancellationToken) -> Registration {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut state = lock();
     if state.is_empty() {
         install(&mut state);
     }
-    if !state.installed.is_empty() {
-        state.cancels.push((id, token.clone()));
+    state.cancels.push((id, token.clone()));
+    if state.cancelling > 0 {
+        token.cancel();
     }
     Registration(id)
+}
+
+/// Keeps build cancellation active until dropped (see [`cancel_builds`]).
+pub struct CancelledBuilds(());
+
+/// Cancel builds registered with [`cancel_on_signal`] now or before the returned guard drops.
+/// They unwind as on failure so the process can outlive the run.
+pub fn cancel_builds() -> CancelledBuilds {
+    let mut state = lock();
+    state.cancelling += 1;
+    for (_, token) in &state.cancels {
+        token.cancel();
+    }
+    CancelledBuilds(())
+}
+
+impl Drop for CancelledBuilds {
+    fn drop(&mut self) {
+        lock().cancelling -= 1;
+    }
 }
 
 /// Remove remaining registered dirs before exit. `std::process::exit` skips destructors,
@@ -358,8 +383,8 @@ fn remover(read: OwnedFd) {
     }
 }
 
-/// Remove registered dirs, prefixing each path with `saying`. Catch panics so the caller can still end the
-/// process with its signal.
+/// Remove registered directories, prefixing each path with `saying`. Catch panics so the
+/// caller can still end the process with its signal.
 fn remove_all(state: &State, saying: &str) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for (_, target) in &state.dirs {
@@ -490,6 +515,30 @@ mod tests {
             let replaced: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(replaced) };
             replaced(signal);
         }
+    }
+
+    /// Run separately because build cancellation affects every registered token in the process.
+    #[test]
+    fn a_stopped_run_cancels_the_builds_still_registered() {
+        if vk_testchild::rerun_alone(
+            "termclean::tests::a_stopped_run_cancels_the_builds_still_registered",
+        ) {
+            return;
+        }
+        let [over, running] = std::array::from_fn(|_| tokio_util::sync::CancellationToken::new());
+        drop(cancel_on_signal(&over));
+        let _running = cancel_on_signal(&running);
+        let ending = cancel_builds();
+        assert!(running.is_cancelled());
+        assert!(!over.is_cancelled());
+        let [later, after] = std::array::from_fn(|_| tokio_util::sync::CancellationToken::new());
+        drop(cancel_on_signal(&later));
+        assert!(later.is_cancelled(), "registered while the run ends");
+        drop(ending);
+        drop(cancel_on_signal(&after));
+        assert!(!after.is_cancelled(), "registered once it has");
+        // Cancelling builds without a signal leaves the process running.
+        end_if_interrupted();
     }
 
     /// A process that registers a dir, says it is ready, and waits to be signalled.

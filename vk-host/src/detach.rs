@@ -103,23 +103,24 @@ pub fn is_child() -> bool {
     IS_CHILD.load(Ordering::Relaxed)
 }
 
-/// Wait for a Ctrl-C (SIGINT) in the `--detach` child, or in a foreground run that isolated its
-/// helpers (`isolated`); never resolves in any other process.
+/// Listen for Ctrl-C (SIGINT) from this call onward in the `--detach` child and in foreground
+/// runs with `isolated` helpers. In other processes the future never resolves.
 /// Until it detaches, the child shares the terminal's foreground group, so a Ctrl-C reaches it
 /// as SIGINT and must tear the run down the way a SIGTERM does, rather than end it by default
 /// and leave the guests to the VMM's parent-death signal. Any other run keeps SIGINT's
 /// default action: there, the helpers share the terminal's group and take the Ctrl-C too. If
 /// the handler cannot be installed, wait forever and leave the default in place. Once
 /// installed, the handler stays in place like SIGTERM's. The run must handle a second Ctrl-C.
-pub async fn interrupt(isolated: bool) {
-    if !is_child() && !isolated {
-        return std::future::pending().await;
-    }
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
-        Ok(mut sig) => {
-            sig.recv().await;
+pub fn interrupt(isolated: bool) -> impl Future<Output = ()> {
+    let signal = (is_child() || isolated)
+        .then(|| tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()));
+    async {
+        match signal {
+            Some(Ok(mut sig)) => {
+                sig.recv().await;
+            }
+            _ => std::future::pending().await,
         }
-        Err(_) => std::future::pending().await,
     }
 }
 

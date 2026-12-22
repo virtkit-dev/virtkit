@@ -99,7 +99,7 @@ pub fn exit(result: CmdResult) -> ExitCode {
 /// Re-raise `signal` despite vk's handlers (runs catch SIGTERM for shutdown), without
 /// dumping core for a guest crash. Reject invalid or non-terminating signals from the
 /// untrusted agent: a stop signal would suspend `vk`.
-fn reraise(signal: i32) {
+pub fn reraise(signal: i32) {
     let non_terminating = [
         libc::SIGCHLD,
         libc::SIGCONT,

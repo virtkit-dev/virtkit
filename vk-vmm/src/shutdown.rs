@@ -1,7 +1,8 @@
 //! Graceful guest shutdown. Killing a VMM cuts power, losing cached writes and leaving every
-//! filesystem dirty. When guest state persists in a `disk` volume or `--disk` image, the owner
-//! first runs `vk-agent poweroff`, then waits up to [`STOP_GRACE`] for the VMM to exit before
-//! killing it. See the agent's `poweroff` module for init-specific behavior.
+//! filesystem dirty. For a writable `disk` or `overlay,persist` volume, `--disk` image or
+//! persistent root, request `vk-agent poweroff` and allow up to [`STOP_GRACE`] before killing
+//! the VMM. On Ctrl-C during primary boot, press the power button first if the agent has yet
+//! to answer. See the agent's `poweroff` module for init-specific behavior.
 //!
 //! A guest whose agent cannot be reached still gets an orderly stop: [`press_power_button`]
 //! SIGTERMs the VMM, whose libkrun boot child turns that into an ACPI power-button press.
@@ -56,30 +57,33 @@ fn power_off_then_kill_within(
     // lock rather than moved in: the kill that replaces the watcher needs it back.
     let guests: Vec<_> = vmms
         .iter_mut()
-        .map(|(name, addr, child)| (*name, *addr, Mutex::new(&mut **child)))
+        .map(|(name, addr, child)| {
+            let label = format!("service {name}");
+            (*name, label, *addr, Mutex::new(&mut **child))
+        })
         .collect();
     std::thread::scope(|s| {
         let watchers: Vec<_> = guests
             .iter()
-            .map(|(name, addr, child)| {
+            .map(|(name, label, addr, child)| {
                 let watcher = std::thread::Builder::new().spawn_scoped(s, move || {
-                    watch_stop(name, addr, &mut lock(child), deadline, refused_wait)
+                    watch_stop(label, addr, &mut lock(child), None, deadline, refused_wait)
                 });
                 // Without a watcher, kill it now rather than after the others are joined.
                 let watcher = watcher.map_err(|e| {
                     let why = format!("no thread to stop it ({e})");
-                    kill_for(name, &mut lock(child), why)
+                    kill_for(label, &mut lock(child), why)
                 });
-                (*name, child, watcher)
+                (*name, label, child, watcher)
             })
             .collect();
         watchers
             .into_iter()
-            .filter_map(|(name, child, watcher)| {
+            .filter_map(|(name, label, child, watcher)| {
                 let killed = match watcher {
                     Ok(watcher) => watcher.join().unwrap_or_else(|_| {
                         let why = "its stop watcher panicked".to_string();
-                        Some(kill_for(name, &mut lock(child), why))
+                        Some(kill_for(label, &mut lock(child), why))
                     }),
                     Err(why) => Some(why),
                 };
@@ -95,19 +99,80 @@ fn lock<'a, 'c>(child: &'a Mutex<&'c mut Child>) -> MutexGuard<'a, &'c mut Child
     child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Report `why` service `name` is killed, kill it, and return the reason.
-fn kill_for(name: &str, child: &mut Child, why: String) -> String {
-    eprintln!("virtkit: service {name}: {why} — killing the VM");
+/// Log `why`, kill and reap `guest`, and return the reason.
+fn kill_for(guest: &str, child: &mut Child, why: String) -> String {
+    eprintln!("virtkit: {guest}: {why} — killing the VM");
     kill_and_reap(child);
     why
 }
 
-/// Ask guest `name` at `addr` to power off, then retry after each reset until its VMM exits
-/// or its [`Watch`] expires. Return why the VMM had to be killed, if it had to.
-fn watch_stop(
-    name: &str,
+/// Primary guest state when [`power_off_run_vm`] starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RunVm {
+    /// Ctrl-C arrived before the agent answered. Allow [`BOOTING_WAIT`] in case the guest
+    /// is still booting. It may have hung or crashed.
+    Booting,
+    /// The agent answered or still has the full grace to answer.
+    Up,
+    /// The agent answered earlier but refused poweroff or could no longer be reached.
+    Refused,
+}
+
+/// Shorter [`REFUSED_WAIT`] for a guest interrupted during boot. It has little to save,
+/// so allow only enough time for a nearly complete boot to finish.
+const BOOTING_WAIT: Duration = Duration::from_secs(3);
+
+/// Shut down the primary as [`power_off_then_kill`] does services. If the agent cannot
+/// accept the request, press the ACPI power button so a guest that lost only its agent can
+/// still shut down within [`STOP_GRACE`]. Call outside any runtime. This blocks on its own.
+pub fn power_off_run_vm(addr: &SocketAddr, child: &mut Child, was: RunVm) {
+    power_off_run_vm_within(addr, child, was, BOOTING_WAIT);
+}
+
+fn power_off_run_vm_within(
     addr: &SocketAddr,
     child: &mut Child,
+    was: RunVm,
+    booting_wait: Duration,
+) {
+    // A reaped child's PID may already belong to another process.
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let asked = match was {
+        RunVm::Booting => Err(anyhow::anyhow!("it has not answered yet")),
+        RunVm::Refused => Ok(false),
+        RunVm::Up => own_runtime()
+            .map_err(Into::into)
+            .and_then(|rt| rt.block_on(ask_unless_ended(addr, REQUEST_BUDGET))),
+    };
+    if !matches!(asked, Ok(true)) {
+        press_power_button(child);
+    }
+    let wait = match was {
+        RunVm::Booting => booting_wait,
+        // The guest may be shutting down despite a lost reply or in response to the button.
+        RunVm::Up | RunVm::Refused => STOP_GRACE,
+    };
+    let deadline = Instant::now() + STOP_GRACE;
+    watch_stop("run VM", addr, child, Some(asked), deadline, wait);
+}
+
+/// Ask the guest at `addr` to power off. Treat interruption by [`end_now`] as refusal.
+async fn ask_unless_ended(addr: &SocketAddr, budget: Duration) -> Result<bool> {
+    tokio::select! {
+        asked = agent_command(addr, "poweroff", budget) => asked,
+        () = ended_now() => Ok(false),
+    }
+}
+
+/// Use the initial result `asked` or ask `guest` at `addr` to power off. Retry after each
+/// reset until the VMM exits or its [`Watch`] expires. Return the reason for any forced stop.
+fn watch_stop(
+    guest: &str,
+    addr: &SocketAddr,
+    child: &mut Child,
+    asked: Option<Result<bool>>,
     deadline: Instant,
     refused_wait: Duration,
 ) -> Option<String> {
@@ -122,22 +187,16 @@ fn watch_stop(
         Ok(rt) => rt,
         Err(e) => {
             let why = format!("no runtime to stop it ({e})");
-            return Some(kill_for(name, child, why));
+            return Some(kill_for(guest, child, why));
         }
     };
-    let ask = |budget| {
-        rt.block_on(async {
-            tokio::select! {
-                asked = agent_command(addr, "poweroff", budget) => asked,
-                () = ended_now() => Ok(false),
-            }
-        })
-    };
-    let mut watch = Watch::new(ask(REQUEST_BUDGET), Instant::now(), deadline, refused_wait);
+    let ask = |budget| rt.block_on(ask_unless_ended(addr, budget));
+    let asked = asked.unwrap_or_else(|| ask(REQUEST_BUDGET));
+    let mut watch = Watch::new(asked, Instant::now(), deadline, refused_wait);
     let mut next_probe = Instant::now();
     loop {
         if ending_now() {
-            return Some(kill_for(name, child, "asked again to stop".into()));
+            return Some(kill_for(guest, child, "asked again to stop".into()));
         }
         let now = Instant::now();
         let answers = (now >= next_probe).then(|| {
@@ -153,7 +212,7 @@ fn watch_stop(
             Action::Ask => watch.asked(ask(
                 REQUEST_BUDGET.min(watch.until.saturating_duration_since(now))
             )),
-            Action::Kill(why) => return Some(kill_for(name, child, why)),
+            Action::Kill(why) => return Some(kill_for(guest, child, why)),
             Action::Reaped => {
                 kill_and_reap(child);
                 return None;
@@ -354,14 +413,16 @@ pub fn cut_power_all(children: &mut [Child]) {
     children.iter_mut().for_each(cut_power);
 }
 
-/// Before exit, end child processes and their VMs as [`kill_and_reap`] does, including
-/// children other threads are still starting. Parent death alone leaves VMs running if
-/// guests ignore the power button. Child owners remain responsible for reaping them.
-pub fn end_children() {
+/// Before exit or leaving start threads behind, end child VMs as [`kill_and_reap`] does.
+/// A guest that ignores the power button can outlive the run after parent death. Spare
+/// unrelated children such as detached gc and jobs inherited from the shell that execed
+/// this process. VM owners still reap their children.
+pub fn end_child_vms() {
     let deadline = Instant::now() + END_GRACE;
     let mut asked = std::collections::HashSet::new();
     loop {
-        let left = children();
+        let mut left = children();
+        left.retain(|&pid| crate::vmm::is_vmm(pid));
         if left.is_empty() {
             return;
         }
@@ -414,36 +475,8 @@ fn end_and_reap(child: &mut Child, sig: libc::c_int) {
     let _ = child.wait();
 }
 
-/// Ask the guest at `addr` to power off and report whether it accepted — for a single guest,
-/// such as a `vk run` VM. A refusal (unreachable guest, no thread) is logged, and the caller
-/// kills the VMM, the power cut this exists to avoid.
-pub fn request_poweroff(addr: &SocketAddr) -> bool {
-    let addr = addr.clone();
-    let request =
-        on_own_runtime(
-            move || async move { agent_command(&addr, "poweroff", REQUEST_BUDGET).await },
-        );
-    let outcome = match request {
-        Ok(request) => request
-            .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("the request panicked"))),
-        Err(e) => {
-            eprintln!(
-                "virtkit: run VM: no thread for the poweroff request ({e}) — killing the VM instead"
-            );
-            return false;
-        }
-    };
-    match outcome {
-        Ok(accepted) => accepted,
-        Err(e) => {
-            eprintln!("virtkit: run VM: poweroff request failed ({e:#}) — killing the VM instead");
-            false
-        }
-    }
-}
-
-/// [`request_poweroff`] for a caller on its own runtime, whose futures stay polled meanwhile.
+/// Ask the `vk run` guest at `addr` to power off. Return whether it accepted and log
+/// any error sending the request.
 pub async fn ask_poweroff(addr: &SocketAddr) -> bool {
     match agent_command(addr, "poweroff", REQUEST_BUDGET).await {
         Ok(accepted) => accepted,
@@ -556,12 +589,15 @@ fn wait_closed(fds: [RawFd; 2]) -> Vec<RawFd> {
 /// Wait for SIGTERM, as sent by `vk stop` and `vk publish stop`.
 /// If the handler cannot be installed, wait forever and leave SIGTERM's default termination
 /// in place.
-pub async fn terminate_signal() {
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut sig) => {
-            sig.recv().await;
+pub fn terminate_signal() -> impl Future<Output = ()> {
+    let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+    async {
+        match signal {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending().await,
         }
-        Err(_) => std::future::pending().await,
     }
 }
 
@@ -609,7 +645,8 @@ pub fn end_now() {
     ENDING_NOW.store(true, Ordering::SeqCst);
 }
 
-fn ending_now() -> bool {
+/// Whether [`end_now`] was called.
+pub fn ending_now() -> bool {
     ENDING_NOW.load(Ordering::SeqCst)
 }
 
@@ -769,6 +806,30 @@ mod tests {
         }
     }
 
+    /// A guest whose agent cannot be asked acts on its power button.
+    #[test]
+    fn a_run_vm_without_an_agent_has_its_power_button_pressed() {
+        use std::io::BufRead;
+        use std::os::unix::process::ExitStatusExt;
+        let dir = vk_testtmp::Scratch::dir("power-button");
+        let addr = crate::vmm::exec_addr(&dir.join("vsock.sock"), EXEC_PORT);
+        for was in [RunVm::Booting, RunVm::Up, RunVm::Refused] {
+            let mut vmm = crate::testchild::Kept::spawn(
+                std::process::Command::new("sh")
+                    .args([
+                        "-c",
+                        "trap 'exit 7' TERM; echo; while :; do sleep 0.1; done",
+                    ])
+                    .stdout(std::process::Stdio::piped()),
+            );
+            let mut out = std::io::BufReader::new(vmm.stdout.take().unwrap());
+            out.read_line(&mut String::new()).unwrap();
+            power_off_run_vm_within(&addr, &mut vmm, was, STOP_GRACE);
+            let status = vmm.try_wait().unwrap().unwrap();
+            assert_eq!((status.code(), status.signal()), (Some(7), None), "{was:?}");
+        }
+    }
+
     #[test]
     fn power_off_then_kill_reports_a_guest_that_could_not_be_asked() {
         // With no VMM socket, poweroff is refused immediately. Kill the guest after its
@@ -790,18 +851,30 @@ mod tests {
         assert!(child.try_wait().unwrap().is_some());
     }
 
-    /// In a process of its own: it ends every child of the one it runs in.
+    /// Run separately because the test ends every child VM in this process.
     #[test]
-    fn an_exiting_process_ends_every_child() {
-        if crate::testchild::rerun_alone("shutdown::tests::an_exiting_process_ends_every_child") {
+    fn an_exiting_process_ends_its_vms_and_no_other_child() {
+        if crate::testchild::rerun_alone(
+            "shutdown::tests::an_exiting_process_ends_its_vms_and_no_other_child",
+        ) {
             return;
         }
-        let mut left: Vec<_> = (0..2).map(|_| spawn("sleep", &["3600"])).collect();
-        end_children();
-        assert!(children().is_empty());
-        for child in &mut left {
-            assert!(child.try_wait().unwrap().is_some());
+        let mut vms: Vec<_> = (0..2)
+            .map(|_| {
+                crate::testchild::Kept::spawn(
+                    std::process::Command::new("sleep")
+                        .arg("3600")
+                        .env(crate::vmm::BOOT_SPEC_ENV, "{}"),
+                )
+            })
+            .collect();
+        let mut other = spawn("sleep", &["3600"]);
+        end_child_vms();
+        for vm in &mut vms {
+            assert!(vm.try_wait().unwrap().is_some());
         }
+        assert!(other.try_wait().unwrap().is_none());
+        kill_and_reap(&mut other);
     }
 
     /// In a process of its own: nothing takes [`end_now`] back.

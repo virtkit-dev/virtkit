@@ -61,7 +61,7 @@ use vk_disk::ext4_read;
 use vk_disk::{ext4, initramfs, qcow2, vmdk};
 use vk_guest::{qga, sshagent, sshconf, wineval, winexec};
 use vk_host::{
-    blockrt, cachelock, consolelog, detach, hostpolicy, prio, quiet, scratch, shell, spawn,
+    blockrt, cachelock, consolelog, detach, exec, hostpolicy, prio, quiet, scratch, shell, spawn,
     statefile, task, term, termclean, vmmctl, wsl,
 };
 use vk_image::{cachedest, files, image, oci, registry, regproxy, sharedcache, source};

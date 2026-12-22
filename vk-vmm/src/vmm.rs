@@ -35,6 +35,11 @@ fn is_vmm_environ(environ: &[u8]) -> bool {
     })
 }
 
+/// Return false if `pid` is not a VMM or its environment is unreadable.
+pub fn is_vmm(pid: i32) -> bool {
+    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| is_vmm_environ(&env))
+}
+
 /// Find the primary, compose service and build VMMs under `root` by their boot
 /// environments. Skip processes whose environments cannot be read. A rebootable VM has
 /// a keeper and a boot child (see `libkrun_sys::keep`), returned in that order. Other
@@ -42,9 +47,7 @@ fn is_vmm_environ(environ: &[u8]) -> bool {
 pub fn processes_under(root: i32) -> Vec<i32> {
     crate::usage::descendants_of(root)
         .into_iter()
-        .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| is_vmm_environ(&env))
-        })
+        .filter(|&pid| is_vmm(pid))
         .collect()
 }
 
