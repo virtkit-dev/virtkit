@@ -124,6 +124,14 @@ All notable changes to virtkit will be documented in this file.
   the compose file, it uses the bundle's setting or 4G instead of assuming 1G.
 - **Registry gc keeps an expired tag, its manifest and its layers** if a pull uses the
   tag before gc makes its final check for removal.
+- **`vk-registry serve` keeps a configured `accounts_db` in the default store.** Starting
+  with 0.117.0, `serve` could move the store's `accounts` or `hub` directory to
+  `$XDG_DATA_HOME/virtkit/registry-server` (normally `~/.local/share/virtkit/registry-server`)
+  and start with an empty database. `serve` reports any other database at the same relative
+  path there. To recover the original, stop the server and set aside the database at
+  `accounts_db`. Only that database holds accounts created since the move. Move everything
+  in `registry-server/accounts` or `registry-server/hub` back to the matching directory in
+  the store, then remove the empty source directory.
 
 ## [0.140.1] - 2026-12-21
 

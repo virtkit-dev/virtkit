@@ -530,7 +530,9 @@ default store, including through an alias, keeps its accounts database and hub e
 under `$XDG_DATA_HOME/virtkit/registry-server/{accounts,hub}`. `serve` moves there, by one
 rename, either one an older release kept inside the store, when its user owns the store
 and no other process holds the accounts database; otherwise the server uses it where it
-is, and a note says where to move it while no server runs.
+is, and a note says where to move it while no server runs. If `accounts_db` points inside
+either directory in the store, `serve` leaves that directory in place and reports any
+other database at the same relative path under `registry-server`.
 
 ### Locks of a local store
 

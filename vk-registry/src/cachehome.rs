@@ -233,8 +233,8 @@ fn server_dir_in(data: &Path, cache: &Path, root: &Path, item: &str) -> PathBuf 
             Outcome::DurableInCache,
             &in_store,
             &kept,
-            "virtkit: note: {old} holds registry server state inside the store; move it to \
-             {new} while no server runs",
+            "virtkit: note: {old} holds registry server state inside the store; unless a \
+             server's accounts_db names a database in it, move it to {new} while no server runs",
             "",
         );
         return in_store;
@@ -250,13 +250,15 @@ const SERVER_STATE: [&str; 2] = ["accounts", "hub"];
 /// `$XDG_DATA_HOME/virtkit/registry-server`, where [`server_dir`] looks first, so the store
 /// is a cache again. Each moves by one rename, only on the same filesystem and while no
 /// process holds its accounts db; otherwise it is left, and used, where it is, with a note.
-pub fn adopt_server_state(root: &Path) {
+/// Keep the directory where this server opens `accounts_db`. Other servers'
+/// configurations are unknown.
+pub fn adopt_server_state(root: &Path, accounts_db: Option<&Path>) {
     if let (Some(data), Some(cache)) = (data_base(), cache_base()) {
-        adopt_in(&data, &cache, root);
+        adopt_in(&data, &cache, root, accounts_db);
     }
 }
 
-fn adopt_in(data: &Path, cache: &Path, root: &Path) {
+fn adopt_in(data: &Path, cache: &Path, root: &Path, accounts_db: Option<&Path>) {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let default = [data.join(REGISTRY), cache.join(REGISTRY)];
     if !default.iter().any(|d| same_entry(root, d)) {
@@ -270,6 +272,9 @@ fn adopt_in(data: &Path, cache: &Path, root: &Path) {
     let home = data.join(SERVER_HOME);
     for item in SERVER_STATE {
         let (from, to) = (root.join(item), home.join(item));
+        if accounts_db.is_some_and(|db| below(db, &from).is_some()) {
+            continue;
+        }
         let is_dir = std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir());
         if !is_dir || std::fs::symlink_metadata(&to).is_ok() {
             continue;
@@ -286,7 +291,8 @@ fn adopt_in(data: &Path, cache: &Path, root: &Path) {
                         &from,
                         &to,
                         "virtkit: note: {old} holds registry server state inside the store, and \
-                         a running server holds it; move it to {new} while none runs",
+                         a running server holds it; unless a server's accounts_db names a \
+                         database in it, move it to {new} while none runs",
                         "",
                     );
                     continue;
@@ -313,11 +319,69 @@ fn adopt_in(data: &Path, cache: &Path, root: &Path) {
                 &from,
                 &to,
                 "virtkit: note: {old} holds registry server state inside the store, and could \
-                 not be moved to {new} ({detail}); move it there while no server runs",
+                 not be moved to {new} ({detail}); unless a server's accounts_db names a \
+                 database in it, move it there while no server runs",
                 &e.to_string(),
             ),
         }
     }
+}
+
+/// If `accounts_db` is under `accounts/` or `hub/` in the default store, report a
+/// second database at the same relative path under `registry-server`. An earlier
+/// `serve` may have moved the original there and opened an empty db in its place.
+pub fn note_moved_accounts(root: &Path, accounts_db: Option<&Path>) {
+    if let (Some(data), Some(cache), Some(db)) = (data_base(), cache_base(), accounts_db) {
+        note_moved_in(&data, &cache, root, db);
+    }
+}
+
+fn note_moved_in(data: &Path, cache: &Path, root: &Path, accounts_db: &Path) {
+    let default = [data.join(REGISTRY), cache.join(REGISTRY)];
+    if !default.iter().any(|d| same_entry(root, d)) {
+        return;
+    }
+    for item in SERVER_STATE {
+        let (from, to) = (root.join(item), data.join(SERVER_HOME).join(item));
+        let Some(at) = below(accounts_db, &from) else {
+            continue;
+        };
+        let other = to.join(at);
+        if other.is_file() && !same_entry(&other, accounts_db) {
+            report(
+                Outcome::ConfiguredInStore,
+                accounts_db,
+                &other,
+                "virtkit: note: accounts_db is {old}, but an earlier release may have moved \
+                 that database to {new}; if accounts are missing, stop the server, set the \
+                 current database aside and move the other one back",
+                "",
+            );
+        }
+    }
+}
+
+/// Return `path` relative to `dir` if it lies below `dir`, otherwise `None`. The path need
+/// not exist. Follow parent symlinks except dangling ones. The accounts db cannot open
+/// through a dangling link or a symlink at `path` itself.
+fn below(path: &Path, dir: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let (parent, name) = (path.parent()?, path.file_name()?);
+    // Resolve the longest existing prefix, then handle `..` lexically.
+    let (mut resolved, rest) = parent.ancestors().find_map(|up| {
+        let rest = parent.strip_prefix(up).ok()?;
+        Some((std::fs::canonicalize(up).ok()?, rest))
+    })?;
+    for c in rest.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            c => resolved.push(c),
+        }
+    }
+    let up = resolved.ancestors().find(|up| same_entry(up, dir))?;
+    Some(resolved.strip_prefix(up).ok()?.join(name))
 }
 
 /// `<from_dir>/<name>` renamed to `<to_dir>/<name>`, never replacing what is there.
@@ -361,7 +425,7 @@ fn settle(old_base: &Path, new_base: &Path, name: &str, keep: &[PathBuf]) -> Hom
     }
     let outcome = relocate(old_base, new_base, name);
     let (line, detail) = match &outcome {
-        Outcome::Settled | Outcome::DurableInCache => (None, ""),
+        Outcome::Settled | Outcome::DurableInCache | Outcome::ConfiguredInStore => (None, ""),
         Outcome::Moved => (
             Some("virtkit: moved {old} to {new}, leaving a link behind"),
             "",
@@ -441,9 +505,11 @@ fn fill(line: &str, old: &Path, new: &Path, detail: &str) -> String {
     out
 }
 
+/// Outcomes reported by this process, keyed by destination.
+static TOLD: Mutex<Vec<(PathBuf, Outcome)>> = Mutex::new(Vec::new());
+
 /// Whether this process has yet to say anything of `kind` about `new`.
 fn first_time(kind: Outcome, new: &Path) -> bool {
-    static TOLD: Mutex<Vec<(PathBuf, Outcome)>> = Mutex::new(Vec::new());
     let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
     if told.iter().any(|(p, k)| p == new && *k == kind) {
         return false;
@@ -471,6 +537,8 @@ enum Outcome {
     Failed(String),
     /// [`server_dir`]'s note.
     DurableInCache,
+    /// [`note_moved_accounts`]'s note.
+    ConfiguredInStore,
 }
 
 impl Outcome {
@@ -1518,7 +1586,7 @@ mod tests {
         }
         let named = b.root.join("named");
         std::fs::create_dir_all(named.join("hub")).unwrap();
-        adopt_in(&b.old, &b.new, &named);
+        adopt_in(&b.old, &b.new, &named, None);
         assert!(
             is_real_dir(&named.join("hub")),
             "a store it was given keeps its state"
@@ -1533,7 +1601,7 @@ mod tests {
             unsafe { libc::flock(running.as_raw_fd(), libc::LOCK_EX) },
             0
         );
-        adopt_in(&b.old, &b.new, &store);
+        adopt_in(&b.old, &b.new, &store, None);
         let home = b.old.join(SERVER_HOME);
         assert!(is_real_dir(&store.join("accounts")));
         assert_eq!(
@@ -1556,9 +1624,9 @@ mod tests {
         running.unlock().unwrap();
         drop(running);
         fail_next(libc::EXDEV);
-        adopt_in(&b.old, &b.new, &store);
+        adopt_in(&b.old, &b.new, &store, None);
         assert!(is_real_dir(&store.join("accounts")));
-        adopt_in(&b.old, &b.new, &store);
+        adopt_in(&b.old, &b.new, &store, None);
         assert!(!store.join("accounts").exists());
         assert_eq!(
             std::fs::read(home.join("accounts/accounts.db")).unwrap(),
@@ -1568,6 +1636,137 @@ mod tests {
             server_dir_in(&b.old, &b.new, &store, "accounts"),
             home.join("accounts")
         );
+    }
+
+    /// A configured path keeps the accounts directory in place even through an alias or
+    /// before the db exists. The hub state still moves. A path elsewhere lets both move.
+    #[test]
+    fn a_configured_accounts_db_is_not_moved() {
+        let b = Fx::new("adopt-configured");
+        let store = b.new.join(REGISTRY);
+        for item in SERVER_STATE {
+            std::fs::create_dir_all(store.join(item)).unwrap();
+        }
+        let below = store.join("accounts/below");
+        std::fs::create_dir(&below).unwrap();
+        let (to_store, to_below) = (b.root.join("to-store"), b.root.join("to-below"));
+        symlink(&store, &to_store).unwrap();
+        symlink(&below, &to_below).unwrap();
+        let home = b.old.join(SERVER_HOME);
+
+        let db = store.join("accounts/accounts.db");
+        adopt_in(&b.old, &b.new, &store, Some(&db));
+        assert!(is_real_dir(&store.join("accounts")));
+        assert!(is_real_dir(&home.join("hub")));
+
+        std::fs::write(&db, b"db").unwrap();
+        for named in [
+            db.clone(),
+            to_store.join("accounts/accounts.db"),
+            to_below.join("accounts.db"),
+        ] {
+            adopt_in(&b.old, &b.new, &store, Some(&named));
+            assert_eq!(std::fs::read(&db).unwrap(), b"db", "{}", named.display());
+            assert!(!home.join("accounts").exists(), "{}", named.display());
+        }
+        adopt_in(&b.old, &b.new, &store, Some(&b.root.join("a.db")));
+        assert_eq!(
+            std::fs::read(home.join("accounts/accounts.db")).unwrap(),
+            b"db"
+        );
+        assert!(!store.join("accounts").exists());
+    }
+
+    /// Report a possible earlier move without changing either db. The note disappears once
+    /// the db moves back or the store's directory links to the one in the data dir.
+    #[test]
+    fn a_configured_accounts_db_moved_earlier_is_noted() {
+        for (n, (at, made_again)) in [
+            ("accounts/accounts.db", true),
+            ("accounts/accounts.db", false),
+            ("accounts/below/accounts.db", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let b = Fx::new(&format!("adopt-moved-{n}"));
+            let store = b.new.join(REGISTRY);
+            std::fs::create_dir_all(&store).unwrap();
+            let db = store.join(at);
+            let moved = b.old.join(SERVER_HOME).join(at);
+            std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+            if made_again {
+                std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+                std::fs::write(&db, b"empty").unwrap();
+            }
+            note_moved_in(&b.old, &b.new, &store, &db);
+            assert!(!told(&moved), "the data dir holds no other");
+            std::fs::write(&moved, b"moved").unwrap();
+            adopt_in(&b.old, &b.new, &store, Some(&db));
+            note_moved_in(&b.old, &b.new, &store, &b.root.join("accounts.db"));
+            assert!(!told(&moved), "a db named elsewhere was not moved");
+            note_moved_in(&b.old, &b.new, &store, &db);
+            assert!(told(&moved));
+            assert_eq!(std::fs::read(&moved).unwrap(), b"moved");
+            assert_eq!(std::fs::read(&db).is_ok(), made_again);
+        }
+
+        let b = Fx::new("adopt-linked");
+        let store = b.new.join(REGISTRY);
+        let moved = b.old.join(SERVER_HOME).join("accounts/accounts.db");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        std::fs::write(&moved, b"moved").unwrap();
+        symlink(moved.parent().unwrap(), store.join("accounts")).unwrap();
+        note_moved_in(&b.old, &b.new, &store, &store.join("accounts/accounts.db"));
+        assert!(!told(&moved));
+    }
+
+    /// Whether [`note_moved_in`] reported `other`.
+    fn told(other: &Path) -> bool {
+        TOLD.lock()
+            .unwrap()
+            .iter()
+            .any(|(p, k)| p == other && *k == Outcome::ConfiguredInStore)
+    }
+
+    #[test]
+    fn a_path_below_a_directory_is_told_from_its_neighbours() {
+        let b = Fx::new("below");
+        let dir = b.root.join("store/accounts");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(b.root.join("store/hub")).unwrap();
+        symlink(dir.join("sub"), b.root.join("link")).unwrap();
+        for path in [
+            "store/accounts/a.db",
+            "store/accounts/not/there/a.db",
+            "store/hub/../accounts/a.db",
+            "store/gone/../accounts/a.db",
+            "link/a.db",
+            "link/not/there/a.db",
+        ] {
+            assert!(below(&b.root.join(path), &dir).is_some(), "{path}");
+        }
+        for path in [
+            "store/accounts",
+            "store/accounts2/a.db",
+            "store/a.db",
+            "store/accounts/../a.db",
+        ] {
+            assert!(below(&b.root.join(path), &dir).is_none(), "{path}");
+        }
+        assert_eq!(
+            below(&b.root.join("link/not/a.db"), &dir).unwrap(),
+            Path::new("sub/not/a.db")
+        );
+        let missing = b.root.join("store/missing");
+        assert_eq!(
+            below(&missing.join("a.db"), &missing).unwrap(),
+            Path::new("a.db")
+        );
+        let cwd = std::env::current_dir().unwrap();
+        assert!(below(Path::new("a.db"), &cwd).is_some());
+        assert!(below(Path::new("a.db"), &dir).is_none());
     }
 
     #[test]

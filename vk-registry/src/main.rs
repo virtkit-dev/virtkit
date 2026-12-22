@@ -387,6 +387,8 @@ struct StoreArgs {
     // typed, so it wins quietly instead — the way --config wins over the default root.
     /// Accounts db [default: --config's accounts_db, else <root>/accounts/accounts.db]
     ///
+    /// For the default root, the default is under $XDG_DATA_HOME/virtkit/registry-server.
+    ///
     /// The one selector with no environment variable of its own: it outranks the others, so
     /// a path left in the environment would decide the db against a --config typed by hand.
     #[arg(long, global = true, value_name = "FILE")]

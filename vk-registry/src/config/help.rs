@@ -94,7 +94,8 @@ const KEYS: &[Key] = &[
         table: Table::Top,
         name: "accounts_db",
         help: "accounts database, in accounts mode only\n\
-               [default: <root>/accounts/accounts.db]",
+               [default: <root>/accounts/accounts.db; for the default root,\n\
+               $XDG_DATA_HOME/virtkit/registry-server/accounts/accounts.db]",
     },
     Key {
         table: Table::Top,

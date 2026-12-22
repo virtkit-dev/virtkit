@@ -2201,3 +2201,51 @@ async fn a_cross_site_write_is_refused_on_an_open_server() {
     assert_eq!(resp.status(), 200);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `serve` keeps the accounts directory in the default store and opens `accounts_db` there.
+/// The hub state still moves to the data dir.
+#[test]
+fn serve_leaves_a_configured_accounts_db_in_the_default_store() {
+    let dir = tmp("configured-db");
+    let (data, cache) = (dir.join("data"), dir.join("cache"));
+    let store = cache.join("virtkit/registry");
+    let accounts = store.join("accounts");
+    for d in [&accounts, &store.join("hub"), &data] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(accounts.join("kept"), b"").unwrap();
+    let secret = dir.join("oidc-secret");
+    std::fs::write(&secret, "s3cr3t\n").unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "addr = \"127.0.0.1:0\"\nmode = \"accounts\"\naccounts_db = {:?}\n\
+             [oidc]\nissuer = \"https://login.example.com\"\nclient_id = \"vk-registry\"\n\
+             client_secret_file = {secret:?}\npublic_url = \"https://registry.internal\"\n",
+            accounts.join("accounts.db"),
+        ),
+    )
+    .unwrap();
+    let mut serve = vk_testchild::Kept::spawn(
+        std::process::Command::new(env!("CARGO_BIN_EXE_vk-registry"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .env_remove("VK_REGISTRY_ROOT")
+            .env("HOME", &dir)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CACHE_HOME", &cache),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !accounts.join("accounts.db").exists() {
+        assert!(serve.try_wait().unwrap().is_none(), "serve exited");
+        assert!(std::time::Instant::now() < deadline, "no accounts db");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(accounts.join("kept").exists(), "the directory was moved");
+    let home = data.join("virtkit/registry-server");
+    assert!(home.join("hub").is_dir(), "the hub's state was not moved");
+    assert!(!home.join("accounts").exists());
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&dir);
+}

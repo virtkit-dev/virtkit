@@ -4206,8 +4206,9 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
     }
     // Not in a hand-over, when the registry handing over may still use the state where it is.
     if std::env::var_os(vk_peer::handoff::ENV).is_none() {
-        cachehome::adopt_server_state(&cfg.root);
+        cachehome::adopt_server_state(&cfg.root, cfg.accounts_db.as_deref());
     }
+    cachehome::note_moved_accounts(&cfg.root, cfg.accounts_db.as_deref());
     // What a registry handing over to this release passed it: its sockets, its lock table.
     let mut taken = handover::Taken::from_env();
     for problem in &taken.problems {
