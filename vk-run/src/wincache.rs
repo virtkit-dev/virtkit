@@ -470,7 +470,7 @@ pub fn gc_all(root: &Path, idle: std::time::Duration) {
                 gc(&scopes.join(name), idle);
             }
         }
-        Err(e) => eprintln!("virtkit: warning: Windows cache: scopes not swept: {e:#}"),
+        Err(e) => warn(&format!("scopes not swept: {e:#}")),
     }
 }
 
@@ -487,7 +487,7 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
     let mut kinds = match list_chained(root) {
         Ok(kinds) => kinds,
         Err(e) => {
-            eprintln!("virtkit: warning: Windows cache: not swept: {e:#}");
+            warn(&format!("not swept: {e:#}"));
             return;
         }
     };
@@ -496,10 +496,7 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
         // Media and ISOs back no other entries, so skip only what cannot be read.
         match list_dir(&kind, warn_unseen) {
             Ok(entries) => kinds.push((kind, entries)),
-            Err(e) => eprintln!(
-                "virtkit: warning: Windows cache: {} alone not swept: {e:#}",
-                kind.display()
-            ),
+            Err(e) => warn(&format!("{} alone not swept: {e:#}", kind.display())),
         }
     }
     // First every idle entry nobody holds is locked, and stays locked to the end: a build
@@ -525,6 +522,27 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
                             remove_sidecars(&lock, &used);
                         }
                     });
+                } else if let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".inuse"))
+                    && gone(&kind.join(key))
+                    && gone(&sidecars(&kind.join(key)).1)
+                {
+                    // An interrupted removal can leave just the lock file.
+                    let entry = kind.join(key);
+                    let held = crate::cachelock::try_exclusive(&sidecars(&entry).0);
+                    clear_taken(&entry, held.as_ref());
+                }
+                continue;
+            }
+            // Finish interrupted removals under the original key's lock.
+            if let Some(key) = name.to_str().and_then(|n| n.strip_suffix(DOOMED)) {
+                let entry = kind.join(key);
+                let held = crate::cachelock::try_exclusive(&sidecars(&entry).0);
+                if held.is_some() {
+                    match std::fs::remove_dir_all(&dir) {
+                        Ok(()) => freed = freed.saturating_add(1),
+                        Err(e) => warn(&format!("removing {}: {e}", dir.display())),
+                    }
+                    clear_taken(&entry, held.as_ref());
                 }
                 continue;
             }
@@ -567,19 +585,13 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
             Err(e) if crate::cachelock::is_not_found(&e) => {
                 // An entry a concurrent sweep took is no news.
                 if dir.exists() {
-                    eprintln!(
-                        "virtkit: warning: Windows cache: {}: {e:#}; its chain ends there",
-                        dir.display()
-                    );
+                    warn(&format!("{}: {e:#}; its chain ends there", dir.display()));
                 }
             }
             // A disk whose chain cannot be read keeps the whole cache: what it stands on is
             // unknown.
             Err(e) => {
-                eprintln!(
-                    "virtkit: warning: Windows cache: no entry reclaimed: {}: {e:#}",
-                    dir.display()
-                );
+                warn(&format!("no entry reclaimed: {}: {e:#}", dir.display()));
                 return;
             }
         }
@@ -596,7 +608,7 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
         match remove_entry(&dir) {
             Ok(()) => freed = freed.saturating_add(1),
             Err(e) => {
-                eprintln!("virtkit: warning: Windows cache: {e:#}");
+                warn(&format!("{e:#}"));
                 // A surviving entry with an unknown chain may need any remaining candidate.
                 if !gone(&dir) {
                     let Some(chain) = chain else {
@@ -611,10 +623,10 @@ pub fn gc(root: &Path, idle: std::time::Duration) {
     }
     let chunks = sweep_chunks(root, idle, now);
     if freed > 0 || chunks > 0 {
-        eprintln!(
+        say(format_args!(
             "virtkit: Windows cache: reclaimed {freed} entries and {chunks} chunks idle for {}s",
             idle.as_secs()
-        );
+        ));
     }
 }
 
@@ -683,28 +695,71 @@ fn list_dir(
     Ok(listed)
 }
 
+/// Suppress repeated Windows cache warnings across the node's periodic sweeps.
+/// Each process tracks its own messages up to `TOLD_MAX`.
+pub fn warn(message: &str) {
+    if first_time(message) {
+        say(format_args!("virtkit: warning: Windows cache: {message}"));
+    }
+}
+
+/// Return true for a new warning. A new message beyond [`TOLD_MAX`] clears the set,
+/// so earlier warnings can recur.
+fn first_time(message: &str) -> bool {
+    static TOLD: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.len() >= TOLD_MAX && !told.contains(message) {
+        told.clear();
+    }
+    told.insert(message.to_string())
+}
+
+/// How many warnings [`first_time`] remembers.
+const TOLD_MAX: usize = 1024;
+
+/// Keep sweeping if writing to stderr fails. `eprintln!` would panic.
+fn say(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    // Nowhere left to report a failed write to.
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Warn and skip an unreadable entry when no other entry depends on it.
 fn warn_unseen(e: anyhow::Error) -> Result<()> {
-    eprintln!("virtkit: warning: Windows cache: passed over: {e:#}");
+    warn(&format!("passed over: {e:#}"));
     Ok(())
 }
 
+/// [`remove_entry`] appends this suffix to the key. Builds never use it for scratch,
+/// so a sweep can finish any process's interrupted removal.
+const DOOMED: &str = ".doomed";
+
 /// Remove `dir` and its sidecars under the caller's exclusive lock. Rename it first so no user
 /// sees a partial removal. A waiter acquires the unlinked lock file, retries through
-/// [`crate::cachelock::acquire_shared`], then finds the entry gone.
+/// [`crate::cachelock::acquire_shared`], then finds the entry gone. Remove sidecars last
+/// to hold the lock throughout. [`gc`] finishes interrupted removals.
 fn remove_entry(dir: &Path) -> Result<()> {
     let mut name = dir
         .file_name()
         .context("a cache entry with no name")?
         .to_os_string();
-    name.push(format!(".tmp-{}", std::process::id()));
+    name.push(DOOMED);
     let doomed = dir.with_file_name(name);
+    let clear = || match std::fs::remove_dir_all(&doomed) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", doomed.display()))
+        }
+        _ => Ok(()),
+    };
+    // A leftover directory can block the rename.
+    clear()?;
     std::fs::rename(dir, &doomed)
         .with_context(|| format!("renaming {} out of the way", dir.display()))?;
+    let removed = clear();
     let (lock, used) = sidecars(dir);
     remove_sidecars(&lock, &used);
-    // A part left behind is a dead process's scratch once this one is gone.
-    std::fs::remove_dir_all(&doomed).with_context(|| format!("removing {}", doomed.display()))
+    removed
 }
 
 /// Remove the entry `dir` now, as [`gc`] would, unless someone references it: for a build that
@@ -733,10 +788,7 @@ fn remove_sidecars(lock: &Path, used: &Path) {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!(
-                "virtkit: warning: Windows cache: removing {}: {e}",
-                path.display()
-            ),
+            Err(e) => warn(&format!("removing {}: {e}", path.display())),
         }
     }
 }
@@ -795,7 +847,7 @@ fn sweep_chunks(root: &Path, idle: std::time::Duration, now: std::time::SystemTi
         Ok(live) => live,
         // A hidden or unreadable view could reference any chunk.
         Err(e) => {
-            eprintln!("virtkit: warning: Windows cache: chunks not swept: {e:#}");
+            warn(&format!("chunks not swept: {e:#}"));
             return 0;
         }
     };
@@ -1558,13 +1610,50 @@ mod tests {
         let root = tmp.join("root");
         let (install, step) = install_and_step(&root);
         // Block the sweep's rename with a file at the destination.
-        let taken = step.with_file_name(format!("{}.tmp-{}", key(2), std::process::id()));
+        let taken = step.with_file_name(format!("{}{DOOMED}", key(2)));
         std::fs::write(&taken, b"").unwrap();
         gc(&root, IDLE);
         assert!(step.exists() && install.join(BUILT_DISK).exists());
         std::fs::remove_file(&taken).unwrap();
         gc(&root, IDLE);
         assert!(!step.exists() && !install.exists());
+    }
+
+    /// The next sweep finishes interrupted removals once the key is free. Leftovers
+    /// never protect a new entry under the same key. Live build scratch survives.
+    #[test]
+    fn an_interrupted_removal_is_finished() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-doomed");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        let doomed = |n| root.join("layers").join(format!("{}{DOOMED}", key(n)));
+        for n in [2, 3, 4] {
+            std::fs::create_dir_all(doomed(n)).unwrap();
+            std::fs::write(doomed(n).join(BUILT_DISK), b"").unwrap();
+        }
+        // Key 3 still has both sidecars. Key 5 has only the lock.
+        let left = |n| sidecars(&root.join("layers").join(key(n)));
+        for path in [left(3).0, left(3).1, left(5).0] {
+            std::fs::write(path, b"").unwrap();
+        }
+        let scratch = crate::winiso::scratch_beside(&step).unwrap();
+        let held = reference(&root.join("layers").join(key(4))).unwrap();
+        gc(&root, IDLE);
+        assert!(!step.exists() && !install.exists());
+        assert!(!doomed(2).exists() && !doomed(3).exists());
+        assert!(!left(5).0.exists());
+        assert!(doomed(4).exists() && scratch.exists());
+        drop(held);
+        gc(&root, IDLE);
+        assert!(!doomed(4).exists() && scratch.exists());
+        assert!(!left(3).0.exists() && !left(3).1.exists());
+    }
+
+    #[test]
+    fn a_warning_is_given_once() {
+        assert!(first_time("a_warning_is_given_once: one"));
+        assert!(!first_time("a_warning_is_given_once: one"));
+        assert!(first_time("a_warning_is_given_once: another"));
     }
 
     /// Remove layers top down regardless of listing order so a layer that survives
@@ -1586,9 +1675,7 @@ mod tests {
             tops.push(top.clone());
             under = top;
         }
-        let taken = root
-            .join("layers")
-            .join(format!("{}.tmp-{}", key(25), std::process::id()));
+        let taken = root.join("layers").join(format!("{}{DOOMED}", key(25)));
         std::fs::write(&taken, b"").unwrap();
         gc(&root, IDLE);
         assert!(tops.iter().all(|top| top.exists()));

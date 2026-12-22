@@ -259,14 +259,15 @@ build shares its layers as Linux build steps do (`wincache`):
 - **Scopes.** Such a build keeps its installs, settled bases and layers in its local scope's
   cache, `<cache>/windows/scopes/<scope>`, laid out as the host's own, and takes layers from
   its job's build cache, so no other project's or branch's build reuses them; media stay in
-  the host's media cache. The sweep after each Windows build walks every scope's cache.
+  the host's media cache. Each sweep walks every scope's cache.
 
 A store on disk — the builtin one, or a `cache_registry` naming a path — is not used: it would
 only hold a second copy of the host's own layer cache, and `--cache-registry` naming one is
 refused. A `--reinstall` never pulls the install: its keys count this host's reinstalls, which
 another host's count may match, so it installs again and pushes over what that host pushed.
 
-**Reclaiming.** A CI host sweeps its Windows cache after each Windows build: an entry nobody
+**Reclaiming.** A CI host sweeps its Windows cache after each successful CI Windows build.
+Fleet nodes also sweep their user's cache at startup and every 10 minutes. An entry nobody
 references and nobody used for `[executor] windows_cache_idle_secs` (7 days by default; `0` is
 refused, as a build drops its reference to the install under a layer it is publishing) goes
 (layers, installs, media, fetched ISOs), never one a kept layer stands on, then the chunks no
@@ -279,8 +280,9 @@ part of the cache on another disk. A build references each entry before it reads
 the sweep's lock, and fails with "gone from the Windows build cache; build again" when the
 sweep took it. The build holds its references until it finishes. A CI job holds its service's
 whole chain for the life of the job. A pull blocks chunk cleanup until it publishes its layer.
-A `vk build` bundle holds no references after the build ends. On a CI host it can no longer
-boot once the sweep reclaims its layers.
+`vk build` releases its references when the build ends. `vk run` holds none. On a CI host,
+the bundle cannot boot once the sweep reclaims its layers. A running VM can also get read
+errors if it needs a reclaimed chunk of a pulled layer.
 
 ## Tests
 

@@ -675,10 +675,10 @@ pub struct Executor {
     pub checkout_cache_idle_secs: Option<u64>,
     /// How long an entry of the host's Windows build cache (a layer, an install, a medium, a
     /// fetched ISO: tens of GB each, hours to make again) may go unused before the sweep a CI
-    /// host runs after each Windows build removes it; one a kept layer stands on stays. Unset
-    /// = 7 days. `0` is refused when the config loads: a build drops its reference to the
-    /// install under a layer it just published, and a sweep that scanned the layers before the
-    /// publish would then take that install at once.
+    /// host runs after each successful Windows build for a job removes it. Fleet nodes also
+    /// sweep every 10 minutes. Retained layers keep their backing entries. Defaults to 7 days.
+    /// Config loading rejects `0`. A sweep that scanned the layers before publication could
+    /// otherwise reclaim the new layer's install as soon as the build releases its reference.
     pub windows_cache_idle_secs: Option<std::num::NonZeroU64>,
     /// Approved sha256 digests for install media (ISOs, drivers) outside a placed job's Windows
     /// build context, fetched from the registry's file store or found in the host's media cache.

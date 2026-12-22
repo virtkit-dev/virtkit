@@ -9,6 +9,12 @@ All notable changes to virtkit will be documented in this file.
 - **A VM no longer fills the disk with logs if its network process dies.** Guest traffic
   could trigger a loop that logged tens of gigabytes in minutes. The error is now
   logged once and the guest's traffic is dropped.
+- **Fleet nodes reclaim their idle Windows build cache without waiting for another Windows
+  build.** Nodes remove layers, installs, media and failed builds' logs after `[executor]
+  windows_cache_idle_secs` of inactivity (7 days by default). This includes layers built with
+  `vk build` as the node's user. Rebuild bundles that lose their layers, or raise the limit
+  to keep them longer. For jobs that run less often, raise the limit or cache their layers
+  in a registry to avoid reinstalling Windows on every run.
 
 ## [0.141.0] - 2026-12-22
 

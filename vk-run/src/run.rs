@@ -1025,6 +1025,11 @@ pub fn windows_cache() -> Result<PathBuf> {
     Ok(vk_registry::cachehome::resolve("windows", &[])?.into_path())
 }
 
+/// Locate [`windows_cache`] for the node's sweep without moving it.
+pub fn located_windows_cache() -> Result<PathBuf> {
+    Ok(vk_registry::cachehome::locate("windows", &[])?.into_path())
+}
+
 /// This run's launch dir under `base`, `launch-<pid>`, holding its lock — what `vk gc` tells
 /// it from one a run killed by a signal left behind. On a filesystem without `flock` the run
 /// goes on unlocked, and `vk gc` judges the dir by its pid. Found held — a `vk gc` removing a

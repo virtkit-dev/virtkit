@@ -1338,7 +1338,9 @@ sweeps dead builds' staging dirs and evicts unreferenced built and pulled images
 as `vk gc` does. This frees old images from the jobs' filesystem even when every job hits
 the cache. A job, its VM and its services hold references to their images for as long as
 they run; the idle window starts when the last reference is released. One line per tier
-reports the number of evicted images and the space they held.
+reports the number of evicted images and the space they held. At startup and every ten minutes,
+the node also sweeps its user's [Windows build cache](windows.md) for entries idle for
+`[executor] windows_cache_idle_secs` (7 days by default).
 
 **Images under disk pressure.** An offer short of disk has the node evict the pulled and built
 images no job holds on the job dirs' filesystem, least recently used first and regardless of

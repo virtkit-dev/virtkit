@@ -290,9 +290,10 @@
 #                        # `vk gc`; unset inherits image_cache_idle_secs
 # windows_cache_idle_secs = 604800  # an entry of the Windows build cache (layer, install,
 #                        # medium, fetched ISO) no build or job used this long is reclaimed
-#                        # after the next Windows build of a CI job; one a kept layer stands
-#                        # on stays. 7 days; 0 is refused, as it would let a sweep take the
-#                        # install under a layer a build is publishing
+#                        # after the next successful Windows build for a CI job. Fleet nodes
+#                        # also sweep at startup and every 10 minutes. Retained layers keep
+#                        # their backing entries. Defaults to 7 days. 0 is refused because a
+#                        # sweep could reclaim the install under a layer being published
 # windows_media = []     # approved sha256 digests for install media (ISOs, drivers) outside
 #                        # a placed job's Windows build context, fetched from the registry
 #                        # or found in the media cache; applies on nodes caching placed jobs'

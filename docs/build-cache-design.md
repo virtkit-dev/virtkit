@@ -188,7 +188,7 @@ reuse entries within their scope.
   the job's cache destination.
 - Windows: settled bases, installs and instruction layers (`layers/<key>`), with the backing
   chains they reference, in `<cache>/windows/scopes/<local scope>` (its hex digest), laid out
-  as the unscoped cache. The sweep after each Windows build walks the unscoped cache and every
+  as the unscoped cache. Each sweep of the Windows cache walks the unscoped cache and every
   local scope's, and keeps what a kept layer stands on. Media stay in the shared media cache.
 - A hub-placed job building *off* builds in a scope of its own, whose entries its cleanup
   removes, never in the unscoped tier.

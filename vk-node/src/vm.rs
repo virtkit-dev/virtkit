@@ -1357,16 +1357,19 @@ fn windows_root_in(shared: &Path, local: &crate::jobctx::LocalScope) -> PathBuf 
 
 /// Remove the Windows cache of a job's private scope, through descriptors as the build tier's
 /// entries go: no symlink inside followed, nothing mounted inside entered, nothing another user
-/// owns removed. Best-effort: entries left are the sweep's after the next Windows build.
+/// owns removed. Cleanup is best effort. A later sweep reclaims idle leftovers.
 fn remove_windows_scope(root: &Path) {
     use std::os::fd::AsFd;
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
         return;
     };
-    let removed = vk_fs::open_dir(parent).and_then(|parent| {
+    let remove = || {
+        let parent = vk_fs::open_dir(parent)?;
         let dir = vk_fs::open_dir_in(parent.as_fd(), name)?;
         vk_fs::remove_tree_in(parent.as_fd(), name, dir.as_fd())
-    });
+    };
+    // Retry on error. A concurrent sweep can recreate a lock file in a newly emptied directory.
+    let removed = remove().or_else(|_| remove()).or_else(|_| remove());
     match removed {
         Ok(done) if done.skipped.is_empty() => {}
         Ok(_) => eprintln!(

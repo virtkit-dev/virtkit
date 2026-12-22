@@ -101,7 +101,7 @@ const SUPERSEDED_IN_A_ROW: u32 = 3;
 /// half minute `vk tune`'s timer runs at.
 const CONTROL_EVERY: Duration = Duration::from_secs(30);
 
-/// How often the node reclaims the staging dirs of builds and pulls that died with their job.
+/// How often the node sweeps its caches ([`sweep_node_caches`]).
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
 
 /// `vk node run`'s exit status when another `vk node` holds the state dir (`EX_TEMPFAIL`):
@@ -815,9 +815,10 @@ async fn hold_sessions(
 /// the node service, cancelled, or on a node taken out of its pool runs no cleanup — and the
 /// built and pulled images no job has used for `image_cache_idle_secs`, now and every
 /// [`SWEEP_EVERY`] until `stop`. Both sit on the jobs' filesystem, whose free space the hub
-/// places by; without this, idle images went only when a job missed the cache. Only the first
-/// sweep names the dead staging dirs it has to leave; an image it fails to evict is reported
-/// when it fails.
+/// places by. This frees space even when every job hits the cache. Also sweep the Windows
+/// cache of the node's user for entries idle for `windows_cache_idle_secs`, even if no
+/// further Windows build succeeds for a job. Only the first sweep names leftover staging
+/// dirs. Report each image eviction failure and suppress repeated Windows cache warnings.
 async fn sweep_node_caches(cfg: Arc<Config>, mut stop: tokio::sync::watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(SWEEP_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -830,13 +831,22 @@ async fn sweep_node_caches(cfg: Arc<Config>, mut stop: tokio::sync::watch::Recei
         let cfg = cfg.clone();
         // Off the runtime: it walks and removes trees.
         let swept = tokio::task::spawn_blocking(move || {
-            crate::image::sweep_orphaned_staging(cfg.state_dir(), leftovers);
-            crate::image::evict_idle_images(cfg.state_dir(), cfg.image_cache_idle());
+            sweep_caches(&cfg, crate::run::located_windows_cache(), leftovers);
         });
         leftovers = crate::image::Leftovers::Quiet;
         if let Err(e) = swept.await {
-            say!("sweeping the image caches failed: {e}");
+            say!("sweeping the caches failed: {e}");
         }
+    }
+}
+
+/// One sweep of [`sweep_node_caches`], with the Windows cache at `windows`.
+fn sweep_caches(cfg: &Config, windows: Result<PathBuf>, leftovers: crate::image::Leftovers) {
+    crate::image::sweep_orphaned_staging(cfg.state_dir(), leftovers);
+    crate::image::evict_idle_images(cfg.state_dir(), cfg.image_cache_idle());
+    match windows {
+        Ok(root) => crate::wincache::gc_all(&root, cfg.windows_cache_idle()),
+        Err(e) => crate::wincache::warn(&format!("not swept: {e:#}")),
     }
 }
 
@@ -1059,6 +1069,30 @@ mod tests {
         ] {
             assert_eq!(caches_jobs_by_scope(&cfg(toml)), by_scope, "{toml}");
         }
+    }
+
+    /// The sweep respects the configured idle time and leaves a missing Windows cache absent.
+    #[test]
+    fn a_sweep_reclaims_the_idle_windows_cache() {
+        let tmp = crate::testtmp::Scratch::dir("node-sweep-windows");
+        let mut cfg: Config =
+            toml::from_str("[executor]\nwindows_cache_idle_secs = 3600\n").unwrap();
+        cfg.state_dir = Some(tmp.join("state"));
+        let root = tmp.join("windows");
+        let sweep = || sweep_caches(&cfg, Ok(root.clone()), crate::image::Leftovers::Quiet);
+        sweep();
+        assert!(!root.exists());
+
+        let layers = root.join("layers");
+        for (key, hours) in [("aa", 2), ("bb", 0)] {
+            std::fs::create_dir_all(layers.join(key)).unwrap();
+            std::fs::File::create(layers.join(format!("{key}.used")))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600))
+                .unwrap();
+        }
+        sweep();
+        assert!(!layers.join("aa").exists() && layers.join("bb").exists());
     }
 
     #[test]
