@@ -34,6 +34,9 @@ All notable changes to virtkit will be documented in this file.
 - **A Windows build that fails to finish an install no longer removes it from under the cached
   layers made on it.** Of two builds of one install at once, the one that failed could leave
   the other's layers without their disk.
+- **A cached Windows install whose disk is missing or damaged is removed by the build that
+  finds it**, unless cached layers stand on it. That build fails, and the next one installs
+  Windows again. Every build failed on it.
 
 ## [0.141.1] - 2026-12-22
 

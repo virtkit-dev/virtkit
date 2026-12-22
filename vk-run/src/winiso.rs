@@ -1200,6 +1200,12 @@ fn make_base(
     // To tell it from an install made there once this attempt has let go of it.
     let installed = std::fs::File::open(&install_dir)
         .with_context(|| format!("opening {}", install_dir.display()))?;
+    if let Err(e) = crate::qcow2::Qcow2::open(&installed_disk) {
+        if unusable(&e) {
+            discard_install(root, &install_dir, &installed, refs);
+        }
+        return Err(e.context(format!("install {} cannot be used", &install_key[..12])));
+    }
 
     let tmp = scratch_beside(&dir)?;
     let disk = tmp.join("disk.qcow2");
@@ -1230,6 +1236,14 @@ fn make_base(
     // What is in place, which is another build's base if it placed one first: its disk was
     // given that build's password, not this one's.
     read_base(&dir, key)?.context("the base just placed has no record")
+}
+
+/// Whether `e`, of opening a disk, says that it is missing or malformed, rather than that it
+/// could not be read this time.
+fn unusable(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    let mut causes = e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>());
+    causes.all(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof))
 }
 
 /// Remove the install `dir` of the cache at `root`, open as `installed`, which this build could
@@ -3130,6 +3144,66 @@ mod tests {
         assert_eq!(base.password, "p");
         assert!(refs.holds(&settled) && refs.holds(&install));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An install whose disk is missing or malformed goes, for the next build to install again,
+    /// unless a layer stands on it. One whose disk could not be read stays.
+    #[test]
+    fn an_install_without_a_usable_disk_is_discarded() {
+        use crate::wincache::BUILT_DISK;
+        let tmp = crate::testtmp::Scratch::dir("winiso-broken-install");
+        let absent = |n: &str| Pinned {
+            path: tmp.join(n),
+            sha256: "11".repeat(32),
+        };
+        let source = Source {
+            iso: absent("ws.iso"),
+            drivers: absent("virtio.iso"),
+            serial_rng_drivers: None,
+            edition: None,
+            product_key: None,
+        };
+        let cache = tmp.join("root/winiso");
+        let from = MediaSource {
+            dir: &cache,
+            registry: Err(NO_REGISTRY),
+            approved: None,
+        };
+        let key = "ab".repeat(32);
+        let install = cache.join("install").join(&key);
+        let disk = install.join(BUILT_DISK);
+        let make = || {
+            let refs = crate::wincache::Refs::default();
+            let made = make_base(&source, 1 << 20, 1, "1G", &cache, &key, &key, from, &refs);
+            format!("{:#}", made.err().unwrap())
+        };
+        let malformed: [Option<&[u8]>; 3] = [None, Some(b"no qcow2"), Some(b"QFI\xfb")];
+        for bytes in malformed {
+            let layer = tmp.join("root/layers").join("cd".repeat(32));
+            for dir in [&install, &layer] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::write(install.join("installed"), b"").unwrap();
+            crate::qcow2::Qcow2Writer::create(&disk, 1 << 20, 0o644)
+                .and_then(|disk| disk.finish())
+                .unwrap();
+            crate::qcow2::create_overlay(&layer.join(BUILT_DISK), &disk).unwrap();
+            std::fs::remove_file(&disk).unwrap();
+            if let Some(bytes) = bytes {
+                std::fs::write(&disk, bytes).unwrap();
+            }
+            let err = make();
+            assert!(err.contains("cannot be used"), "{err}");
+            assert!(install.exists(), "a layer stands on it");
+            std::fs::remove_dir_all(&layer).unwrap();
+            make();
+            assert!(!install.exists(), "{bytes:?}");
+        }
+
+        let failed = |errno| anyhow::Error::from(std::io::Error::from_raw_os_error(errno));
+        for errno in [libc::EIO, libc::EMFILE, libc::EACCES, libc::ENOSPC] {
+            assert!(!unusable(&failed(errno).context("reading a disk")));
+        }
     }
 
     /// Making a medium references it and each ISO it reads from the cache, fetched there or
