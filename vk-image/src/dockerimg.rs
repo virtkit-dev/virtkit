@@ -283,29 +283,48 @@ fn resolve_pinned(
     let pinned = pin_digest(full, digest);
 
     let dir = image_cache_dir(state_dir, name, digest)?;
-    if !dir.join("runner.ext4").is_file() {
-        let mut lock = image::acquire_pull_lock(&dir, "pull", name, digest)?;
+    let mut tries = 0;
+    let guard = loop {
+        let mut pulled = false;
         if !dir.join("runner.ext4").is_file() {
-            lock.report(vk_hub_proto::dispatch::Activity::Pulling {
-                image: name.to_string(),
-            });
-            // Reclaim scratch orphaned by earlier failed/killed pulls of *other* images
-            // before asking for more space ourselves — otherwise a tier stuck failing
-            // (e.g. ENOSPC) never gets a chance to recover.
-            image::sweep_orphaned_build_tmp(&state_dir.join("docker"), image::Leftovers::Quiet);
-            build(&pinned, creds, &dir)?;
+            let mut lock = image::acquire_pull_lock(&dir, "pull", name, digest)?;
+            if !dir.join("runner.ext4").is_file() {
+                lock.report(vk_hub_proto::dispatch::Activity::Pulling {
+                    image: name.to_string(),
+                });
+                // Reclaim scratch orphaned by earlier failed/killed pulls of *other* images
+                // before asking for more space ourselves — otherwise a tier stuck failing
+                // (e.g. ENOSPC) never gets a chance to recover.
+                image::sweep_orphaned_build_tmp(&state_dir.join("docker"), image::Leftovers::Quiet);
+                build(&pinned, creds, &dir)?;
+                pulled = true;
+            }
+        }
+        // Referenced before any sweep, this one's included, can find it idle.
+        let guard = image::reference_base(&dir)?;
+        if pulled {
             let docker_root = state_dir.join("docker");
             image::gc_idle(&docker_root, cfg.image_cache_idle());
             image::sweep_orphaned_build_tmp(&docker_root, image::Leftovers::Quiet);
         }
-    }
-    image::mark_used(&dir);
+        if let Some(guard) = guard {
+            break guard;
+        }
+        tries += 1;
+        if tries == image::REFERENCE_TRIES {
+            bail!("{} is evicted as soon as pulled", dir.display());
+        }
+    };
     // A ref pinned by the job already carries a digest; the one it resolved to replaces it.
     let base = strip_digest(full);
     crate::quiet::note!("virtkit: image {base}@{digest} (OCI direct boot)");
     // generic-disk boot: the boot applies the image's Env/User/WorkingDir/Entrypoint/Cmd
     // from the runner.ext4.json sidecar (`resolved_from_dir` loads it) — no baking.
-    Ok(image::resolved_from_dir(&dir, BootKind::GenericDisk))
+    Ok(image::resolved_from_dir(
+        &dir,
+        BootKind::GenericDisk,
+        Some(guard),
+    ))
 }
 
 /// Pull + flatten the image into `dir/runner.ext4` (byte-clean) and write its captured
@@ -539,6 +558,40 @@ fn name_of(reporel: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolved image is referenced: a sweep with no idle window takes it only once the
+    /// reference goes. One that cannot be referenced, as if evicted each time, is given up.
+    #[test]
+    fn a_resolved_image_stays_until_it_is_let_go() {
+        let state = crate::testtmp::Scratch::dir("vk-docker-resolved");
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let dir = image_cache_dir(&state, "img", &digest).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("runner.ext4"), "x").unwrap();
+        let resolve = || {
+            resolve_pinned(
+                &Config::default(),
+                &state,
+                "img",
+                "reg.example.com/img:1",
+                &Creds::default(),
+                &digest,
+            )
+        };
+        // Making the lock file fails as it does in a directory that is gone.
+        std::os::unix::fs::symlink("gone/lock", dir.join(".inuse")).unwrap();
+        let err = resolve().err().unwrap();
+        assert!(format!("{err:#}").contains("as soon as pulled"), "{err:#}");
+        std::fs::remove_file(dir.join(".inuse")).unwrap();
+
+        let ResolvedImage::Disk { rootfs, guard, .. } = resolve().unwrap();
+        let sweep = || image::gc_idle(&state.join("docker"), std::time::Duration::ZERO);
+        sweep();
+        assert!(rootfs.exists());
+        drop(guard);
+        sweep();
+        assert!(!rootfs.exists());
+    }
 
     /// The relay is asked with the node's own access to the registry its hub names, whether
     /// it is `[registry]` or a build cache at that origin naming no credential; a cache

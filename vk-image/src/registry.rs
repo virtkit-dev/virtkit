@@ -2291,9 +2291,19 @@ async fn resolve_async(
     reference: Reference,
 ) -> Result<(ResolvedImage, std::path::PathBuf)> {
     let (client, auth) = client(rg)?;
-    let (dir, digest, pulled) =
-        ensure_bundle_pulled(&client, &auth, rg, state_dir, name, &reference).await?;
-    image::mark_used(&dir);
+    let mut tries = 0;
+    // Referenced before any sweep, this one's included, can find it idle.
+    let (dir, digest, pulled, guard) = loop {
+        let (dir, digest, pulled) =
+            ensure_bundle_pulled(&client, &auth, rg, state_dir, name, &reference).await?;
+        if let Some(guard) = image::reference_base(&dir)? {
+            break (dir, digest, pulled, guard);
+        }
+        tries += 1;
+        if tries == image::REFERENCE_TRIES {
+            bail!("{} is evicted as soon as pulled", dir.display());
+        }
+    };
     if pulled {
         let registry_root = state_dir.join("registry");
         image::gc_idle(&registry_root, cfg.image_cache_idle());
@@ -2303,7 +2313,8 @@ async fn resolve_async(
         format!("registry bundle {name}@{digest}: unsupported boot.kind (legacy systemd and unmarked bundles are retired) — rebuild with vk build and re-push")
     })?;
     crate::quiet::note!("virtkit: image {name}@{digest} (registry bundle, {boot_kind:?})");
-    Ok((image::resolved_from_dir(&dir, boot_kind), dir))
+    let resolved = image::resolved_from_dir(&dir, boot_kind, Some(guard));
+    Ok((resolved, dir))
 }
 
 /// Pull the manifest + config + every blob into `dir`, under the shared pull lock,
@@ -8051,6 +8062,155 @@ mod tests {
             .unwrap();
         assert!(std::fs::read(&out).unwrap() == raw);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A resolved bundle is referenced: neither the sweep after its own pull nor another takes
+    /// it with no idle window, until the reference goes.
+    #[test]
+    fn a_resolved_bundle_stays_until_it_is_let_go() {
+        let _ = vk_tls::install_default();
+        let dir = crate::testtmp::Scratch::dir("vk-resolved-stays");
+        let (root, ext4) = (dir.join("store"), dir.join("image.ext4"));
+        std::fs::write(&ext4, vec![7; 4096]).unwrap();
+        let digest = push_ext4(&local_registry(&root), "img", "t", &ext4, "generic-disk").unwrap();
+        let store = std::sync::Arc::new(vk_registry::Store::new(root).unwrap());
+        let url = serve_store(store, vk_registry::auth::Auth::None);
+        let rg = Registry::for_share(url, true, None, String::new(), None, None, None);
+        let state = dir.join("state");
+        let cfg = Config {
+            image_cache_idle_secs: Some(0),
+            ..Config::default()
+        };
+        let resolve = || {
+            let reference = Reference::Digest(digest.clone());
+            block_on(resolve_async(&cfg, &state, &rg, "img", reference))
+        };
+        let sweep = || image::gc_idle(&state.join("registry"), std::time::Duration::ZERO);
+        for how in ["pulled", "found"] {
+            let (ResolvedImage::Disk { rootfs, guard, .. }, _) = resolve().unwrap();
+            sweep();
+            assert_eq!(std::fs::read(&rootfs).unwrap(), vec![7; 4096], "{how}");
+            if how == "found" {
+                drop(guard);
+                sweep();
+                assert!(!rootfs.exists());
+            }
+        }
+        // One that cannot be referenced, as if evicted each time, is given up: making the lock
+        // file fails as it does in a directory that is gone.
+        let (resolved, bundle) = resolve().unwrap();
+        drop(resolved);
+        std::fs::remove_file(bundle.join(".inuse")).unwrap();
+        std::os::unix::fs::symlink("gone/lock", bundle.join(".inuse")).unwrap();
+        let err = resolve().err().unwrap();
+        assert!(format!("{err:#}").contains("as soon as pulled"), "{err:#}");
+    }
+
+    /// A bundle found on a read-only mount is used from there: under its lock file if it has
+    /// one, and unlocked if not. On a mount that can be written, it has to be locked.
+    #[test]
+    fn a_bundle_is_found_on_a_read_only_mount() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "registry::tests::a_bundle_is_found_on_a_read_only_mount";
+        const CHILD: &str = "VK_TEST_READ_ONLY_BUNDLE";
+        let hex = "5".repeat(64);
+        let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
+            let dir = crate::testtmp::Scratch::dir("vk-read-only-bundle");
+            let (state, ro) = (dir.join("state"), dir.join("ro"));
+            let bundle = state.join("registry/img").join(&hex);
+            std::fs::create_dir_all(&bundle).unwrap();
+            std::fs::create_dir(&ro).unwrap();
+            std::fs::write(bundle.join("runner.ext4"), b"x").unwrap();
+            std::fs::write(bundle.join("boot.kind"), b"generic-disk\n").unwrap();
+            let _guard = vk_testchild::env_guard();
+            let mut child = vk_testchild::child_test(NAME);
+            bind_read_only(child.env(CHILD, &*dir), &state, &ro);
+            match child.output() {
+                // Neither root, nor let to make a user namespace.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                output => vk_testchild::ran_alone(NAME, &output.unwrap()),
+            }
+            return;
+        };
+        let _ = vk_tls::install_default();
+        let (state, ro) = (dir.join("state"), dir.join("ro"));
+        let bundle = Path::new("registry/img").join(&hex);
+        // Never reached.
+        let url = "http://127.0.0.1:1".to_string();
+        let rg = Registry::for_share(url, true, None, String::new(), None, None, None);
+        let resolve = |state: &Path| {
+            let reference = Reference::Digest(format!("sha256:{hex}"));
+            block_on(resolve_async(
+                &Config::default(),
+                state,
+                &rg,
+                "img",
+                reference,
+            ))
+        };
+        let sweep = || image::gc_idle(&state.join("registry"), Duration::ZERO);
+
+        assert_eq!(resolve(&ro).unwrap().1, ro.join(&bundle));
+        let mut local = Config::default();
+        local.local.dir = Some(ro.join("registry/img"));
+        image::resolve_ref(&local, &ro, &format!("local/{hex}")).unwrap();
+        assert!(!state.join(&bundle).join(".inuse").exists());
+        let mode = |mode| {
+            let at = state.join(&bundle);
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        if std::fs::File::create(state.join(&bundle).join("new")).is_err() {
+            assert!(resolve(&state).is_err());
+        }
+        mode(0o700);
+
+        image::mark_used(&state.join(&bundle));
+        let found = resolve(&ro).unwrap();
+        sweep();
+        assert!(state.join(&bundle).exists(), "evicted while resolved");
+        drop(found);
+        sweep();
+        assert!(!state.join(&bundle).exists());
+    }
+
+    /// Have `cmd` see `from` at `to` as well, on a read-only mount of its own.
+    fn bind_read_only(cmd: &mut std::process::Command, from: &Path, to: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::CommandExt;
+        let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let (from, to) = (path(from), path(to));
+        // SAFETY: plain system calls on memory allocated before the fork.
+        unsafe {
+            cmd.pre_exec(move || {
+                let done = |ret| match ret {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                };
+                let mount = |from: *const libc::c_char, to: *const libc::c_char, flags| {
+                    done(libc::mount(
+                        from,
+                        to,
+                        std::ptr::null(),
+                        flags,
+                        std::ptr::null(),
+                    ))
+                };
+                done(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+                mount(
+                    std::ptr::null(),
+                    c"/".as_ptr(),
+                    libc::MS_REC | libc::MS_PRIVATE,
+                )?;
+                mount(from.as_ptr(), to.as_ptr(), libc::MS_BIND)?;
+                // The flags of the mount it is from may not be dropped.
+                let mut st = std::mem::zeroed::<libc::statvfs>();
+                done(libc::statvfs(to.as_ptr(), &raw mut st))?;
+                let kept = st.f_flag & (libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC);
+                let flags = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
+                mount(std::ptr::null(), to.as_ptr(), flags | kept)
+            });
+        }
     }
 
     /// An image with chunks that overlap is refused by every restore, lazy or in full, from a

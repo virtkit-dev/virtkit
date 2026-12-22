@@ -2564,18 +2564,15 @@ async fn build_and_boot(
     // shared image cache as a service's `image:` does — before any build, so a bad reference
     // costs none — and stays referenced for the run. `--ram` refuses an image kernel below,
     // so it pulls none.
-    let kernel_image = if args.ram {
+    let (kernel_image, _kernel_image_guard) = if args.ram {
         None
     } else {
         crate::units::kernel_image(
             &effective_kernel(&args.kernel, primary_unit.map(|u| &u.kernel)),
             |image| crate::image::resolve_ref(cfg, state_dir, image),
         )?
-    };
-    let _kernel_image_guard = match &kernel_image {
-        Some(image) => crate::image::acquire_use_lock_for(state_dir, image)?,
-        None => None,
-    };
+    }
+    .unzip();
     // `overlay,persist` is deliberately not refused under `--ram`: its upper is its own disk, so
     // an ephemeral RAM root with a persistent data volume is a coherent combination, unlike
     // `persist_root`, which is the root disk `--ram` removes.

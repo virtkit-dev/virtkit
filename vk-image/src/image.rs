@@ -48,6 +48,10 @@ pub enum ResolvedImage {
         rootfs: PathBuf,
         /// Runtime config from the sidecar; older bundles may lack it.
         config: Option<vk_core::runcfg::RunConfig>,
+        /// The reference that keeps `rootfs` from every eviction, held since before one could
+        /// take it: whoever uses `rootfs` holds this for as long. `None` for a `[local]`
+        /// bundle outside [`cache_tiers`], which nothing evicts.
+        guard: Option<crate::cachelock::Guard>,
     },
 }
 
@@ -73,14 +77,20 @@ pub fn resolve_ref(cfg: &Config, state_dir: &Path, image_ref: &str) -> Result<Re
     }
 }
 
-/// Resolve a supported bundle. The host supplies its kernel and agent at boot.
-pub fn resolved_from_dir(dir: &Path, _kind: BootKind) -> ResolvedImage {
+/// Resolve a supported bundle, which `guard` references if anything evicts it. The host
+/// supplies its kernel and agent at boot.
+pub fn resolved_from_dir(
+    dir: &Path,
+    _kind: BootKind,
+    guard: Option<crate::cachelock::Guard>,
+) -> ResolvedImage {
     let config = std::fs::read(dir.join("runner.ext4.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
     ResolvedImage::Disk {
         rootfs: dir.join("runner.ext4"),
         config,
+        guard,
     }
 }
 
@@ -355,9 +365,24 @@ pub fn mark_used(dir: &Path) {
     crate::cachelock::stamp(&dir.join(".inuse"), &dir.join(".used"));
 }
 
+/// Reference the base in `dir` for as long as the guard lives, and date it. `None` if an
+/// eviction took it first: the caller makes it again, up to [`REFERENCE_TRIES`] times. On a
+/// read-only mount, a base with no lock file to read is used unreferenced.
+pub fn reference_base(dir: &Path) -> Result<Option<crate::cachelock::Guard>> {
+    let (lock, used) = (dir.join(".inuse"), dir.join(".used"));
+    match crate::cachelock::acquire_shared_or_read_only(&lock, &used) {
+        Ok(guard) => Ok(dir.join("runner.ext4").is_file().then_some(guard)),
+        Err(e) if crate::cachelock::is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// How many times a resolve makes a base that is evicted before it is referenced.
+pub const REFERENCE_TRIES: u32 = 3;
+
 /// The managed cache tiers under `state_dir`: pulled registry bundles, pulled docker
 /// images, and built `build:` stages. A base in any of these is reference-counted and
-/// idle-evicted; a baked `[local]` bundle or an ephemeral rootfs is not.
+/// idle-evicted; a baked `[local]` bundle kept elsewhere or an ephemeral rootfs is not.
 pub fn cache_tiers(state_dir: &Path) -> [PathBuf; 3] {
     [
         state_dir.join("registry"),
@@ -368,10 +393,10 @@ pub fn cache_tiers(state_dir: &Path) -> [PathBuf; 3] {
 
 /// Take a shared-lock reference on the materialized base backing `rootfs`, iff it lives in
 /// a managed cache tier (see [`cache_tiers`]). Returns `None` for a baked `[local]` bundle
-/// or an ephemeral rootfs — nothing there is reference-counted or evicted. Hold the returned
-/// guard for as long as anything depends on the base — a live overlay over it, but equally a
-/// caller that resolved it and only boots it later: a base is reclaimable the instant nobody
-/// holds a reference, whatever a freshness check last said.
+/// kept elsewhere or an ephemeral rootfs — nothing there is reference-counted or evicted.
+/// Hold the returned guard for as long as anything depends on the base — a live overlay over
+/// it, but equally a caller that resolved it and only boots it later: a base is reclaimable
+/// the instant nobody holds a reference, whatever a freshness check last said.
 pub fn acquire_use_lock_for(
     state_dir: &Path,
     rootfs: &Path,
@@ -379,13 +404,20 @@ pub fn acquire_use_lock_for(
     let Some(dir) = rootfs.parent() else {
         return Ok(None);
     };
-    if !cache_tiers(state_dir).iter().any(|t| dir.starts_with(t)) {
+    // By where they are: a symlink may lead into a tier, or out of one. For a base that is gone,
+    // by its path, and the lock then fails.
+    let real = std::fs::canonicalize(dir);
+    let managed = cache_tiers(state_dir).iter().any(|tier| match &real {
+        Ok(dir) => std::fs::canonicalize(tier).is_ok_and(|tier| dir.starts_with(tier)),
+        Err(_) => dir.starts_with(tier),
+    });
+    if !managed {
         return Ok(None);
     }
     // Date the entry from release, not from acquisition: these references are held for a whole
     // job now (a build's source, a running service's base), and dating from the moment it was
     // taken would leave a long job's base looking idle for the length of that job.
-    Ok(Some(crate::cachelock::acquire_shared(
+    Ok(Some(crate::cachelock::acquire_shared_or_read_only(
         &dir.join(".inuse"),
         &dir.join(".used"),
     )?))
@@ -541,10 +573,9 @@ pub fn evict_idle_images(state_dir: &Path, idle: std::time::Duration) {
 }
 
 /// The least time [`evict_for_room`] lets a base sit unused before taking it, unless
-/// `image_cache_idle_secs` is shorter still. A resolve stamps its base used and its caller only
-/// then takes the reference that protects it (`registry::resolve_async`, `dockerimg`, then
-/// `vm::prepare`, `vm::supervise`, `vm::plan_services`): moments apart in one process, but
-/// moments a host deep in swap can stretch, and a base caught in between must not go. Short
+/// `image_cache_idle_secs` is shorter still. A job's prepare and its supervisor each resolve
+/// the base and reference it for themselves: moments apart, but moments a host deep in swap can
+/// stretch, and a base caught in between must not go. Short
 /// against the hours an idle window runs to, so what pressure frees is still nearly everything.
 pub const EVICT_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -2145,6 +2176,46 @@ mod tests {
     fn evicted(root: &Path, base: &Path) {
         gc_idle(root, std::time::Duration::ZERO);
         assert!(!base.exists(), "base {} was not reclaimed", base.display());
+    }
+
+    /// A `[local]` image of a directory in a managed cache is referenced from its resolve on.
+    #[test]
+    fn a_local_image_in_a_managed_cache_is_kept_from_eviction() {
+        let state = crate::testtmp::Scratch::dir("vk-local-managed");
+        let tier = state.join("registry");
+        let mut cfg = Config::default();
+        cfg.local.dir = Some(tier.join("img"));
+        let base = tier.join("img/app");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("runner.ext4"), b"x").unwrap();
+        std::fs::write(base.join("boot.kind"), b"generic-disk\n").unwrap();
+        mark_used(&base);
+
+        let image = resolve_ref(&cfg, &state, "local/app").unwrap();
+        gc_idle(&tier, std::time::Duration::ZERO);
+        assert!(base.exists(), "evicted while resolved");
+        drop(image);
+
+        // By a symlink from elsewhere.
+        cfg.local.dir = Some(state.join("alias"));
+        std::os::unix::fs::symlink(tier.join("img"), state.join("alias")).unwrap();
+        let image = resolve_ref(&cfg, &state, "local/app").unwrap();
+        gc_idle(&tier, std::time::Duration::ZERO);
+        assert!(base.exists(), "evicted while resolved by a symlink");
+        drop(image);
+
+        // One the tier only links to is no base of it.
+        cfg.local.dir = Some(tier.join("img"));
+        let out = state.join("out");
+        std::fs::create_dir(&out).unwrap();
+        for file in ["runner.ext4", "boot.kind"] {
+            std::fs::copy(base.join(file), out.join(file)).unwrap();
+        }
+        std::os::unix::fs::symlink(&out, tier.join("img/out")).unwrap();
+        drop(resolve_ref(&cfg, &state, "local/out").unwrap());
+        assert!(!out.join(".inuse").exists());
+
+        evicted(&tier, &base);
     }
 
     #[test]

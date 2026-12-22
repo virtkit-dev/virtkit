@@ -24,12 +24,10 @@ use crate::jobctx::JobCtx;
 struct Media {
     rootfs: PathBuf,
     config: Option<vk_core::runcfg::RunConfig>,
-    /// A held reference on `rootfs`, for a base freshly resolved from the shared build tier
-    /// (a `dockerfile:`/compose `build:` unit) — `None` for anything resolved through
-    /// `image::resolve_ref`, which takes no reference of its own. Whoever ends up with this
-    /// `Media` must hold this guard (fold it into whatever it already keeps `media.rootfs`'s
-    /// own reference in) for as long as it keeps referring to `rootfs`, and take one itself
-    /// when this is `None` — nothing else protects a resolved base from the idle GC.
+    /// The held reference on `rootfs` that its build or resolve returned, `None` for a
+    /// `[local]` bundle no cache evicts. Whoever ends up with this `Media` must hold it
+    /// for as long as it keeps referring to `rootfs`: nothing else protects a resolved base
+    /// from the idle GC.
     use_guard: Option<crate::cachelock::Guard>,
 }
 
@@ -407,14 +405,8 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
     // (possibly long, sequential) phase warms every service image before the supervisor, in
     // another process, takes its own references. A `vk gc` landing in between would otherwise
     // evict one this phase, or the supervisor moments later, still means to use. The primary
-    // contributes the guard its build already took, or a fresh one when it came from
-    // `image::resolve_ref`.
-    let mut warm_guards: Vec<crate::cachelock::Guard> = match plan.media.use_guard.take() {
-        Some(g) => vec![g],
-        None => crate::image::acquire_use_lock_for(cfg.state_dir(), &plan.media.rootfs)?
-            .into_iter()
-            .collect(),
-    };
+    // contributes the guard its build or its resolve already took.
+    let mut warm_guards = Vec::from_iter(plan.media.use_guard.take());
     // Referenced first, then checked, so nothing can be evicted between the two. A base
     // already gone before this runs now reports itself from the acquisition rather than from
     // the check below, which is the cost of closing that window.
@@ -683,11 +675,15 @@ fn resolve_media(ctx: &JobCtx) -> Result<BootPlan> {
     }
     let job = ctx.job_registry.as_ref();
     match crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image_ref)? {
-        ResolvedImage::Disk { rootfs, config } => Ok(BootPlan {
+        ResolvedImage::Disk {
+            rootfs,
+            config,
+            guard,
+        } => Ok(BootPlan {
             media: Media {
                 rootfs,
                 config,
-                use_guard: None,
+                use_guard: guard,
             },
             // A plain image ref carries no compose marker; only `[executor.vm] nested` can grant it.
             nested: false,
@@ -1425,8 +1421,11 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
         }
         crate::compose::Source::Image(image) => {
             let job = ctx.job_registry.as_ref();
-            let crate::image::ResolvedImage::Disk { rootfs, config } =
-                crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)?;
+            let crate::image::ResolvedImage::Disk {
+                rootfs,
+                config,
+                guard,
+            } = crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)?;
             let config = Some(crate::compose::merged_config(
                 &config.unwrap_or_default(),
                 unit,
@@ -1435,7 +1434,7 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
                 media: Media {
                     rootfs,
                     config,
-                    use_guard: None,
+                    use_guard: guard,
                 },
                 nested: unit.nested,
                 kernel_args: unit.kernel_args.clone(),
@@ -1556,14 +1555,8 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     // Declare helpers last so an error stops them before releasing the reservation,
     // image locks and firmware.
     let mut helpers = Helpers::default();
-    // A build-tier base already carries its own reference straight from the build that
-    // promoted it (see `Media::use_guard`) — no gap to close here. Anything resolved through
-    // `image::resolve_ref` instead takes its reference fresh, now.
-    if let Some(g) = media.use_guard.take() {
-        use_guards.push(g);
-    } else if let Some(g) = crate::image::acquire_use_lock_for(cfg.state_dir(), &media.rootfs)? {
-        use_guards.push(g);
-    }
+    // The base's own reference, held since its build or resolve (see `Media::use_guard`).
+    use_guards.extend(media.use_guard.take());
     // Every guest gets a throwaway CoW overlay over the ro base rootfs.
     let overlay = ctx.overlay();
     crate::qcow2::create_overlay(&overlay, &media.rootfs)?;
@@ -1847,8 +1840,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             let (gateway, prefix, guest_ip) = crate::net::switch_addrs(&cfg.net.subnet)?;
             // Every service's guard lands directly in `use_guards` inside `plan_services`: a
             // git-defined/`build:` service's the moment its build promotes it, an `image:`
-            // service's fresh off `image::resolve_ref` — no gap either way. A kernel image
-            // (`kernel: {from}`) is held the same way, as soon as it resolves.
+            // service's and a kernel image's (`kernel: {from}`) from their resolve.
             let mut windows = HashMap::new();
             let services = plan_services(ctx, gateway, prefix, &mut use_guards, &mut windows)?;
             // Replaces prepare's note whole: `plan_services` returns every service, the ones
@@ -2646,15 +2638,12 @@ fn plan_services(
         // A kernel image is pulled under the job's registry rules, as the service's own
         // `image:` is, and held for the job's life like it.
         let job = ctx.job_registry.as_ref();
-        let kernel_image = crate::units::kernel_image(&unit.kernel, |image| {
+        let (kernel_image, kernel_guard) = crate::units::kernel_image(&unit.kernel, |image| {
             crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)
         })
-        .with_context(|| format!("service {}", unit.name))?;
-        if let Some(image) = &kernel_image
-            && let Some(g) = crate::image::acquire_use_lock_for(ctx.cfg.state_dir(), image)?
-        {
-            guards.push(g);
-        }
+        .with_context(|| format!("service {}", unit.name))?
+        .unzip();
+        guards.extend(kernel_guard.flatten());
         let prov = match service_media(&unit.source) {
             ServiceMedia::Bundle => return Err(windows_service_refused(&unit)),
             ServiceMedia::Git(spec) => {
@@ -2691,23 +2680,21 @@ fn plan_services(
                 )?
             }
             ServiceMedia::Image(image) => {
-                let crate::image::ResolvedImage::Disk { rootfs, config } =
-                    crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)
-                        .with_context(|| format!("service {}", unit.name))?;
+                let crate::image::ResolvedImage::Disk {
+                    rootfs,
+                    config,
+                    guard,
+                } = crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)
+                    .with_context(|| format!("service {}", unit.name))?;
+                guards.extend(guard);
                 let config = crate::compose::merged_config(&config.unwrap_or_default(), &unit);
-                let prov = crate::units::provisioned(
+                crate::units::provisioned(
                     &unit,
                     rootfs,
                     config,
                     siting(slot, extra_ips),
                     kernel_image,
-                )?;
-                if let Some(g) =
-                    crate::image::acquire_use_lock_for(ctx.cfg.state_dir(), &prov.ext4)?
-                {
-                    guards.push(g);
-                }
-                prov
+                )?
             }
         };
         out.push(prov);

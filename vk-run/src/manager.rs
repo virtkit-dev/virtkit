@@ -407,7 +407,8 @@ impl Manager {
         // never evicts a base under this live overlay. A `build:` unit carries its guard
         // straight from the build that just promoted its entry (see `ensure_unit_build_sync`)
         // — there is no gap, between that promotion and here, in which the entry sat
-        // unreferenced. An `image:` unit (never built here) takes its reference fresh; `None`
+        // unreferenced. An `image:` unit (never built here), which provisioning keeps
+        // referenced, takes another for as long as it runs; `None`
         // for a rootfs outside the managed tiers (nothing to reference-count there). That
         // acquisition blocks behind a reclaim of the same entry, which is the one way this
         // path can hold the units lock across file I/O — bounded by that sweep's `remove`.

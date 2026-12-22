@@ -12,6 +12,8 @@
 //! Callers own where the sidecars live and what removing an entry means; everything else about
 //! the protocol is here, so the caches on it cannot drift apart from each other.
 
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -29,7 +31,8 @@ use vk_fs::LockFile;
 // `Debug` so a `Result` carrying a guard stays `unwrap_err`-able in tests.
 #[derive(Debug)]
 pub struct Guard {
-    _file: LockFile,
+    /// `None` only from [`acquire_shared_or_read_only`].
+    _file: Option<LockFile>,
     used: PathBuf,
 }
 
@@ -61,8 +64,52 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
 /// `used` is best-effort: an entry with no marker is one [`try_reclaim`] leaves alone, and
 /// the next acquisition stamps it again.
 pub fn acquire_shared(lock: &Path, used: &Path) -> Result<Guard> {
+    acquire(lock, used, || open_lock(lock).map(Some))
+}
+
+/// [`acquire_shared`], for an entry to read that may be on a read-only mount. No reclaim can
+/// remove it through that mount, so the lock file is only read there, and an entry with none
+/// this user can read is not locked.
+pub fn acquire_shared_or_read_only(lock: &Path, used: &Path) -> Result<Guard> {
+    acquire(lock, used, || match open_lock(lock) {
+        Err(_) if lock.parent().is_some_and(is_read_only) => match std::fs::File::open(lock) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+                Ok(None)
+            }
+            Err(e) => Err(e).with_context(|| format!("opening {}", lock.display())),
+        },
+        opened => opened.map(Some),
+    })
+}
+
+/// Whether `dir` is known to be on a read-only mount.
+fn is_read_only(dir: &Path) -> bool {
+    let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `dir` is NUL-terminated, and `st` is only read once the call filled it.
+    unsafe {
+        libc::statvfs(dir.as_ptr(), st.as_mut_ptr()) == 0
+            && st.assume_init().f_flag & libc::ST_RDONLY != 0
+    }
+}
+
+/// [`acquire_shared`] with the lock file `open` opens; nothing to lock if it returns `None`.
+fn acquire(
+    lock: &Path,
+    used: &Path,
+    open: impl Fn() -> Result<Option<std::fs::File>>,
+) -> Result<Guard> {
     for _ in 0..ACQUIRE_ATTEMPTS {
-        let file = LockFile::new(open_lock(lock)?);
+        let Some(file) = open()? else {
+            return Ok(Guard {
+                _file: None,
+                used: used.to_path_buf(),
+            });
+        };
+        let file = LockFile::new(file);
         // SAFETY: `file` owns this fd and the returned guard keeps it open.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
             return Err(std::io::Error::last_os_error())
@@ -76,7 +123,7 @@ pub fn acquire_shared(lock: &Path, used: &Path) -> Result<Guard> {
         if same_file(&file, lock)? {
             let _ = std::fs::File::create(used);
             return Ok(Guard {
-                _file: file,
+                _file: Some(file),
                 used: used.to_path_buf(),
             });
         }
@@ -343,7 +390,7 @@ mod tests {
         // And a reference taken across all that holds the file that is actually there.
         let guard = acquire_shared(&lock, &used).unwrap();
         let named = std::fs::metadata(&lock).unwrap();
-        let held = guard._file.metadata().unwrap();
+        let held = guard._file.as_ref().unwrap().metadata().unwrap();
         assert_eq!((held.dev(), held.ino()), (named.dev(), named.ino()));
         drop((stale, guard));
 

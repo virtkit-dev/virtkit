@@ -25,6 +25,9 @@ All notable changes to virtkit will be documented in this file.
   takes chunks they read.** The push then failed, and its stage was not cached.
 - **Cleaning up pulled images keeps every chunk when an image's chunk list cannot be read**,
   and says so, instead of removing chunks that image may still need.
+- **`image_cache_idle_secs = 0` no longer evicts an image as soon as it is pulled**, which
+  failed the job or run that pulled it. A resolved image is referenced before any sweep can
+  take it.
 
 ## [0.141.1] - 2026-12-22
 

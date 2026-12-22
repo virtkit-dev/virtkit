@@ -50,6 +50,10 @@ pub struct Provisioned {
     /// The image `kernel` takes the kernel and its modules from when it names one (`from`),
     /// resolved like the unit's own image: see [`kernel_image`]. `None` otherwise.
     pub kernel_image: Option<PathBuf>,
+    /// The references on `ext4` and `kernel_image` that [`provision`] resolved, held while the
+    /// unit is declared: nothing pulls them again for a later start. The CI executor keeps those
+    /// of its services itself.
+    pub guards: Vec<crate::cachelock::Guard>,
     /// Extra guest kernel arguments (its compose `x-virtkit.kernel_args`), appended after vk's
     /// own. Uniform with the primary path.
     pub kernel_args: Vec<String>,
@@ -313,15 +317,21 @@ pub fn provision(
     unit: &crate::compose::Unit,
     siting: Siting,
 ) -> Result<Provisioned> {
-    let kernel_image = kernel_image(&unit.kernel, |image| {
+    let (kernel_image, kernel_guard) = kernel_image(&unit.kernel, |image| {
         crate::image::resolve_ref(cfg, state_dir, image)
     })
-    .with_context(|| format!("service {}", unit.name))?;
+    .with_context(|| format!("service {}", unit.name))?
+    .unzip();
+    let mut guards = Vec::from_iter(kernel_guard.flatten());
     let (ext4, config) = match &unit.source {
         crate::compose::Source::Image(image) => {
-            let crate::image::ResolvedImage::Disk { rootfs, config, .. } =
-                crate::image::resolve_ref(cfg, state_dir, image)
-                    .with_context(|| format!("service {}", unit.name))?;
+            let crate::image::ResolvedImage::Disk {
+                rootfs,
+                config,
+                guard,
+            } = crate::image::resolve_ref(cfg, state_dir, image)
+                .with_context(|| format!("service {}", unit.name))?;
+            guards.extend(guard);
             (
                 rootfs,
                 crate::compose::merged_config(&config.unwrap_or_default(), unit),
@@ -340,27 +350,30 @@ pub fn provision(
             crate::compose::merged_config(&RunConfig::default(), unit),
         ),
     };
-    provisioned(unit, ext4, config, siting, kernel_image)
+    let mut prov = provisioned(unit, ext4, config, siting, kernel_image)?;
+    prov.guards = guards;
+    Ok(prov)
 }
 
 /// Resolve `kernel.from` to its ext4 with the caller's service image resolver, using the
-/// same authorization and cache. Without `from`, return `None`.
+/// same authorization and cache, and the reference to hold while it is used. Without `from`,
+/// return `None`.
 pub fn kernel_image(
     kernel: &crate::run::KernelSource,
     resolve: impl FnOnce(&str) -> Result<crate::image::ResolvedImage>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(PathBuf, Option<crate::cachelock::Guard>)>> {
     let Some(from) = kernel.from_image() else {
         return Ok(None);
     };
     // Name the image once: some resolvers' errors already start with it.
-    let crate::image::ResolvedImage::Disk { rootfs, .. } = resolve(from).map_err(|e| {
+    let crate::image::ResolvedImage::Disk { rootfs, guard, .. } = resolve(from).map_err(|e| {
         if e.to_string().starts_with(&format!("image {from}")) {
             e.context("kernel")
         } else {
             e.context(format!("kernel image {from}"))
         }
     })?;
-    Ok(Some(rootfs))
+    Ok(Some((rootfs, guard)))
 }
 
 /// Assign the unit's static address from `slot` and carry its volumes and init/kernel
@@ -403,6 +416,7 @@ pub fn provisioned(
         init: unit.init,
         kernel: unit.kernel.clone(),
         kernel_image,
+        guards: Vec::new(),
         kernel_args: unit.kernel_args.clone(),
         root: unit.root,
         egress_allow_ip_req: service_egress_req(&unit.environment, "MICROVM_EGRESS_ALLOW_IP"),
@@ -1227,6 +1241,7 @@ mod tests {
         let disk = |rootfs: &str| crate::image::ResolvedImage::Disk {
             rootfs: rootfs.into(),
             config: None,
+            guard: None,
         };
         // Only a kernel `from` another image asks the resolver for anything.
         for kernel in [
@@ -1236,7 +1251,7 @@ mod tests {
             KernelSource::Path("/k".into()),
         ] {
             let got = kernel_image(&kernel, |_| panic!("resolved {kernel:?}")).unwrap();
-            assert_eq!(got, None);
+            assert!(got.is_none());
         }
         let from = KernelSource::image(Some("local/k"), Some("/boot/vmlinuz")).unwrap();
         let got = kernel_image(&from, |image| {
@@ -1244,7 +1259,7 @@ mod tests {
             Ok(disk("/cache/k/runner.ext4"))
         })
         .unwrap();
-        assert_eq!(got, Some(PathBuf::from("/cache/k/runner.ext4")));
+        assert_eq!(got.unwrap().0, Path::new("/cache/k/runner.ext4"));
         let err = kernel_image(&from, |_| anyhow::bail!("refused")).unwrap_err();
         assert_eq!(format!("{err:#}"), "kernel image local/k: refused");
     }
