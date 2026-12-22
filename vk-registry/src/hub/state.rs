@@ -102,6 +102,7 @@ impl Ledger for Persisted {
     const PROGRAM: &'static str = "vk-registry";
     const PEER: &'static str = "registry";
     const SUBCOMMAND: &'static str = "serve";
+    const STATE_FILE: &'static str = STATE_FILE;
 
     fn load(dir: &Path) -> Result<Self> {
         Persisted::load(dir)

@@ -572,7 +572,7 @@ fn open(dir: &Path, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link
     changed |= persisted.fail_interrupted();
     if let Ok(exe) = std::env::current_exe()
         && let Some(installed) =
-            vk_peer::trial::installed_after(persisted.installed.as_deref(), exe, dir)
+            vk_peer::trial::installed_after::<Persisted>(persisted.installed.as_deref(), exe, dir)
         && !in_replaced(&installed, dir)
     {
         persisted.installed = Some(installed);

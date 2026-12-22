@@ -42,6 +42,9 @@ All notable changes to virtkit will be documented in this file.
   which then failed to read its disk or to boot again.
 - **Cleaning up after a job never removes a Windows cache made since** under the name of the
   job's own.
+- **`vk-registry` and `vk-gitlab` never take a release their hub sent for the installed
+  binary**, also when `join --replace` moved the enrollment that release came with to another
+  place. The next update would then have replaced that release instead of the installed binary.
 
 ## [0.141.1] - 2026-12-22
 

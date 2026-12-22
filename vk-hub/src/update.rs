@@ -156,6 +156,7 @@ impl Ledger for State {
     const PEER: &'static str = "hub";
     const SUBCOMMAND: &'static str = "serve";
     const SETTINGS: &'static str = "[update]";
+    const STATE_FILE: &'static str = STATE_FILE;
 
     fn load(dir: &Path) -> Result<Self> {
         Self::load_from(dir)
@@ -403,7 +404,7 @@ impl SelfUpdate {
         }
         if let Ok(exe) = std::fs::read_link("/proc/self/exe")
             && let Some(installed) =
-                trial::installed_after(update.state().installed.as_deref(), exe, dir)
+                trial::installed_after::<State>(update.state().installed.as_deref(), exe, dir)
         {
             update.change(|s| s.installed = Some(installed))?;
         }

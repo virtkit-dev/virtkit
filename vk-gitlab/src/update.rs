@@ -96,6 +96,7 @@ impl Ledger for Persisted {
     const PROGRAM: &'static str = "vk-gitlab";
     const PEER: &'static str = "relay";
     const SUBCOMMAND: &'static str = "run";
+    const STATE_FILE: &'static str = STATE_FILE;
 
     /// The state in `dir`, empty when there is none.
     fn load(dir: &Path) -> Result<Self> {
@@ -375,7 +376,7 @@ impl Updater {
         changed |= persisted.fail_interrupted(|id, op| interrupted(runners, id, op));
         if let Ok(exe) = std::env::current_exe()
             && let Some(installed) =
-                trial::installed_after(persisted.installed.as_deref(), exe, dir)
+                trial::installed_after::<Persisted>(persisted.installed.as_deref(), exe, dir)
         {
             persisted.installed = Some(installed);
             changed = true;

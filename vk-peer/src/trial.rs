@@ -121,6 +121,8 @@ pub trait Ledger: Sized {
     const SUBCOMMAND: &'static str;
     /// The config table its update settings are in, `allow_downgrade` among them.
     const SETTINGS: &'static str = "[hub]";
+    /// The file the state is in, in the hub directory, there from the start of a trial.
+    const STATE_FILE: &'static str;
 
     /// The state in `dir`, empty when there is none.
     fn load(dir: &Path) -> Result<Self>;
@@ -301,10 +303,31 @@ fn finish_install<L: Ledger>(dir: &Path, p: &mut L, trial: &Trial) -> Start {
 
 /// The installed binary to record when the peer runs `exe`, `recorded` before; `None` to keep
 /// what is recorded. A binary under the hub directory `dir` is a release, never the installed
-/// one.
-pub fn installed_after(recorded: Option<&Path>, exe: PathBuf, dir: &Path) -> Option<PathBuf> {
-    (exe.is_file() && !crate::update::under(&exe, dir) && recorded != Some(exe.as_path()))
-        .then_some(exe)
+/// one, and so is one another hub directory keeps: a release goes on running where its
+/// enrollment was moved aside.
+pub fn installed_after<L: Ledger>(
+    recorded: Option<&Path>,
+    exe: PathBuf,
+    dir: &Path,
+) -> Option<PathBuf> {
+    // Told before the file is looked at: a release moved meanwhile, its state not found where
+    // it was, is not found either.
+    let release = is_release::<L>(&exe) || crate::update::under(&exe, dir);
+    (!release && exe.is_file() && recorded != Some(exe.as_path())).then_some(exe)
+}
+
+/// Whether a hub directory, any of them, keeps `exe` as a release: at `releases/<sha256>`,
+/// with the peer's state beside `releases`. An operator may install a binary at such a path
+/// too, with no such state. A state that cannot be looked at is taken as there.
+fn is_release<L: Ledger>(exe: &Path) -> bool {
+    let named = (exe.file_name().and_then(|n| n.to_str())).is_some_and(vk_hub_proto::valid_sha256);
+    let releases = exe.parent().filter(|dir| dir.ends_with("releases"));
+    let hub = releases.and_then(Path::parent);
+    named
+        && hub.is_some_and(|hub| {
+            !matches!(std::fs::symlink_metadata(hub.join(L::STATE_FILE)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
 }
 
 /// Keep only the releases named in `keep` under `dir`: the one installed and the one before
@@ -374,7 +397,7 @@ fn can_replace<L: Ledger>(installed: Option<&Path>, dir: &Path) -> Result<(), St
     if !exe.is_file() {
         return Err(format!("{} is gone", exe.display()));
     }
-    if crate::update::under(exe, dir) {
+    if is_release::<L>(exe) || crate::update::under(exe, dir) {
         return Err(format!(
             "{} is inside the {peer}'s hub directory; run {program} from its installed path",
             exe.display()
@@ -668,6 +691,7 @@ mod tests {
         const PROGRAM: &'static str = "vk-fake";
         const PEER: &'static str = "fake";
         const SUBCOMMAND: &'static str = "run";
+        const STATE_FILE: &'static str = "state.json";
 
         fn load(dir: &Path) -> Result<Self> {
             match std::fs::read(dir.join("state.json")) {
@@ -1046,18 +1070,41 @@ mod tests {
             std::fs::write(f, b"bin").unwrap();
         }
         assert_eq!(
-            installed_after(None, installed.clone(), &dir),
+            installed_after::<Fake>(None, installed.clone(), &dir),
             Some(installed.clone())
         );
         assert_eq!(
-            installed_after(Some(&installed), installed.clone(), &dir),
+            installed_after::<Fake>(Some(&installed), installed.clone(), &dir),
             None
         );
         assert_eq!(
-            installed_after(Some(&installed), release.clone(), &dir),
+            installed_after::<Fake>(Some(&installed), release.clone(), &dir),
             None
         );
-        assert_eq!(installed_after(None, root.join("absent"), &dir), None);
+        assert_eq!(
+            installed_after::<Fake>(None, root.join("absent"), &dir),
+            None
+        );
+
+        // Nor is one run from an enrollment moved aside, wherever another is made.
+        let aside = root.join("elsewhere/hub.replaced-1");
+        let moved = releases_dir(&aside).join("0".repeat(64));
+        // One an operator installed at such a path is the installed one, whatever was before.
+        let own = releases_dir(&root.join("opt")).join("0".repeat(64));
+        for f in [&moved, &own] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"bin").unwrap();
+        }
+        Fake::default().save(&aside).unwrap();
+        assert_eq!(installed_after::<Fake>(None, moved.clone(), &dir), None);
+        assert!(can_replace::<Fake>(Some(&moved), &dir).is_err());
+        for before in [None, Some(installed.as_path())] {
+            assert_eq!(
+                installed_after::<Fake>(before, own.clone(), &dir),
+                Some(own.clone())
+            );
+        }
+        can_replace::<Fake>(Some(&own), &dir).unwrap();
 
         let unknown = can_replace::<Fake>(None, &dir).unwrap_err();
         assert!(unknown.contains("restart vk-fake run"), "{unknown}");
