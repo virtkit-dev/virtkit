@@ -45,6 +45,8 @@ All notable changes to virtkit will be documented in this file.
 - **`vk-registry` and `vk-gitlab` never take a release their hub sent for the installed
   binary**, also when `join --replace` moved the enrollment that release came with to another
   place. The next update would then have replaced that release instead of the installed binary.
+- **A `vk-registry join --replace` no longer moves aside an enrollment another one made since
+  it started.** The other could report success for an enrollment the registry would not use.
 
 ## [0.141.1] - 2026-12-22
 

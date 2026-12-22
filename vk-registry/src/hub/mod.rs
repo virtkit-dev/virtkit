@@ -87,8 +87,11 @@ pub async fn join(
 ) -> Result<String> {
     let hub = vk_peer::net::normalize_hub_url(hub)?;
     let dir = dir(root);
-    let existing = read_enrollment(&dir).ok();
-    if let Some(existing) = &existing
+    // Opened before it is read, to tell it from another found there later.
+    let existing = vk_fs::open_dir(&dir)
+        .ok()
+        .and_then(|opened| Some((read_enrollment(&dir).ok()?, File::from(opened))));
+    if let Some((existing, _)) = &existing
         && !replace
     {
         bail!(
@@ -114,7 +117,16 @@ pub async fn join(
         None => None,
     };
     let aside = match existing {
-        Some(_) => Some(move_aside(&dir)?),
+        Some((_, opened)) => {
+            // Another `join` may have replaced it while the token was waited for.
+            if !is_at(&opened, &dir)? {
+                bail!(
+                    "the enrollment in {} was replaced meanwhile; the new one is left as it is",
+                    dir.display()
+                );
+            }
+            Some(move_aside(&dir)?)
+        }
         None => None,
     };
     let enrolled = enroll(&dir, &hub, token, ca_pem.as_deref()).await;
@@ -2304,6 +2316,54 @@ mod tests {
                 .is_err()
         );
         assert_eq!(read_enrollment(&dir).unwrap().registry_id, "0".repeat(32));
+    }
+
+    /// `join --replace` moves aside only the enrollment it found: another `join` may put one
+    /// there while it waits for its token.
+    #[test]
+    fn a_replace_leaves_an_enrollment_made_meanwhile() {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = vk_tls::install_default();
+        let root = enrolled("replace-raced");
+        let hub = dir(&root);
+        let token = root.join("token");
+        let c_token = std::ffi::CString::new(token.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_token.as_ptr(), 0o600) }, 0);
+        let joining = std::thread::spawn({
+            let (root, token) = (root.clone(), vk_peer::net::TokenSource::File(token.clone()));
+            move || {
+                (tokio::runtime::Builder::new_current_thread().enable_all())
+                    .build()
+                    .unwrap()
+                    .block_on(join(&root, "http://127.0.0.1:1", &token, None, true))
+            }
+        });
+        // Opens once `join` reads its token, the enrollment looked at.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut waiting = loop {
+            let open = (File::options().write(true))
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&token);
+            match open {
+                Ok(fifo) => break fifo,
+                Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ENXIO)),
+            }
+            assert!(!joining.is_finished() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        std::fs::rename(&hub, root.join("found")).unwrap();
+        enrolled_at(&hub);
+        let there = File::from(vk_fs::open_dir(&hub).unwrap());
+        waiting.write_all(b"t\n").unwrap();
+        drop(waiting);
+        let refused = joining.join().unwrap().unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("replaced meanwhile"),
+            "{refused:#}"
+        );
+        assert!(is_at(&there, &hub).unwrap());
     }
 
     #[test]
