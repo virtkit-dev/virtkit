@@ -4288,7 +4288,7 @@ fn instr_label(instr: &Instruction) -> String {
             match (&r.heredoc, &r.cmd) {
                 (Some(opener), _) => opener.clone(),
                 (None, parser::Cmdline::Shell(s)) => s.clone(),
-                (None, parser::Cmdline::Exec(v)) => v.join(" "),
+                (None, parser::Cmdline::Exec(v)) => serde_json::json!(v).to_string(),
             }
         ),
         Instruction::Copy(c) => {
@@ -6425,6 +6425,9 @@ mod tests {
             canonical(&exec),
             "RUN\u{1f}exec\u{1f}make\u{1f}a b\u{1f}net=\u{1f}sec=\u{1f}mounts=\u{1f}direct"
         );
+        // the progress line shows where an argument ends
+        assert_eq!(instr_label(&exec), r#"RUN ["make","a b"]"#);
+        assert_eq!(instr_label(&run("make a")), "RUN make a");
         // an image's own command keeps its key
         let argv = || Cmdline::Exec(vec!["a".into(), "b".into()]);
         assert_eq!(

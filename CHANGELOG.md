@@ -148,6 +148,8 @@ All notable changes to virtkit will be documented in this file.
 - **A second Ctrl-C skips the wait for compose guests to power off**, up to three minutes
   for Windows or other bundle guests that ignore the power button. During service startup,
   it also stops VMs that could previously outlive the run.
+- **Build progress shows exec-form `RUN` as a JSON array** so arguments containing spaces
+  stay distinct.
 
 ## [0.140.1] - 2026-12-21
 
