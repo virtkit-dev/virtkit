@@ -709,6 +709,11 @@ fn refresh_boot_disk(spec: &VmSpec) -> Result<()> {
     Ok(())
 }
 
+/// The VMM returns this code when the guest resets with [`VmSpec::reboot`] disabled or a
+/// stop arrives between boots. If a stop interrupts a hard reset, the keeper maps only a
+/// zero exit to this code.
+pub const GUEST_RESET: i32 = KRUN_EXIT_GUEST_RESET as i32;
+
 /// Boot `spec`, relaunching the VM in place on a guest reset when `spec.reboot` is set.
 ///
 /// Runs in the libkrun boot process (before any Tokio runtime, so `fork` is safe). The
@@ -779,9 +784,12 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
         if STOP_REQUESTED.load(Ordering::SeqCst) {
             // SAFETY: `set` is the initialized set blocked above.
             unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) };
-            return Ok(0);
+            // After the first boot, a stop here interrupts a pending restart.
+            return Ok(if restore { 0 } else { GUEST_RESET });
         }
 
+        // This boot serves a hard reset that arrived between two boots.
+        HARD_RESET.store(false, Ordering::SeqCst);
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             let e = std::io::Error::last_os_error();
@@ -817,10 +825,9 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
         // SAFETY: alarm(2) has no memory-safety preconditions. Cancels a hard reset's backstop.
         unsafe { libc::alarm(0) };
 
-        // A graceful stop (SIGTERM to the keeper) always ends the loop, whatever the child
-        // reported.
+        // A stop always ends the loop, whatever the child reported.
         if STOP_REQUESTED.load(Ordering::SeqCst) {
-            return Ok(status.code().unwrap_or(0));
+            return Ok(stopped_code(&status, HARD_RESET.load(Ordering::SeqCst)));
         }
 
         if !reboots(&status, HARD_RESET.swap(false, Ordering::SeqCst)) {
@@ -948,6 +955,15 @@ fn reboots(status: &Wait, hard_reset: bool) -> bool {
     match status {
         Wait::Exited(code) => hard_reset || *code == i32::from(KRUN_EXIT_GUEST_RESET),
         Wait::Signaled(_) => hard_reset,
+    }
+}
+
+/// The keeper's exit code when a stop prevents relaunch. A hard reset asks the child to
+/// quit, which returns 0 just like a guest power-off.
+fn stopped_code(status: &Wait, hard_reset: bool) -> i32 {
+    match status.code() {
+        Some(0) if hard_reset => GUEST_RESET,
+        code => code.unwrap_or(0),
     }
 }
 
@@ -1265,6 +1281,16 @@ mod tests {
         assert!(reboots(&Wait::Exited(0), true));
         assert!(reboots(&Wait::Exited(1), true));
         assert!(reboots(&Wait::Signaled(libc::SIGKILL), true));
+    }
+
+    #[test]
+    fn a_stop_during_a_hard_reset_is_no_power_off() {
+        assert_eq!(stopped_code(&Wait::Exited(0), false), 0);
+        assert_eq!(stopped_code(&Wait::Exited(0), true), GUEST_RESET);
+        assert_eq!(stopped_code(&Wait::Exited(GUEST_RESET), false), GUEST_RESET);
+        assert_eq!(stopped_code(&Wait::Exited(1), true), 1);
+        let killed = Wait::Signaled(libc::SIGKILL);
+        assert_eq!(stopped_code(&killed, true), 128 + libc::SIGKILL);
     }
 
     #[test]
