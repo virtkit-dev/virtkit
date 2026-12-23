@@ -1406,18 +1406,28 @@ impl Guest {
     /// Stop the guest as `vk stop` does, with [`BUILD_STOP_GRACE`] before it is ended (a build
     /// layer must close cleanly, and a Windows that has just changed roles takes its time).
     /// Return an error if it had to be ended: the guest never shut down, so its filesystems may
-    /// not be clean. Blocks; call outside async tasks (builds run on a blocking thread).
+    /// not be clean. Also reject a failed or killed VMM, which may leave disk writes incomplete.
+    /// This blocks, so call it outside async tasks (builds use a blocking thread).
     pub fn shutdown(mut self) -> Result<Duration> {
-        if !self.running() {
-            return Ok(Duration::ZERO);
+        let after = if !self.running() {
+            Duration::ZERO
+        } else {
+            match power_off_blocking(&mut self.ch, &self.work, BUILD_STOP_GRACE)? {
+                Some(after) => after,
+                None => bail!(
+                    "the guest did not power off within {}s and was ended",
+                    BUILD_STOP_GRACE.as_secs()
+                ),
+            }
+        };
+        let status = self.ch.wait().context("waiting for the VMM")?;
+        if !status.success() {
+            bail!(
+                "the guest did not shut down cleanly: {}",
+                crate::run::boot_failure(&self.console(), status)
+            );
         }
-        match power_off_blocking(&mut self.ch, &self.work, BUILD_STOP_GRACE)? {
-            Some(after) => Ok(after),
-            None => bail!(
-                "the guest did not power off within {}s and was ended",
-                BUILD_STOP_GRACE.as_secs()
-            ),
-        }
+        Ok(after)
     }
 }
 
@@ -1836,6 +1846,34 @@ mod tests {
         });
         let windows = guest_is_windows(&socket, Duration::from_secs(30), &mut || true);
         (windows, asked.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_vmm_that_did_not_end_by_itself_is_no_clean_shutdown() {
+        let work = std::env::temp_dir().join(format!("vk-uefi-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let shutdown = |script: &str| {
+            let mut ch = std::process::Command::new("sh")
+                .args(["-c", script])
+                .spawn()
+                .unwrap();
+            ch.wait().unwrap();
+            let work = work.clone();
+            Guest {
+                ch,
+                work,
+                _firmware: None,
+            }
+            .shutdown()
+        };
+        shutdown("exit 0").unwrap();
+        // An OOM kill can leave no log entry.
+        for script in ["kill -9 $$", "exit 1"] {
+            let err = shutdown(script).unwrap_err().to_string();
+            assert!(err.contains("did not shut down cleanly"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

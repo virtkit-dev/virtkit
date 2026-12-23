@@ -101,6 +101,8 @@ All notable changes to virtkit will be documented in this file.
   it as they do other images'.
 - **Linux disks boot through the paravirtual BIOS.** This fixes an early boot hang with
   kernels such as Debian 12's in bundles with `"firmware": "bios"`.
+- **Windows builds fail if the host kills the VM during shutdown.** For example, if the host
+  runs out of memory, vk leaves the potentially incomplete step out of the cache.
 
 ## [0.141.2] - 2026-12-23
 
