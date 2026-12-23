@@ -68,6 +68,9 @@ const DISK0: &str = "disk0.qcow2";
 /// changes nothing.
 const BUTTON_GRACE: Duration = Duration::from_secs(10);
 
+/// Between two requests to a vk-agent that does not answer yet.
+const AGENT_RETRY: Duration = Duration::from_secs(1);
+
 /// How long a build guest has to power off before it is ended ([`force_off`]).
 pub const BUILD_STOP_GRACE: Duration = Duration::from_secs(10 * 60);
 
@@ -132,6 +135,9 @@ pub struct Manifest {
     /// under the PCI host bridge (`VmSpec::bios_nt5`).
     #[serde(default)]
     pub nt5: bool,
+    /// What answers vk in the guest.
+    #[serde(default)]
+    pub agent: Agent,
     /// How much file cache the trimmer leaves, as `vk run --reclaim` takes it (`auto`, `off`,
     /// a size, a share of the RAM); none is `auto`, but does not have the balloon sized as an
     /// explicit `auto` does ([`sizes_balloon`]). Only read with `balloon`.
@@ -145,6 +151,18 @@ pub struct Manifest {
     /// which a run starts from instead of booting.
     #[serde(default)]
     pub snapshot: Option<SnapshotInfo>,
+}
+
+/// How vk reaches a bundle's guest.
+#[derive(Debug, Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub enum Agent {
+    /// The qemu-ga the image runs.
+    #[default]
+    #[serde(rename = "qemu-ga")]
+    QemuGa,
+    /// vk's own agent, which the image starts from the disk vk attaches ([`crate::diskagent`]).
+    #[serde(rename = "vk-agent")]
+    VkAgent,
 }
 
 /// What a snapshot bundle's run must match: the VM it was taken of.
@@ -1158,6 +1176,21 @@ async fn power_off_within(ch: &mut Child, work: &Path, grace: Duration) -> Optio
     if button && exited_by(ch, pressed + BUTTON_GRACE).await {
         return Some(pressed.elapsed());
     }
+    if let Some(addr) = crate::diskagent::addr_if_any(work) {
+        // A booting guest may ignore the power button before its agent starts.
+        // Retry until the agent answers or the deadline expires.
+        while let Err(e) = crate::diskagent::power_off(&addr).await {
+            if exited_by(ch, deadline.min(Instant::now() + AGENT_RETRY)).await {
+                return Some(pressed.elapsed());
+            }
+            if Instant::now() >= deadline {
+                eprintln!("virtkit: vk-agent shutdown: {e:#}");
+                return None;
+            }
+        }
+        eprintln!("virtkit: asked vk-agent to shut the guest down");
+        return exited_by(ch, deadline).await.then(|| pressed.elapsed());
+    }
     // Off the runtime: the agent's sync blocks for up to its timeout. That sync waits its turn
     // behind other clients' requests (see `relay::serve_agent_socket`): when they hold the agent
     // longer, the request is not made and the kill at the end of `grace` stops the guest.
@@ -1322,6 +1355,17 @@ pub struct Guest {
     _firmware: Option<crate::embed::Resolved>,
 }
 
+/// A kernel a guest boots directly, with no firmware ([`Guest::boot_kernel`]).
+#[derive(Debug)]
+pub struct DirectKernel {
+    /// an uncompressed kernel (`vmlinux`)
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
+    pub cmdline: String,
+    /// the files the disks name as `/proc/self/fd/<n>`, open in the VMM too
+    pub pass_fds: Vec<i32>,
+}
+
 /// CDs attached alongside a BIOS guest's disks ([`Guest::boot`]).
 #[derive(Debug, Default)]
 pub struct BiosMedia {
@@ -1350,6 +1394,35 @@ impl Guest {
         chunk_dirs: vk_ro_img::ChunkDirs,
         bios: Option<BiosMedia>,
     ) -> Result<Guest> {
+        Guest::boot_with(
+            work,
+            name,
+            disks,
+            cpus,
+            mem,
+            nics,
+            chunk_dirs,
+            bios,
+            Agent::QemuGa,
+        )
+    }
+
+    /// [`Guest::boot`] of a guest that answers through `agent`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn boot_with(
+        work: &Path,
+        name: &str,
+        mut disks: Vec<Disk>,
+        cpus: u32,
+        mem: &str,
+        nics: Vec<crate::vmm::Nic>,
+        chunk_dirs: vk_ro_img::ChunkDirs,
+        bios: Option<BiosMedia>,
+        agent: Agent,
+    ) -> Result<Guest> {
+        if agent == Agent::VkAgent {
+            disks.push(crate::diskagent::disk(work, None)?);
+        }
         let firmware = match bios {
             Some(_) => None,
             None => Some(firmware()?),
@@ -1361,8 +1434,41 @@ impl Guest {
         spec.bios_nt5 = bios.nt5;
         spec.nics = nics;
         spec.chunk_dirs = chunk_dirs;
+        if agent == Agent::VkAgent {
+            spec.vsock_ports.push(crate::diskagent::vsock_port(work));
+        }
+        Guest::spawn(work, &spec, firmware)
+    }
+
+    /// Boot the installer `kernel` with `disks` as `name` in `work`, without networking or an
+    /// agent. Both restart and power-off end the VM.
+    pub fn boot_kernel(
+        work: &Path,
+        name: &str,
+        disks: Vec<Disk>,
+        cpus: u32,
+        mem: &str,
+        kernel: DirectKernel,
+    ) -> Result<Guest> {
+        let mut spec = guest_spec(None, work, name, disks, cpus, mem, None)?;
+        spec.bios = false;
+        spec.kernel = kernel.kernel;
+        spec.initramfs = Some(kernel.initrd);
+        spec.cmdline = kernel.cmdline;
+        spec.pass_fds = kernel.pass_fds;
+        spec.reboot = false;
+        spec.hyperv = false;
+        spec.guest_agent = None;
+        Guest::spawn(work, &spec, None)
+    }
+
+    fn spawn(
+        work: &Path,
+        spec: &VmSpec,
+        firmware: Option<crate::embed::Resolved>,
+    ) -> Result<Guest> {
         let vmm = crate::vmm::selected();
-        let ch = crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal)?;
+        let ch = crate::run::spawn_vmm(vmm.as_ref(), spec, crate::prio::Prio::Normal)?;
         Ok(Guest {
             ch,
             work: work.to_path_buf(),
@@ -1375,6 +1481,11 @@ impl Guest {
         self.work.join(GUEST_AGENT_SOCKET)
     }
 
+    /// The address of the guest's vk-agent, for one booted with [`Agent::VkAgent`].
+    pub fn vk_agent(&self) -> vk_core::addr::SocketAddr {
+        crate::diskagent::addr(&self.work)
+    }
+
     /// The guest's serial console log.
     pub fn console(&self) -> PathBuf {
         self.work.join(crate::run::CONSOLE_LOG)
@@ -1385,13 +1496,13 @@ impl Guest {
         self.ch.try_wait().ok().flatten().is_none()
     }
 
-    /// Wait up to `timeout` for the guest to power off by itself (a reboot does not end it):
-    /// `true` once it has, `false` if it is still running. A VMM that fails is an error.
+    /// Wait up to `timeout` for power-off. Return `true` on power-off, `false` on timeout
+    /// and an error on VMM failure. A restart ends only a [`Guest::boot_kernel`] guest.
     pub fn wait_poweroff(&mut self, timeout: Duration) -> Result<bool> {
         let end = Instant::now() + timeout;
         loop {
             if let Some(status) = self.ch.try_wait().context("waiting for the VMM")? {
-                if status.success() {
+                if status.success() || status.code() == Some(crate::libkrun_sys::GUEST_RESET) {
                     return Ok(true);
                 }
                 bail!("{}", crate::run::boot_failure(&self.console(), status));
@@ -1431,6 +1542,47 @@ impl Guest {
     }
 }
 
+impl Guest {
+    /// [`Guest::shutdown`], then [`Guest::check_disks`].
+    pub fn shutdown_checked(self) -> Result<Duration> {
+        let console = self.console();
+        let after = self.shutdown()?;
+        check_disks(&console)?;
+        Ok(after)
+    }
+
+    /// Check the VMM log for disk errors. A guest can continue after a failed request and
+    /// shut down normally despite missing data. See `disk_error` for the exceptions.
+    pub fn check_disks(&self) -> Result<()> {
+        check_disks(&self.console())
+    }
+}
+
+/// [`Guest::check_disks`], from the log the VMM keeps beside `console`.
+fn check_disks(console: &Path) -> Result<()> {
+    let log = console.with_extension("vmm.log");
+    let text = std::fs::read(&log).with_context(|| format!("reading {}", log.display()))?;
+    if let Some(line) = disk_error(&String::from_utf8_lossy(&text)) {
+        bail!(
+            "the host failed disk requests of the guest, which may lack what it wrote (is the \
+             host's disk full?): {line}; see {}",
+            log.display()
+        );
+    }
+    Ok(())
+}
+
+/// Find the first logged block error that can lose data. The guest can work around
+/// unsupported requests, and a failed discard loses no data.
+fn disk_error(vmm_log: &str) -> Option<&str> {
+    let harmless = ["unsupported request", "Discarding("];
+    vmm_log.lines().find(|l| {
+        l.contains("ERROR")
+            && l.contains("virtio::block")
+            && !harmless.iter().any(|kind| l.contains(kind))
+    })
+}
+
 impl Drop for Guest {
     fn drop(&mut self) {
         force_off_blocking(&mut self.ch, &self.work);
@@ -1466,12 +1618,19 @@ pub async fn run(
     // A snapshot's memory goes with its disks, variable store and TPM state as they were:
     // never with a previous run's.
     let MachineFiles {
-        disks,
+        mut disks,
         // Held until the VMM, which inherits them, is gone too.
         locks: disk_locks,
         // Held until the VM is gone, so no sweep takes what its disks stand on.
         entries,
     } = machine_files(work, &bundle, restore, &ChunkDirs::default())?;
+    let vk_agent = bundle.manifest.agent == Agent::VkAgent;
+    if vk_agent {
+        disks.push(crate::diskagent::disk(work, args.agent.as_deref())?);
+    } else {
+        // A stale agent disk in a reused state directory would identify the wrong agent.
+        remove_files(work, [crate::diskagent::DISK])?;
+    }
     let name = bundle.name();
     let cpus = args.cpus.or(bundle.manifest.cpus).unwrap_or(2);
     let mem = args
@@ -1537,6 +1696,9 @@ pub async fn run(
     spec.usb = usb;
     spec.chunk_dirs = entries.chunk_dirs.clone();
     spec.pass_fds = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
+    if vk_agent {
+        spec.vsock_ports.push(crate::diskagent::vsock_port(work));
+    }
     let vmm = crate::vmm::selected();
     let mut ch = match crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal) {
         Ok(ch) => ch,
@@ -1594,8 +1756,16 @@ pub async fn run(
         pid: std::process::id(),
         pid_start_ticks: crate::vms::own_start_ticks(),
         label: name.clone(),
-        // No agent: nothing answers on an exec channel, so `vk reboot` hard-resets.
-        exec_addr: String::new(),
+        // Without vk-agent nothing answers on an exec channel.
+        exec_addr: if vk_agent {
+            format!(
+                "vsock-auto://{}:{}",
+                vsock.display(),
+                crate::units::VSOCK_PORT
+            )
+        } else {
+            String::new()
+        },
         ssh_addr: None,
         atop_log: None,
         created_secs: crate::vms::unix_now(),
@@ -1612,8 +1782,10 @@ pub async fn run(
         created_by: Some(crate::version::own_version()),
     });
 
-    let result = hold(&mut ch, &console, args).await;
-    if ch.try_wait().ok().flatten().is_none() {
+    let agent = vk_agent.then(|| crate::diskagent::addr(work));
+    let result = hold(&mut ch, &console, agent.as_ref(), args).await;
+    // If vk-agent never answered, skip the shutdown request and end the VM immediately.
+    if (result.is_ok() || !vk_agent) && ch.try_wait().ok().flatten().is_none() {
         // Stopped: the power button, then qemu-ga's shutdown; the VM ended ([`force_off`]) once
         // `winsvc::STOP_GRACE` (the grace a Windows compose service gets) runs out or on a second
         // Ctrl-C. Either way the VM still has QUIT_GRACE to flush its disks, which a third Ctrl-C
@@ -1773,9 +1945,24 @@ pub fn set_clock(ga: &mut crate::qga::Client) -> Result<()> {
     Ok(())
 }
 
+/// Whether vk-agent answers at `agent`; true of a guest without it.
+async fn answers(agent: Option<&vk_core::addr::SocketAddr>) -> bool {
+    use vk_core::status::{BOOT_PROBE_BUDGET, get_status_within};
+    match agent {
+        Some(addr) => get_status_within(addr, BOOT_PROBE_BUDGET).await.is_ok(),
+        None => true,
+    }
+}
+
 /// Wait for the VMM to exit or the run to be stopped. A VMM gone within [`BOOT_SETTLE`] is a
-/// failed boot; past it, a detached run hands the terminal back.
-async fn hold(ch: &mut Child, console: &Path, args: &crate::run::RunArgs) -> Result<()> {
+/// failed boot. A detached run returns the terminal after that interval and, for guests
+/// running vk-agent, once `agent` answers. Missing the agent's boot deadline fails the boot.
+async fn hold(
+    ch: &mut Child,
+    console: &Path,
+    agent: Option<&vk_core::addr::SocketAddr>,
+    args: &crate::run::RunArgs,
+) -> Result<()> {
     let spawned = Instant::now();
     let mut ready = false;
     // Handle foreground Ctrl-C too: isolated helpers leave it to this process alone.
@@ -1799,10 +1986,17 @@ async fn hold(ch: &mut Child, console: &Path, args: &crate::run::RunArgs) -> Res
             crate::quiet::note!("virtkit: guest powered off");
             return Ok(());
         }
-        if !ready && spawned.elapsed() >= BOOT_SETTLE {
+        if !ready && spawned.elapsed() >= BOOT_SETTLE && answers(agent).await {
             ready = true;
             crate::run::publish_remembered(args);
             crate::detach::signal_ready(args.detach_log.as_deref())?;
+        }
+        if !ready && agent.is_some() && spawned.elapsed().as_secs() >= args.boot_timeout_secs {
+            bail!(
+                "vk-agent did not answer within {}s\n{}",
+                args.boot_timeout_secs,
+                crate::run::tail(console, 20)
+            );
         }
         tokio::select! {
             () = &mut stop => {
@@ -1874,6 +2068,20 @@ mod tests {
             assert!(err.contains("did not shut down cleanly"), "{err}");
         }
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_failed_disk_request_is_found_in_the_vmm_log() {
+        let failed = "[2026-12-22T20:50:07Z ERROR krun_devices::virtio::block::worker] error \
+                      processing request: WritingToDescriptor(No space left on device)";
+        let benign = "[2026-12-22T20:50:07Z ERROR krun_devices::virtio::block::worker] \
+                      unsupported request: UnknownRequest\n\
+                      [2026-12-22T20:50:07Z ERROR krun_devices::virtio::block::worker] error \
+                      processing request: Discarding(Os { code: 95 })\n\
+                      [2026-12-22T20:50:07Z WARN krun_devices::virtio::block::device] Disk size\n\
+                      virtkit: the guest is still up 70s after the power button; ending the VM";
+        assert_eq!(disk_error(benign), None);
+        assert_eq!(disk_error(&format!("{benign}\n{failed}\n")), Some(failed));
     }
 
     #[test]

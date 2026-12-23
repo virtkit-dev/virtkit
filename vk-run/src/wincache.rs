@@ -264,7 +264,7 @@ pub fn pull(
     digest: Option<&str>,
     tmp: &Scratch,
 ) -> Result<Option<(serde_json::Value, Arc<Dir>)>> {
-    let label = format!("Windows layer {}", &key[..12]);
+    let label = format!("bundle layer {}", &key[..12]);
     let reference = digest.map_or_else(|| tag(key), str::to_string);
     // The view outlives this process, so it takes no lease: over a local store, what keeps
     // its chunks is the layer's `win-` tag, which `vk gc` never drops, but which a store gc
@@ -1047,6 +1047,13 @@ impl Scratch {
                 Ok(false)
             }
             Err(e) => Err(e).with_context(publishing),
+        }
+    }
+
+    /// Remove it if the attempt failed before it left anything to read. Best effort.
+    pub fn remove_if_empty(&self) {
+        if self.dir.entries().is_ok_and(|mut e| e.next().is_none()) {
+            self.remove();
         }
     }
 

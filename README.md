@@ -1342,6 +1342,7 @@ and as root on Linux. On Linux, up to 4 MiB of output wait in the guest, less
 after short writes, then the command blocks until `vk exec` reads on. If `vk exec` is killed, it
 may block for good. With `--background`, the output goes to a file on the guest's `/run`, without
 a limit.
+For `FROM iso:` guests, `vk exec` uses vk-agent.
 
 ```sh
 vk exec ./run -- ipconfig                       # a vk run --state-dir ./run of a bundle
@@ -1382,6 +1383,71 @@ without SMM, so the firmware itself is unprotected from the guest's kernel while
 TPM runs inside `vk` (`vk-tpm`, a TPM 2.0 in Rust; no swtpm), its state in `tpm-state`,
 carried by snapshots; build steps run without one. [How Windows guests work](docs/windows.md)
 describes the firmware, the VMM and the driver, and their known limits.
+
+### Linux systems installed from their ISO
+
+The installed system boots from its own disk with its own boot loader and kernel.
+It requires systemd and a kernel with vsock. No preinstalled guest agent or network is needed.
+
+```dockerfile
+# vk: cpus=4 mem=4G disk=60G
+FROM iso:debian.iso@sha256:<digest> \
+    --kernel=/install.amd/vmlinuz --initrd=/install.amd/initrd.gz \
+    --append="auto=true priority=critical" --initrd-dir=d-i
+```
+
+```sh
+vk build -f Dockerfile --out ./box    # a bundle: vm.json, disks
+vk run ./box
+```
+
+vk boots the installer's kernel directly with an empty disk (`vda`) and the unmodified ISO
+attached read-only as a second disk (`vdb`). The stage supplies the distribution-specific
+settings for an unattended installation.
+
+- Find the `--kernel` and `--initrd` paths in the ISO's boot menu entry. For multiple
+  initrds, separate the paths with commas.
+- `--append` adds kernel arguments after vk's own, which send the console to `ttyS0`.
+- `--initrd-dir=<dir>` adds a directory from the build context to the installer's initrd,
+  for example Debian's `/preseed.cfg` and hooks. Files belong to root and retain their
+  executable bit.
+- `--seed=<dir>` attaches a build context directory as a third disk (`vdc`), a read-only
+  ISO 9660 volume. `--seed-label` defaults to `VKSEED`. Red Hat's installer reads `/ks.cfg`
+  from `OEMDRV`. Ubuntu reads its autoinstall configuration from `CIDATA`.
+
+Configure the installer to finish in this order.
+
+1. **Call `finish <root>`** after a successful install, with the new system mounted at
+   `<root>`. `finish` fails if an ext2, ext3, ext4, Btrfs or XFS mount at or below `<root>`
+   is read-only. It installs `vk-agent.service`, which starts vk-agent from a disk vk
+   attaches at each boot. Without that disk the service stays inactive. Without a success
+   message from `finish`, vk treats the install as failed. `fail <reason>` ends the build
+   immediately.
+2. **Power off or restart.**
+
+vk provides `/vk/finish` and `/vk/fail` in the installer's initrd and under `vk/` on the
+`--seed` disk. See [`examples/iso`](examples/iso) for working Debian, AlmaLinux and Ubuntu
+Server stages.
+
+- The installer has no network. Use an ISO that holds every package it installs, not a netinst.
+  After 10 minutes without console or disk progress, vk fails the build and shows the last
+  console lines.
+- Changes to the ISO digest, kernel or initrd paths, kernel arguments, injected files or
+  seed label change the install key. Changing firmware alone reuses the install.
+- vk boots without the installer and waits for systemd before shutting down. It warns
+  about failed units and lists pending units after 2 minutes without progress, for example
+  while waiting for input or a network. Either way, vk can still cache the base.
+- vk never caches a failed install. If the first boot fails, vk keeps the install so you
+  can try different firmware, but builds nothing on it. Host disk I/O errors such as a
+  full disk prevent caching the affected layer. vk ignores unsupported requests and
+  failed discards.
+- The default firmware is the paravirtual BIOS. Use `# vk: firmware=uefi` only if the
+  installer can prepare a UEFI disk without booting under UEFI itself. Set `disk=<size>`
+  (default 40G) larger than the ISO so installers that choose the largest disk pick the
+  target. Both `disk` and `mem` affect the install cache key.
+- As with Windows, vk shares the installed base through the build cache registry.
+  `vk build --reinstall` repeats the installation. Only `vk build` and `vk run` support
+  these stages or bundles. Compose services, CI jobs, `vk cp` and `vk snapshot` are unsupported.
 
 ## Operational behavior
 

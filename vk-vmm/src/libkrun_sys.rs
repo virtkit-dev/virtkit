@@ -439,7 +439,8 @@ fn boot(
     let handle = vmm.handle().map_err(krun("VM handle"))?;
     let controlled = Controlled {
         handle: handle.clone(),
-        snapshots: spec.guest_agent.is_some(),
+        // vk-agent's vsock connections would not survive one.
+        snapshots: spec.guest_agent.is_some() && spec.vsock_ports.is_empty(),
     };
     crate::vmmctl::serve(&spec.control, controlled)?;
     // `hyperv` stands for "a Windows guest" here; no other spec sets it.
@@ -709,6 +710,9 @@ fn refresh_boot_disk(spec: &VmSpec) -> Result<()> {
     Ok(())
 }
 
+/// The VMM's exit code when a guest it boots once ([`VmSpec::reboot`] unset) restarts.
+pub const GUEST_RESET: i32 = KRUN_EXIT_GUEST_RESET as i32;
+
 /// Boot `spec`, relaunching the VM in place on a guest reset when `spec.reboot` is set.
 ///
 /// Runs in the libkrun boot process (before any Tokio runtime, so `fork` is safe). The
@@ -779,7 +783,8 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
         if STOP_REQUESTED.load(Ordering::SeqCst) {
             // SAFETY: `set` is the initialized set blocked above.
             unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) };
-            return Ok(0);
+            // A guest that was restarting did not power off.
+            return Ok(if restore { 0 } else { GUEST_RESET });
         }
 
         let pid = unsafe { libc::fork() };

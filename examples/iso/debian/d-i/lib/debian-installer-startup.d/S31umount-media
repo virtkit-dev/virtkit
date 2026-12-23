@@ -1,0 +1,6 @@
+#!/bin/sh
+# Unmounts what the Debian installer left on /media when it loaded the /preseed.cfg of its own
+# initrd (30initrd-preseed): it mounts the first medium it can there, such as the EFI partition
+# of a hybrid ISO, and then cannot mount the ISO itself, whose disk is in use.
+
+umount /media 2>/dev/null || true

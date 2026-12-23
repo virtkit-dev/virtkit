@@ -5975,6 +5975,7 @@ pub fn is_host_state_entry(name: &OsStr) -> bool {
         SYSTEM_UUID,
         TPM_STATE,
         TAP_SPEC,
+        crate::diskagent::DISK,
         GUEST_AGENT_SOCKET,
         CONSOLE_SOCKET,
         CONTROL_SOCKET,

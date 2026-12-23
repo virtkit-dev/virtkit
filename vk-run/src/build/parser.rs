@@ -149,6 +149,8 @@ pub struct Copy {
     pub link: bool,
     /// Set for `ADD`, which can download URLs and unpack archives.
     pub add: Option<Add>,
+    /// Names of flags without a dedicated field.
+    pub extra_flags: Vec<String>,
 }
 
 /// `ADD` flags and staging state beyond those shared with `COPY`.
@@ -301,7 +303,7 @@ fn parse_guest_hints(lines: &[String]) -> Result<GuestHint> {
                 }
                 _ => bail!(
                     "`# {HINT_PREFIX}`: unknown key {key:?} (want mem, cpus, {ALLOW_IP}, \
-                     {ALLOW_NAME}, or for Windows {})",
+                     {ALLOW_NAME}, or for a bundle {})",
                     WINDOWS_HINTS.join(", ")
                 ),
             }
@@ -429,6 +431,8 @@ fn parse_from(rest: &str) -> Result<From> {
     for (k, v) in flags {
         match k.as_str() {
             // Docker rejects a repeated flag; a valid --kernel always sets image_kernel.
+            // For `iso:`, `--kernel` names a path inside the ISO.
+            "kernel" if image.starts_with(crate::iso::SCHEME) => extra_flags.push((k, v)),
             "platform" if platform.is_some() => bail!("FROM: --platform given twice"),
             "kernel" if image_kernel => bail!("FROM: --kernel given twice"),
             "platform" => platform = Some(v),
@@ -484,13 +488,14 @@ fn parse_copy_as(rest: &str, keyword: &str, escape: char) -> Result<Copy> {
     let mut chown = None;
     let mut chmod = None;
     let mut link = false;
+    let mut extra_flags = Vec::new();
     for (k, v) in flags {
         match k.as_str() {
             "from" => from = Some(v),
             "chown" => chown = Some(v),
             "chmod" => chmod = Some(v),
             "link" => link = true,
-            _ => {}
+            _ => extra_flags.push(k),
         }
     }
     // exec (JSON-array) form: COPY ["src", ..., "dest"]
@@ -515,6 +520,7 @@ fn parse_copy_as(rest: &str, keyword: &str, escape: char) -> Result<Copy> {
         chmod,
         link,
         add: None,
+        extra_flags,
     })
 }
 

@@ -4,6 +4,14 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`FROM iso:` installs Linux from an ISO.** `vk build` runs the installer on an empty
+  disk and caches the result. Specify the kernel and initrd with `--kernel=` and `--initrd=`,
+  and supply arguments and files with `--append=`, `--initrd-dir=` and `--seed=`. The installed
+  system boots its own kernel through BIOS or UEFI (`# vk: firmware=`).
+  vk supplies vk-agent for the build and `vk exec`, so the system needs no agent of its own.
+
 ### Fixed
 
 - **`vk-agent build --as` refuses `tags`, `manifests` and `blobs` before building.** The registry

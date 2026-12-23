@@ -18,12 +18,14 @@ pub mod console;
 pub mod devendpoints;
 pub mod devlist;
 pub mod devstate;
+pub mod diskagent;
 pub mod dockerhash;
 pub mod embed;
 pub mod ensure;
 pub mod guesttrim;
 pub mod held;
 pub mod hostexec;
+pub mod iso;
 pub mod manager;
 pub mod mkoci;
 pub mod namematch;
@@ -57,7 +59,7 @@ use vk_config::config;
 #[cfg(test)]
 use vk_config::registry_access;
 use vk_disk::{ext4, ext4_read, initramfs, qcow2, vmdk};
-use vk_guest::{qga, sshagent, sshconf, wineval, winexec};
+use vk_guest::{qga, shexec, sshagent, sshconf, wineval, winexec};
 use vk_host::{
     blockrt, cachelock, consolelog, detach, exec, hostpolicy, prio, quiet, scratch, shell, spawn,
     statefile, task, term, termclean, vmmctl, wsl,

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Records how preseed/late_command ends, for 94zz-finish, and reports a failure at once: the
+# installer then asks what to do, which nobody answers. Runs before 07preseed, which runs that
+# command.
+
+. /usr/share/debconf/confmodule
+
+db_get preseed/late_command || exit 0
+[ -n "$RET" ] || exit 0
+echo unfinished >/tmp/late-command
+# In a file, whatever it holds: a comment at its end would hide what follows it on its line.
+printf '%s\n' "$RET" >/tmp/late-command.sh
+db_set preseed/late_command "sh /tmp/late-command.sh; code=\$?; echo \$code >/tmp/late-command; \
+[ \$code = 0 ] || /vk/fail preseed/late_command exited \$code; exit \$code"

@@ -81,6 +81,10 @@ impl Agent {
     fn new(bytes: Cow<'static, [u8]>) -> Agent {
         Agent { bytes }
     }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// The trimmer of one boot of the guest.

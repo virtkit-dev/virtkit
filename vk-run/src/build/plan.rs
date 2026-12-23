@@ -806,6 +806,7 @@ mod tests {
                 chmod: None,
                 link: false,
                 add: None,
+                extra_flags: Vec::new(),
             }));
         assert!(p.build_order_multi(&[0, 1]).is_err());
     }
@@ -997,6 +998,7 @@ mod tests {
                 chmod: None,
                 link: false,
                 add: None,
+                extra_flags: Vec::new(),
             }));
         assert!(p.build_order(1).is_err());
     }

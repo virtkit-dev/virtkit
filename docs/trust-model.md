@@ -202,7 +202,7 @@ and the build context, signed by a maintainer.
   - another recipe by name, `FROM recipe:<name>`, which follows that name's highest trusted
     version. It is explicit in the Dockerfile, and the provenance records the archive and
     output it took;
-  - a file by sha256: an ISO (`FROM debiso:…@sha256:…`), `ADD --checksum=sha256:…`,
+  - a file by sha256: an ISO (`FROM iso:…@sha256:…`), `ADD --checksum=sha256:…`,
     fetched from the registry's `files/` or from a URL and checked after download. Files
     stay out of the recipe archive;
   - another stage of the same Dockerfile, or the recipe's own context.
@@ -271,7 +271,7 @@ GitLab's branch protection, a weaker anchor the grant states openly.
   made with network is never reused by a build without it.
 - **Hermetic** means the network was off for the whole build, and every base recipe and
   every cache entry the build used was hermetic too.
-- **Installs from ISOs.** `FROM debiso:` and `FROM winiso:` are recipes like any other.
+- **Installs from ISOs.** `FROM iso:` and `FROM winiso:` are recipes like any other.
   Their helper images (the Windows medium's is `FROM debian:trixie` with packages from apt
   today, `vk-run/src/winiso/Dockerfile`) become recipes themselves, pinned by archive
   digest. The provenance lists every material the install injects: the medium's hooks and

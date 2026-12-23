@@ -1364,7 +1364,7 @@ enum Cmd {
         /// (skipped if e2fsck is absent); adds an fsck per instruction.
         #[arg(long, help_heading = "Instruction cache")]
         debug: bool,
-        /// Windows: install each `FROM winiso:` stage again and rebuild every step on it
+        /// Install each `FROM winiso:` or `iso:` stage again and rebuild every step on it
         ///
         /// For an evaluation image past or near its end. The new install is cached under new
         /// keys; the old one and its layers stay, so bundles built on them keep working until
@@ -5497,27 +5497,29 @@ async fn cli_main(cli: Cli) -> ExitCode {
         reinstall,
     } = &cli.cmd
     {
-        // A Windows Dockerfile (`FROM winiso:`, a windows platform, or a Windows bundle)
-        // builds a bundle of qcow2 layers through qemu-ga instead of an ext4.
-        let mut windows = false;
+        // Build qcow2 layers for Dockerfiles that install from winiso: or iso:, target
+        // Windows or start from an existing bundle. Other builds produce ext4 images.
+        let mut bundle = false;
         if compose.is_none() {
             for f in file {
                 // An unreadable file is the Linux build's to report.
                 let Ok(text) = std::fs::read_to_string(f) else {
                     continue;
                 };
-                match winbuild::is_windows(&text, &windows_context(context, f)) {
-                    Ok(w) => windows |= w,
+                match winbuild::builds_bundle(&text, &windows_context(context, f)) {
+                    Ok(b) => bundle |= b,
                     Err(e) => return fail(&e.context(format!("{}", f.display())), 2),
                 }
             }
         }
-        if windows {
+        if bundle {
             return windows_build(&cli.cmd, &cfg).await;
         }
         if *reinstall {
             return fail(
-                &anyhow::anyhow!("--reinstall applies to a Windows build only"),
+                &anyhow::anyhow!(
+                    "--reinstall applies to a build with a `FROM winiso:` or `iso:` stage only"
+                ),
                 2,
             );
         }
@@ -6493,8 +6495,8 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 Ok(t) => t,
                 Err(e) => return fail(&e, 2),
             };
-            // A bundle's guest has no vk-agent: its qemu-ga runs the command instead.
-            let socket = match windows_exec_socket(&target) {
+            // Use qemu-ga for bundles without vk-agent.
+            let socket = match agentless_exec_socket(&target) {
                 Ok(socket) => socket,
                 Err(e) => return fail(&e, 2),
             };
@@ -6572,7 +6574,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
             service,
         } => {
             let target = exec_target(target.as_deref(), service.as_deref());
-            let socket = match target.and_then(|t| Ok((windows_exec_socket(&t)?, t))) {
+            let socket = match target.and_then(|t| Ok((agentless_exec_socket(&t)?, t))) {
                 Ok((Some(s), _)) => s,
                 Ok((None, t)) => {
                     let not = match t {
@@ -6889,7 +6891,7 @@ fn windows_context(context: &[PathBuf], dockerfile: &Path) -> PathBuf {
         })
 }
 
-/// `vk build` of a Windows Dockerfile: a bundle of qcow2 layers made through qemu-ga
+/// `vk build` of a Windows or `iso:` Dockerfile: a bundle of qcow2 layers made in the guest
 /// ([`winbuild`]) instead of an ext4, refusing the flags only the Linux build reads.
 async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
     let Cmd::Build {
@@ -6950,7 +6952,7 @@ async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
     ];
     if let Some((_, flag)) = linux_only.iter().find(|(given, _)| *given) {
         return fail(
-            &anyhow::anyhow!("{flag} does not apply to a Windows build"),
+            &anyhow::anyhow!("{flag} does not apply to a build that writes a bundle"),
             2,
         );
     }
@@ -6961,7 +6963,7 @@ async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
     let dockerfile = &file[0];
     let Some(out) = out.clone() else {
         return fail(
-            &anyhow::anyhow!("a Windows build writes a bundle directory: pass --out <dir>"),
+            &anyhow::anyhow!("this build writes a bundle directory: pass --out <dir>"),
             2,
         );
     };
@@ -7785,6 +7787,21 @@ fn windows_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>> {
         // A name's state dir is its run's, running or not: there is nowhere else to look.
         vms::Selector::Named { dir, .. } => service_qga_socket(Some(dir), svc, || Ok(dir.clone())),
     }
+}
+
+/// Use [`windows_exec_socket`] only for guests without vk-agent.
+/// A bundle running vk-agent needs no qemu-ga.
+fn agentless_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>> {
+    if let ExecTarget::Ref {
+        vm: Some(vm),
+        service: None,
+        ..
+    } = target
+        && !vm.exec_addr.is_empty()
+    {
+        return Ok(None);
+    }
+    windows_exec_socket(target)
 }
 
 /// [`windows_exec_socket`] for a service: its socket under `named`, else under the run

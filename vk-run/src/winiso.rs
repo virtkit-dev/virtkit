@@ -147,7 +147,7 @@ pub struct Pinned {
 
 impl Pinned {
     /// `spec` with its path resolved against `context`.
-    fn parse(spec: &str, context: &Path) -> Result<Pinned> {
+    pub(crate) fn parse(spec: &str, context: &Path) -> Result<Pinned> {
         let Some((path, digest)) = spec.rsplit_once("@sha256:") else {
             bail!("{spec}: expected <path>@sha256:<hex digest>");
         };
@@ -173,14 +173,14 @@ impl Pinned {
     }
 
     /// Verify the open, read-only file so replacing its path cannot redirect the reader.
-    fn open_verified(&self, cache: &Path) -> Result<std::fs::File> {
+    pub(crate) fn open_verified(&self, cache: &Path) -> Result<std::fs::File> {
         let mut file = std::fs::File::open(&self.path)
             .with_context(|| format!("reading {}", self.path.display()))?;
         let meta = file
             .metadata()
             .with_context(|| format!("{}", self.path.display()))?;
         if !self.is_verified(cache, &meta)? {
-            eprintln!("virtkit: winiso: checking {}", self.path.display());
+            eprintln!("virtkit: checking {}", self.path.display());
             let got = sha256_of(&mut file, &self.path)?;
             if got != self.sha256 {
                 bail!(
@@ -241,7 +241,7 @@ impl Pinned {
     /// into `cache` ([`crate::files`]); a required fetch reports why no registry is available.
     /// Preserve its file name: the install script uses it. With `approved`, only those digests
     /// are taken from outside the build context ([`Pinned::check_approved`]).
-    fn local_or_fetched(
+    pub(crate) fn local_or_fetched(
         &self,
         cache: &Path,
         registry: Result<&crate::config::Registry, &str>,
@@ -288,7 +288,7 @@ impl Pinned {
             Err(why) => bail!("{}: no such file, and {why}", self.path.display()),
         };
         eprintln!(
-            "virtkit: winiso: fetching {} from the build cache ({}:{})",
+            "virtkit: fetching {} from the build cache ({}:{})",
             self.path.display(),
             crate::files::BY_DIGEST,
             self.sha256
@@ -822,7 +822,99 @@ fn is_product_key(key: &str) -> bool {
             .all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-/// A base layer: its disk, the Administrator password the settle boot gave it, and its key.
+/// [`base`] caches two layers under separate keys. The installer writes the first, then
+/// the installed system boots on its own to produce the settled base.
+pub trait Installer {
+    /// The stage's scheme, naming it in messages.
+    fn label(&self) -> &'static str;
+
+    /// The media it installs from.
+    fn pins(&self) -> Vec<&Pinned>;
+
+    /// Key the install by disk size in bytes and, for installers that size partitions by
+    /// memory, by `mem`.
+    fn install_key(&self, disk_size: u64, mem: &str) -> String;
+
+    /// Cache key for the base layer built from `install`.
+    fn base_key(&self, install: &str) -> String;
+
+    /// Keep a completed install for another attempt if its first boot fails.
+    fn keeps_unsettled_install(&self) -> bool {
+        false
+    }
+
+    /// Install from `media` onto a fresh [`BUILT_DISK`] of `disk_size` bytes in `scratch`.
+    /// Register the cache entries used by this install in `refs`.
+    #[allow(clippy::too_many_arguments)]
+    fn install(
+        &self,
+        scratch: &Scratch,
+        disk_size: u64,
+        cpus: u32,
+        mem: &str,
+        media: MediaSource<'_>,
+        refs: &crate::wincache::Refs,
+    ) -> Result<()>;
+
+    /// Boot the installed `disk` in `scratch` until ready for build steps, then power off.
+    /// Return the password vk assigned, or an empty string if it assigned none.
+    fn settle(&self, scratch: &Scratch, disk: &Path, cpus: u32, mem: &str) -> Result<String>;
+
+    /// The `base.json` record for the base layer, including `password`.
+    fn record(&self, password: &str) -> serde_json::Value;
+}
+
+impl Installer for Source {
+    fn label(&self) -> &'static str {
+        "winiso"
+    }
+
+    fn pins(&self) -> Vec<&Pinned> {
+        Source::pins(self).collect()
+    }
+
+    fn install_key(&self, disk_size: u64, _mem: &str) -> String {
+        install_key(&self.media_key(), disk_size)
+    }
+
+    fn base_key(&self, install: &str) -> String {
+        hex(&Sha256::digest(
+            ["winiso-settled-v1", install, SETTLE_PS1]
+                .join("\0")
+                .as_bytes(),
+        ))
+    }
+
+    fn install(
+        &self,
+        scratch: &Scratch,
+        disk_size: u64,
+        cpus: u32,
+        mem: &str,
+        media: MediaSource<'_>,
+        refs: &crate::wincache::Refs,
+    ) -> Result<()> {
+        let media = self::media(self, media, refs)?;
+        install(scratch, &media, disk_size, cpus, mem)
+    }
+
+    fn settle(&self, scratch: &Scratch, disk: &Path, cpus: u32, mem: &str) -> Result<String> {
+        settle(scratch, disk, cpus, mem, self)
+    }
+
+    fn record(&self, password: &str) -> serde_json::Value {
+        serde_json::json!({
+            "password": password,
+            "edition": self.edition,
+            "iso": self.iso.sha256,
+            "drivers": self.drivers.sha256,
+            "serial_rng_drivers": self.serial_rng_drivers.as_ref().map(|p| &p.sha256),
+        })
+    }
+}
+
+/// A base layer's disk, key and Administrator password from first boot. The password
+/// is empty if vk assigned none.
 #[derive(Debug, Clone)]
 pub struct Base {
     pub disk: PathBuf,
@@ -883,7 +975,7 @@ fn install_key(media_key: &str, disk_size: u64) -> String {
 
 /// The keys of the install `first` names after `reinstalls` `--reinstall`s, and of its base
 /// layer. A cache that never reinstalled keeps its keys.
-fn keys(first: &str, reinstalls: u32) -> (String, String) {
+fn keys(source: &dyn Installer, first: &str, reinstalls: u32) -> (String, String) {
     let install = if reinstalls == 0 {
         first.to_string()
     } else {
@@ -891,11 +983,7 @@ fn keys(first: &str, reinstalls: u32) -> (String, String) {
             format!("{first}\0reinstall {reinstalls}").as_bytes(),
         ))
     };
-    let base = hex(&Sha256::digest(
-        ["winiso-settled-v1", &install, SETTLE_PS1]
-            .join("\0")
-            .as_bytes(),
-    ));
+    let base = source.base_key(&install);
     (install, base)
 }
 
@@ -932,7 +1020,7 @@ pub const NO_REGISTRY: &str = "no build cache registry to fetch it from";
 /// as long as builds use what was installed from them. Best effort: only the asking matters,
 /// not the answer, and an unreachable registry costs each build the client's timeout per
 /// medium, not the build. With `approved`, only those digests are asked for.
-fn keep_media(rg: &crate::config::Registry, source: &Source, approved: Option<&[String]>) {
+fn keep_media(rg: &crate::config::Registry, source: &dyn Installer, approved: Option<&[String]>) {
     for pinned in source.pins() {
         if approved.is_none_or(|a| a.contains(&pinned.sha256)) {
             crate::files::exists(rg, &pinned.sha256);
@@ -949,7 +1037,7 @@ fn keep_media(rg: &crate::config::Registry, source: &Source, approved: Option<&[
 /// remote dependencies only after pulling.
 #[allow(clippy::too_many_arguments)]
 pub fn base(
-    source: &Source,
+    source: &dyn Installer,
     disk_size: u64,
     cpus: u32,
     mem: &str,
@@ -960,26 +1048,24 @@ pub fn base(
     pull: bool,
     refs: &crate::wincache::Refs,
 ) -> Result<Base> {
-    let first = install_key(&source.media_key(), disk_size);
+    let first = source.install_key(disk_size, mem);
     if reinstall {
         // Unlocked: concurrent `--reinstall`s may count once and share the new install, which
         // is harmless; counted before the install, so every build from now on uses the new keys.
         count_reinstall(cache, &first)?;
     }
-    let (install_key, key) = keys(&first, reinstalls(cache, &first)?);
+    let (install_key, key) = keys(source, &first, reinstalls(cache, &first)?);
     let dir = cache.join("settled").join(&key);
     // Referenced before it is looked at, so a sweep cannot take it between the two; what it
     // stands on, before its disk is read.
     refs.reference(&dir)?;
-    let root = cache
-        .parent()
-        .context("a Windows install cache with no parent")?;
+    let root = cache.parent().context("an install cache with no parent")?;
     let here = |base: Base| -> Result<Base> {
         refs.reference_chain(root, &base.disk)?;
         Ok(base)
     };
     if let Some(base) = read_base(&dir, &key)? {
-        eprintln!("virtkit: winiso: base {} (cached)", &key[..12]);
+        eprintln!("virtkit: {}: base {} (cached)", source.label(), &key[..12]);
         if let Ok(rg) = media.registry {
             keep_media(rg, source, media.approved);
         }
@@ -1006,23 +1092,23 @@ pub fn base(
     let first = if reinstall || !pull {
         Lookup::Missing
     } else {
-        remote_base(rg, &dir, &key)
+        remote_base(rg, source.label(), &dir, &key)
     };
     let failed = matches!(first, Lookup::Failed);
     if let Lookup::Found(base) = first {
         return Ok(base);
     }
     // Held while this host installs, so the others wait for its push.
-    let _lock = crate::wincache::lock(rg, &key, "Windows install");
+    let _lock = crate::wincache::lock(rg, &key, &format!("{} install", source.label()));
     if let Some(base) = read_base(&dir, &key)? {
-        eprintln!("virtkit: winiso: base {} (cached)", &key[..12]);
+        eprintln!("virtkit: {}: base {} (cached)", source.label(), &key[..12]);
         return here(base);
     }
     // Check for a push during the lock wait, unless the first lookup failed.
     if !reinstall
         && pull
         && !failed
-        && let Lookup::Found(base) = remote_base(rg, &dir, &key)
+        && let Lookup::Found(base) = remote_base(rg, source.label(), &dir, &key)
     {
         return Ok(base);
     }
@@ -1061,7 +1147,7 @@ pub fn base(
 /// The base layer `key` the build cache `rg` holds, to be pulled into its directory `dir` when
 /// something needs its disk ([`pull_base`]). `Missing` when the registry does not have it, or
 /// has it without the password a base must record; a failed lookup costs an install here.
-fn remote_base(rg: &crate::config::Registry, dir: &Path, key: &str) -> Lookup<Base> {
+fn remote_base(rg: &crate::config::Registry, label: &str, dir: &Path, key: &str) -> Lookup<Base> {
     let (digest, record) = match crate::wincache::remote(rg, key) {
         Ok(Some(found)) => found,
         Ok(None) => return Lookup::Missing,
@@ -1081,7 +1167,7 @@ fn remote_base(rg: &crate::config::Registry, dir: &Path, key: &str) -> Lookup<Ba
         );
         return Lookup::Missing;
     };
-    eprintln!("virtkit: winiso: base {} (in the build cache)", &key[..12]);
+    eprintln!("virtkit: {label}: base {} (in the build cache)", &key[..12]);
     Lookup::Found(Base {
         disk: dir.join(crate::wincache::PULLED_DISK),
         password: password.to_string(),
@@ -1130,7 +1216,7 @@ pub fn pull_base(
 /// What it uses is referenced into `refs`, the install among them.
 #[allow(clippy::too_many_arguments)]
 fn make_base(
-    source: &Source,
+    source: &dyn Installer,
     disk_size: u64,
     cpus: u32,
     mem: &str,
@@ -1149,11 +1235,11 @@ fn make_base(
     // Referenced before it is looked at, so a sweep cannot take it between the two.
     refs.reference(&install_dir)?;
     if !has(&install_dir, "installed")? {
-        let media = self::media(source, media, refs)?;
         let scratch = refs.scratch(&install_dir)?;
-        if let Err(e) = install(&scratch, &media, disk_size, cpus, mem) {
+        if let Err(e) = source.install(&scratch, disk_size, cpus, mem, media, refs) {
             // Its logs stay for whoever reads the error; its disk is no use to them.
             let _ = scratch.dir().at(BUILT_DISK).unlink();
+            scratch.remove_if_empty();
             return Err(e);
         }
         // Best effort: what is left of it is only in the way.
@@ -1176,27 +1262,18 @@ fn make_base(
     let scratch = refs.scratch(&dir)?;
     let disk = scratch.path().join(BUILT_DISK);
     crate::qcow2::create_new_overlay(&disk, &installed_disk)?;
-    let password = match settle(&scratch, &disk, cpus, mem, source) {
+    let password = match source.settle(&scratch, &disk, cpus, mem) {
         Ok(password) => password,
         Err(e) => {
-            // Whatever failed, the next build installs again: a broken install is not reused,
-            // and a transient failure costs one reinstall. The settle's logs stay. Best effort:
-            // the overlay is unpublished scratch, and an install that stays is the sweep's.
+            // Keep the first-boot logs. Removing the unpublished overlay is best effort.
             let _ = scratch.dir().at(BUILT_DISK).unlink();
-            discard_install(root, &install_dir, &installed, refs);
+            if !source.keeps_unsettled_install() {
+                discard_install(root, &install_dir, &installed, refs);
+            }
             return Err(e);
         }
     };
-    write_base_record(
-        scratch.dir(),
-        &serde_json::json!({
-            "password": password,
-            "edition": source.edition,
-            "iso": source.iso.sha256,
-            "drivers": source.drivers.sha256,
-            "serial_rng_drivers": source.serial_rng_drivers.as_ref().map(|p| &p.sha256),
-        }),
-    )?;
+    write_base_record(scratch.dir(), &source.record(&password))?;
     // Best effort, as above.
     let _ = scratch.remove_dir("settle");
     scratch.publish()?;
@@ -1531,7 +1608,7 @@ fn install(scratch: &Scratch, media: &Medium, disk_size: u64, cpus: u32, mem: &s
 }
 
 /// Host bytes allocated to the sparse qcow2 disk, including install data and qcow2 metadata.
-fn disk_written(disk: &Path) -> Result<u64> {
+pub(crate) fn disk_written(disk: &Path) -> Result<u64> {
     std::fs::metadata(disk)
         .map(|m| m.blocks() * 512)
         .with_context(|| format!("reading the allocated size of {}", disk.display()))
@@ -1754,7 +1831,7 @@ pub fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn humantime(d: Duration) -> String {
+pub(crate) fn humantime(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}m{:02}s", s / 60, s % 60)
 }
@@ -1849,7 +1926,8 @@ mod tests {
             None,
         );
         let dir = root.join("settled");
-        assert!(remote_base(&rg, &dir, &"a".repeat(64)).found().is_none());
+        let remote_base = |key: &str| remote_base(&rg, "winiso", &dir, key).found();
+        assert!(remote_base(&"a".repeat(64)).is_none());
         let bare = "b".repeat(64);
         let raw = root.join("disk.raw");
         std::fs::write(&raw, vec![1u8; 4 << 20]).unwrap();
@@ -1864,7 +1942,7 @@ mod tests {
             serde_json::json!({}),
         )
         .unwrap();
-        assert!(remote_base(&rg, &dir, &bare).found().is_none());
+        assert!(remote_base(&bare).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2404,7 +2482,7 @@ mod tests {
             assert_eq!(source(edition, key).media_key(), media, "{edition:?}");
         }
         assert_eq!(
-            keys("x", 0).1,
+            keys(&source(None, None), "x", 0).1,
             "24e9d68614379b79f15d25c68d4c3ee4ec27be0dd34c9c57a652c3ca680ade8c"
         );
     }
@@ -2695,13 +2773,14 @@ mod tests {
     #[test]
     fn a_reinstall_keys_the_install_and_its_base_anew() {
         let first = install_key("media", 40 << 30);
-        let (install, base) = keys(&first, 0);
+        let keys = |n| keys(&source(None, None), &first, n);
+        let (install, base) = keys(0);
         assert_eq!(
             install, first,
             "a cache that never reinstalled keeps its keys"
         );
-        let (install1, base1) = keys(&first, 1);
-        let (install2, base2) = keys(&first, 2);
+        let (install1, base1) = keys(1);
+        let (install2, base2) = keys(2);
         assert!(install1 != install && install2 != install1);
         assert!(base1 != base && base2 != base1);
 
@@ -3055,7 +3134,7 @@ mod tests {
         let raw = dir.join("installed.raw");
         std::fs::write(&raw, vec![7u8; size as usize]).unwrap();
         for n in [0, 1] {
-            let (_, key) = keys(&first, n);
+            let (_, key) = keys(&source, &first, n);
             let made = dir.join("other").join(&key);
             std::fs::create_dir_all(&made).unwrap();
             let disk = made.join(crate::wincache::BUILT_DISK);
@@ -3090,7 +3169,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(base.password, "theirs-0");
-        assert_eq!(base.key, keys(&first, 0).1);
+        assert_eq!(base.key, keys(&source, &first, 0).1);
         assert!(!base.disk.ends_with(crate::wincache::BUILT_DISK));
 
         // Reinstalling installs, which here fails on the absent media, instead of pulling.
@@ -3111,7 +3190,12 @@ mod tests {
             .unwrap_err()
         );
         assert!(err.contains("vk registry put"), "{err}");
-        assert!(!cache.join("settled").join(keys(&first, 1).1).exists());
+        assert!(
+            !cache
+                .join("settled")
+                .join(keys(&source, &first, 1).1)
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// A cached base is referenced with the install it stands on, before either is read.
@@ -3134,7 +3218,7 @@ mod tests {
         };
         let size = 8 << 20;
         let cache = dir.join("winiso");
-        let (install_key, key) = keys(&install_key(&source.media_key(), size), 0);
+        let (install_key, key) = keys(&source, &source.install_key(size, "4G"), 0);
         let install = cache.join("install").join(&install_key);
         let settled = cache.join("settled").join(&key);
         for d in [&install, &settled] {

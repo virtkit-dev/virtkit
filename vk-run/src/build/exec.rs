@@ -4814,6 +4814,7 @@ mod tests {
             chmod: None,
             link: false,
             add: None,
+            extra_flags: Vec::new(),
         };
         h.copy(&app, &op, Some(&lib), "/").unwrap();
         let copied = std::fs::read_to_string(h.stage_dir(&app).unwrap().join("t2")).unwrap();
@@ -4841,6 +4842,7 @@ mod tests {
             chmod: None,
             link: false,
             add: None,
+            extra_flags: Vec::new(),
         };
         assert!(h.copy(&fs, &op, None, "/").is_err());
         h.stage_sources(&[], &stage).unwrap();
@@ -4881,6 +4883,7 @@ mod tests {
             chmod: None,
             link: false,
             add: None,
+            extra_flags: Vec::new(),
         };
         // A COPY from the named context reads that directory...
         h.copy(
@@ -4932,6 +4935,7 @@ mod tests {
             chmod: None,
             link: false,
             add: None,
+            extra_flags: Vec::new(),
         };
         h.copy(&fs, &op, None, "/").unwrap();
         let out = tmp.join("out.ext4");
