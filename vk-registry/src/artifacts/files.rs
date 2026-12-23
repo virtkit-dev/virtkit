@@ -1,6 +1,7 @@
 //! Chunks are staged per pipeline. Completion computes the file's size and SHA-256 outside
 //! directory locks. Probes refresh staged chunks' gc grace period.
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
@@ -111,6 +112,29 @@ pub struct Completed {
 }
 
 impl Artifacts {
+    /// How to store the blob `raw`, whose digest is `hex`: the path and the bytes to give
+    /// [`Artifacts::put_blob`], and the space to reserve. The bytes are compressed if that saves
+    /// space. The space is 0 if the blob is already stored.
+    pub(super) fn stored_form<'r>(
+        &self,
+        hex: &str,
+        raw: &'r [u8],
+    ) -> Result<(vk_fs::At<'_>, Cow<'r, [u8]>, u64)> {
+        if self.store.find_blob(hex).is_some() {
+            return Ok((self.store.blob_path(hex), raw.into(), 0));
+        }
+        if !crate::has_compressed_magic(raw) {
+            let z = crate::zctx::compress_stored_bounded(raw, self.store.stored_frames)
+                .context("zstd-compressing")?;
+            if z.len() < raw.len() {
+                let need = self.allocation(z.len() as u64);
+                return Ok((self.store.zstd_blob_path(hex), z.into(), need));
+            }
+        }
+        let need = self.allocation(raw.len() as u64);
+        Ok((self.store.blob_path(hex), raw.into(), need))
+    }
+
     /// Store the chunk `raw`, which must hash to `digest`, durably, and stage it for
     /// `staging`.
     pub fn put_chunk(
@@ -133,26 +157,8 @@ impl Artifacts {
             Ok(w) => w,
             Err(r) => return Ok(Err(r.into())),
         };
-        let held = self.store.find_blob(hex).is_some();
-        let stored = if held || crate::has_compressed_magic(raw) {
-            None
-        } else {
-            Some(
-                crate::zctx::compress_stored_bounded(raw, self.store.stored_frames)
-                    .context("zstd-compressing")?,
-            )
-            .filter(|z| z.len() < raw.len())
-        };
-        let (path, bytes) = match &stored {
-            Some(z) => (self.store.zstd_blob_path(hex), z.as_slice()),
-            None => (self.store.blob_path(hex), raw),
-        };
         // Reserved before the lock, where a refusal may count the store again.
-        let need = if held {
-            0
-        } else {
-            self.allocation(bytes.len() as u64)
-        };
+        let (path, bytes, need) = self.stored_form(hex, raw)?;
         let mut reservation = match self.reserve(need, true) {
             Ok(r) => r,
             Err(r) => return Ok(Err(r.into())),
@@ -175,7 +181,7 @@ impl Artifacts {
             Err(over) => return Ok(Err(Refused::Quota(over))),
         };
         let put = refusal(
-            self.put_blob(hex, &path, bytes, &mut reservation)
+            self.put_blob(hex, &path, &bytes, &mut reservation)
                 .and_then(|()| self.mark(&repository, hex)),
         );
         match &put {
