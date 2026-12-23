@@ -938,9 +938,7 @@ fn hold_chunks_in(root: Dir) -> Result<HeldChunks> {
     })
 }
 
-/// [`gc`] on the host's Windows cache at `root` and on every local scope's under it
-/// ([`crate::winbuild::scope_root`]): each scope's chains stand on its own entries alone. A
-/// scope's directory stays once its entries are gone; it holds nothing then but empty kinds.
+/// [`gc`] on the host's Windows cache at `root`.
 pub fn gc_all(root: &Path, idle: std::time::Duration) {
     let opened = look(root).and_then(|there| match there {
         Some(_) => {
@@ -948,68 +946,127 @@ pub fn gc_all(root: &Path, idle: std::time::Duration) {
         }
         None => Ok(None),
     });
-    let root = match opened {
-        Ok(Some(root)) => root,
-        Ok(None) => return,
-        Err(e) => {
-            warn(&format!("not swept: {e:#}"));
-            return;
-        }
-    };
-    gc(&root, idle);
-    if let Err(e) = gc_scopes(&root, idle) {
-        warn(&format!("scopes not swept: {e:#}"));
+    match opened {
+        Ok(Some(root)) => gc(&root, idle),
+        Ok(None) => {}
+        Err(e) => warn(&format!("not swept: {e:#}")),
     }
 }
 
-/// [`gc`] on every local scope's cache under the one open as `root`; one that cannot be seen is
-/// passed over.
-fn gc_scopes(root: &Dir, idle: std::time::Duration) -> Result<()> {
+/// The caches under the one open as `root`, as [`open_cache`] takes them: that one, and those of
+/// its local scopes.
+fn all_caches(root: &Dir) -> Result<Vec<Option<String>>> {
+    let scopes = scope_names(root)?.into_iter().map(Some);
+    Ok(std::iter::once(None).chain(scopes).collect())
+}
+
+/// The local scopes with a cache under the one open as `root`, by name.
+fn scope_names(root: &Dir) -> Result<Vec<String>> {
     let Some(scopes) = part(root, crate::winbuild::SCOPES)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let listing = || format!("listing {}", scopes.shown().display());
+    let mut names = Vec::new();
     for entry in scopes.entries().with_context(listing)? {
         let entry = entry.with_context(listing)?;
-        let (Kind::Dir | Kind::Symlink, Some(name)) = (entry.kind(), entry.name().to_str()) else {
-            continue;
-        };
-        if name == "lost+found" {
-            continue;
-        }
-        match step(&scopes, name) {
-            Ok(Some(scope)) => gc(&scope, idle),
-            Ok(None) => {}
-            Err(e) => warn_unseen(e)?,
+        if let (Kind::Dir | Kind::Symlink, Some(name)) = (entry.kind(), entry.name().to_str())
+            && name != "lost+found"
+        {
+            names.push(name.to_string());
         }
     }
-    Ok(())
+    Ok(names)
 }
 
-/// Reclaim what the Windows cache open as `root` has not used for `idle`: entries nobody
-/// references ([`reference`]), never one a kept entry stands on, then the chunks no pulled
-/// layer still reads, what a process that is gone left unpublished, and the sidecars of
-/// references to entries never made. Entries made before this sweep existed are dated now.
+/// The cache of the local scope `scope` under the one open as `root`, or that one. `None` if
+/// there is none.
+fn open_cache(root: &Dir, scope: Option<&str>) -> Result<Option<Dir>> {
+    let Some(name) = scope else {
+        return Ok(Some(root.try_clone()?));
+    };
+    match part(root, crate::winbuild::SCOPES)? {
+        Some(scopes) => step(&scopes, name),
+        None => Ok(None),
+    }
+}
+
+/// Reclaim what the Windows cache open as `root`, and every local scope's under it
+/// ([`crate::winbuild::scope_root`]), have not used for `idle`: entries nobody references
+/// ([`reference`]), never one a kept entry stands on, then the chunks no pulled layer still
+/// reads, what a process that is gone left unpublished, and the sidecars of references to
+/// entries never made. Entries made before this sweep existed are dated now. Each scope's
+/// chains stand on its own entries alone, but links may lead several caches to one chunk store.
+/// A scope's directory stays once its entries are gone; it holds nothing then but empty kinds.
 /// Cleanup is best effort. If listing layers, settled bases or installs fails, skip this
 /// cache because a hidden entry may depend on any base. An empty mount point looks empty
 /// even when its filesystem is unmounted. All of it is in the directories opened, whatever
 /// their paths name by then.
 fn gc(root: &Dir, idle: std::time::Duration) {
     let now = std::time::SystemTime::now();
-    let mut freed = 0usize;
-    let chunks = match sweep_entries(root, idle, now, &mut freed) {
-        Ok(()) => sweep_chunks(root, idle, now),
-        Err(e) => {
+    let (mut freed, mut chunks) = (0usize, 0usize);
+    // What keeps every chunk: a cache not looked at may read them from any store.
+    let mut unseen = None;
+    let caches = all_caches(root).unwrap_or_else(|e| {
+        warn(&format!("scopes not swept: {e:#}"));
+        unseen = Some("the scopes".to_string());
+        vec![None]
+    });
+    let mut stores = std::collections::BTreeMap::<_, Store>::new();
+    for scope in caches {
+        let cache = match open_cache(root, scope.as_deref()) {
+            Ok(Some(cache)) => cache,
+            Ok(None) => continue,
+            Err(e) => {
+                unseen = Some(format!("{e:#}"));
+                continue;
+            }
+        };
+        let store = store_id(&cache).unwrap_or_else(|e| {
+            unseen = Some(format!("{e:#}"));
+            None
+        });
+        let swept = sweep_entries(&cache, idle, now, &mut freed);
+        if let Err(e) = &swept {
             warn(&format!("{e:#}"));
-            0
         }
-    };
+        if let Some(id) = store {
+            let store = stores.entry(id).or_default();
+            store.kept |= swept.is_err();
+            store.caches.push(scope);
+        }
+    }
+    if let Some(e) = unseen {
+        warn(&format!(
+            "no chunk swept, as a cache not looked at may read it: {e}"
+        ));
+        stores.clear();
+    }
+    for (id, store) in stores {
+        if !store.kept {
+            chunks = chunks.saturating_add(sweep_chunks(root, id, &store.caches, idle, now));
+        }
+    }
     if freed > 0 || chunks > 0 {
         say(format_args!(
             "virtkit: Windows cache: reclaimed {freed} entries and {chunks} chunks idle for {}s",
             idle.as_secs()
         ));
     }
+}
+
+/// The chunk store of one or more caches ([`TIER`]).
+#[derive(Default)]
+struct Store {
+    /// Whose it is, as [`open_cache`] takes them.
+    caches: Vec<Option<String>>,
+    /// The entries of one could not all be read, so nothing goes.
+    kept: bool,
+}
+
+/// What tells the chunk store of the cache open as `cache` from another's; `None` if it has none.
+fn store_id(cache: &Dir) -> Result<Option<(u64, u64)>> {
+    let tier = part(cache, TIER)?;
+    tier.map(|tier| id_of(&tier)).transpose()
 }
 
 /// The device and inode of `dir`.
@@ -1503,14 +1560,20 @@ fn clear_dead_scratch_in(
     removed
 }
 
-/// Remove the chunks under `root`'s chunk cache that no pulled layer reads — published, or an
-/// earlier release's pull still staged — and nothing used for `idle`, with the staging files and
-/// directories of pulls whose process is gone. Only while no pull holds the store
-/// ([`hold_chunks`]): one gathers its chunks before it writes the view that reads them. Returns
-/// how many chunks went.
-fn sweep_chunks(root: &Dir, idle: std::time::Duration, now: std::time::SystemTime) -> usize {
+/// Remove the chunks of the store `id` that no pulled layer of `caches`, those under `root` that
+/// keep their chunks there, reads — published, or an earlier release's pull still staged — and
+/// nothing used for `idle`, with the staging files and directories of pulls whose process is
+/// gone. None goes when another cache under `root` keeps its chunks there by now. Only while no pull holds the store ([`hold_chunks`]): one gathers its chunks before it
+/// writes the view that reads them. Returns how many chunks went.
+fn sweep_chunks(
+    root: &Dir,
+    id: (u64, u64),
+    caches: &[Option<String>],
+    idle: std::time::Duration,
+    now: std::time::SystemTime,
+) -> usize {
     let mut removed = 0;
-    if let Err(e) = sweep_chunks_in(root, idle, now, &mut removed) {
+    if let Err(e) = sweep_chunks_in(root, id, caches, idle, now, &mut removed) {
         warn(&format!("chunks not swept: {e:#}"));
     }
     removed
@@ -1520,19 +1583,55 @@ fn sweep_chunks(root: &Dir, idle: std::time::Duration, now: std::time::SystemTim
 /// is live and the chunks are all reached from `root`.
 fn sweep_chunks_in(
     root: &Dir,
+    id: (u64, u64),
+    caches: &[Option<String>],
     idle: std::time::Duration,
     now: std::time::SystemTime,
     removed: &mut usize,
 ) -> Result<()> {
-    let Some(tier) = part(root, TIER)? else {
+    let mut held = None;
+    let mut live = std::collections::HashSet::new();
+    for scope in caches {
+        // One removed since reads nothing.
+        let Some(cache) = open_cache(root, scope.as_deref())? else {
+            continue;
+        };
+        let Some(tier) = part(&cache, TIER)? else {
+            bail!("{} was removed meanwhile", cache.at(TIER));
+        };
+        if id_of(&tier)? != id {
+            bail!("{} was replaced meanwhile", cache.at(TIER));
+        }
+        if held.is_none() {
+            let Some(store) = crate::cachelock::try_exclusive_in(&tier, CHUNKS_INUSE)? else {
+                return Ok(());
+            };
+            // A cache that joined before the lock was taken may have pulled a layer already.
+            for scope in all_caches(root)? {
+                if !caches.contains(&scope)
+                    && let Some(cache) = open_cache(root, scope.as_deref())?
+                    && store_id(&cache)? == Some(id)
+                {
+                    bail!("{} leads to them since", cache.at(TIER));
+                }
+            }
+            clear_dead_scratch_in(&tier, None, idle, now);
+            // An earlier release moves a view from its staging to its entry: staging first, so
+            // it is seen in either.
+            read_chunks(&tier, &mut live)?;
+            held = Some((tier, store));
+        }
+        for kind in &ENTRY_KINDS[..CHAINED] {
+            if let Some(dir) = part(&cache, kind)? {
+                read_chunks(&dir, &mut live)?;
+            }
+        }
+    }
+    let Some((tier, _store)) = held else {
         return Ok(());
     };
-    let Some(_store) = crate::cachelock::try_exclusive_in(&tier, CHUNKS_INUSE)? else {
-        return Ok(());
-    };
-    clear_dead_scratch_in(&tier, None, idle, now);
-    let live = live_chunks(root, &tier)?;
-    let cache = ChunkCache::new_in(tier).with_context(|| format!("opening {}", root.at(TIER)))?;
+    let opening = format!("opening {}", tier.shown().display());
+    let cache = ChunkCache::new_in(tier).context(opening)?;
     // A chunk is named by its hex digest, in any generation of the cache.
     cache.for_each_file(|chunk| {
         let name = chunk.name();
@@ -1548,21 +1647,6 @@ fn sweep_chunks_in(
             *removed = removed.saturating_add(1);
         }
     })
-}
-
-/// The chunks read by the views of the Windows cache open as `root`, those in its chunk store
-/// `tier` included ([`read_chunks`]). A kind's directory not there holds none.
-fn live_chunks(root: &Dir, tier: &Dir) -> Result<std::collections::HashSet<String>> {
-    let mut live = std::collections::HashSet::new();
-    // An earlier release moves a view from its staging to its entry: staging first, so it is
-    // seen in either.
-    read_chunks(tier, &mut live)?;
-    for kind in &ENTRY_KINDS[..CHAINED] {
-        if let Some(dir) = part(root, kind)? {
-            read_chunks(&dir, &mut live)?;
-        }
-    }
-    Ok(live)
 }
 
 /// Add to `live` the chunks read by the views in the directory `kind` of a Windows cache: those
@@ -1611,7 +1695,9 @@ mod tests {
     }
 
     fn sweep_chunks(root: &Path, idle: std::time::Duration, now: std::time::SystemTime) -> usize {
-        super::sweep_chunks(&Dir::open(root).unwrap(), idle, now)
+        let root = Dir::open(root).unwrap();
+        let id = store_id(&root).unwrap().unwrap();
+        super::sweep_chunks(&root, id, &[None], idle, now)
     }
 
     /// The paths of the sidecars of the entry `dir`: the lock, then the stamp.
@@ -2801,7 +2887,8 @@ mod tests {
             std::time::Duration::from_secs(60),
             std::time::SystemTime::now(),
         );
-        sweep_chunks_in(&pin, idle, now, &mut removed).unwrap();
+        let id = store_id(&pin).unwrap().unwrap();
+        sweep_chunks_in(&pin, id, &[None], idle, now, &mut removed).unwrap();
         assert_eq!(removed, 1);
         let [read, unread] = there
             .clone()
@@ -2810,6 +2897,61 @@ mod tests {
         assert!(held.join("registry/chunks.inuse").exists());
         assert!(there.iter().all(|c| c.exists()));
         assert!(!root.join("registry/chunks.inuse").exists());
+    }
+
+    /// A chunk store that links from several caches lead to is swept by what the layers of all of
+    /// them read, and not at all while one of them, or a scope that may be one, cannot be read.
+    #[test]
+    fn a_shared_chunk_store_keeps_what_any_cache_reads() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-shared-store");
+        let root = tmp.join("root");
+        // Its own view reads chunk 14; another scope's reads 15, which this one does not.
+        let one = crate::winbuild::scope_root(&root, "one");
+        let [read, theirs] = read_and_unread(&one);
+        let unread = theirs.with_file_name(format!("0f{}", &key(16)[2..]));
+        std::fs::write(&unread, b"chunk").unwrap();
+        set_old(&unread);
+        let two = crate::winbuild::scope_root(&root, "two");
+        let pulled = two.join("winiso/settled").join(key(5));
+        std::fs::create_dir_all(&pulled).unwrap();
+        for (cache, link) in [(&one, &root), (&one, &two)] {
+            std::os::unix::fs::symlink(cache.join("registry"), link.join("registry")).unwrap();
+        }
+        crate::registry::write_vk_ro_img(
+            &pulled.join(PULLED_DISK),
+            4096,
+            crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT,
+            &two.join("registry/chunks"),
+            &[crate::registry::LazyChunk {
+                offset: 0,
+                length: 4096,
+                codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                digest: [0x0f; 32],
+            }],
+        )
+        .unwrap();
+        let nowhere = tmp.join("nowhere");
+        for hidden in [&two, &pulled, &two.join("winiso"), &root.join("scopes")] {
+            with_link(hidden, &nowhere, || gc_all(&root, IDLE));
+            assert!(read.exists() && theirs.exists() && unread.exists());
+        }
+        gc_all(&root, IDLE);
+        assert!(read.exists() && theirs.exists() && !unread.exists());
+        // Nor when the sweep has yet to see one of them: its links may be as recent.
+        set_old(&theirs);
+        let now = std::time::SystemTime::now();
+        let opened = Dir::open(&root).unwrap();
+        let id = store_id(&opened).unwrap().unwrap();
+        let sweep = |caches: &[Option<&str>]| {
+            let caches: Vec<_> = caches.iter().map(|c| c.map(str::to_string)).collect();
+            super::sweep_chunks(&opened, id, &caches, IDLE, now)
+        };
+        assert_eq!(sweep(&[None, Some("one")]), 0);
+        assert!(theirs.exists());
+        // Its reader gone, a chunk goes.
+        std::fs::remove_dir_all(&pulled).unwrap();
+        gc_all(&root, IDLE);
+        assert!(read.exists() && !theirs.exists());
     }
 
     /// A symlink where a shard, or the directory of the codecs, goes is no chunk: a view may

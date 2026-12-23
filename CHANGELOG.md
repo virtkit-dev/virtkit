@@ -75,6 +75,9 @@ All notable changes to virtkit will be documented in this file.
   then, instead of that it reports to the new one within a minute.
 - **`vk-registry gc` caps the flat stores as the hub of the store it sweeps asked**, also when
   another store took its path as it started.
+- **Sweeping the Windows cache keeps the chunks every scope's layers read** when the
+  `registry` links of several scopes lead to one directory. The sweep of one took those only
+  another's layers read.
 - **A `local/` image kept in one of `vk`'s own caches stays while it is used**, also when `[local]
   dir` names that cache through a link. A cleanup could remove it under the VM.
 - **`vk gc` cleans the chunks of the image cache whose images it cleaned**, also when another

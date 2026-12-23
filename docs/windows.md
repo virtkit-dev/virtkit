@@ -278,7 +278,10 @@ and skips that cache. A dangling symlink can hide a layer on an unmounted disk. 
 point looks like an empty cache, so link to a directory inside the mount when storing part of
 the cache on another disk. Only `layers`, `winiso`, a directory in `winiso`, `registry`,
 `scopes` and a scope's own directory can be such links. A symlink in place of a layer or an
-install counts as a failure to list it. A build references each entry before it reads it,
+install counts as a failure to list it. When the `registry` links of a host's cache and its
+scopes lead to one directory, its chunks go once no layer of any of them reads them, and none
+goes while one of these caches cannot be read. Caches under different roots must not share one:
+neither knows of the other's layers. A build references each entry before it reads it,
 waiting behind the sweep's lock, and fails with "gone from the Windows build cache; build
 again" when the sweep took it. The build holds its references until it finishes. A CI job holds
 its service's whole chain for the life of the job. A pull blocks chunk cleanup until it
