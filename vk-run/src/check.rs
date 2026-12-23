@@ -1339,22 +1339,9 @@ fn services(cfg: &Config) -> Outcome {
     // job's own image uses (`<state_dir>/registry`); the check is that that cache is
     // (creatable and) writable by this user.
     let store = cfg.state_dir().join("registry");
-    if let Err(e) = std::fs::create_dir_all(&store) {
-        return fail(format!(
-            "image cache {} not creatable: {e}",
-            store.display()
-        ));
-    }
-    let probe = store.join(".check");
-    match std::fs::write(&probe, b"ok") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            ok(format!("service image cache {} writable", store.display()))
-        }
-        Err(e) => fail(format!(
-            "service image cache {} not writable: {e}",
-            store.display()
-        )),
+    match dir_writable(&store) {
+        Ok(()) => ok(format!("service image cache {} writable", store.display())),
+        Err(e) => fail(format!("service image cache: {e}")),
     }
 }
 
@@ -1368,17 +1355,20 @@ fn access_ok(path: &Path, mode: libc::c_int) -> bool {
 }
 
 /// Whether the current user can create files in `dir` (created if missing),
-/// proven by writing and removing an empty probe file.
+/// proven by writing and removing an empty probe file, both in the one directory opened.
 pub fn dir_writable(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let probe = dir.join(format!(".vk-check-{}", std::process::id()));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .map_err(|e| format!("writing in {}: {e}", dir.display()))?;
+    let dir = vk_fs::Dir::create_all(dir, 0o777)
+        .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    write_probe(&dir)
+}
+
+fn write_probe(dir: &vk_fs::Dir) -> Result<(), String> {
+    let probe = dir.at(format!(".vk-check-{}", std::process::id()));
+    probe
+        .open_with(vk_fs::Open::new().create_new(0o666))
+        .map_err(|e| format!("writing in {}: {e}", dir.shown().display()))?;
     // best-effort: the probe is empty, ours, and pid-named
-    let _ = std::fs::remove_file(&probe);
+    let _ = probe.unlink();
     Ok(())
 }
 
@@ -2080,5 +2070,30 @@ mod tests {
         dir_writable(&dir).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A directory replaced while it is probed: the probe goes from the one opened, and the
+    /// other gets none.
+    #[test]
+    fn a_probe_is_removed_from_the_directory_it_was_written_in() {
+        let tmp = crate::testtmp::Scratch::dir("check-probe");
+        let (dir, held) = (tmp.join("dir"), tmp.join("held"));
+        std::fs::create_dir(&dir).unwrap();
+        let hooks = vk_fs::Hooks::new();
+        let (from, to) = (dir.clone(), held.clone());
+        let mut calls = 0;
+        // Before the unlink, the second operation.
+        hooks.on(vk_fs::dir::hook::PARENT, move || {
+            calls += 1;
+            if calls == 2 {
+                std::fs::rename(&from, &to)?;
+                std::fs::create_dir(&from)?;
+            }
+            Ok(())
+        });
+        write_probe(&vk_fs::Dir::open(&dir).unwrap().with_hooks(hooks)).unwrap();
+        for d in [&dir, &held] {
+            assert_eq!(std::fs::read_dir(d).unwrap().count(), 0, "{}", d.display());
+        }
     }
 }
