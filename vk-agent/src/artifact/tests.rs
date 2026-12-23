@@ -1,4 +1,4 @@
-//! `vk-agent artifact` against an in-process registry, talking to it directly with a job's
+//! The pipeline's file commands against an in-process registry, talking to it directly with a job's
 //! token where a guest's registry proxy would add it.
 
 use std::sync::Arc;
@@ -146,12 +146,15 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
 }
 
 #[test]
-fn paths_name_the_space_or_a_publication_root() {
+fn paths_name_the_pipeline_or_a_publication_root() {
     let t = |s: &str| Target::parse(s).unwrap();
-    assert_eq!(t("iso/a.iso").api(), "space/iso/a.iso");
-    assert_eq!(t("iso/").api(), "space/iso");
-    assert_eq!(t("").api(), "space/");
-    assert_eq!(t("./a:b").api(), "space/a:b");
+    assert_eq!(t("pipeline/iso/a.iso").api(), "space/iso/a.iso");
+    assert_eq!(t("pipeline/iso/a.iso").to_string(), "pipeline/iso/a.iso");
+    assert_eq!(t("pipeline/iso/").api(), "space/iso");
+    assert_eq!(t("pipeline/./iso//a").api(), "space/iso/a");
+    assert_eq!(t("pipeline/").api(), "space/");
+    assert_eq!(t("pipeline").api(), "space/");
+    assert_eq!(t("pipeline/a:b").api(), "space/a:b");
     assert_eq!(t("release:iso/main/").api(), "release:iso/main");
     assert!(
         t("release:iso/main")
@@ -159,7 +162,7 @@ fn paths_name_the_space_or_a_publication_root() {
             .starts_with("/artifacts/dir/release:iso/main")
     );
     assert_eq!(
-        t("iso/a b%.iso").route(),
+        t("pipeline/iso/a b%.iso").route(),
         "/artifacts/dir/space/iso/a%20b%25.iso"
     );
     assert!(!t("release:iso").in_space());
@@ -169,7 +172,7 @@ fn paths_name_the_space_or_a_publication_root() {
     assert_eq!(d.to_string(), "delegated:qa/reports");
     assert_eq!(t("delegated:").api(), "delegated/");
     assert_eq!(t("delegated:a:b").api(), "delegated/a:b");
-    assert_eq!(t("./delegated:x").api(), "space/delegated:x");
+    assert_eq!(t("pipeline/delegated:x").api(), "space/delegated:x");
     assert!(Target::parse("delegated:../x").is_err());
     let h = t("handoff:iso/a.iso");
     assert!(h.handed() && !h.in_space() && !h.delegated());
@@ -181,11 +184,130 @@ fn paths_name_the_space_or_a_publication_root() {
     assert_eq!(e.api(), "export:0123/iso/a.iso");
     assert_eq!(e.source().unwrap(), "export:0123/iso/a.iso");
     assert_eq!(t("export:0123/").source().unwrap(), "export:0123/");
-    assert_eq!(t("iso/a.iso").source().unwrap(), "space:iso/a.iso");
+    assert_eq!(t("pipeline/iso/a.iso").source().unwrap(), "space:iso/a.iso");
     assert_eq!(t("delegated:qa/x").source().unwrap(), "delegated:qa/x");
     assert_eq!(t("release:iso/main").source(), None);
-    for bad in ["../x", "iso/../x", ":iso", "release:"] {
+    for bad in [
+        "pipeline/../x",
+        "pipeline/iso/../x",
+        "iso/a.iso",
+        "./pipeline/x",
+        "pipelines/x",
+        "/pipeline/x",
+        "",
+        ":iso",
+        "release:",
+    ] {
         assert!(Target::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn cp_has_one_side_in_the_pipeline() {
+    // Refused before the registry is asked.
+    let job = Artifacts::new("http://127.0.0.1:1").unwrap();
+    let base = [Target::parse("release:iso/main/").unwrap()];
+    for (sources, dest, bases, why) in [
+        (&["a"][..], "b", &[][..], "is local, as"),
+        (&["pipeline/a", "b"], "c/", &[], "is local, as"),
+        (&["./pipeline/a"], "b", &[], "is local, as"),
+        (&["pipeline/a"], "pipeline/b", &[], "one side must be local"),
+        (
+            &["a", "release:iso/b"],
+            "pipeline/",
+            &[],
+            "one side must be local",
+        ),
+        (&["pipeline/a"], "b", &base, "--base goes with"),
+        (&["pipeline/a", "pipeline/b"], "c", &[], "not a directory"),
+        (
+            &["pipeline/", "pipeline/b"],
+            "c/",
+            &[],
+            "with a separate command",
+        ),
+        (&["pipeline/../a"], "b", &[], "climb"),
+        (
+            &["a"],
+            "release:iso/",
+            &[],
+            "publication is a separate step",
+        ),
+    ] {
+        let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        let e = job.cp(&sources, dest, bases).await.unwrap_err();
+        assert!(format!("{e:#}").contains(why), "{sources:?} {dest}: {e:#}");
+    }
+}
+
+/// `cp` takes several sources each way. Two with the same last name are refused before anything
+/// is copied, unless both are directories, which merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cp_copies_several_sources_each_way() {
+    let dir = scratch("artifact-cp");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    for (name, content) in [
+        ("amd64/report.xml", "amd64"),
+        ("arm64/report.xml", "arm64"),
+        ("amd64/logs/build", "amd64 build"),
+        ("amd64/logs/both", "amd64 both"),
+        ("arm64/logs/test", "arm64 test"),
+        ("arm64/logs/both", "arm64 both"),
+        ("other/logs", "a file"),
+        ("notes", "notes"),
+    ] {
+        let path = dir.join("in").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let local = |names: &[&str]| -> Vec<String> {
+        (names.iter().map(|n| format!("{}/in/{n}", dir.display()))).collect()
+    };
+    let stored =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|n| format!("pipeline/{n}")).collect() };
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+
+    let clashes = [
+        ["amd64/report.xml", "arm64/report.xml"],
+        ["amd64/logs", "other/logs"],
+        ["other/logs", "amd64/logs"],
+    ];
+    for names in &clashes {
+        let sources = local(&[&["notes"], &names[..]].concat());
+        let e = job.cp(&sources, "pipeline/", &[]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("have the same name"), "{e:#}");
+    }
+    let top = Target::parse("pipeline/").unwrap();
+    let e = job.ls(&top).await.unwrap_err();
+    assert!(format!("{e:#}").contains("no such artifact path"), "{e:#}");
+
+    let sources = local(&["amd64", "arm64", "other", "notes"]);
+    let sent = job.cp(&sources, "pipeline/", &[]).await.unwrap().unwrap();
+    assert_eq!(sent.files, 8);
+    let sources = local(&["amd64/logs", "arm64/logs"]);
+    let sent = job.cp(&sources, "pipeline/merged/", &[]).await.unwrap();
+    assert_eq!(sent.unwrap().files, 4);
+
+    let out = format!("{}/out/", dir.display());
+    for names in &clashes {
+        let sources = stored(&[&["notes"], &names[..]].concat());
+        let e = job.cp(&sources, &out, &[]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("have the same name"), "{e:#}");
+    }
+    assert!(!dir.join("out").exists());
+
+    let sources = stored(&["notes", "amd64/logs", "arm64/logs", "amd64/report.xml"]);
+    assert!(job.cp(&sources, &out, &[]).await.unwrap().is_none());
+    assert_eq!(read("out/notes"), "notes");
+    assert_eq!(read("out/report.xml"), "amd64");
+    let sources = stored(&["merged"]);
+    assert!(job.cp(&sources, &out, &[]).await.unwrap().is_none());
+    for logs in ["out/logs", "out/merged/logs"] {
+        assert_eq!(read(&format!("{logs}/build")), "amd64 build");
+        assert_eq!(read(&format!("{logs}/test")), "arm64 test");
+        // The later source's file wins.
+        assert_eq!(read(&format!("{logs}/both")), "arm64 both");
     }
 }
 
@@ -224,7 +346,7 @@ async fn a_changed_iso_uploads_only_its_changed_chunks() {
 
     let first = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
     let sent = first
-        .put(std::slice::from_ref(&old), "iso/", &[])
+        .put(std::slice::from_ref(&old), "pipeline/iso/", &[])
         .await
         .unwrap();
     assert_eq!(sent.files, 1);
@@ -232,7 +354,7 @@ async fn a_changed_iso_uploads_only_its_changed_chunks() {
     assert!(sent.chunks >= 6, "{sent:?}");
     let total = sent.chunks;
     let again = first
-        .put(std::slice::from_ref(&new), "iso/", &[])
+        .put(std::slice::from_ref(&new), "pipeline/iso/", &[])
         .await
         .unwrap();
     // Exactly the chunks 1.1 has and 1.0 lacks.
@@ -242,14 +364,14 @@ async fn a_changed_iso_uploads_only_its_changed_chunks() {
     let got = dir.as_path().join("got");
     assert_eq!(
         first
-            .get(&Target::parse("iso/").unwrap(), &got)
+            .get(&Target::parse("pipeline/iso/").unwrap(), &got)
             .await
             .unwrap(),
         2
     );
     assert_eq!(std::fs::read(got.join("product-1.1.iso")).unwrap(), bytes);
     let names: Vec<String> = first
-        .ls(&Target::parse("iso").unwrap())
+        .ls(&Target::parse("pipeline/iso").unwrap())
         .await
         .unwrap()
         .into_iter()
@@ -274,20 +396,23 @@ async fn a_changed_iso_uploads_only_its_changed_chunks() {
     let next = Artifacts::with_token(&url, &token(&signer, 200)).unwrap();
     let base = [Target::parse("release:iso/main/").unwrap()];
     let sent = next
-        .put(std::slice::from_ref(&new), "iso/", &base)
+        .put(std::slice::from_ref(&new), "pipeline/iso/", &base)
         .await
         .unwrap();
     assert_eq!((sent.uploaded, sent.uploaded_bytes), (want, want_bytes));
     let other = Artifacts::with_token(&url, &token(&signer, 300)).unwrap();
     let sent = other
-        .put(std::slice::from_ref(&new), "iso/", &[])
+        .put(std::slice::from_ref(&new), "pipeline/iso/", &[])
         .await
         .unwrap();
     assert_eq!(sent.uploaded, total, "no base: every chunk");
     let one = dir.as_path().join("one.iso");
-    next.get(&Target::parse("iso/product-1.1.iso").unwrap(), &one)
-        .await
-        .unwrap();
+    next.get(
+        &Target::parse("pipeline/iso/product-1.1.iso").unwrap(),
+        &one,
+    )
+    .await
+    .unwrap();
     assert_eq!(std::fs::read(&one).unwrap(), bytes);
 }
 
@@ -336,11 +461,11 @@ async fn a_large_changed_iso_uploads_only_its_changed_chunks() {
         f.flush().unwrap();
     }
     let job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
-    job.put(std::slice::from_ref(&old), "iso/", &[])
+    job.put(std::slice::from_ref(&old), "pipeline/iso/", &[])
         .await
         .unwrap();
     let again = job
-        .put(std::slice::from_ref(&new), "iso/", &[])
+        .put(std::slice::from_ref(&new), "pipeline/iso/", &[])
         .await
         .unwrap();
     let want = changed_chunks(&old, &new);
@@ -365,17 +490,20 @@ async fn put_and_rm_loops_hit_the_quota() {
     let mut refused = None;
     for i in 0..16 {
         std::fs::write(&file, noise(1 << 20, 100 + i)).unwrap();
-        match job.put(std::slice::from_ref(&file), "logs/", &[]).await {
+        match job
+            .put(std::slice::from_ref(&file), "pipeline/logs/", &[])
+            .await
+        {
             Ok(_) => {}
             Err(e) => {
                 refused = Some((i, e));
                 break;
             }
         }
-        let rm = [Target::parse("logs/build.log").unwrap()];
+        let rm = [Target::parse("pipeline/logs/build.log").unwrap()];
         assert_eq!(job.rm(&rm, false).await.unwrap(), 1);
         assert!(
-            job.ls(&Target::parse("logs").unwrap())
+            job.ls(&Target::parse("pipeline/logs").unwrap())
                 .await
                 .unwrap()
                 .is_empty()
@@ -400,12 +528,15 @@ async fn a_directory_round_trips_and_goes() {
     std::fs::write(src.join("unit/a.xml"), b"<a/>").unwrap();
     std::fs::write(src.join("empty"), b"").unwrap();
     let job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
-    let sent = job.put(std::slice::from_ref(&src), "", &[]).await.unwrap();
+    let sent = job
+        .put(std::slice::from_ref(&src), "pipeline/", &[])
+        .await
+        .unwrap();
     assert_eq!(sent.files, 3);
     let back = dir.as_path().join("back/");
     std::fs::create_dir_all(&back).unwrap();
     assert_eq!(
-        job.get(&Target::parse("reports").unwrap(), &back)
+        job.get(&Target::parse("pipeline/reports").unwrap(), &back)
             .await
             .unwrap(),
         3
@@ -416,23 +547,40 @@ async fn a_directory_round_trips_and_goes() {
     );
     assert_eq!(std::fs::read(back.join("reports/empty")).unwrap(), b"");
     // `-r` on a file removes just the file.
-    job.rm(&[Target::parse("reports/summary.txt").unwrap()], true)
+    job.rm(
+        &[Target::parse("pipeline/reports/summary.txt").unwrap()],
+        true,
+    )
+    .await
+    .unwrap();
+    let left = job
+        .ls(&Target::parse("pipeline/reports").unwrap())
         .await
         .unwrap();
-    let left = job.ls(&Target::parse("reports").unwrap()).await.unwrap();
     assert_eq!(left.len(), 2);
     // A name no read could give back never goes up.
     std::fs::write(src.join("a\\b"), b"x").unwrap();
-    assert!(job.put(std::slice::from_ref(&src), "", &[]).await.is_err());
+    assert!(
+        job.put(std::slice::from_ref(&src), "pipeline/", &[])
+            .await
+            .is_err()
+    );
     let other = Artifacts::with_token(&url, &token(&signer, 200)).unwrap();
-    assert!(other.ls(&Target::parse("reports").unwrap()).await.is_err());
-    let not_empty = job.rm(&[Target::parse("reports").unwrap()], false).await;
+    assert!(
+        other
+            .ls(&Target::parse("pipeline/reports").unwrap())
+            .await
+            .is_err()
+    );
+    let not_empty = job
+        .rm(&[Target::parse("pipeline/reports").unwrap()], false)
+        .await;
     assert!(not_empty.is_err());
-    job.rm(&[Target::parse("reports").unwrap()], true)
+    job.rm(&[Target::parse("pipeline/reports").unwrap()], true)
         .await
         .unwrap();
     assert!(
-        job.ls(&Target::parse("").unwrap())
+        job.ls(&Target::parse("pipeline/").unwrap())
             .await
             .unwrap()
             .is_empty()
@@ -569,7 +717,10 @@ async fn a_download_replaces_its_destination_only_once_verified() {
     ] {
         reset();
         let got = job
-            .get(&Target::parse(&format!("iso/{name}")).unwrap(), &dest)
+            .get(
+                &Target::parse(&format!("pipeline/iso/{name}")).unwrap(),
+                &dest,
+            )
             .await;
         assert_eq!(got.is_ok(), ok, "{name}: {got:?}");
         let want: &[u8] = if ok { &new } else { b"old" };
@@ -627,7 +778,7 @@ async fn a_directory_changed_while_read_fails_the_copy() {
     for path in ["now-a-file", "unrecorded", "moved", "bad"] {
         let into = dir.join(path);
         let e = job
-            .get(&Target::parse(path).unwrap(), &into)
+            .get(&Target::parse(&format!("pipeline/{path}")).unwrap(), &into)
             .await
             .expect_err(path);
         let text = format!("{e:#}");
@@ -660,18 +811,20 @@ async fn local_symlinks_are_never_followed() {
     std::fs::write(src.join("unit/a.xml"), b"<a/>").unwrap();
     std::os::unix::fs::symlink(&outside, src.join("escape")).unwrap();
     let e = job
-        .put(std::slice::from_ref(&src), "", &[])
+        .put(std::slice::from_ref(&src), "pipeline/", &[])
         .await
         .unwrap_err();
     assert!(format!("{e:#}").contains("a symlink"), "{e:#}");
     std::fs::remove_file(src.join("escape")).unwrap();
-    job.put(std::slice::from_ref(&src), "", &[]).await.unwrap();
+    job.put(std::slice::from_ref(&src), "pipeline/", &[])
+        .await
+        .unwrap();
     // `back/reports/unit` leads outside.
     let back = dir.join("back");
     std::fs::create_dir_all(back.join("reports")).unwrap();
     std::os::unix::fs::symlink(&outside, back.join("reports/unit")).unwrap();
     let e = job
-        .get(&Target::parse("reports").unwrap(), &back)
+        .get(&Target::parse("pipeline/reports").unwrap(), &back)
         .await
         .unwrap_err();
     assert!(format!("{e:#}").contains("symlink"), "{e:#}");
@@ -679,7 +832,10 @@ async fn local_symlinks_are_never_followed() {
     // A destination ending in `/` is made.
     let fresh = dir.join("fresh/");
     let got = job
-        .get(&Target::parse("reports/unit/a.xml").unwrap(), &fresh)
+        .get(
+            &Target::parse("pipeline/reports/unit/a.xml").unwrap(),
+            &fresh,
+        )
         .await
         .unwrap();
     assert_eq!(got, 1);
@@ -695,17 +851,17 @@ async fn a_recursive_rm_racing_a_replacement_removes_nothing() {
     let job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
     let file = dir.join("a.log");
     std::fs::write(&file, b"first").unwrap();
-    job.put(std::slice::from_ref(&file), "logs/", &[])
+    job.put(std::slice::from_ref(&file), "pipeline/logs/", &[])
         .await
         .unwrap();
     let (ops, pinned) = job
-        .rm_ops(&[Target::parse("logs").unwrap()], true)
+        .rm_ops(&[Target::parse("pipeline/logs").unwrap()], true)
         .await
         .unwrap();
     assert_eq!(ops.len(), 2);
     assert!(pinned.is_some());
     std::fs::write(&file, b"second").unwrap();
-    job.put(std::slice::from_ref(&file), "logs/", &[])
+    job.put(std::slice::from_ref(&file), "pipeline/logs/", &[])
         .await
         .unwrap();
     let e = job.rm_apply(&ops, pinned.as_deref()).await.unwrap_err();
@@ -714,7 +870,7 @@ async fn a_recursive_rm_racing_a_replacement_removes_nothing() {
         "{e:#}"
     );
     let back = dir.join("back.log");
-    job.get(&Target::parse("logs/a.log").unwrap(), &back)
+    job.get(&Target::parse("pipeline/logs/a.log").unwrap(), &back)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&back).unwrap(), b"second");
@@ -759,7 +915,11 @@ async fn a_put_completes_again_what_expired_before_its_batch() {
     let file = dir.join("build.log");
     std::fs::write(&file, noise(3 << 20, 9)).unwrap();
     let plan = job
-        .cut(file.clone(), Target::parse("logs/build.log").unwrap(), &[])
+        .cut(
+            file.clone(),
+            Target::parse("pipeline/logs/build.log").unwrap(),
+            &[],
+        )
         .await
         .unwrap();
     let mut sent = Sent::default();
@@ -775,7 +935,7 @@ async fn a_put_completes_again_what_expired_before_its_batch() {
         .unwrap();
     assert!(sent.uploaded > before, "uploaded again: {sent:?}");
     let back = dir.join("back.log");
-    job.get(&Target::parse("logs/build.log").unwrap(), &back)
+    job.get(&Target::parse("pipeline/logs/build.log").unwrap(), &back)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&file).unwrap());
@@ -891,14 +1051,14 @@ async fn a_put_cuts_as_before_for_a_registry_comparing_file_objects() {
     std::fs::write(&iso, &bytes).unwrap();
     let old = chunks(&bytes[..], vk_core::cdc::LEGACY).unwrap();
     assert_eq!(old.len(), 1);
-    let at = || Target::parse("out/a.iso").unwrap();
+    let at = || Target::parse("pipeline/out/a.iso").unwrap();
     async fn publish(job: Artifacts, iso: &Path) -> Published {
-        job.put(&[iso.to_path_buf()], "out/a.iso", &[])
+        job.put(&[iso.to_path_buf()], "pipeline/out/a.iso", &[])
             .await
             .unwrap();
         let add = Change::Add {
             path: "a.iso".into(),
-            from: "out/a.iso".into(),
+            from: "pipeline/out/a.iso".into(),
         };
         job.publish("release:iso/main/", &[add]).await.unwrap()
     }
@@ -944,7 +1104,7 @@ async fn a_put_near_a_boundary_keeps_the_cut_lacking_less() {
     let mut first = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
     first.hooks.classes = Some(|_| vec![vk_core::cdc::CLASSES[0]]);
     first
-        .put(std::slice::from_ref(&file), "a.iso", &[])
+        .put(std::slice::from_ref(&file), "pipeline/a.iso", &[])
         .await
         .unwrap();
     let old = bytes.clone();
@@ -955,7 +1115,7 @@ async fn a_put_near_a_boundary_keeps_the_cut_lacking_less() {
     let changed = changed_at(&old, &bytes, vk_core::cdc::CLASSES[0]);
     assert!(changed.0 > 0);
     let sent = next
-        .put(std::slice::from_ref(&file), "a.iso", &[])
+        .put(std::slice::from_ref(&file), "pipeline/a.iso", &[])
         .await
         .unwrap();
     assert_eq!((sent.uploaded, sent.uploaded_bytes), changed);
@@ -973,13 +1133,13 @@ async fn a_put_near_a_boundary_keeps_the_cut_lacking_less() {
         }
     }));
     let sent = late
-        .put(std::slice::from_ref(&file), "a.iso", &[])
+        .put(std::slice::from_ref(&file), "pipeline/a.iso", &[])
         .await
         .unwrap();
     // What the probe found lacking, then every chunk again.
     assert_eq!(sent.uploaded, changed.0 + sent.chunks, "{sent:?}");
     let back = dir.as_path().join("back.iso");
-    late.get(&Target::parse("a.iso").unwrap(), &back)
+    late.get(&Target::parse("pipeline/a.iso").unwrap(), &back)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&back).unwrap(), bytes);
@@ -1011,7 +1171,11 @@ async fn a_put_reads_one_file_or_fails() {
     let mut staged = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
     staged.hooks.classes = Some(|_| vec![vk_core::cdc::CLASSES[0]]);
     staged
-        .put(std::slice::from_ref(&replacement), "replacement.iso", &[])
+        .put(
+            std::slice::from_ref(&replacement),
+            "pipeline/replacement.iso",
+            &[],
+        )
         .await
         .unwrap();
     std::fs::write(&file, &bytes).unwrap();
@@ -1035,11 +1199,11 @@ async fn a_put_reads_one_file_or_fails() {
         }
         _ => {}
     }));
-    job.put(std::slice::from_ref(&file), "a.iso", &[])
+    job.put(std::slice::from_ref(&file), "pipeline/a.iso", &[])
         .await
         .unwrap();
     let back = dir.as_path().join("back.iso");
-    job.get(&Target::parse("a.iso").unwrap(), &back)
+    job.get(&Target::parse("pipeline/a.iso").unwrap(), &back)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&back).unwrap(), bytes, "what was opened");
@@ -1047,7 +1211,7 @@ async fn a_put_reads_one_file_or_fails() {
     // Put again, every chunk staged already: the file grows before its completion.
     let bytes = std::fs::read(&file).unwrap();
     let mut job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
-    job.put(std::slice::from_ref(&file), "b.iso", &[])
+    job.put(std::slice::from_ref(&file), "pipeline/b.iso", &[])
         .await
         .unwrap();
     let path = file.clone();
@@ -1059,7 +1223,7 @@ async fn a_put_reads_one_file_or_fails() {
         }
     }));
     let e = job
-        .put(std::slice::from_ref(&file), "b.iso", &[])
+        .put(std::slice::from_ref(&file), "pipeline/b.iso", &[])
         .await
         .unwrap_err();
     assert!(
@@ -1067,7 +1231,7 @@ async fn a_put_reads_one_file_or_fails() {
         "{e:#}"
     );
     let back = dir.as_path().join("back-b.iso");
-    job.get(&Target::parse("b.iso").unwrap(), &back)
+    job.get(&Target::parse("pipeline/b.iso").unwrap(), &back)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&back).unwrap(), bytes);
@@ -1092,7 +1256,7 @@ async fn a_put_reads_one_file_or_fails() {
             }
         }));
         let e = job
-            .put(std::slice::from_ref(&file), "c.iso", &[])
+            .put(std::slice::from_ref(&file), "pipeline/c.iso", &[])
             .await
             .unwrap_err();
         assert!(
@@ -1111,9 +1275,13 @@ async fn a_repair_opens_only_the_file_it_cut() {
     let job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
     let file = dir.join("build.log");
     std::fs::write(&file, noise(1 << 20, 12)).unwrap();
-    let plan = (job.cut(file.clone(), Target::parse("build.log").unwrap(), &[]))
-        .await
-        .unwrap();
+    let plan = (job.cut(
+        file.clone(),
+        Target::parse("pipeline/build.log").unwrap(),
+        &[],
+    ))
+    .await
+    .unwrap();
     job.complete(&plan, &[], &mut Sent::default())
         .await
         .unwrap();
@@ -1171,7 +1339,9 @@ fn a_put_holds_no_file_past_its_completion() {
         .unwrap();
     let sent = rt.block_on(async {
         let job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
-        job.put(std::slice::from_ref(&out), "", &[]).await.unwrap()
+        job.put(std::slice::from_ref(&out), "pipeline/", &[])
+            .await
+            .unwrap()
     });
     assert_eq!(sent.files, FILES);
 }
@@ -1215,7 +1385,7 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
     let iso = dir.as_path().join("product.iso");
     std::fs::write(&iso, noise(3 << 20, 7)).unwrap();
     parent
-        .put(std::slice::from_ref(&iso), "iso/", &[])
+        .put(std::slice::from_ref(&iso), "pipeline/iso/", &[])
         .await
         .unwrap();
 
@@ -1232,7 +1402,7 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
     assert!(format!("{:#}", not_granted.unwrap_err()).contains("grants covers"));
     let handle = parent
         .delegate(
-            Some("qa/reports/"),
+            Some("pipeline/qa/reports/"),
             (&["release:iso/main/".into()], &[]),
             Some(3600),
         )
@@ -1264,10 +1434,13 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
         .unwrap();
     // It is in the parent's space, and in neither child's.
     assert_eq!(
-        names(parent.ls(&t("qa/reports")).await.unwrap()),
+        names(parent.ls(&t("pipeline/qa/reports")).await.unwrap()),
         ["summary.txt", "unit"]
     );
-    assert!(first.ls(&t("")).await.is_err(), "no space of its own yet");
+    assert!(
+        first.ls(&t("pipeline/")).await.is_err(),
+        "no space of its own yet"
+    );
     let back = dir.as_path().join("back/");
     std::fs::create_dir_all(&back).unwrap();
     let got = retried.get(&t("delegated:qa/reports"), &back).await;
@@ -1289,7 +1462,7 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
         .await;
     assert!(format!("{:#}", out.unwrap_err()).contains("no grant covers"));
     let mixed = first
-        .rm(&[t("delegated:qa/reports/unit"), t("iso")], true)
+        .rm(&[t("delegated:qa/reports/unit"), t("pipeline/iso")], true)
         .await;
     assert!(format!("{:#}", mixed.unwrap_err()).contains("one of them at a time"));
     first
@@ -1297,7 +1470,7 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
         .await
         .unwrap();
     assert_eq!(
-        names(parent.ls(&t("qa/reports")).await.unwrap()),
+        names(parent.ls(&t("pipeline/qa/reports")).await.unwrap()),
         ["summary.txt"]
     );
     // The delegated directory itself goes too, though the child lists nothing above it.
@@ -1305,7 +1478,7 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
         .rm(&[t("delegated:qa/reports")], true)
         .await
         .unwrap();
-    assert!(parent.ls(&t("qa")).await.unwrap().is_empty());
+    assert!(parent.ls(&t("pipeline/qa")).await.unwrap().is_empty());
     retried
         .put(&[reports.join("summary.txt")], "delegated:qa/reports/", &[])
         .await
@@ -1313,17 +1486,17 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
     let base = first
         .put(
             &[reports.join("summary.txt")],
-            "mine/",
+            "pipeline/mine/",
             &[t("delegated:qa/reports/")],
         )
         .await;
     assert!(format!("{:#}", base.unwrap_err()).contains("delegated: destination"));
     // Its own space stays its own, with the handle at hand.
     first
-        .put(&[reports.join("summary.txt")], "mine/", &[])
+        .put(&[reports.join("summary.txt")], "pipeline/mine/", &[])
         .await
         .unwrap();
-    assert_eq!(names(first.ls(&t("")).await.unwrap()), ["mine"]);
+    assert_eq!(names(first.ls(&t("pipeline/")).await.unwrap()), ["mine"]);
 
     // A pipeline at another commit, and a job with no handle at all.
     let elsewhere = child(400, "cd");
@@ -1355,7 +1528,7 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
         .await;
     assert!(format!("{:#}", refused.unwrap_err()).contains("revoked or expired"));
     // All it created, at once, without their handles.
-    for path in ["qa/a/", "qa/b/"] {
+    for path in ["pipeline/qa/a/", "pipeline/qa/b/"] {
         parent.delegate(Some(path), (&[], &[]), None).await.unwrap();
     }
     assert_eq!(parent.undelegate(None).await.unwrap(), 2);
@@ -1427,14 +1600,18 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
     std::fs::create_dir_all(&out).unwrap();
     std::fs::write(out.join("a.iso"), noise(2 << 20, 3)).unwrap();
     std::fs::write(out.join("a.iso.sha256sum"), b"sum").unwrap();
-    job.put(std::slice::from_ref(&out), "", &[]).await.unwrap();
+    job.put(std::slice::from_ref(&out), "pipeline/", &[])
+        .await
+        .unwrap();
     assert!(job.seal("release:iso/main", None).await.is_err());
-    assert!(job.seal("none", None).await.is_err());
-    let id = job.seal("out/", Some(3600)).await.unwrap();
+    assert!(job.seal("pipeline/none", None).await.is_err());
+    let id = job.seal("pipeline/out/", Some(3600)).await.unwrap();
     let export = format!("export:{id}");
     // The space moves on: the export, and what is published from it, do not.
     std::fs::write(out.join("a.iso.sha256sum"), b"another").unwrap();
-    job.put(std::slice::from_ref(&out), "", &[]).await.unwrap();
+    job.put(std::slice::from_ref(&out), "pipeline/", &[])
+        .await
+        .unwrap();
     assert_eq!(
         names(job.ls(&t(&format!("{export}/"))).await.unwrap()),
         ["a.iso", "a.iso.sha256sum"]
@@ -1469,7 +1646,7 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
             &change(&[
                 "replace",
                 "latest.sha256sum",
-                "out/a.iso.sha256sum",
+                "pipeline/out/a.iso.sha256sum",
                 "remove",
                 "none",
             ]),
@@ -1556,7 +1733,7 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
     );
     // It puts into its own space all the same, and publishes its parent's export itself.
     child(true)
-        .put(std::slice::from_ref(&got), "mine/", &[])
+        .put(std::slice::from_ref(&got), "pipeline/mine/", &[])
         .await
         .unwrap();
     child(true)
@@ -1581,10 +1758,10 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
     };
     let build = integration("build", None);
     build
-        .put(std::slice::from_ref(&out), "", &[])
+        .put(std::slice::from_ref(&out), "pipeline/", &[])
         .await
         .unwrap();
-    let sealed = format!("export:{}", build.seal("out", None).await.unwrap());
+    let sealed = format!("export:{}", build.seal("pipeline/out", None).await.unwrap());
     let refused = build.hand_off(&sealed, None, &base).await.unwrap_err();
     assert!(format!("{refused:#}").contains("issuer"), "{refused:#}");
     let issues = Handoff {
@@ -1639,7 +1816,7 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
     assert_eq!(std::fs::read(&got).unwrap(), b"another");
     // Its other commands present no ticket, and a second pipeline's is refused.
     publisher
-        .put(std::slice::from_ref(&got), "mine/", &[])
+        .put(std::slice::from_ref(&got), "pipeline/mine/", &[])
         .await
         .unwrap();
     let second = target(601, Some(&ticket))
@@ -1717,7 +1894,9 @@ async fn a_creation_whose_answer_is_lost_is_not_sent_again() {
     let out = dir.as_path().join("out");
     std::fs::create_dir_all(&out).unwrap();
     std::fs::write(out.join("a.iso"), noise(1 << 16, 5)).unwrap();
-    job.put(std::slice::from_ref(&out), "", &[]).await.unwrap();
+    job.put(std::slice::from_ref(&out), "pipeline/", &[])
+        .await
+        .unwrap();
     let kept = |what: &str| {
         (dir.as_path().join("artifacts").join(what))
             .join(GITLAB)
@@ -1738,9 +1917,9 @@ async fn a_creation_whose_answer_is_lost_is_not_sent_again() {
     // Each through a proxy that loses the first answer of every connection it could try.
     let (through, taken) = lossy(&url, 8);
     let cut = || Artifacts::with_token(&through, &token).unwrap();
-    unseen(cut().seal("out", None).await.unwrap_err());
+    unseen(cut().seal("pipeline/out", None).await.unwrap_err());
     assert_eq!((exports(), taken.load(Ordering::SeqCst)), (1, 1));
-    let id = job.seal("out", None).await.unwrap();
+    let id = job.seal("pipeline/out", None).await.unwrap();
     assert_eq!(exports(), 2);
     let export = format!("export:{id}");
 
@@ -1813,7 +1992,7 @@ async fn a_put_packs_its_chunks_where_the_registry_takes_packs() {
         std::fs::write(&file, noise(4 << 20, seed)).unwrap();
         let (job, seen) = sending(job());
         async move {
-            let sent = job.put(&[file], "out/", &[]).await.unwrap();
+            let sent = job.put(&[file], "pipeline/out/", &[]).await.unwrap();
             assert_eq!(sent.uploaded, sent.chunks, "{sent:?}");
             let seen = std::mem::take(&mut *seen.lock().unwrap());
             (sent.chunks, seen)
@@ -1882,7 +2061,7 @@ async fn a_put_sends_chunks_alone_once_packs_are_gone() {
         noted(p);
     }));
     let sent = job
-        .put(std::slice::from_ref(&file), "out/", &[])
+        .put(std::slice::from_ref(&file), "pipeline/out/", &[])
         .await
         .unwrap();
     assert_eq!(sent.chunks, cut.len());
@@ -1891,7 +2070,7 @@ async fn a_put_sends_chunks_alone_once_packs_are_gone() {
     assert!(!once.packs.is_empty(), "{once:?}");
     assert_eq!(once.alone, cut.len() - 1);
     std::fs::write(&file, noise(4 << 20, 2)).unwrap();
-    let sent = job.put(&[file], "out/", &[]).await.unwrap();
+    let sent = job.put(&[file], "pipeline/out/", &[]).await.unwrap();
     let again = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(
         again,
@@ -1959,7 +2138,7 @@ async fn packs_left_go_alone_once_a_view_finds_the_route_gone() {
     }));
     let file = dir.as_path().join("a.bin");
     std::fs::write(&file, noise(4 << 20, 1)).unwrap();
-    let sent = job.put(&[file], "out/", &[]).await.unwrap();
+    let sent = job.put(&[file], "pipeline/out/", &[]).await.unwrap();
     assert_eq!(sent.uploaded, sent.chunks, "{sent:?}");
     let seen = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(seen.packs.len(), 1, "{seen:?}");
@@ -2021,7 +2200,7 @@ async fn a_put_sends_chunks_alone_where_packs_are_cut_short() {
     let (job, seen) = sending(Artifacts::with_token(&url, &token(&signer, 100)).unwrap());
     let file = dir.as_path().join("a.bin");
     std::fs::write(&file, noise(1 << 20, 3)).unwrap();
-    let sent = job.put(&[file], "out/", &[]).await.unwrap();
+    let sent = job.put(&[file], "pipeline/out/", &[]).await.unwrap();
     assert_eq!(sent.uploaded, sent.chunks, "{sent:?}");
     let seen = std::mem::take(&mut *seen.lock().unwrap());
     assert!(!seen.packs.is_empty(), "{seen:?}");

@@ -230,14 +230,14 @@ pub fn run_init(socket: &SocketAddr, inactivity_timeout: Option<u64>) -> Result<
     ensure_home_for_default_user(); // default user's passwd HOME, not the kernel's inherited /
     if agent_on_path(&cmdline) {
         // The agent, whose `exec --service` and `build` reach the host command channel and
-        // whose `artifact` reaches the registry proxy, for every command and login shell —
-        // last, so it shadows none of the image's commands.
+        // whose `cp`, `ls`, `rm` and `artifact` reach the registry proxy, for every command and
+        // login shell — last, so it shadows none of the image's commands.
         set_env(
             "PATH",
             &with_agent_bin_dir(&std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.into())),
         );
-        // A job VM with no host command channel has nothing else to install it for
-        // `vk-agent artifact`.
+        // A job VM with no host command channel has nothing else to install it for the
+        // pipeline's files.
         if cmdline
             .get(vk_core::pipeline_artifacts::CMDLINE_KEY)
             .is_some_and(|v| v == "1")
@@ -3876,7 +3876,8 @@ fn service_exec(cmdline: &HashMap<String, String>) -> bool {
 /// Whether the guest's commands find the agent on their `PATH`: when its host serves the VM's
 /// compose services ([`service_exec`]) or `vk-agent build` and `snapshot`
 /// ([`vk_core::guest_build::CMDLINE_KEY`]) over the host command channel, or the job has a
-/// pipeline space for `vk-agent artifact` ([`vk_core::pipeline_artifacts::CMDLINE_KEY`]).
+/// pipeline space for `vk-agent cp`, `ls`, `rm` and `artifact`
+/// ([`vk_core::pipeline_artifacts::CMDLINE_KEY`]).
 fn agent_on_path(cmdline: &HashMap<String, String>) -> bool {
     let on = |key| cmdline.get(key).is_some_and(|v| v == "1");
     service_exec(cmdline)

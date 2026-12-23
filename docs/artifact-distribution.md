@@ -2,7 +2,7 @@
 
 With an `[artifacts]` store, enable `[dist]` to give apt, wget, curl, browsers and
 mirroring scripts read-only access to publication roots. The distribution listeners
-are separate from the registry API. Files [GitLab CI jobs publish](gitlab-ci.md#pipeline-artifacts)
+are separate from the registry API. Files [GitLab CI jobs publish](gitlab-ci.md#pipeline-files)
 are available at `/<root>/<top>/<path>`.
 
 ## Configuration

@@ -1,5 +1,5 @@
 //! Pipeline artifacts use FastCDC v2020 at a size class chosen by the file's length.
-//! `vk-agent artifact put` and registry imports cut the same bytes at the same class
+//! `vk-agent cp` and registry imports cut the same bytes at the same class
 //! identically. A registry advertising `any_cut` takes any cut: it compares files by size and
 //! SHA-256. An older one compares file objects, so agents cut every file at [`LEGACY`] there.
 //!

@@ -1,5 +1,6 @@
-//! `vk-agent artifact`: a CI job's files in its pipeline's space on the registry, through the
-//! guest's registry proxy. `put` cuts a file into content-defined chunks (FastCDC, at a size
+//! `vk-agent cp`, `ls`, `rm` and `artifact`: a CI job's files in its pipeline's space on the
+//! registry, through the guest's registry proxy. `cp` uploads with `put` and downloads with `get`.
+//! `put` cuts a file into content-defined chunks (FastCDC, at a size
 //! class chosen by its length), asks which chunks the pipeline's staging and the bases it
 //! names lack, uploads only those, in packs where the registry takes them, completes the file
 //! and adds it to the space in a batch; `get` streams a file, or a
@@ -82,6 +83,9 @@ const FRAME_HEAD: usize = 4 + 32;
 /// files again, each repair followed by another attempt, before it gives up.
 const ROUNDS: usize = 3;
 
+/// CLI prefix for paths in the job's pipeline, as in `pipeline/<path>`.
+const PIPELINE: &str = "pipeline";
+
 /// The guest's registry, as the node names it, with its fallback.
 const REGISTRY_VAR: &str = "VK_REGISTRY";
 
@@ -102,39 +106,46 @@ pub struct Target {
 }
 
 impl Target {
-    /// `arg` as the command line gives it: `delegated:<path>` for a path a delegation
-    /// reaches, `handoff:<path>` for one of what a handoff ticket hands over,
-    /// `export:<id>/<path>` or `<root>:<top>/<path>` when its first name holds another `:`,
-    /// else a path of the job's space (`./` makes a first name with `:` one).
+    /// Whether `arg` names a path of the store on a command line that takes local files too:
+    /// `pipeline/…`, or a first name holding a `:`. A local file so named is `./…`.
+    pub fn named(arg: &str) -> bool {
+        let first = arg.split('/').next().unwrap_or_default();
+        first == PIPELINE || first.contains(':')
+    }
+
+    /// `arg` as the command line gives it: `pipeline/<path>` for a path of the job's pipeline,
+    /// `delegated:<path>` for a path a delegation reaches, `handoff:<path>` for one of what a
+    /// handoff ticket hands over, else `export:<id>/<path>` or `<root>:<top>/<path>`.
     pub fn parse(arg: &str) -> Result<Target> {
-        for (prefix, dir) in [("delegated:", DELEGATED), ("handoff:", HANDOFF)] {
-            if let Some(path) = arg.strip_prefix(prefix) {
-                let inner = Target::parse(&format!("./{path}"))?;
-                return Ok(Target {
-                    dir: dir.to_string(),
-                    names: inner.names,
-                });
-            }
+        if !Target::named(arg) {
+            bail!("{arg:?}: name a file of the pipeline {PIPELINE}/<path>");
         }
-        let mut parts = arg.split('/').filter(|n| !n.is_empty() && *n != ".");
-        let first = parts.next();
-        let (dir, rest): (String, Vec<&str>) = match first {
-            Some(f) if f.contains(':') && !arg.starts_with("./") => {
-                let (root, top) = f.split_once(':').expect("checked");
-                if root.is_empty() || top.is_empty() {
-                    bail!("{arg:?}: want <root>:<top>/<path>");
+        let prefixed = [("delegated:", DELEGATED), ("handoff:", HANDOFF)]
+            .into_iter()
+            .find_map(|(prefix, dir)| Some((dir, arg.strip_prefix(prefix)?)));
+        let (dir, path) = match prefixed {
+            Some(found) => found,
+            None => match arg.split_once('/').unwrap_or((arg, "")) {
+                (PIPELINE, path) => (SPACE, path),
+                (dir, path) => {
+                    if dir
+                        .split_once(':')
+                        .is_none_or(|(r, t)| r.is_empty() || t.is_empty())
+                    {
+                        bail!("{arg:?}: want <root>:<top>/<path>");
+                    }
+                    (dir, path)
                 }
-                (f.to_string(), parts.collect())
-            }
-            Some(f) => (SPACE.to_string(), std::iter::once(f).chain(parts).collect()),
-            None => (SPACE.to_string(), Vec::new()),
+            },
         };
-        if rest.contains(&"..") {
+        let names = path.split('/').filter(|n| !n.is_empty() && *n != ".");
+        let names: Vec<String> = names.map(str::to_string).collect();
+        if names.iter().any(|n| n == "..") {
             bail!("{arg:?}: a path does not climb with ..");
         }
         Ok(Target {
-            dir,
-            names: rest.into_iter().map(str::to_string).collect(),
+            dir: dir.to_string(),
+            names,
         })
     }
 
@@ -219,7 +230,7 @@ impl Target {
 impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match (self.in_space(), self.delegated() || self.handed()) {
-            (true, _) => write!(f, "{}", self.space_path()),
+            (true, _) => write!(f, "{PIPELINE}/{}", self.space_path()),
             (_, true) => write!(f, "{}:{}", self.dir, self.space_path()),
             _ => write!(f, "{}", self.api()),
         }
@@ -399,7 +410,7 @@ fn refused_bases(what: &str, a: &Answer, bases: &[String]) -> anyhow::Error {
     match a.status == StatusCode::BAD_REQUEST && !bases.is_empty() {
         true => e.context(
             "the registry refused a request naming bases; one predating --base refuses them \
-             all: put without --base",
+             all: copy without --base",
         ),
         false => e,
     }
@@ -889,7 +900,7 @@ impl Artifacts {
             Some(arg) => {
                 let t = Target::parse(arg)?;
                 if !t.in_space() || t.names.is_empty() {
-                    bail!("{arg:?}: --write takes a path below the pipeline's space");
+                    bail!("{arg:?}: --write takes a path below pipeline/");
                 }
                 let below = if arg.ends_with('/') { "/" } else { "" };
                 Some(format!("{}{below}", t.space_path()))
@@ -955,7 +966,7 @@ impl Artifacts {
     pub async fn seal(&self, path: &str, ttl: Option<u64>) -> Result<String> {
         let t = Target::parse(path)?;
         if !t.in_space() {
-            bail!("{path:?}: seal takes a directory of the pipeline's space");
+            bail!("{path:?}: seal takes a directory of pipeline/");
         }
         let mut ask = serde_json::json!({ "path": t.space_path() });
         if let Some(ttl) = ttl {
@@ -995,7 +1006,7 @@ impl Artifacts {
                 let t = Target::parse(arg)?;
                 (t.source()).with_context(|| {
                     format!(
-                        "{arg:?}: a source is a path of the space, export:<id>/<path>, \
+                        "{arg:?}: a source is pipeline/<path>, export:<id>/<path>, \
                          handoff:<path> or delegated:<path>"
                     )
                 })
@@ -1173,7 +1184,9 @@ impl Artifacts {
     pub async fn put(&self, sources: &[PathBuf], dest: &str, bases: &[Target]) -> Result<Sent> {
         let to = Target::parse(dest)?;
         if !to.in_space() && !to.delegated() {
-            bail!("{dest:?}: put writes the pipeline's space; publication is a separate step");
+            bail!(
+                "{dest:?}: cp writes pipeline/ and delegated: paths only; publication is a separate step"
+            );
         }
         if !to.delegated() && bases.iter().any(Target::delegated) {
             bail!("a delegated: base goes with a delegated: destination");
@@ -1197,6 +1210,7 @@ impl Artifacts {
             || sources.iter().any(|s| s.is_dir())
             || self.stat(&to, &mut None).await? == Some(Node::Dir);
         let mut files = Vec::new();
+        let mut named: HashMap<String, (&PathBuf, bool)> = HashMap::new();
         for src in sources {
             // Follow symlinks named on the command line. The directory walk rejects them.
             let meta = std::fs::metadata(src).with_context(|| src.display().to_string())?;
@@ -1208,7 +1222,16 @@ impl Artifacts {
                 Ok(name.to_string())
             };
             let at = match into {
-                true => to.child(&name()?),
+                true => {
+                    let name = name()?;
+                    let at = to.child(&name);
+                    if let Some((first, dir)) = named.insert(name, (src, meta.is_dir()))
+                        && !(dir && meta.is_dir())
+                    {
+                        return Err(same_name(first.display(), src.display()));
+                    }
+                    at
+                }
                 false => to.clone(),
             };
             if meta.is_dir() {
@@ -1865,6 +1888,72 @@ impl Artifacts {
         }
     }
 
+    /// Copy `sources` to `dest` between the local filesystem and the store ([`Target::named`]).
+    /// Return what the upload sent, or `None` for a download. As with Unix `cp`, two sources
+    /// with the same last name are refused, unless both are directories, which merge.
+    pub async fn cp(
+        &self,
+        sources: &[String],
+        dest: &str,
+        bases: &[Target],
+    ) -> Result<Option<Sent>> {
+        let stored = sources.iter().filter(|s| Target::named(s)).count();
+        if Target::named(dest) {
+            if stored > 0 {
+                bail!(
+                    "cp copies local files to pipeline/, or files of pipeline/ here: one side must be local"
+                );
+            }
+            let sources: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+            return self.put(&sources, dest, bases).await.map(Some);
+        }
+        if let Some(local) = sources.iter().find(|s| !Target::named(s)) {
+            bail!(
+                "cp copies local files to pipeline/, or files of pipeline/ here: {local:?} is local, as {dest:?} is"
+            );
+        }
+        if !bases.is_empty() {
+            bail!("--base goes with files copied to pipeline/");
+        }
+        let to = Path::new(dest);
+        if sources.len() > 1 && !dest.ends_with('/') && !to.is_dir() {
+            bail!(
+                "{dest}: not a directory, to copy {} sources into",
+                sources.len()
+            );
+        }
+        let sources: Vec<Target> =
+            (sources.iter().map(|s| Target::parse(s))).collect::<Result<_>>()?;
+        let mut named: HashMap<&str, &Target> = HashMap::new();
+        for src in &sources {
+            let Some(name) = src.leaf() else {
+                if sources.len() > 1 {
+                    bail!(
+                        "{src}: copy {src} with a separate command, not together with other sources"
+                    );
+                }
+                continue;
+            };
+            if let Some(first) = named.insert(name, src)
+                && !(self.is_dir(first).await? && self.is_dir(src).await?)
+            {
+                return Err(same_name(first, src));
+            }
+        }
+        for src in &sources {
+            self.get(src, to).await?;
+        }
+        Ok(None)
+    }
+
+    /// Whether `t` is a directory, or a link to one.
+    async fn is_dir(&self, t: &Target) -> Result<bool> {
+        if let Some(view) = self.through([t])? {
+            return Box::pin(view.is_dir(t)).await;
+        }
+        Ok(self.stat(t, &mut None).await? == Some(Node::Dir))
+    }
+
     /// The raw listing of the directory `t`, as the registry gives it.
     pub async fn ls_json(&self, t: &Target) -> Result<serde_json::Value> {
         if let Some(view) = self.through([t])? {
@@ -1964,7 +2053,7 @@ impl Artifacts {
         };
         for e in entries {
             if e.revoked {
-                eprintln!("vk-agent artifact: skipping {}/{}: revoked", src, e.name);
+                eprintln!("vk-agent: skipping {}/{}: revoked", src, e.name);
                 continue;
             }
             let child = src.child(&e.name);
@@ -2110,12 +2199,14 @@ impl Artifacts {
         for t in paths {
             if t.dir != self.writes {
                 bail!(
-                    "{t}: rm removes from the pipeline's space, or from delegated: paths, one \
+                    "{t}: rm removes from pipeline/, or from delegated: paths, one \
                      of them at a time"
                 );
             }
             if t.names.is_empty() {
-                bail!("rm takes a path below the space, not the space itself");
+                bail!(
+                    "rm takes a path below pipeline/ or delegated:, not pipeline/ or delegated: itself"
+                );
             }
             if recursive && self.kind(t, &mut pinned).await?.as_deref() == Some("dir") {
                 self.below(t, 0, &mut ops, &mut pinned).await?;
@@ -2369,6 +2460,14 @@ fn same_record(src: &Target, pinned: &mut Option<String>, read_in: Option<&str>)
     }
 }
 
+/// The refusal of a second source with the first's last name.
+fn same_name(first: impl std::fmt::Display, second: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{first} and {second} have the same name, and one would overwrite the other: copy them \
+         to separate directories"
+    )
+}
+
 /// The files below `dir`, each with where it goes under `at`, sorted. Nothing is followed: a
 /// symlink or a special file refuses the walk.
 fn walk(dir: &Path, at: &Target, depth: usize, out: &mut Vec<(PathBuf, Target)>) -> Result<()> {
@@ -2393,7 +2492,7 @@ fn walk(dir: &Path, at: &Target, depth: usize, out: &mut Vec<(PathBuf, Target)>)
             out.push((path, at.child(name)));
         } else if kind.is_symlink() {
             bail!(
-                "{}: a symlink; put takes the files and directories below a directory, not \
+                "{}: a symlink; cp takes the files and directories below a directory, not \
                  links",
                 path.display()
             );
