@@ -354,7 +354,7 @@ is missing. Jobs of a local gitlab-runner and builds outside jobs keep
 `[build] cache_registry` and the unscoped caches.
 Pulled `image:` references still go through `[build] cache_registry`.
 
-### Pipeline artifacts
+### Pipeline files
 
 Jobs in the same pipeline can share files through a registry that serves pipeline artifacts
 ([`[artifacts]`](../vk-registry/DESIGN.md#pipeline-artifacts)): the hub's
@@ -365,31 +365,34 @@ each job's node uses for images.
 or grants). `VK_PIPELINE_SOURCE` gives the source from GitLab's API or an empty string if
 unknown. Both override pipeline variables of the same name (see [routes](registry-hub.md#tokens)).
 
-`vk-agent artifact` works where `VK_ARTIFACTS` is set and fails elsewhere with
+`vk-agent cp`, `ls`, `rm` and `artifact` work where `VK_ARTIFACTS` is set and fail elsewhere with
 `no artifact space on this node`. The node puts the embedded agent last on `PATH`: an image
 shipping a `vk-agent` of its own shadows it, and a job there runs `/run/vk/bin/vk-agent`.
 
 ```sh
-vk-agent artifact put out/product-1.0.iso iso/          # iso/product-1.0.iso
-vk-agent artifact put --base release:iso/main/ out/product-1.1.iso iso/
-vk-agent artifact put reports/ qa/                      # qa/reports/…, whole
-vk-agent artifact ls iso/
-vk-agent artifact get iso/product-1.1.iso /tmp/
-vk-agent artifact get qa/reports ./reports-copy
-vk-agent artifact rm iso/product-1.0.iso
-vk-agent artifact rm -r qa/
+vk-agent cp out/product-1.0.iso pipeline/iso/          # pipeline/iso/product-1.0.iso
+vk-agent cp --base release:iso/main/ out/product-1.1.iso pipeline/iso/
+vk-agent cp reports/ pipeline/qa/                      # pipeline/qa/reports/…, whole
+vk-agent ls pipeline/iso/
+vk-agent cp pipeline/iso/product-1.1.iso /tmp/
+vk-agent cp pipeline/qa/reports ./reports-copy
+vk-agent rm pipeline/iso/product-1.0.iso
+vk-agent rm -r pipeline/qa/
 ```
 
-- **Paths.** A path names the pipeline's space; `<root>:<top>/<path>` names a publication
-  directory the job's grants let it read (`./a:b` is the space's `a:b`); `export:<id>/<path>`
+- **Paths.** `pipeline/<path>` names a file or directory in the pipeline's space.
+  Use `./pipeline/x` and `./a:b` for local files with reserved names. Other local paths need
+  no prefix. `<root>:<top>/<path>` names a publication directory the job can read under
+  its grants. `export:<id>/<path>`
   names a sealed export, `handoff:<path>` what a handoff ticket hands over, and
-  `delegated:<path>` a path of the parent pipeline's space (all below). `put` and `rm` write
+  `delegated:<path>` a path of the parent pipeline's space (all below). `cp` and `rm` write
   the space, or a delegated path, only; `publish` writes publication directories.
-- **`put`** cuts each file into content-defined chunks (FastCDC), asks which the registry
-  lacks, and uploads only those: a rebuilt ISO that changed in a few places costs a few
+- **`cp` to the pipeline** splits each file into content-defined chunks with FastCDC and asks
+  which chunks the registry needs. It uploads only those. Rebuilding an ISO with minor
+  changes costs just a few
   chunks. The average chunk grows with the file: 64 KiB up to 1 GiB, 256 KiB up to 4 GiB,
   1 MiB up to 16 GiB and 4 MiB beyond, with a minimum of a quarter and a maximum of four
-  times the average. From 80% to 125% of one of those sizes, `put` cuts the file both ways
+  times the average. From 80% to 125% of one of those sizes, `cp` cuts the file both ways
   and keeps the cut that leaves less to upload. A registry older than this release gets
   every file cut at 4 MiB, as before. Chunks this pipeline uploaded in the last day
   count, and so do those of each `--base` (up to 16), a path the job reads, such as the last
@@ -400,10 +403,10 @@ vk-agent artifact rm -r qa/
   Each batch becomes visible as a whole and holds up to 4096 operations and 16 MiB of
   metadata. Files replace their own paths, leaving other entries intact. Empty directories
   leave no entry. A symlink or special file inside a directory fails the upload.
-  `put` reports what it sent on stderr. Older registries that lack `--base` support
+  `cp` reports what it sent on stderr. Older registries that lack `--base` support
   reject uploads that name a base.
-- **`get`** streams a file, or a directory's files with the registry's links followed, to a
-  scratch name beside the destination, checks it against the sha256 the registry names, and
+- **`cp` from the pipeline** follows registry links when copying a directory. It streams each
+  file to a temporary file beside the destination, checks the registry's SHA-256, and
   only then renames it into place; a transfer cut short starts over. Nothing local below the
   destination is followed: a symlink where a directory goes fails the copy. Directory
   downloads skip entries marked revoked; requesting a revoked file directly fails. A
@@ -424,7 +427,7 @@ vk-agent artifact rm -r qa/
   delegate:
     script:
       # Keep this assignment separate so a refused delegation fails the job.
-      - handle=$(vk-agent artifact delegate --write qa/reports/)
+      - handle=$(vk-agent artifact delegate --write pipeline/qa/reports/)
       - echo "VK_ARTIFACT_DELEGATION=$handle" > bridge.env
     artifacts:
       reports:
@@ -440,10 +443,10 @@ vk-agent artifact rm -r qa/
   ```
 
   The child's jobs then name the delegated path `delegated:<path>`, a path of the parent's
-  space, in `put`, `get`, `ls` and `rm`:
+  space, in `cp`, `ls` and `rm`:
 
   ```sh
-  vk-agent artifact put report.xml delegated:qa/reports/
+  vk-agent cp report.xml delegated:qa/reports/
   ```
 
   What they write there is the parent pipeline's, in its space and quota; what a child
@@ -452,7 +455,7 @@ vk-agent artifact rm -r qa/
   repeatable, adds publication directories within the job's own grants, including those the
   hub grants `via = "delegation"`, which are written only this way. A child job publishes
   there only if its own token grants the directory too: the delegation narrows what the
-  child holds, and adds nothing to it. `put` writes spaces only, and a delegation with no
+  child holds, and adds nothing to it. `cp` writes spaces only, and a delegation with no
   `--write` takes no upload; a child job publishes with `publish` (below), which presents
   the delegation it was handed.
 
@@ -467,7 +470,7 @@ vk-agent artifact rm -r qa/
   Retrying the bridge lets the new child resume with the same handle. The parent's
   own jobs write directly to their space. Keep the handle secret and out of job logs.
 
-  A delegation applies to the whole `put` or `rm` command. Use separate commands for
+  A delegation applies to the whole `cp` or `rm` command. Use separate commands for
   the job's space and delegated paths. A `delegated:` base requires a `delegated:`
   destination. The child can list the delegated path but cannot list its parent.
   If the delegated path links to a directory, `rm -r` fails. Use `rm` to remove the link.
@@ -482,9 +485,9 @@ vk-agent artifact rm -r qa/
   later jobs take exactly that:
 
   ```sh
-  export=$(vk-agent artifact seal out/)            # 3 days; --ttl 30d on a protected ref
-  vk-agent artifact ls export:$export/
-  vk-agent artifact get export:$export/product-1.1.iso /tmp/
+  export=$(vk-agent artifact seal pipeline/out/)            # 3 days; --ttl 30d on a protected ref
+  vk-agent ls export:$export/
+  vk-agent cp export:$export/product-1.1.iso /tmp/
   ```
 
   An immutable export records the sealing job and counts against its pipeline's quota
@@ -493,7 +496,7 @@ vk-agent artifact rm -r qa/
   child pipeline read it, use `delegate --read export:$export`. Repeat `--read` for each
   export, with or without `--write` and `--publish`. A read-only delegation defaults to
   the last export's expiry, so a release pipeline can read a candidate days later.
-  Jobs present the delegation for `export:` reads. A `put` to the job's own space omits
+  Jobs present the delegation for `export:` reads. A `cp` to the job's own space omits
   it even for `--base`, so the parent's export supplies no chunks. The job uploads
   whatever its other bases lack.
 - **`publish`** updates a granted directory in one atomic batch. If a newer pipeline
@@ -509,7 +512,7 @@ vk-agent artifact rm -r qa/
 
   The changes are `add NAME SOURCE` (a new name), `replace NAME SOURCE`, `link NAME TARGET`
   and `remove NAME`, names relative to the directory. A source is a file or directory of an
-  export, of the space (a plain path), of a handoff (`handoff:<path>`) or of a delegated
+  export, of the space (`pipeline/<path>`), of a handoff (`handoff:<path>`) or of a delegated
   path. Publishing from an export publishes the tree that was sealed and tested, and is
   what a directory granted with `trust` requires: the hub's grant says whether it takes
   what a protected pipeline sealed, or what a handoff promoted. The root's policies decide
@@ -568,7 +571,7 @@ vk-agent artifact rm -r qa/
   publish the export as `handoff:<path>`:
 
   ```sh
-  vk-agent artifact ls handoff:
+  vk-agent ls handoff:
   vk-agent artifact publish product:ci-iso/main/ add "$n" "handoff:$n"
   ```
 

@@ -36,64 +36,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum ArtifactCmd {
-    /// Upload files or directories into the pipeline's space
-    ///
-    /// A single file is stored as DEST unless DEST is a directory or ends in `/`. Directories
-    /// and multiple sources are stored under their own names inside DEST. Each file replaces
-    /// what its path held; nothing else in DEST is removed. A symlink or special file inside a
-    /// directory refuses the upload. Only the chunks the registry lacks are sent: those neither
-    /// this pipeline staged lately nor a base holds. Files go in batches of up to 4096
-    /// operations and 16 MiB of batch metadata, each landing whole or not at all.
-    #[command(arg_required_else_help = true)]
-    Put {
-        /// A path the job reads whose chunks need no upload (repeatable, at most 16)
-        #[arg(long = "base", value_name = "PATH")]
-        base: Vec<String>,
-        /// The files and directories to put
-        #[arg(required = true, num_args = 1..)]
-        sources: Vec<PathBuf>,
-        /// Where in the space
-        dest: String,
-    },
-    /// Download a file or a directory
-    ///
-    /// If DEST is an existing directory or ends in `/`, copy PATH inside it, creating DEST if
-    /// needed. Otherwise write to DEST. Verify each file's SHA-256 before replacing it. Revoked
-    /// files in a directory are skipped.
-    #[command(arg_required_else_help = true)]
-    Get {
-        /// The file or directory to download
-        path: String,
-        /// Where to write it
-        dest: PathBuf,
-    },
-    /// List a directory, or show a file
-    Ls {
-        /// Print the registry's JSON listing of a directory
-        #[arg(long)]
-        json: bool,
-        /// The path [default: the space's top]
-        #[arg(default_value = "")]
-        path: String,
-    },
-    /// Remove files, links or empty directories from the pipeline's space, in one batch
-    ///
-    /// One batch holds at most 4096 operations, counting each entry a recursive removal
-    /// removes; a larger removal is refused. With -r, a change to the space while it is read
-    /// refuses the removal.
-    #[command(arg_required_else_help = true)]
-    Rm {
-        /// Remove directories and everything they hold
-        #[arg(short, long)]
-        recursive: bool,
-        /// The paths to remove
-        #[arg(required = true)]
-        paths: Vec<String>,
-    },
     /// Hand child pipelines a part of what this pipeline writes or sealed
     ///
     /// It prints a handle: pass it to a child pipeline as VK_ARTIFACT_DELEGATION. Its jobs name the
-    /// delegated path of this pipeline's space `delegated:<path>` in put, get, ls and rm, and
+    /// delegated path of this pipeline's files `delegated:<path>` in cp, ls and rm, and
     /// what they write there is this pipeline's: in its space and quota, with its order. They
     /// read the exports named with --read as `export:<id>/<path>`. Only jobs of another
     /// pipeline of this pipeline's project, ref and commit can use it. It ends when the space
@@ -101,7 +47,7 @@ enum ArtifactCmd {
     /// exports does, unless --ttl, --revoke or --revoke-all ends it sooner.
     #[command(arg_required_else_help = true)]
     Delegate {
-        /// A path of the space to write: a directory and all below it with a trailing `/`
+        /// A path to write, pipeline/<path>: a directory and all below it with a trailing `/`
         #[arg(long, value_name = "PATH")]
         write: Option<String>,
         /// A publication directory within this job's grants, <root>:<top>/<path> (repeatable)
@@ -130,8 +76,8 @@ enum ArtifactCmd {
         /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: 3d]
         #[arg(long, value_name = "DURATION")]
         ttl: Option<String>,
-        /// The directory to seal [default: the whole space]
-        #[arg(default_value = "")]
+        /// The directory to seal: by default, all the pipeline's files
+        #[arg(default_value = "pipeline/")]
         path: String,
     },
     /// Change a publication directory this job is granted, in one batch
@@ -139,7 +85,7 @@ enum ArtifactCmd {
     /// CHANGES are `add NAME SOURCE`, `replace NAME SOURCE`, `link NAME TARGET` and
     /// `remove NAME`, in any number: all land, or none, but where a newer pipeline already
     /// set an ordered path, which skips changes and says so. NAME is relative to DIR. SOURCE is
-    /// a file or directory of the pipeline's space, of an export (`export:<id>/<path>`), of
+    /// a file or directory of the pipeline (`pipeline/<path>`), of an export (`export:<id>/<path>`), of
     /// what a handoff ticket in VK_HANDOFF hands over (`handoff:<path>`), or of a
     /// delegated path (`delegated:<path>`). A job handed a delegation presents it: it then
     /// publishes what the delegation covers as its parent pipeline.
@@ -244,12 +190,60 @@ enum Commands {
         /// Arguments for the command
         args: Vec<String>,
     },
-    /// Share files with the other jobs of this CI job's pipeline, through the registry
+    /// Copy files between this CI job and its pipeline
+    ///
+    /// `pipeline/<path>` names a file or a directory every job of the pipeline reads and writes;
+    /// any other path is a local file. One side is in the pipeline, the other local. If DEST is
+    /// a directory or ends in `/`, or there are several sources, they go inside it under their
+    /// own names.
+    ///
+    /// To the pipeline: each file replaces what its path held, and nothing else is removed. A
+    /// symlink or special file inside a directory refuses the copy. Only the chunks the registry
+    /// lacks are sent: those neither this pipeline sent lately nor a base holds. Files go in
+    /// batches of up to 4096 operations and 16 MiB of metadata, each landing whole or not at all.
+    ///
+    /// From the pipeline: each file's SHA-256 is checked before it replaces a local one. Revoked
+    /// files in a directory are skipped.
     ///
     /// For CI jobs a fleet hub placed where the registry serves pipeline artifacts
-    /// (`VK_ARTIFACTS` set). A path names the pipeline's space; `<root>:<top>/<path>` names a
-    /// publication directory the job's grants let it read; `delegated:<path>` names a path of
-    /// the parent pipeline's space, through the delegation in `VK_ARTIFACT_DELEGATION`.
+    /// (`VK_ARTIFACTS` set). `<root>:<top>/<path>` names a publication directory the job's grants
+    /// let it read; `delegated:<path>` a path of the parent pipeline, through the delegation in
+    /// `VK_ARTIFACT_DELEGATION`.
+    #[command(arg_required_else_help = true)]
+    Cp {
+        /// A path the job reads whose chunks need no upload (repeatable, at most 16)
+        #[arg(long = "base", value_name = "PATH")]
+        base: Vec<String>,
+        /// The files and directories to copy
+        #[arg(required = true, num_args = 1.., value_name = "SOURCE")]
+        sources: Vec<String>,
+        /// Where to
+        dest: String,
+    },
+    /// List a directory of the pipeline's files, or show a file
+    Ls {
+        /// Print the registry's JSON listing of a directory
+        #[arg(long)]
+        json: bool,
+        /// The path
+        #[arg(default_value = "pipeline/")]
+        path: String,
+    },
+    /// Remove files, links or empty directories of the pipeline, in one batch
+    ///
+    /// One batch holds at most 4096 operations, counting each entry a recursive removal
+    /// removes; a larger removal is refused. With -r, a change to the pipeline's files while
+    /// they are read refuses the removal.
+    #[command(arg_required_else_help = true)]
+    Rm {
+        /// Remove directories and everything they hold
+        #[arg(short, long)]
+        recursive: bool,
+        /// The paths to remove, pipeline/<path>
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Seal, publish and hand over the files of this CI job's pipeline
     #[command(subcommand, arg_required_else_help = true)]
     Artifact(ArtifactCmd),
     /// Build an image on the VM's host from a context here and print its reference
@@ -585,8 +579,10 @@ fn main() {
             std::process::exit(service_exec(cli_args.socket, argv, tty));
         }
     }
-    if let Commands::Artifact(cmd) = cli_args.command {
-        std::process::exit(artifact(cmd));
+    if let Commands::Cp { .. } | Commands::Ls { .. } | Commands::Rm { .. } | Commands::Artifact(_) =
+        cli_args.command
+    {
+        std::process::exit(pipeline_files(cli_args.command));
     }
     if let Commands::Build {
         file,
@@ -757,31 +753,29 @@ fn service_exec(socket: Option<SocketAddr>, argv: Vec<String>, tty: bool) -> i32
     }
 }
 
-/// `vk-agent artifact`: its exit code.
-fn artifact(cmd: ArtifactCmd) -> i32 {
+/// `vk-agent cp`, `ls`, `rm` and `artifact`: the exit code.
+fn pipeline_files(cmd: Commands) -> i32 {
     use vk_agent::artifact::{Artifacts, Target};
+    let parsed = |paths: &[String]| -> anyhow::Result<Vec<Target>> {
+        paths.iter().map(|p| Target::parse(p)).collect()
+    };
     let run = async {
         let artifacts = Artifacts::from_env()?;
-        match cmd {
-            ArtifactCmd::Put {
+        let cmd = match cmd {
+            Commands::Cp {
                 base,
                 sources,
                 dest,
             } => {
-                let bases = base
-                    .iter()
-                    .map(|b| Target::parse(b))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                let sent = artifacts.put(&sources, &dest, &bases).await?;
-                eprintln!(
-                    "vk-agent: put {} file(s), {} bytes: uploaded {} of {} chunks, {} bytes",
-                    sent.files, sent.bytes, sent.uploaded, sent.chunks, sent.uploaded_bytes
-                );
+                if let Some(sent) = artifacts.cp(&sources, &dest, &parsed(&base)?).await? {
+                    eprintln!(
+                        "vk-agent: copied {} file(s), {} bytes: uploaded {} of {} chunks, {} bytes",
+                        sent.files, sent.bytes, sent.uploaded, sent.chunks, sent.uploaded_bytes
+                    );
+                }
+                return Ok(());
             }
-            ArtifactCmd::Get { path, dest } => {
-                artifacts.get(&Target::parse(&path)?, &dest).await?;
-            }
-            ArtifactCmd::Ls { json, path } => {
+            Commands::Ls { json, path } => {
                 let t = Target::parse(&path)?;
                 if json {
                     println!("{}", artifacts.ls_json(&t).await?);
@@ -790,14 +784,16 @@ fn artifact(cmd: ArtifactCmd) -> i32 {
                         println!("{}", e.line());
                     }
                 }
+                return Ok(());
             }
-            ArtifactCmd::Rm { recursive, paths } => {
-                let targets = paths
-                    .iter()
-                    .map(|p| Target::parse(p))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                artifacts.rm(&targets, recursive).await?;
+            Commands::Rm { recursive, paths } => {
+                artifacts.rm(&parsed(&paths)?, recursive).await?;
+                return Ok(());
             }
+            Commands::Artifact(cmd) => cmd,
+            _ => unreachable!("not a command on the pipeline's files"),
+        };
+        match cmd {
             ArtifactCmd::Delegate {
                 revoke: Some(handle),
                 ..
@@ -899,7 +895,7 @@ fn artifact(cmd: ArtifactCmd) -> i32 {
     match rt.block_on(run) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("vk-agent artifact: {e:#}");
+            eprintln!("vk-agent: {e:#}");
             1
         }
     }
@@ -1246,6 +1242,9 @@ async fn async_main(socket: SocketAddr, command: Commands) {
         Commands::Init { .. }
         | Commands::Build { .. }
         | Commands::Snapshot { .. }
+        | Commands::Cp { .. }
+        | Commands::Ls { .. }
+        | Commands::Rm { .. }
         | Commands::Artifact(_) => unreachable!(),
     }
 }

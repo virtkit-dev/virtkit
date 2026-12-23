@@ -334,32 +334,32 @@ build:
     - echo "space=$VK_ARTIFACTS"
     - seq 1 6000000 > numbers
     - head -c 41943040 numbers > product-1.0.iso
-    - vk-agent artifact put product-1.0.iso iso/
+    - vk-agent cp product-1.0.iso pipeline/iso/
     - cp product-1.0.iso product-1.1.iso
     - printf changed | dd of=product-1.1.iso bs=1 seek=20971520 conv=notrunc 2>/dev/null
     - |
-      vk-agent artifact put product-1.1.iso iso/ 2>&1 | sed 's/^/second-put: /'
+      vk-agent cp product-1.1.iso pipeline/iso/ 2>&1 | sed 's/^/second-put: /'
     - sha256sum product-1.1.iso | cut -d' ' -f1 > want
-    - vk-agent artifact put want iso/
-    - vk-agent artifact seal iso/ > export-id
-    - vk-agent artifact put export-id meta/
+    - vk-agent cp want pipeline/iso/
+    - vk-agent artifact seal pipeline/iso/ > export-id
+    - vk-agent cp export-id pipeline/meta/
 test:
   stage: test
   script:
-    - vk-agent artifact ls iso/
-    - vk-agent artifact get iso/ got/
+    - vk-agent ls pipeline/iso/
+    - vk-agent cp pipeline/iso/ got/
     - echo "got=$(sha256sum got/iso/product-1.1.iso | cut -d' ' -f1)"
     - echo "want=$(cat got/iso/want)"
-    - vk-agent artifact rm -r iso
-    - vk-agent artifact get meta/export-id .
-    - vk-agent artifact rm -r meta
-    - vk-agent artifact ls > left
+    - vk-agent rm -r pipeline/iso
+    - vk-agent cp pipeline/meta/export-id .
+    - vk-agent rm -r pipeline/meta
+    - vk-agent ls > left
     - echo "left=$(wc -l < left)"
     - export="export:$(cat export-id)"
     - name="product-$CI_PIPELINE_ID.iso"
     - vk-agent artifact publish product:ci/e2e/ add "$name" "$export/product-1.1.iso"
-    - vk-agent artifact ls product:ci/e2e/
-    - vk-agent artifact get "product:ci/e2e/$name" published.iso
+    - vk-agent ls product:ci/e2e/
+    - vk-agent cp "product:ci/e2e/$name" published.iso
     - echo "published=$(sha256sum published.iso | cut -d' ' -f1)"
     - rc=0; vk-agent artifact publish "product:ci-iso/$HANDOFF_TARGET/" add "$name" "$export/product-1.1.iso" || rc=$?; echo "ungranted-rc=$rc"
     - |
@@ -461,8 +461,8 @@ build:
   script:
     - seq 1 400000 > product.iso
     - sha256sum product.iso | cut -d' ' -f1 > product.iso.sha256sum
-    - vk-agent artifact put product.iso product.iso.sha256sum out/
-    - export=$(vk-agent artifact seal out/)
+    - vk-agent cp product.iso product.iso.sha256sum pipeline/out/
+    - export=$(vk-agent artifact seal pipeline/out/)
     - echo "EXPORT=$export" > build.env
     - 'rc=0; why=$(vk-agent artifact handoff "export:$export" --base "$(printf %040d 1)" 2>&1 > /dev/null) || rc=$?; echo "not-issuer-rc=$rc"'
     - 'case $why in *issuer*) echo "not-issuer-why=issuer" ;; esac'
@@ -489,16 +489,16 @@ publish:
   rules:
     - if: $CI_COMMIT_BRANCH == $E2E_TARGET && $VK_HANDOFF
   script:
-    - 'vk-agent artifact ls --json handoff:'
+    - 'vk-agent ls --json handoff:'
     - name="product-$CI_PIPELINE_ID.iso"
     - vk-agent artifact publish "product:ci-iso/$E2E_TARGET/" add "$name" handoff:product.iso add "$name.sha256sum" handoff:product.iso.sha256sum
-    - vk-agent artifact get "product:ci-iso/$E2E_TARGET/$name" got.iso
-    - vk-agent artifact get "product:ci-iso/$E2E_TARGET/$name.sha256sum" want
+    - vk-agent cp "product:ci-iso/$E2E_TARGET/$name" got.iso
+    - vk-agent cp "product:ci-iso/$E2E_TARGET/$name.sha256sum" want
     - echo "got=$(sha256sum got.iso | cut -d' ' -f1)"
     - echo "want=$(cat want)"
-    - vk-agent artifact put got.iso mine/
-    - rc=0; vk-agent artifact publish "product:ci-iso/$E2E_TARGET/" add "rebuilt-$name" mine/got.iso || rc=$?; echo "unpromoted-rc=$rc"
-    - mine=$(vk-agent artifact seal mine/)
+    - vk-agent cp got.iso pipeline/mine/
+    - rc=0; vk-agent artifact publish "product:ci-iso/$E2E_TARGET/" add "rebuilt-$name" pipeline/mine/got.iso || rc=$?; echo "unpromoted-rc=$rc"
+    - mine=$(vk-agent artifact seal pipeline/mine/)
     - 'rc=0; why=$(vk-agent artifact publish "product:ci-iso/$E2E_TARGET/" add "rebuilt-$name" "export:$mine/got.iso" 2>&1 > /dev/null) || rc=$?; echo "$why"; echo "own-export-rc=$rc"'
     - 'case $why in *"trusts this export"*) echo "own-export-why=trust" ;; esac'
 EOF
@@ -596,13 +596,13 @@ report:
   script:
     - echo "child-space=$VK_ARTIFACTS"
     - echo "passed in $CI_PIPELINE_ID" > report.txt
-    - vk-agent artifact put report.txt delegated:qa/
-    - vk-agent artifact ls delegated:qa/
-    - rc=0; vk-agent artifact put report.txt delegated:out/ || rc=$?; echo "write-outside-rc=$rc"
-    - rc=0; vk-agent artifact get delegated:out/build.log . || rc=$?; echo "read-outside-rc=$rc"
+    - vk-agent cp report.txt delegated:qa/
+    - vk-agent ls delegated:qa/
+    - rc=0; vk-agent cp report.txt delegated:out/ || rc=$?; echo "write-outside-rc=$rc"
+    - rc=0; vk-agent cp delegated:out/build.log . || rc=$?; echo "read-outside-rc=$rc"
     - forged="${VK_ARTIFACT_DELEGATION%????????}00000000"
-    - rc=0; VK_ARTIFACT_DELEGATION=$forged vk-agent artifact ls delegated:qa/ || rc=$?; echo "forged-rc=$rc"
-    - rc=0; VK_ARTIFACT_DELEGATION= vk-agent artifact ls delegated:qa/ || rc=$?; echo "none-rc=$rc"
+    - rc=0; VK_ARTIFACT_DELEGATION=$forged vk-agent ls delegated:qa/ || rc=$?; echo "forged-rc=$rc"
+    - rc=0; VK_ARTIFACT_DELEGATION= vk-agent ls delegated:qa/ || rc=$?; echo "none-rc=$rc"
 EOF
   } >"$files/child.yml"
   p=$({
@@ -613,10 +613,10 @@ delegate:
   stage: build
   script:
     - echo built > build.log
-    - vk-agent artifact put build.log out/
-    - handle=$(vk-agent artifact delegate --write qa/ --ttl 1h)
+    - vk-agent cp build.log pipeline/out/
+    - handle=$(vk-agent artifact delegate --write pipeline/qa/ --ttl 1h)
     - echo "VK_ARTIFACT_DELEGATION=$handle" > bridge.env
-    - rc=0; VK_ARTIFACT_DELEGATION=$handle vk-agent artifact ls delegated:qa/ || rc=$?; echo "own-rc=$rc"
+    - rc=0; VK_ARTIFACT_DELEGATION=$handle vk-agent ls delegated:qa/ || rc=$?; echo "own-rc=$rc"
     - grep -q '^VK_ARTIFACT_DELEGATION=vk[d]_' bridge.env
   artifacts:
     reports:
@@ -632,8 +632,8 @@ qa:
 check:
   stage: check
   script:
-    - vk-agent artifact ls qa/
-    - vk-agent artifact get qa/report.txt .
+    - vk-agent ls pipeline/qa/
+    - vk-agent cp pipeline/qa/report.txt .
     - echo "report=$(cat report.txt)"
 EOF
   } | PUSH_FILES=$files push_scenario child_pipeline_artifacts) || return 1

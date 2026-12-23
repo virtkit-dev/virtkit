@@ -42,7 +42,7 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   image built once for two pipelines of another branch and apart for the isolated one, each
   scope's layers in the registry, each job's token reading and locking its own scope's and
   refused the other's),
-  `pipeline_artifacts` (`vk-agent artifact put` uploads a deterministic ISO, then
+  `pipeline_artifacts` (`vk-agent cp` uploads a deterministic ISO, then
   a copy changed in one place, which uploads one or two chunks; a later job of the pipeline
   lists, downloads and verifies the ISO, then removes the files and checks that the
   pipeline space is empty. It publishes the ISO from the sealed export to the directory

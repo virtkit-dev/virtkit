@@ -27,6 +27,11 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- **Use `vk-agent cp`, `ls` and `rm` with `pipeline/<path>` for pipeline files.** For example,
+  `vk-agent cp product.iso pipeline/iso/` uploads an ISO.
+  These commands replace `vk-agent artifact put`, `get`, `ls` and
+  `rm`, which used bare paths. `artifact seal`, `publish` and `delegate --write` use
+  `pipeline/<path>` too.
 - **Images built by `vk-agent build` are named `pipeline/NAME`**, no longer
   `pipeline/build/NAME`, which a job now refuses. Jobs passing on the reference the command
   prints need no change. Upgrade the nodes of a fleet together: one of an earlier release finds

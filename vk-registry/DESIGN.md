@@ -1929,7 +1929,7 @@ mounts. Imports accept only regular files, directories and links. By default, ev
 must be able to read each file and to read and search every directory from the anchor
 down. The scan skips invalid names, paths beyond the tree's depth limit, the registry's
 stores, configuration and accounts directories, and files younger than the minimum age.
-A single pass uses the same chunker as `vk-agent artifact put`, at the file's own class, so
+A single pass uses the same chunker as `vk-agent cp`, at the file's own class, so
 identical bytes yield the chunks and file object an agent makes at that class; an agent may
 have cut them at another (above), which compares equal all the same. The import skips files whose identity, size or times
 change between the scan and the end of the read.
