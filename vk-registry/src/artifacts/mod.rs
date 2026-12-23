@@ -25,6 +25,7 @@ pub mod handoffs;
 pub(crate) mod import;
 pub mod maintenance;
 pub mod objects;
+pub(crate) mod pack;
 pub mod policy;
 pub mod quota;
 pub mod revoke;
@@ -136,6 +137,8 @@ pub struct Artifacts {
     drained: Condvar,
     /// What chunk uploads may hold at once.
     uploads: uploads::Uploads,
+    /// Whether the pack route answers: see [`Artifacts::set_takes_packs`].
+    takes_packs: std::sync::atomic::AtomicBool,
     /// What a probe's answer advertises.
     advertised: Mutex<Advertised>,
     /// The distribution listener's state, when `[dist]` configures one.
@@ -156,13 +159,21 @@ pub struct Advertised {
     /// another way finds them there (`any_cut`). Without it an agent keeps the one cut older
     /// registries saw, so that a retried `add` names the same file object.
     pub any_cut: bool,
+    /// The longest pack it takes (`pack`), with at most [`MAX_PACK_FRAMES`] chunks
+    /// (`pack_frames`); 0 for none, as before packs.
+    pub pack: usize,
 }
 
 impl Default for Advertised {
     fn default() -> Advertised {
-        Advertised { any_cut: true }
+        Advertised {
+            any_cut: true,
+            pack: MAX_PACK,
+        }
     }
 }
+
+pub use pack::{MAX_FRAMES as MAX_PACK_FRAMES, MAX_PACK};
 
 /// Bytes held against the cap for a write, released on drop unless charged.
 pub(crate) struct Reservation<'a> {
@@ -280,6 +291,7 @@ impl Artifacts {
             writes: Mutex::default(),
             drained: Condvar::new(),
             uploads: uploads::Uploads::new(),
+            takes_packs: std::sync::atomic::AtomicBool::new(true),
             advertised: Mutex::default(),
             dist,
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
@@ -319,6 +331,7 @@ impl Artifacts {
             writes: Mutex::default(),
             drained: Condvar::new(),
             uploads: uploads::Uploads::new(),
+            takes_packs: std::sync::atomic::AtomicBool::new(true),
             advertised: Mutex::default(),
             dist: None,
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
@@ -339,6 +352,18 @@ impl Artifacts {
     #[doc(hidden)]
     pub fn set_advertised(&self, a: Advertised) {
         *self.advertised.lock().unwrap_or_else(|e| e.into_inner()) = a;
+    }
+
+    /// Answer the pack route as if it did not exist, whatever is advertised, as a registry
+    /// behind a proxy that dropped it would: for tests of the agents that use it.
+    #[doc(hidden)]
+    pub fn set_takes_packs(&self, on: bool) {
+        self.takes_packs
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn takes_packs(&self) -> bool {
+        self.takes_packs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn store(&self) -> &Store {

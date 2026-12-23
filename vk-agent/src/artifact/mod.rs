@@ -1,7 +1,8 @@
 //! `vk-agent artifact`: a CI job's files in its pipeline's space on the registry, through the
 //! guest's registry proxy. `put` cuts a file into content-defined chunks (FastCDC, at a size
-//! class chosen by its length), asks which chunks the pipeline's staging and the bases it names lack, uploads only those,
-//! completes the file and adds it to the space in a batch; `get` streams a file, or a
+//! class chosen by its length), asks which chunks the pipeline's staging and the bases it
+//! names lack, uploads only those, in packs where the registry takes them, completes the file
+//! and adds it to the space in a batch; `get` streams a file, or a
 //! directory's files, out; `ls` lists; `rm` removes through a batch. `delegate` hands the
 //! pipelines this one triggers a path of its space, which they name `delegated:<path>`.
 
@@ -12,7 +13,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -67,8 +68,15 @@ pub const MAX_BASES: usize = 16;
 /// The deepest a directory is walked, by `get` and `rm -r`.
 const MAX_DEPTH: usize = 32;
 
-/// Chunk uploads in flight at once.
+/// Chunk uploads, or packs of them, in flight at once.
 const UPLOADS: usize = 4;
+
+/// What a pack carries at most, unless one chunk alone is longer, below what the registry
+/// takes.
+const PACK_TARGET: usize = 16 << 20;
+
+/// A pack frame's big-endian length and raw SHA-256, before the chunk's bytes.
+const FRAME_HEAD: usize = 4 + 32;
 
 /// How often a completion or a batch is repaired, by uploading missing chunks or completing
 /// files again, each repair followed by another attempt, before it gives up.
@@ -544,7 +552,111 @@ enum Point {
     Cut(usize),
     /// A file's chunks are uploaded, its completion not asked for yet.
     Complete,
+    /// A pack of `n` chunks is about to be sent.
+    Pack(usize),
+    /// A chunk is about to be put alone.
+    Put,
 }
+
+/// What packs the registry takes, as its last probe answered.
+#[derive(Default)]
+struct Packs {
+    /// The longest, 0 for none.
+    bytes: AtomicUsize,
+    /// The most chunks one carries.
+    frames: AtomicUsize,
+    /// The registry answered it had no pack route after all: no pack is sent again, by the
+    /// job or any view of it.
+    gone: Arc<AtomicBool>,
+}
+
+impl Packs {
+    fn copy(&self) -> Packs {
+        Packs {
+            bytes: AtomicUsize::new(self.bytes.load(Ordering::Relaxed)),
+            frames: AtomicUsize::new(self.frames.load(Ordering::Relaxed)),
+            gone: Arc::clone(&self.gone),
+        }
+    }
+
+    /// The longest pack and its most chunks, if packs are to be sent.
+    fn limits(&self) -> Option<(usize, usize)> {
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        let frames = self.frames.load(Ordering::Relaxed);
+        (!self.gone.load(Ordering::Relaxed) && bytes > FRAME_HEAD && frames > 0)
+            .then_some((bytes, frames))
+    }
+}
+
+/// What became of a pack sent.
+enum Packed {
+    /// Its chunks and their bytes, stored.
+    Stored(usize, u64),
+    /// The registry answered that it has no pack route.
+    Gone,
+    /// It did not reach the registry, or no answer came back from it.
+    Lost(anyhow::Error),
+}
+
+/// What the packs sent so far came to.
+#[derive(Default)]
+struct Settled {
+    /// The first error that is neither of the others.
+    failed: Option<anyhow::Error>,
+    /// Whether the registry answered that it has no pack route.
+    gone: bool,
+    /// The first pack lost on the way.
+    lost: Option<anyhow::Error>,
+}
+
+impl Settled {
+    /// Note what became of a pack, counting what it stored in `sent`.
+    fn note(&mut self, done: Result<Packed>, sent: &mut Sent) {
+        match done {
+            Ok(Packed::Stored(count, len)) => {
+                sent.uploaded += count;
+                sent.uploaded_bytes += len;
+            }
+            Ok(Packed::Gone) => self.gone = true,
+            Ok(Packed::Lost(e)) => {
+                self.lost.get_or_insert(e);
+            }
+            Err(e) => {
+                self.failed.get_or_insert(e);
+            }
+        }
+    }
+
+    /// Whether no more pack is to be sent.
+    fn stopped(&self) -> bool {
+        self.failed.is_some() || self.gone || self.lost.is_some()
+    }
+
+    /// The first error that is neither a pack lost nor the route gone; else [`PacksGone`],
+    /// which stands for the packs lost on the way too; else the first pack lost.
+    fn answer(self) -> Result<()> {
+        match self {
+            Settled {
+                failed: Some(e), ..
+            } => Err(e),
+            Settled { gone: true, .. } => Err(anyhow::Error::new(PacksGone)),
+            Settled { lost: Some(e), .. } => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The registry answered that it has no pack route.
+#[derive(Debug)]
+struct PacksGone;
+
+impl std::fmt::Display for PacksGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the registry takes no pack")
+    }
+}
+
+impl std::error::Error for PacksGone {}
 
 /// What a test changes of a put; nothing outside tests.
 #[derive(Clone, Default)]
@@ -590,6 +702,7 @@ pub struct Artifacts {
     writes: &'static str,
     /// [`UNASKED`], [`OBJECTS`] or [`BYTES`].
     any_cut: AtomicU8,
+    packs: Packs,
     hooks: Hooks,
 }
 
@@ -687,6 +800,7 @@ impl Artifacts {
             view: false,
             writes: SPACE,
             any_cut: AtomicU8::new(UNASKED),
+            packs: Packs::default(),
             hooks: Hooks::default(),
         })
     }
@@ -748,6 +862,7 @@ impl Artifacts {
                 false => SPACE,
             },
             any_cut: AtomicU8::new(self.any_cut.load(Ordering::Relaxed)),
+            packs: self.packs.copy(),
             hooks: self.hooks.clone(),
         }))
     }
@@ -1042,6 +1157,7 @@ impl Artifacts {
             view: false,
             writes: SPACE,
             any_cut: AtomicU8::new(UNASKED),
+            packs: Packs::default(),
             hooks: Hooks::default(),
         })
     }
@@ -1242,7 +1358,7 @@ impl Artifacts {
             Some(m) => m,
             None => self.probe(&digests, bases).await?,
         };
-        self.send_chunks(plan, &missing, sent).await?;
+        self.send_chunks(plan, &missing, bases, sent).await?;
         self.hooks.reach(Point::Complete);
         let body = chunk_list(&digests, bases);
         let what = || format!("completing {}", plan.src.display());
@@ -1265,7 +1381,7 @@ impl Artifacts {
                 }
                 StatusCode::CONFLICT if a.json()["missing"].is_array() && round < ROUNDS => {
                     let missing = digest_set(&a.json()["missing"]);
-                    self.send_chunks(plan, &missing, sent).await?;
+                    self.send_chunks(plan, &missing, bases, sent).await?;
                 }
                 StatusCode::CONFLICT if a.json()["missing"].is_array() => break,
                 _ => return Err(refused_bases(&what(), &a, bases)),
@@ -1320,6 +1436,15 @@ impl Artifacts {
             false => OBJECTS,
         };
         self.any_cut.store(any_cut, Ordering::Relaxed);
+        let limit = |key: &str| {
+            json[key]
+                .as_u64()
+                .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
+        };
+        self.packs.bytes.store(limit("pack"), Ordering::Relaxed);
+        self.packs
+            .frames
+            .store(limit("pack_frames"), Ordering::Relaxed);
         let present = json["present"].as_array().cloned().unwrap_or_default();
         if present.len() != part.len() {
             bail!(
@@ -1332,11 +1457,14 @@ impl Artifacts {
     }
 
     /// Upload the chunks of `plan` that `missing` names, each once, each checked against its
-    /// digest as it is read again.
+    /// digest as it is read again: in packs where the registry takes them, alone otherwise
+    /// and for a chunk too long for its packs. A registry that turns out to have no pack route
+    /// is asked again, with `bases`, which chunks it lacks, and gets those alone.
     async fn send_chunks(
         &self,
         plan: &Plan,
         missing: &HashSet<String>,
+        bases: &[String],
         sent: &mut Sent,
     ) -> Result<()> {
         let mut todo = Vec::new();
@@ -1355,12 +1483,210 @@ impl Artifacts {
         if todo.is_empty() {
             return Ok(());
         }
-        let (src, file) = (&plan.src, &plan.file()?);
+        let file = &plan.file()?;
+        let limits = self.packs.limits();
+        let (packed, mut alone): (Vec<Chunk>, Vec<Chunk>) = todo
+            .into_iter()
+            .partition(|c| limits.is_some_and(|(max, _)| FRAME_HEAD + c.len <= max));
+        if let Some((max, frames)) = limits.filter(|_| !packed.is_empty()) {
+            match self
+                .send_packs(plan, file, &packed, max, frames, sent)
+                .await
+            {
+                Ok(()) => {}
+                Err(e) if e.is::<PacksGone>() => {
+                    let digests: Vec<String> = packed.iter().map(|c| c.digest.clone()).collect();
+                    let missing = self.probe(&digests, bases).await?;
+                    alone.extend(packed.into_iter().filter(|c| missing.contains(&c.digest)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.put_chunks(plan, file, alone, sent).await
+    }
+
+    /// Send `chunks` of `plan`, read from `file`, in packs of at most `max` bytes and `frames`
+    /// chunks, aiming at [`PACK_TARGET`]. Once one fails, those under way finish. The first
+    /// error that is neither a pack lost on the way nor the route gone answers; else, if the
+    /// registry answered that it has no pack route, [`PacksGone`], which stands for the packs
+    /// lost on the way too; else the first pack lost. A route gone is noted for the job and
+    /// its views whatever answers.
+    async fn send_packs(
+        &self,
+        plan: &Plan,
+        file: &Arc<std::fs::File>,
+        chunks: &[Chunk],
+        max: usize,
+        frames: usize,
+        sent: &mut Sent,
+    ) -> Result<()> {
+        let target = PACK_TARGET.min(max);
+        let mut packs: Vec<Vec<Chunk>> = Vec::new();
+        let mut len = 0;
+        for c in chunks {
+            let n = FRAME_HEAD + c.len;
+            match packs.last_mut() {
+                Some(p) if len + n <= target && p.len() < frames => p.push(c.clone()),
+                _ => {
+                    len = 0;
+                    packs.push(vec![c.clone()]);
+                }
+            }
+            len += n;
+        }
         let mut set = tokio::task::JoinSet::new();
-        let mut todo = todo.into_iter();
+        let mut packs = packs.into_iter();
+        let mut settled = Settled::default();
+        loop {
+            while !settled.stopped()
+                && !self.packs.gone.load(Ordering::Relaxed)
+                && set.len() < UPLOADS
+            {
+                let Some(pack) = packs.next() else { break };
+                self.hooks.reach(Point::Pack(pack.len()));
+                let (client, file, path) =
+                    (Arc::clone(&self.client), Arc::clone(file), plan.src.clone());
+                let gone_now = Arc::clone(&self.packs.gone);
+                set.spawn(async move {
+                    let count = pack.len();
+                    let bytes = tokio::task::spawn_blocking(move || -> Result<Bytes> {
+                        let total = pack.iter().map(|c| FRAME_HEAD + c.len).sum();
+                        let mut buf = vec![0u8; total];
+                        let mut at = 0;
+                        for c in &pack {
+                            let frame = &mut buf[at..at + FRAME_HEAD + c.len];
+                            frame[..4].copy_from_slice(&u32::try_from(c.len)?.to_be_bytes());
+                            let raw = c.digest.strip_prefix("sha256:").unwrap_or_default();
+                            for (i, b) in frame[4..FRAME_HEAD].iter_mut().enumerate() {
+                                let pair = raw.get(2 * i..2 * i + 2).unwrap_or_default();
+                                *b = u8::from_str_radix(pair, 16).context("a chunk's digest")?;
+                            }
+                            read_chunk(&file, &path, c, &mut frame[FRAME_HEAD..])?;
+                            at += FRAME_HEAD + c.len;
+                        }
+                        Ok(Bytes::from(buf))
+                    })
+                    .await??;
+                    let len = (bytes.len() - count * FRAME_HEAD) as u64;
+                    // Another pack, or a view of the job, found the route gone meanwhile.
+                    if gone_now.load(Ordering::Relaxed) {
+                        return Ok(Packed::Gone);
+                    }
+                    let gone = |s: StatusCode| {
+                        matches!(s, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
+                    };
+                    // Sent again only while no pack has found the route gone.
+                    let wanted = Arc::clone(&gone_now);
+                    let go = move || !wanted.load(Ordering::Relaxed);
+                    let a = client
+                        .fetch_while(
+                            Method::POST,
+                            "/artifacts/pack",
+                            Some("application/vnd.virtkit.pack.v1"),
+                            None,
+                            bytes,
+                            Retry::Always,
+                            |s, _| !gone(s),
+                            &go,
+                        )
+                        .await;
+                    let a = match a {
+                        Ok(a) => a,
+                        Err(e) if e.is::<http::Stopped>() => return Ok(Packed::Gone),
+                        // Lost on the way, unlike an answer the client would not take.
+                        Err(e)
+                            if e.chain().any(|c| {
+                                c.is::<hyper::Error>()
+                                    || c.is::<std::io::Error>()
+                                    || c.is::<tokio::time::error::Elapsed>()
+                            }) =>
+                        {
+                            return Ok(Packed::Lost(e));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if gone(a.status) {
+                        gone_now.store(true, Ordering::Relaxed);
+                        return Ok(Packed::Gone);
+                    }
+                    // What the guest's proxy answers for a registry it could not reach.
+                    let lost = matches!(
+                        a.status,
+                        StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    );
+                    if a.status != StatusCode::CREATED {
+                        let e = refused("uploading chunks", &a);
+                        return if lost { Ok(Packed::Lost(e)) } else { Err(e) };
+                    }
+                    if a.json()["stored"].as_u64() != Some(count as u64) {
+                        bail!("the registry stored a pack of {count} chunks only in part");
+                    }
+                    anyhow::Ok(Packed::Stored(count, len))
+                });
+            }
+            let Some(done) = set.join_next().await else {
+                break;
+            };
+            settled.note(done.context("a pack upload").and_then(|r| r), sent);
+        }
+        // Gone for any of them, as another view of the job may have found it: the packs not
+        // sent go alone too.
+        settled.gone |= self.packs.gone.load(Ordering::Relaxed);
+        // Packs lost on the way, and nothing else: a registry without the route may have cut
+        // them short rather than answer. A pack of no frame, which it reads whole, tells.
+        if settled.failed.is_none() && !settled.gone && settled.lost.is_some() {
+            if self.packs_gone().await {
+                self.packs.gone.store(true, Ordering::Relaxed);
+            }
+            settled.gone = self.packs.gone.load(Ordering::Relaxed);
+        }
+        settled.answer()
+    }
+
+    /// Whether the registry answers a pack of no frame that it has no pack route, or another
+    /// view of the job found so meanwhile.
+    async fn packs_gone(&self) -> bool {
+        let gone = Arc::clone(&self.packs.gone);
+        let go = move || !gone.load(Ordering::Relaxed);
+        let a = self
+            .client
+            .fetch_while(
+                Method::POST,
+                "/artifacts/pack",
+                Some("application/vnd.virtkit.pack.v1"),
+                None,
+                Bytes::new(),
+                Retry::Always,
+                |_, _| false,
+                &go,
+            )
+            .await;
+        match a {
+            Ok(a) => matches!(
+                a.status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            Err(e) => e.is::<http::Stopped>(),
+        }
+    }
+
+    /// Put each of `chunks` of `plan`, read from `file`, alone.
+    async fn put_chunks(
+        &self,
+        plan: &Plan,
+        file: &Arc<std::fs::File>,
+        chunks: Vec<Chunk>,
+        sent: &mut Sent,
+    ) -> Result<()> {
+        let src = &plan.src;
+        let mut set = tokio::task::JoinSet::new();
+        let mut todo = chunks.into_iter();
         loop {
             while set.len() < UPLOADS {
                 let Some(c) = todo.next() else { break };
+                self.hooks.reach(Point::Put);
                 let (client, file, path) = (
                     Arc::clone(&self.client),
                     Arc::clone(file),
@@ -1435,7 +1761,8 @@ impl Artifacts {
                         if here.is_empty() {
                             continue;
                         }
-                        self.send_chunks(plan, &here, sent).await?;
+                        // A batch takes only what is staged: bases do not count.
+                        self.send_chunks(plan, &here, &[], sent).await?;
                         left.retain(|d| !here.contains(d));
                     }
                     if !left.is_empty() {

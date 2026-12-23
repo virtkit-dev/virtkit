@@ -22,6 +22,35 @@ const MAX_ANSWER: usize = 64 << 20;
 /// The longest a connection may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A request not sent again, as its caller no longer wanted it ([`Client::fetch_while`]).
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the request was no longer wanted")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Whether `retry` sends a request again after an answer of `status`.
+fn again_after(status: StatusCode, retry: Retry) -> bool {
+    match retry {
+        Retry::Always => matches!(
+            status,
+            StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+        ),
+        Retry::Refused => matches!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+        ),
+    }
+}
+
 /// When a request is sent again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retry {
@@ -185,6 +214,10 @@ impl Client {
         if let Some(token) = &self.bearer {
             b = b.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
         }
+        // Said outright: hyper leaves out the length of a body of none.
+        if body.is_empty() && matches!(*method, Method::POST | Method::PUT) {
+            b = b.header(hyper::header::CONTENT_LENGTH, 0);
+        }
         Ok(b.body(Full::new(body.clone()))?)
     }
 
@@ -199,11 +232,13 @@ impl Client {
         body: Bytes,
         retry: Retry,
     ) -> Result<(Response<Incoming>, SendRequest<Full<Bytes>>)> {
-        self.send_if(method, path, content_type, None, body, retry)
+        self.send_if(method, path, content_type, None, body, retry, &|| true)
             .await
     }
 
-    /// [`Client::send`], with `If-Match: "<if_match>"` when given.
+    /// [`Client::send`], with `If-Match: "<if_match>"` when given, each attempt made only
+    /// while `go` holds.
+    #[allow(clippy::too_many_arguments)]
     async fn send_if(
         &self,
         method: Method,
@@ -212,12 +247,21 @@ impl Client {
         if_match: Option<&str>,
         body: Bytes,
         retry: Retry,
+        go: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(Response<Incoming>, SendRequest<Full<Bytes>>)> {
         let mut attempt = 0;
         loop {
+            if !go() {
+                return Err(anyhow::Error::new(Stopped));
+            }
             attempt += 1;
             let sent = async {
                 let mut sender = self.connection().await?;
+                // Unwanted while it waited for a connection: not sent at all.
+                if !go() {
+                    self.release(sender);
+                    return Err(anyhow::Error::new(Stopped));
+                }
                 let req = self.request(&method, path, content_type, if_match, &body)?;
                 let resp = sender
                     .send_request(req)
@@ -226,20 +270,10 @@ impl Client {
                 anyhow::Ok((resp, sender))
             }
             .await;
-            let again = match (&sent, retry) {
-                (Err(_), Retry::Always) => true,
-                (Err(_), Retry::Refused) => false,
-                (Ok((resp, _)), Retry::Always) => matches!(
-                    resp.status(),
-                    StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT
-                        | StatusCode::TOO_MANY_REQUESTS
-                ),
-                (Ok((resp, _)), Retry::Refused) => matches!(
-                    resp.status(),
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
-                ),
+            let again = match &sent {
+                Err(e) if e.is::<Stopped>() => false,
+                Err(_) => retry == Retry::Always,
+                Ok((resp, _)) => again_after(resp.status(), retry),
             };
             if !again || attempt >= ATTEMPTS {
                 return sent;
@@ -276,6 +310,45 @@ impl Client {
         retry: Retry,
         keep: impl Fn(StatusCode, &hyper::HeaderMap) -> bool,
     ) -> Result<Answer> {
+        let go = || true;
+        let a = (method, path, content_type, if_match, body, retry);
+        self.fetch_inner(a, keep, &go, false).await
+    }
+
+    /// [`Client::fetch`], each attempt made only while `go` holds: once it does not, the
+    /// error is [`Stopped`]. An answer whose body breaks off is read again only if it was a
+    /// success or one `retry` sends again after: a refusal keeps its status, without its body.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_while(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: Option<&str>,
+        if_match: Option<&str>,
+        body: Bytes,
+        retry: Retry,
+        keep: impl Fn(StatusCode, &hyper::HeaderMap) -> bool,
+        go: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Answer> {
+        let a = (method, path, content_type, if_match, body, retry);
+        self.fetch_inner(a, keep, go, true).await
+    }
+
+    /// [`Client::fetch_while`], a refusal whose body breaks off kept only if `refusals`.
+    async fn fetch_inner(
+        &self,
+        (method, path, content_type, if_match, body, retry): (
+            Method,
+            &str,
+            Option<&str>,
+            Option<&str>,
+            Bytes,
+            Retry,
+        ),
+        keep: impl Fn(StatusCode, &hyper::HeaderMap) -> bool,
+        go: &(dyn Fn() -> bool + Send + Sync),
+        refusals: bool,
+    ) -> Result<Answer> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -287,6 +360,7 @@ impl Client {
                     if_match,
                     body.clone(),
                     retry,
+                    go,
                 )
                 .await?;
             let (parts, incoming) = resp.into_parts();
@@ -311,6 +385,18 @@ impl Client {
                 }
                 Err(e) if e.is::<http_body_util::LengthLimitError>() => {
                     bail!("the answer to {method} {path} is larger than {MAX_ANSWER} bytes");
+                }
+                // A refusal stands, whatever became of the reasons it gave.
+                Err(_)
+                    if refusals
+                        && !parts.status.is_success()
+                        && !again_after(parts.status, retry) =>
+                {
+                    return Ok(Answer {
+                        status: parts.status,
+                        headers: parts.headers,
+                        body: Bytes::new(),
+                    });
                 }
                 Err(e) if attempt >= ATTEMPTS || retry == Retry::Refused => {
                     return Err(anyhow::anyhow!(e))
@@ -349,6 +435,110 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server answering every request it is sent with `answer`, then closing; the number of
+    /// requests it was sent.
+    async fn answering(answer: &'static [u8]) -> (Client, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).await.unwrap() == 1 {
+                    head.push(b[0]);
+                }
+                counted.fetch_add(1, SeqCst);
+                let _ = s.write_all(answer).await;
+            }
+        });
+        (Client::new(&url).unwrap(), seen)
+    }
+
+    /// A refusal whose body breaks off is not sent again by [`Client::fetch_while`]: its
+    /// status stands. [`Client::call`] reads it again, for the reasons it gives.
+    #[tokio::test]
+    async fn a_refusal_cut_short_keeps_its_status() {
+        let (c, seen) =
+            answering(b"HTTP/1.1 507 Insufficient Storage\r\ncontent-length: 100\r\n\r\nQUO").await;
+        let go = || true;
+        let a = c
+            .fetch_while(
+                Method::GET,
+                "/x",
+                None,
+                None,
+                Bytes::new(),
+                Retry::Always,
+                |_, _| true,
+                &go,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (a.status, seen.load(SeqCst)),
+            (StatusCode::INSUFFICIENT_STORAGE, 1)
+        );
+        let (c, seen) = answering(b"HTTP/1.1 409 Conflict\r\ncontent-length: 100\r\n\r\n{").await;
+        assert!(
+            c.call(Method::GET, "/x", None, Bytes::new(), Retry::Always)
+                .await
+                .is_err()
+        );
+        assert_eq!(seen.load(SeqCst), ATTEMPTS as usize);
+    }
+
+    /// A request no longer wanted is not sent again.
+    #[tokio::test]
+    async fn a_request_no_longer_wanted_is_not_sent_again() {
+        let (c, seen) = answering(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n").await;
+        let counted = Arc::clone(&seen);
+        let go = move || counted.load(SeqCst) < 2;
+        let Err(e) = c
+            .fetch_while(
+                Method::GET,
+                "/x",
+                None,
+                None,
+                Bytes::new(),
+                Retry::Always,
+                |_, _| true,
+                &go,
+            )
+            .await
+        else {
+            panic!("sent again");
+        };
+        assert!(e.is::<Stopped>(), "{e:#}");
+        assert_eq!(seen.load(SeqCst), 2);
+        // Unwanted once it has its connection: not sent at all.
+        let (c, seen) = answering(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n").await;
+        let asked = AtomicUsize::new(0);
+        let go = move || asked.fetch_add(1, SeqCst) == 0;
+        let Err(e) = c
+            .fetch_while(
+                Method::GET,
+                "/x",
+                None,
+                None,
+                Bytes::new(),
+                Retry::Always,
+                |_, _| true,
+                &go,
+            )
+            .await
+        else {
+            panic!("sent");
+        };
+        assert!(e.is::<Stopped>(), "{e:#}");
+        assert_eq!(seen.load(SeqCst), 0);
+    }
 
     #[test]
     fn a_base_is_a_plain_http_url() {

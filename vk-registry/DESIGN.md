@@ -1210,7 +1210,8 @@ read-only registry refuses their writes as it refuses the image store's.
 | Route | Does |
 |---|---|
 | `PUT /artifacts/chunks/<digest>` | store a chunk of at most 16 MiB (`Content-Length` required) and stage it for the job's pipeline |
-| `POST /artifacts/chunks` | `{"chunks": [...], "bases": [...]}` → `{"present": [...], "any_cut": true}`, for the pipeline's staging area and the bases |
+| `POST /artifacts/pack` | store and stage several chunks, below: 201 `{"stored": <count>}` |
+| `POST /artifacts/chunks` | `{"chunks": [...], "bases": [...]}` → `{"present": [...], "any_cut": true, "pack": <bytes>, "pack_frames": <count>}`, for the pipeline's staging area and the bases |
 | `POST /artifacts/file` | `{"chunks": [...], "bases": [...]}` → 201 `{"digest", "size", "sha256"}`, or 409 `{"missing": [...]}` |
 | `GET`/`HEAD /artifacts/dir/space/<path>` | the pipeline's own space |
 | `GET`/`HEAD /artifacts/dir/<root>:<top>/<path>` | a publication path one of the token's own directory grants covers |
@@ -1251,6 +1252,31 @@ the connection's buffers and the request's own state, and the compressor's own s
 for each store thread. A body that sends no byte for 30 s once its upload holds its share
 is answered 408, and what it held is freed; the wait for a slot or the budget does not
 count, as the client is not the one late.
+
+**Packs.** A pack's body is a sequence of frames, each a big-endian `u32` length, the
+chunk's raw 32-byte SHA-256 and that many bytes: at most 64 MiB in all (`Content-Length`
+required, 411 without it, 413 past it), at most 4,096 frames, each of 1 byte to 16 MiB.
+The probe's answer advertises the limits as `pack` and `pack_frames`; an agent seeing none
+uploads chunk by chunk, and one answered 404 or 405 on the route asks again which chunks are
+missing and puts those alone. Once one pack is answered so, the agent sends no pack again
+until it exits, from any view of the job, retries included. Packs that only failed on the way, which a registry without the route may
+cause by cutting a pack short unanswered, are followed by a pack of no frame: a 404 or 405
+to it means the same. The agent fills a pack with up to 16 MiB of frames, heads
+included, short of the advertised limits; a chunk whose frame alone is longer goes in a pack
+of its own, of up to 16 MiB and 36 bytes, and one whose frame passes the advertised `pack`
+is put alone. A pack waits for one of 4 reader slots and 1 MiB of the
+upload budget, for what it holds of its body past the chunk it reads, before reading any of
+it. Each frame is then staged as a `PUT` of the chunk would be, waiting for its own slot and
+share of the budget before its bytes are read, up to 16 frames of a pack at once so that
+their syncs overlap. Every chunk started is waited for. The first frame in frame order not
+staged answers: a refusal as that `PUT` would, a storage failure 500, a zero-length,
+truncated or stalled frame 400 or 408, a chunk over 16 MiB 413 `TOO_LARGE`, and a frame
+past the 4,096th 413. The rest of a body still whole is read and dropped before the answer,
+which a client still sending would otherwise miss. The frames before it are staged, and
+some after it may be; a pack sent
+again stages what it lacked, and charges nothing again for what is staged. Frames of the
+same chunk in one pack are staged one after another, so the chunk is charged once. An empty
+pack stages nothing.
 
 **File identity.** A file is its size and SHA-256, however it was cut into chunks: a batch
 adding a file where the same bytes are already (below) is a retry, and an import racing a job

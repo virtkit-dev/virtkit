@@ -23,6 +23,7 @@ use super::exports;
 use super::files::{MAX_CHUNK, Refused, Staging};
 use super::handoffs::{self, Handed};
 use super::objects::{Chunk, Entry, Kind};
+use super::pack;
 use super::uploads;
 use crate::{Body, body_of, digest_hex, error_response};
 
@@ -33,6 +34,9 @@ pub const PROBE_PATH: &str = "/artifacts/chunks";
 
 /// Where a job completes a file from its chunks.
 const FILE_PATH: &str = "/artifacts/file";
+
+/// Where a job uploads chunks several at a time: see [`super::pack`].
+pub const PACK_PATH: &str = "/artifacts/pack";
 
 /// The most chunks one probe or file names.
 pub const MAX_CHUNKS: usize = 1 << 18;
@@ -100,6 +104,71 @@ async fn receive(req: Request<Incoming>, cap: usize) -> Received {
         Err(e) if e.is::<http_body_util::LengthLimitError>() => Received::TooLarge,
         Err(_) => Received::Broken,
     }
+}
+
+/// Stage the chunks of a pack ([`PACK_PATH`]), each as [`put_chunk`] would: 201
+/// `{"stored": <frames>}`, or the answer of the first frame in frame order not stored, as
+/// [`pack::read`] says. A refused chunk answers as a `PUT` of it would, a store that failed
+/// 500, a malformed frame 400, a stalled body 408, and a frame past [`pack::MAX_FRAMES`] 413.
+async fn put_pack(
+    artifacts: Arc<Artifacts>,
+    staging: Staging,
+    req: Request<Incoming>,
+) -> Result<Response<Body>> {
+    let declared = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    match declared {
+        None => {
+            return Ok(error_response(
+                StatusCode::LENGTH_REQUIRED,
+                "LENGTH_REQUIRED",
+                "a pack comes with its Content-Length",
+            ));
+        }
+        Some(n) if n > pack::MAX_PACK as u64 => return Ok(too_large("a pack this long")),
+        Some(_) => {}
+    }
+    if artifacts.handing_over() {
+        return Ok(refused(Refused::HandingOver));
+    }
+    let mut body = http_body_util::Limited::new(req.into_body(), pack::MAX_PACK);
+    let store = |digest: String, chunk: Bytes, held: uploads::Held| {
+        let (artifacts, staging) = (Arc::clone(&artifacts), staging.clone());
+        // One value, the bytes dropped before what holds them, as for a chunk alone.
+        let upload = (chunk, held);
+        async move {
+            blocking(&artifacts, "storing a chunk", move |a| {
+                let done = a.put_chunk(&staging, &digest, &upload.0);
+                drop(upload);
+                done
+            })
+            .await
+        }
+    };
+    let packed = pack::read(&artifacts.uploads, &mut body, uploads::IDLE, store).await;
+    Ok(match packed.stop {
+        None => {
+            return json(
+                StatusCode::CREATED,
+                &serde_json::json!({ "stored": packed.stored }),
+            );
+        }
+        Some((_, pack::Stop::Refused(r))) => refused(r),
+        Some((_, pack::Stop::Failed(e))) => return Err(e),
+        Some((_, pack::Stop::Broken(broken))) => broken_body(broken, "the pack"),
+        Some((_, pack::Stop::Empty)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "a pack's frame holds at least a byte",
+        ),
+        Some((_, pack::Stop::TooLarge)) => refused(Refused::TooLarge),
+        Some((_, pack::Stop::TooMany)) => {
+            too_large(&format!("a pack of more than {} chunks", pack::MAX_FRAMES))
+        }
+    })
 }
 
 /// What answers a body that did not arrive whole.
@@ -220,11 +289,28 @@ pub(crate) async fn route(
         project_id: ci.project_id,
         pipeline: ci.pipeline,
     };
-    let uploads = path.starts_with("/artifacts/chunks/") || path == PROBE_PATH || path == FILE_PATH;
+    let uploads = path.starts_with("/artifacts/chunks/")
+        || path == PROBE_PATH
+        || path == FILE_PATH
+        || path == PACK_PATH;
     if uploads && delegation.as_ref().is_some_and(|d| d.write.is_none()) {
         return Ok(denied(
             "this delegation writes no path of its pipeline's space: it takes no upload",
         ));
+    }
+    if path == PACK_PATH {
+        if !artifacts.takes_packs() {
+            // A route that is not there, answered once the body is read, so that the client
+            // reads the answer rather than a connection cut while it sends.
+            use http_body_util::BodyExt;
+            let mut body = req.into_body();
+            while let Some(Ok(_)) = body.frame().await {}
+            return Ok(not_found());
+        }
+        if method != Method::POST {
+            return Ok(not_allowed());
+        }
+        return put_pack(artifacts, staging, req).await;
     }
     if let Some(digest) = path.strip_prefix("/artifacts/chunks/") {
         if method != Method::PUT {
@@ -270,8 +356,13 @@ pub(crate) async fn route(
             return match present {
                 Ok(present) => {
                     let mut answer = serde_json::json!({ "present": present });
-                    if artifacts.advertised().any_cut {
+                    let advertised = artifacts.advertised();
+                    if advertised.any_cut {
                         answer["any_cut"] = true.into();
+                    }
+                    if advertised.pack > 0 {
+                        answer["pack"] = advertised.pack.into();
+                        answer["pack_frames"] = pack::MAX_FRAMES.into();
                     }
                     json(StatusCode::OK, &answer)
                 }
@@ -1472,8 +1563,11 @@ where
         Ok(raw) => raw,
         Err(broken) => return Ok(broken_body(broken, "the chunk's body")),
     };
-    // One value, the bytes dropped before what holds them, however the closure ends.
-    let upload = (raw, held);
+    // In the chunk's turn, as the frames of packs are, kept until the store is done.
+    let turn = artifacts.uploads.turn(&digest).lock_owned().await;
+    // One value, the bytes dropped before the turn and what holds them, however the closure
+    // ends: once the slot is free, so is the turn.
+    let upload = (raw, turn, held);
     let done = blocking(&artifacts, "storing a chunk", move |a| {
         let done = a.put_chunk(&staging, &digest, &upload.0);
         drop(upload);
@@ -2054,6 +2148,8 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(a.uploads.free(), holding);
+        let turn = a.uploads.turn(&digest);
+        assert!(turn.try_lock().is_err(), "the store keeps the chunk's turn");
         release.0.send(()).unwrap();
         writes.join().unwrap();
         let give_up = std::time::Instant::now() + Duration::from_secs(60);
@@ -2064,6 +2160,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(turn.try_lock().is_ok());
     }
 
     /// After gc removes the tree, each reader keeps its chunks leased until it

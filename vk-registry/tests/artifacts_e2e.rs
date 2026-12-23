@@ -507,6 +507,222 @@ async fn a_job_uploads_completes_and_reads_its_files() {
     }
 }
 
+/// A pack frame: `bytes` under the digest of `named`.
+fn frame(named: &[u8], bytes: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut f = (bytes.len() as u32).to_be_bytes().to_vec();
+    f.extend_from_slice(&sha2::Sha256::digest(named));
+    f.extend_from_slice(bytes);
+    f
+}
+
+/// A pack's request to `url` as `job`.
+fn pack_request(
+    http: &reqwest::Client,
+    url: &str,
+    job: &str,
+    body: Vec<u8>,
+) -> reqwest::RequestBuilder {
+    http.post(format!("{url}/artifacts/pack"))
+        .bearer_auth(job)
+        .header("content-length", body.len())
+        .body(body)
+}
+
+/// A pack stages its chunks: those before a frame it stops at stay staged, and the first
+/// frame in order not staged answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_stages_its_chunks_in_order() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("pack");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let parts: [&[u8]; 4] = [b"one", b"two", b"three", b"four"];
+    let digests: Vec<String> = parts
+        .iter()
+        .map(|p| format!("sha256:{}", sha256(p)))
+        .collect();
+    let present = || async {
+        let (status, json) = probe(&http, &url, &job, &parts, &[]).await;
+        assert_eq!(status, 200);
+        json["present"].clone()
+    };
+    let pack = |body: Vec<u8>| pack_request(&http, &url, &job, body).send();
+    let r = pack([frame(parts[0], parts[0]), frame(parts[1], parts[1])].concat())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["stored"], 2);
+    // An empty pack stores nothing; the chunks before a bad frame stay staged.
+    assert_eq!(pack(Vec::new()).await.unwrap().status(), 201);
+    let r = pack([frame(parts[2], parts[2]), frame(parts[3], b"other")].concat())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        present().await,
+        serde_json::json!([true, true, true, false])
+    );
+    // A truncated frame, a frame head cut short and a zero-length frame are refused.
+    let whole = frame(parts[3], parts[3]);
+    for bad in [
+        whole[..whole.len() - 1].to_vec(),
+        whole[..10].to_vec(),
+        frame(b"", b""),
+    ] {
+        assert_eq!(pack(bad).await.unwrap().status(), 400);
+    }
+    assert_eq!(present().await[3], false);
+    // A refused frame answers before a malformed one after it.
+    let mut oversized = frame(parts[3], parts[3]);
+    oversized[..4].copy_from_slice(&(17u32 << 20).to_be_bytes());
+    let r = pack([frame(parts[3], b"other"), oversized.clone()].concat())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let refusal = r.text().await.unwrap();
+    assert!(refusal.contains("DIGEST_INVALID"), "{refusal}");
+    let r = pack(oversized).await.unwrap();
+    assert_eq!(r.status(), 413);
+    assert!(r.text().await.unwrap().contains("TOO_LARGE"));
+    // The rest of the file, staged by a pack sent again, completes it.
+    let r = pack([frame(parts[2], parts[2]), frame(parts[3], parts[3])].concat())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let r = http
+        .post(format!("{url}/artifacts/file"))
+        .bearer_auth(&job)
+        .json(&serde_json::json!({ "chunks": digests }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    // Only a POST with its length, and a token with a job's identity.
+    let r = http
+        .put(format!("{url}/artifacts/pack"))
+        .bearer_auth(&job)
+        .body(whole.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 405);
+    let stream = futures::stream::iter([Ok::<_, std::io::Error>(whole.clone())]);
+    let r = http
+        .post(format!("{url}/artifacts/pack"))
+        .bearer_auth(&job)
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 411);
+    let bare = token(&signer, None, Vec::new());
+    let r = pack_request(&http, &url, &bare, whole)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+/// A pack is at most 64 MiB, of chunks of at most 16 MiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_takes_up_to_its_limits() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("pack-limits");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let max = vk_registry::artifacts::MAX_PACK;
+    let chunk = 16 << 20;
+    // Four frames of the longest chunk the pack's limit leaves room for: exactly the limit.
+    let frames: Vec<u8> = (0..4u8)
+        .flat_map(|i| {
+            let bytes = vec![i; max / 4 - 36];
+            frame(&bytes, &bytes)
+        })
+        .collect();
+    assert_eq!(frames.len(), max);
+    let r = pack_request(&http, &url, &job, frames)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["stored"], 4);
+    // One byte more is refused before its body: sent as a head alone.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = url.strip_prefix("http://").unwrap();
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /artifacts/pack HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {job}\r\n\
+             content-length: {}\r\n\r\n",
+            max + 1
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = vec![0; 12];
+        s.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 413");
+    }
+    let longest = vec![9u8; chunk];
+    let r = pack_request(&http, &url, &job, frame(&longest, &longest))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+}
+
+/// A pack passing a quota is refused as a chunk alone would be; sent again where it fits once,
+/// it is charged once, and so is a chunk it carries twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_is_charged_once() {
+    use vk_registry::artifacts::quota::{PipelineQuotas, Quota};
+    let _ = vk_tls::install_default();
+    let dir = tmp("pack-quota");
+    let quotas = PipelineQuotas {
+        pipeline: Quota {
+            bytes: Some(30),
+            entries: None,
+        },
+        project: Quota::default(),
+    };
+    let (state, signer, _) = state_quota(&dir, vk_registry::auth::Auth::None, 1 << 30, quotas);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let parts: [&[u8]; 2] = [b"0123456789", b"abcdefghij"];
+    let body = || parts.iter().flat_map(|p| frame(p, p)).collect::<Vec<u8>>();
+    for _ in 0..3 {
+        let r = pack_request(&http, &url, &job, body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+    }
+    let over = b"ABCDEFGHIJK";
+    let r = pack_request(&http, &url, &job, [body(), frame(over, over)].concat())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 507);
+    let refusal = r.text().await.unwrap();
+    assert!(refusal.contains("QUOTA"), "{refusal}");
+    // Twice the same chunk, filling the quota to its last byte.
+    let twice = b"KLMNOPQRST";
+    let r = pack_request(
+        &http,
+        &url,
+        &job,
+        [body(), frame(twice, twice), frame(twice, twice)].concat(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+}
+
 /// The same bytes cut another way are the same file to a batch: adding them again where
 /// they are is a retry, not a conflict, and other bytes of the same length are a conflict.
 /// The probe says so.
@@ -532,7 +748,12 @@ async fn a_file_is_its_bytes_however_cut() {
     let answer: serde_json::Value = r.json().await.unwrap();
     assert_eq!(
         answer,
-        serde_json::json!({ "present": [], "any_cut": true })
+        serde_json::json!({
+            "present": [],
+            "any_cut": true,
+            "pack": vk_registry::artifacts::MAX_PACK,
+            "pack_frames": vk_registry::artifacts::MAX_PACK_FRAMES,
+        })
     );
     let add = |file: &str| serde_json::json!([{ "op": "add", "path": "out.iso", "source": format!("file:{file}") }]);
     let (status, done) = post_batch(&http, &url, &job, "space/", add(&one), None).await;
@@ -2233,6 +2454,7 @@ async fn probe(
     // What the registry does, beside the answer.
     if let Some(o) = json.as_object_mut().filter(|_| status == 200) {
         assert_eq!(o.remove("any_cut"), Some(true.into()));
+        assert!(o.remove("pack").is_some() && o.remove("pack_frames").is_some());
     }
     (status, json)
 }

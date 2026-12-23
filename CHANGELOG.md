@@ -13,6 +13,9 @@ All notable changes to virtkit will be documented in this file.
   most files into smaller chunks than before, so a small change in a rebuilt file can cost
   less to upload and store. Against a registry older than this release it cuts files as
   before.
+- **`vk-agent artifact put` uploads chunks in packs of about 16 MiB** to a registry that
+  takes them (`POST /artifacts/pack`), instead of one request per chunk. Against an older
+  registry, or one whose pack route is gone, it uploads chunk by chunk.
 - **The registry takes more small artifact chunk uploads at once, and gives up one that
   stalls.** It bounds the memory chunk uploads hold by their sizes rather than their number;
   an upload whose body sends nothing for 30 seconds once the registry is reading it is

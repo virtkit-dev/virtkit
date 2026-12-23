@@ -3,12 +3,20 @@
 //! is done with the bytes, even past a client gone. A body that sends nothing for [`IDLE`] is
 //! given up, and what it held with it.
 //!
-//! The budget covers a chunk's bytes as read and the buffer of the compressed copy the store
-//! may make of them. It leaves out what any request holds: the connection's buffers, the
-//! transport frame being copied out of them among them, and the request's own state; and
-//! the compressor's own state, one for each store thread, which a chunk does not grow.
+//! A pack ([`super::pack`]) waits for one of [`READERS`] and [`READ_AHEAD`] of the budget
+//! before it reads anything, then for each of its chunks as an upload of its own.
+//!
+//! Uploads of the same chunk, of one pack or several requests, are stored in turn
+//! ([`Uploads::turn`]), so that a later one finds the chunk staged rather than charge it again.
+//!
+//! The budget covers a chunk's bytes as read, the buffer of the compressed copy the store may
+//! make of them, and what a pack holds of its body past the chunk it reads. It leaves out what
+//! any request holds: the connection's buffers, the transport frame being copied out of them
+//! among them, and the request's own state; and the compressor's own state, one for each
+//! store thread, which a chunk does not grow.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,13 +34,32 @@ pub(crate) const BUDGET: usize = 256 << 20;
 /// ([`crate::LOCK_WAITERS`]), which reads and other writes share.
 pub(crate) const WORK: usize = 32;
 
+/// Packs read at once.
+pub(crate) const READERS: usize = 4;
+
+/// What a pack being read holds of its body past the bytes it took, at most: a part of the
+/// piece the server last handed over, which HTTP/1 bounds by its read buffer, about 400 KiB.
+pub(crate) const READ_AHEAD: usize = 1 << 20;
+
 /// The longest an upload's body may send nothing once read: the wait to hold it does not count.
 pub(crate) const IDLE: Duration = Duration::from_secs(30);
+
+/// The turns kept before those no upload holds are dropped.
+const TURNS_KEPT: usize = 1024;
 
 /// The slots and the budget uploads share.
 pub(crate) struct Uploads {
     work: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
+    readers: Arc<Semaphore>,
+    /// The turn of each chunk an upload is storing, or waits to, by digest.
+    turns: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+/// A pack reader's slot and its read-ahead, given back on drop.
+pub(crate) struct Reader {
+    _reader: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
 }
 
 /// An upload's slot and share of the budget, given back on drop.
@@ -46,7 +73,57 @@ impl Uploads {
         Uploads {
             work: Arc::new(Semaphore::new(WORK)),
             bytes: Arc::new(Semaphore::new(BUDGET / UNIT)),
+            readers: Arc::new(Semaphore::new(READERS)),
+            turns: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The turn uploads of the chunk `digest` take to store it, one after another. Only
+    /// uploads holding a slot take one, so the turns held are few; those no longer held are
+    /// dropped once [`TURNS_KEPT`] are kept.
+    pub(crate) fn turn(&self, digest: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(turn) = turns.get(digest).and_then(Weak::upgrade) {
+            return turn;
+        }
+        if turns.len() >= TURNS_KEPT {
+            turns.retain(|_, t| t.strong_count() > 0);
+        }
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        turns.insert(digest.to_string(), Arc::downgrade(&turn));
+        turn
+    }
+
+    /// Wait for a pack reader's slot, then for its read-ahead.
+    pub(crate) async fn reader(&self) -> Result<Reader> {
+        let reader = Arc::clone(&self.readers)
+            .acquire_owned()
+            .await
+            .context("the pack readers are closed")?;
+        let bytes = Arc::clone(&self.bytes)
+            .acquire_many_owned((READ_AHEAD / UNIT) as u32)
+            .await
+            .context("the upload budget is closed")?;
+        Ok(Reader {
+            _reader: reader,
+            _bytes: bytes,
+        })
+    }
+
+    /// The pack readers free now.
+    #[cfg(test)]
+    pub(crate) fn readers_free(&self) -> usize {
+        self.readers.available_permits()
+    }
+
+    /// `units` of the budget, held elsewhere.
+    #[cfg(test)]
+    pub(crate) async fn take_budget(&self, units: usize) -> OwnedSemaphorePermit {
+        let units = u32::try_from(units).unwrap();
+        Arc::clone(&self.bytes)
+            .acquire_many_owned(units)
+            .await
+            .unwrap()
     }
 
     /// Wait for a slot, then for what a chunk of `len` bytes takes of the budget.
@@ -162,6 +239,11 @@ pub(crate) mod tests {
     }
 
     impl Fed {
+        /// Whether everything sent was read, its sender gone.
+        pub(crate) fn drained(&self) -> bool {
+            self.feed.is_closed() && self.feed.is_empty()
+        }
+
         pub(crate) fn new() -> (mpsc::UnboundedSender<Bytes>, Fed) {
             let (tx, feed) = mpsc::unbounded_channel();
             let polls = Arc::new((AtomicUsize::new(0), Notify::new()));

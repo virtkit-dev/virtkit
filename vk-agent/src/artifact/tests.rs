@@ -880,7 +880,10 @@ async fn a_put_cuts_as_before_for_a_registry_comparing_file_objects() {
     use vk_registry::artifacts::Advertised;
     let dir = scratch("artifact-mixed-versions");
     let (url, signer, store) = registry_of(dir.as_path(), PipelineQuotas::default());
-    store.set_advertised(Advertised { any_cut: false });
+    store.set_advertised(Advertised {
+        any_cut: false,
+        pack: 0,
+    });
     let out = dir.as_path().join("out");
     std::fs::create_dir_all(&out).unwrap();
     let iso = out.join("a.iso");
@@ -1776,4 +1779,251 @@ fn a_capability_url_is_printed_after_the_origin_asked() {
         "http://10.0.0.1:5000/c/vkc_x/"
     );
     assert_eq!(minted(None).printed(None, None), "/c/vkc_x/");
+}
+
+/// How a put sent its chunks: the packs, by their chunks, and the chunks put alone.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Sending {
+    packs: Vec<usize>,
+    alone: usize,
+}
+
+/// `job`, noting how it sends chunks in `sending`.
+fn sending(mut job: Artifacts) -> (Artifacts, Arc<std::sync::Mutex<Sending>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Sending::default()));
+    let at = Arc::clone(&seen);
+    job.hooks.at = Some(Arc::new(move |p| match p {
+        Point::Pack(n) => at.lock().unwrap().packs.push(n),
+        Point::Put => at.lock().unwrap().alone += 1,
+        _ => {}
+    }));
+    (job, seen)
+}
+
+/// A put sends its chunks in packs to a registry that takes them, the chunks too long for
+/// one alone, and every chunk alone to a registry taking none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_packs_its_chunks_where_the_registry_takes_packs() {
+    use vk_registry::artifacts::Advertised;
+    let dir = scratch("artifact-packs");
+    let (url, signer, store) = registry_of(dir.as_path(), PipelineQuotas::default());
+    let job = || Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    let put = |seed: u64| {
+        let file = dir.as_path().join(format!("{seed}.bin"));
+        std::fs::write(&file, noise(4 << 20, seed)).unwrap();
+        let (job, seen) = sending(job());
+        async move {
+            let sent = job.put(&[file], "out/", &[]).await.unwrap();
+            assert_eq!(sent.uploaded, sent.chunks, "{sent:?}");
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            (sent.chunks, seen)
+        }
+    };
+    let (chunks, seen) = put(1).await;
+    assert!(chunks > 16, "{chunks}");
+    assert_eq!(seen.alone, 0);
+    assert_eq!(seen.packs.iter().sum::<usize>(), chunks);
+    assert!(seen.packs.len() < chunks, "{seen:?}");
+
+    // Packs too short for the longest chunks: those go alone.
+    store.set_advertised(Advertised {
+        pack: 96 << 10,
+        ..Advertised::default()
+    });
+    let (chunks, seen) = put(2).await;
+    assert!(seen.alone > 0 && !seen.packs.is_empty(), "{seen:?}");
+    assert_eq!(seen.packs.iter().sum::<usize>() + seen.alone, chunks);
+
+    store.set_advertised(Advertised {
+        pack: 0,
+        ..Advertised::default()
+    });
+    let (chunks, seen) = put(3).await;
+    assert_eq!(
+        seen,
+        Sending {
+            packs: vec![],
+            alone: chunks
+        }
+    );
+}
+
+/// A registry that advertised packs but answers that it has no pack route is asked again which
+/// chunks it lacks, and gets those alone; the job, and its views, send it no pack again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_sends_chunks_alone_once_packs_are_gone() {
+    let dir = scratch("artifact-packs-gone");
+    let (url, signer, store) = registry_of(dir.as_path(), PipelineQuotas::default());
+    store.set_takes_packs(false);
+    let (mut job, seen) = sending(Artifacts::with_token(&url, &token(&signer, 100)).unwrap());
+    let file = dir.as_path().join("a.bin");
+    let bytes = noise(4 << 20, 1);
+    std::fs::write(&file, &bytes).unwrap();
+    // One chunk staged by another job of the pipeline once the first probe found it missing:
+    // asked again, the registry has it.
+    let cut = chunks(&bytes[..], vk_core::cdc::class(bytes.len() as u64)).unwrap();
+    let first = cut[0].clone();
+    let staging = vk_registry::artifacts::files::Staging {
+        gitlab: GITLAB.into(),
+        project_id: 7,
+        pipeline: 100,
+    };
+    let noted = job.hooks.at.take().unwrap();
+    let staged = std::sync::Once::new();
+    let (store_at, bytes_at) = (Arc::clone(&store), bytes.clone());
+    job.hooks.at = Some(Arc::new(move |p| {
+        if matches!(p, Point::Pack(_)) {
+            staged.call_once(|| {
+                let at = first.offset as usize..first.offset as usize + first.len;
+                let done = store_at.put_chunk(&staging, &first.digest, &bytes_at[at]);
+                done.unwrap().unwrap();
+            });
+        }
+        noted(p);
+    }));
+    let sent = job
+        .put(std::slice::from_ref(&file), "out/", &[])
+        .await
+        .unwrap();
+    assert_eq!(sent.chunks, cut.len());
+    assert_eq!(sent.uploaded, cut.len() - 1, "{sent:?}");
+    let once = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(!once.packs.is_empty(), "{once:?}");
+    assert_eq!(once.alone, cut.len() - 1);
+    std::fs::write(&file, noise(4 << 20, 2)).unwrap();
+    let sent = job.put(&[file], "out/", &[]).await.unwrap();
+    let again = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(
+        again,
+        Sending {
+            packs: vec![],
+            alone: sent.chunks
+        }
+    );
+}
+
+/// What a view of the job learns of the registry's packs, the job knows too.
+#[test]
+fn a_view_shares_that_packs_are_gone() {
+    let packs = Packs::default();
+    packs.bytes.store(1 << 20, Ordering::Relaxed);
+    packs.frames.store(16, Ordering::Relaxed);
+    let view = packs.copy();
+    assert!(packs.limits().is_some() && view.limits().is_some());
+    view.gone.store(true, Ordering::Relaxed);
+    assert_eq!((packs.limits(), view.limits()), (None, None));
+}
+
+/// The packs sent answer, whatever order they come back in, the first error that is neither a
+/// pack lost on the way nor the route gone; else that the route is gone; else the first lost.
+#[test]
+fn packs_answer_the_error_that_matters() {
+    let lost = || Ok(Packed::Lost(anyhow::anyhow!("lost")));
+    let failed = || Err(anyhow::anyhow!("failed"));
+    let answer = |outcomes: Vec<Result<Packed>>| {
+        let mut settled = Settled::default();
+        let mut sent = Sent::default();
+        settled.note(Ok(Packed::Stored(2, 20)), &mut sent);
+        for o in outcomes {
+            settled.note(o, &mut sent);
+        }
+        assert_eq!((sent.uploaded, sent.uploaded_bytes), (2, 20));
+        match settled.answer() {
+            Ok(()) => "ok".to_string(),
+            Err(e) if e.is::<PacksGone>() => "gone".to_string(),
+            Err(e) => e.to_string(),
+        }
+    };
+    assert_eq!(answer(vec![]), "ok");
+    assert_eq!(answer(vec![lost()]), "lost");
+    assert_eq!(answer(vec![lost(), Ok(Packed::Gone)]), "gone");
+    assert_eq!(answer(vec![Ok(Packed::Gone), lost()]), "gone");
+    assert_eq!(answer(vec![Ok(Packed::Gone), failed()]), "failed");
+    assert_eq!(answer(vec![failed(), Ok(Packed::Gone), lost()]), "failed");
+}
+
+/// A pack route found gone by another view of the job while packs remain to be sent: they are
+/// sent alone instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packs_left_go_alone_once_a_view_finds_the_route_gone() {
+    let dir = scratch("artifact-packs-gone-elsewhere");
+    let (url, signer, _store) = registry_of(dir.as_path(), PipelineQuotas::default());
+    let (mut job, seen) = sending(Artifacts::with_token(&url, &token(&signer, 100)).unwrap());
+    let gone = Arc::clone(&job.packs.gone);
+    let noted = job.hooks.at.take().unwrap();
+    job.hooks.at = Some(Arc::new(move |p| {
+        if matches!(p, Point::Pack(_)) {
+            gone.store(true, Ordering::Relaxed);
+        }
+        noted(p);
+    }));
+    let file = dir.as_path().join("a.bin");
+    std::fs::write(&file, noise(4 << 20, 1)).unwrap();
+    let sent = job.put(&[file], "out/", &[]).await.unwrap();
+    assert_eq!(sent.uploaded, sent.chunks, "{sent:?}");
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(seen.packs.len(), 1, "{seen:?}");
+    assert_eq!(seen.alone, sent.chunks);
+}
+
+/// A proxy to `url` that cuts, unanswered, every pack of frames sent through it, as a registry
+/// without the route may, and passes anything else on, a request a connection; its URL.
+async fn cutting_packs(url: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let upstream = upstream_of(url);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mine = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut down, _) = listener.accept().await.unwrap();
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if down.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(b[0]);
+                }
+                let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                if text.starts_with("post ")
+                    && text.contains("/artifacts/pack ")
+                    && !text.contains("content-length: 0\r\n")
+                {
+                    return;
+                }
+                let mut up = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+                head.truncate(head.len() - 2);
+                head.extend_from_slice(b"connection: close\r\n\r\n");
+                up.write_all(&head).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+            });
+        }
+    });
+    url.replacen(&upstream_of(url), &mine, 1)
+}
+
+/// The `host:port` of `url`.
+fn upstream_of(url: &str) -> String {
+    let rest = url.strip_prefix("http://").unwrap();
+    rest.split('/').next().unwrap().to_string()
+}
+
+/// A registry without the pack route that cuts packs short rather than answer them is asked
+/// whether it takes packs at all, and, told it does not, gets the chunks alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_sends_chunks_alone_where_packs_are_cut_short() {
+    let dir = scratch("artifact-packs-cut");
+    let (url, signer, store) = registry_of(dir.as_path(), PipelineQuotas::default());
+    store.set_takes_packs(false);
+    let url = cutting_packs(&url).await;
+    let (job, seen) = sending(Artifacts::with_token(&url, &token(&signer, 100)).unwrap());
+    let file = dir.as_path().join("a.bin");
+    std::fs::write(&file, noise(1 << 20, 3)).unwrap();
+    let sent = job.put(&[file], "out/", &[]).await.unwrap();
+    assert_eq!(sent.uploaded, sent.chunks, "{sent:?}");
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(!seen.packs.is_empty(), "{seen:?}");
+    assert_eq!(seen.alone, sent.chunks);
 }
