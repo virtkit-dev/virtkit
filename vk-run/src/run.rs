@@ -3049,8 +3049,8 @@ async fn build_and_boot(
             let boot_cfg = session_config(&image_env, &primary_user, &eff_login_env);
             let env_config = scratch_boot_config(work, &boot_cfg)?;
             let injects: [(&str, &Path, u16); 2] = [
-                (crate::initramfs::CMDRUNNER_PATH, agent, 0o755),
                 (vk_core::runcfg::INITRAMFS_PATH, &env_config.path, 0o600),
+                (crate::initramfs::CMDRUNNER_PATH, agent, 0o755),
             ];
             let cpio = medium("initramfs.cpio")?;
             let source = source.as_ref().expect("an image boot resolved a source");

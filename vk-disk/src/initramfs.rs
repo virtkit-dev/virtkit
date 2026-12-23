@@ -20,6 +20,10 @@ pub const CMDRUNNER_PATH: &str = "usr/local/bin/vk-agent";
 /// `init::run_init`). This keeps the agent out of every built image — it is supplied
 /// by the boot medium, never written into the rootfs. The kernel auto-mounts devtmpfs,
 /// so no `/dev/console` node is needed in the archive.
+///
+/// The kernel unpacks files in order into a tmpfs capped at half the guest's `MemTotal`.
+/// If it runs out of space, it can boot with only the files unpacked so far. Put the
+/// agent last so a write error on its config or modules stops extraction before the agent.
 pub fn build_agent_initramfs(agent: &Path, out: &Path) -> Result<()> {
     build_agent_initramfs_with_config(agent, None, out)
 }
@@ -35,9 +39,6 @@ pub fn build_agent_initramfs_with_config(
 ) -> Result<()> {
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut cpio = CpioWriter::new(std::io::BufWriter::new(file));
-    let f = std::fs::File::open(agent).with_context(|| format!("opening {}", agent.display()))?;
-    let size = f.metadata()?.len();
-    cpio.file("init", 0o755, size as u32, f)?;
     if let Some(cfg) = config {
         cpio.file_bytes(
             vk_core::runcfg::INITRAMFS_PATH,
@@ -45,6 +46,9 @@ pub fn build_agent_initramfs_with_config(
             cfg.to_json().as_bytes(),
         )?;
     }
+    let f = std::fs::File::open(agent).with_context(|| format!("opening {}", agent.display()))?;
+    let size = f.metadata()?.len();
+    cpio.file("init", 0o755, size as u32, f)?;
     cpio.finish()?;
     Ok(())
 }
@@ -70,10 +74,6 @@ pub fn build_fullvm_initramfs(
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut cpio = CpioWriter::new(std::io::BufWriter::new(file));
 
-    // The agent as PID 1: it execs via /proc/self/exe, so `/init` alone suffices.
-    let f = std::fs::File::open(agent).with_context(|| format!("opening {}", agent.display()))?;
-    let size = f.metadata()?.len();
-    cpio.file("init", 0o755, size as u32, f)?;
     // Before Linux 5.6, Rust falls back to /dev/urandom to seed hash maps if nonblocking
     // getrandom(2) returns EAGAIN. The agent seeds its hash map before mounting devtmpfs.
     cpio.dir("dev", 0o755)?;
@@ -98,13 +98,18 @@ pub fn build_fullvm_initramfs(
             cfg.to_json().as_bytes(),
         )?;
     }
+    // The agent as PID 1: it execs via /proc/self/exe, so `/init` alone suffices.
+    let f = std::fs::File::open(agent).with_context(|| format!("opening {}", agent.display()))?;
+    let size = f.metadata()?.len();
+    cpio.file("init", 0o755, size as u32, f)?;
     cpio.finish()?;
     Ok(())
 }
 
 /// Build a cpio initramfs at `out` from the rootfs tar streamed by `tar` (a single
 /// pass — no tar file needed), injecting each host file in `injects` at its guest
-/// path with the given mode (the agent PID 1, plus `vk run --ram`'s boot config).
+/// path with the given mode, in the order listed. `vk run --ram` puts the boot config
+/// before the PID 1 agent (see [`build_agent_initramfs`]).
 /// Hardlinks/device nodes/fifos are skipped — a generic
 /// rootfs (alpine, distroless) has none that matter for booting.
 pub fn build_initramfs_injecting(
@@ -241,6 +246,52 @@ mod tests {
                 .any(|w| w == vk_core::runcfg::INITRAMFS_PATH.as_bytes())
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Member names in archive order.
+    fn members(bytes: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut pos = 0;
+        loop {
+            assert_eq!(&bytes[pos..pos + 6], b"070701");
+            let field = |n: usize| {
+                let start = pos + 6 + n * 8;
+                usize::from_str_radix(std::str::from_utf8(&bytes[start..start + 8]).unwrap(), 16)
+                    .unwrap()
+            };
+            let (size, namesize) = (field(6), field(11));
+            let name = std::str::from_utf8(&bytes[pos + 110..pos + 110 + namesize - 1]).unwrap();
+            if name == "TRAILER!!!" {
+                return names;
+            }
+            names.push(name.to_string());
+            pos = (pos + 110 + namesize).next_multiple_of(4) + size.next_multiple_of(4);
+        }
+    }
+
+    /// A partial extraction must never leave a complete agent without its config or modules.
+    #[test]
+    fn the_agent_is_the_last_member() {
+        let tmp = crate::testtmp::root().join(format!("vk-initramfs-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let agent = tmp.join("agent");
+        std::fs::write(&agent, b"#!agent").unwrap();
+        let cfg = vk_core::runcfg::RunConfig::default();
+        let config = vk_core::runcfg::INITRAMFS_PATH;
+        let out = tmp.join("out.cpio");
+
+        build_agent_initramfs_with_config(&agent, Some(&cfg), &out).unwrap();
+        assert_eq!(members(&std::fs::read(&out).unwrap()), [config, "init"]);
+
+        let modules = [("kernel/fs/ext4/ext4.ko".to_string(), b"ELF".to_vec())];
+        let order = ["/lib/modules/6.1/kernel/fs/ext4/ext4.ko".to_string()];
+        build_fullvm_initramfs(&agent, &modules, "6.1", &order, Some(&cfg), &out).unwrap();
+        let names = members(&std::fs::read(&out).unwrap());
+        assert!(names.iter().any(|n| n == config), "{names:?}");
+        assert!(names.iter().any(|n| n == "virtkit-modules"), "{names:?}");
+        assert_eq!(names.last().unwrap(), "init");
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

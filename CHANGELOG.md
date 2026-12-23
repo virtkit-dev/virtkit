@@ -113,6 +113,9 @@ All notable changes to virtkit will be documented in this file.
   kernel could load `vsock_loopback`, letting local users run commands as root through the agent.
 - **`vk export iso` keeps files executable.** Rock Ridge modes made every file read-only data, so
   a guest could not run a program from the ISO.
+- **Low guest memory no longer causes `/sbin/init` or a shell to run instead of the
+  service.** A guest with too little memory to unpack its boot archive could lose the
+  boot config containing the service's command, environment and user.
 
 ## [0.141.2] - 2026-12-23
 

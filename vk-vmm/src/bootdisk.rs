@@ -132,9 +132,6 @@ fn modprobe_list() -> Vec<&'static str> {
 pub fn build_vk_cpio(agent: &Path, cfg: &vk_core::runcfg::RunConfig, out: &Path) -> Result<()> {
     let file = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut cpio = crate::cpio::CpioWriter::new(std::io::BufWriter::new(file));
-    let f = std::fs::File::open(agent).with_context(|| format!("opening {}", agent.display()))?;
-    let size = u32::try_from(f.metadata()?.len()).context("the agent exceeds the cpio format")?;
-    cpio.file(AGENT_PATH, 0o755, size, f)?;
     // run-init can be a hard link to the multi-call binary that provides `sh`.
     // A regular file would overwrite every link in place. Extracting a symlink
     // first makes the kernel unlink run-init before installing the stand-in.
@@ -150,6 +147,10 @@ pub fn build_vk_cpio(agent: &Path, cfg: &vk_core::runcfg::RunConfig, out: &Path)
         0o600,
         cfg.to_json().as_bytes(),
     )?;
+    // Keep the agent last (see `vk_disk::initramfs::build_agent_initramfs`).
+    let f = std::fs::File::open(agent).with_context(|| format!("opening {}", agent.display()))?;
+    let size = u32::try_from(f.metadata()?.len()).context("the agent exceeds the cpio format")?;
+    cpio.file(AGENT_PATH, 0o755, size, f)?;
     cpio.finish()?;
     Ok(())
 }
