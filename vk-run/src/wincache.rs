@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use vk_fs::{Dir, Held, Kind, LockFile, Named, Open};
+use vk_ro_img::ChunkDirs;
 
 use crate::config::Registry;
 use crate::registry::ChunkCache;
@@ -253,29 +254,31 @@ pub fn remote(rg: &Registry, key: &str) -> Result<Option<(String, serde_json::Va
 
 /// Pull layer `key` — the manifest `digest` names when given, else what its tag names now —
 /// into the unpublished layer `tmp`, the chunks into the chunk store `chunks` holds, one for
-/// every Windows layer of its cache. Returns what the layer was pushed with, or `None` when the
-/// registry does not have it. [`HeldChunks::publish`] ends the pull.
+/// every Windows layer of its cache. Returns what the layer was pushed with and the directory
+/// its view reads, or `None` when the registry does not have it. [`HeldChunks::publish`] ends
+/// the pull.
 pub fn pull(
     rg: &Registry,
     chunks: &HeldChunks,
     key: &str,
     digest: Option<&str>,
     tmp: &Scratch,
-) -> Result<Option<serde_json::Value>> {
+) -> Result<Option<(serde_json::Value, Arc<Dir>)>> {
     let label = format!("Windows layer {}", &key[..12]);
     let reference = digest.map_or_else(|| tag(key), str::to_string);
     // The view outlives this process, so it takes no lease: over a local store, what keeps
     // its chunks is the layer's `win-` tag, which `vk gc` never drops, but which a store gc
     // that does not keep that prefix — `vk registry gc`, `vk-registry gc`, a hub-run gc —
     // drops past its retention like any other.
-    let Some(crate::registry::LazyView { digest, .. }) = crate::registry::try_pull_ext4_lazy_into(
-        rg,
-        CACHE_REPO,
-        &reference,
-        &tmp.dir().hold(PULLED_DISK.as_ref()),
-        &label,
-        &chunks.cache,
-    )?
+    let Some(crate::registry::LazyView { digest, dir, .. }) =
+        crate::registry::try_pull_ext4_lazy_into(
+            rg,
+            CACHE_REPO,
+            &reference,
+            &tmp.dir().hold(PULLED_DISK.as_ref()),
+            &label,
+            &chunks.cache,
+        )?
     else {
         return Ok(None);
     };
@@ -288,7 +291,7 @@ pub fn pull(
     if let Some(password) = meta["password"].as_str() {
         write_password(tmp.dir(), password)?;
     }
-    Ok(Some(meta))
+    Ok(Some((meta, dir)))
 }
 
 /// Push the layer `key` whose disk is `disk`, a qcow2 overlay in the published layer directory,
@@ -407,20 +410,35 @@ impl Referenced {
 }
 
 /// The references a build or a job holds on entries of the Windows cache, one per entry, for
-/// as long as this lives or the guards it hands over do.
+/// as long as this lives or the guards it hands over do; and the directories the views among
+/// them are read from.
 #[derive(Default)]
-pub struct Refs(std::cell::RefCell<std::collections::BTreeMap<PathBuf, Referenced>>);
+pub struct Refs {
+    entries: std::cell::RefCell<std::collections::BTreeMap<PathBuf, Referenced>>,
+    chunk_dirs: std::cell::RefCell<ChunkDirs>,
+    /// The other names `chunk_dirs` has views under, each with the cache's own: what a chain
+    /// calls one, which may lead elsewhere by the time a VM reads it.
+    aliases: std::cell::RefCell<std::collections::BTreeMap<PathBuf, PathBuf>>,
+}
+
+/// What a caller keeps of [`Refs`] past the build or job that took them.
+#[derive(Default)]
+pub struct HeldEntries {
+    pub guards: Vec<crate::cachelock::Guard>,
+    /// For the VMs over the entries.
+    pub chunk_dirs: ChunkDirs,
+}
 
 impl Refs {
     /// Reference the entry `dir` ([`reference`]), unless this holds it already. An error if
     /// another cache took the place of the one it is held in: the reference is not on what is
     /// there now, nor what was built so far.
     pub fn reference(&self, dir: &Path) -> Result<()> {
-        if let Some(held) = self.0.borrow().get(dir) {
+        if let Some(held) = self.entries.borrow().get(dir) {
             return still_named(&held.kind);
         }
         let taken = Referenced::take(dir)?;
-        self.0.borrow_mut().insert(dir.to_path_buf(), taken);
+        self.entries.borrow_mut().insert(dir.to_path_buf(), taken);
         Ok(())
     }
 
@@ -428,7 +446,7 @@ impl Refs {
     /// directory the reference is in.
     pub fn scratch(&self, dir: &Path) -> Result<Scratch> {
         let (_, key) = kind_and_key(dir)?;
-        let entries = self.0.borrow();
+        let entries = self.entries.borrow();
         let held = entries.get(dir);
         let held = held.with_context(|| format!("{} is not referenced", dir.display()))?;
         Scratch::make(Arc::clone(&held.kind), key.as_ref())
@@ -437,7 +455,8 @@ impl Refs {
     /// Reference every entry of the Windows cache rooted at `root` that `disk` stands on
     /// ([`walk_chain`]), each before its disk is opened. One a sweep took since it was found is
     /// an error: a later build of its key could make a disk over it read other bytes. For a
-    /// bundle a job boots, or a disk a build builds on.
+    /// bundle a job boots, or a disk a build builds on. A pulled layer the chain ends on is
+    /// read, from then on, from the directory its view names now, unless one is held for it.
     pub fn reference_chain(&self, root: &Path, disk: &Path) -> Result<()> {
         let mut kinds = Vec::with_capacity(CHAINED);
         for kind in &ENTRY_KINDS[..CHAINED] {
@@ -446,7 +465,8 @@ impl Refs {
                 kinds.push((id, kind));
             }
         }
-        self.reference_under(&kinds, disk)
+        let end = self.reference_under(&kinds, disk)?;
+        self.attach(root, end)
     }
 
     /// [`Self::reference_chain`] for a disk that may have nothing to do with the cache, which
@@ -455,16 +475,17 @@ impl Refs {
         loop {
             let kinds = reached_kinds(root)?;
             looked();
-            let walked = self.reference_under(&kinds, disk);
+            let end = self.reference_under(&kinds, disk);
             // One mounted since may hold what was walked, and one unmounted fail the walk.
             if reached_kinds(root)? == kinds {
-                return walked;
+                return self.attach(root, end?);
             }
         }
     }
 
-    /// Reference what `disk` stands on under `kinds`.
-    fn reference_under(&self, kinds: &[KindId], disk: &Path) -> Result<()> {
+    /// Reference what `disk` stands on under `kinds`. The end of its chain, as [`walk_chain`]
+    /// returns it.
+    fn reference_under(&self, kinds: &[KindId], disk: &Path) -> Result<(PathBuf, PathBuf)> {
         walk_chain(kinds, disk, &mut Vec::new(), |entry| {
             self.reference(entry)?;
             if open_entry(entry)?.is_none() {
@@ -477,35 +498,130 @@ impl Refs {
         })
     }
 
+    /// Hold the directory of the view a chain ends on, if it ends on one.
+    fn attach(&self, root: &Path, (last, named): (PathBuf, PathBuf)) -> Result<()> {
+        let view = last.extension() == Some(OsStr::new(crate::registry::VK_RO_IMG_EXT))
+            && matches!(
+                crate::qcow2::sniff_kind(
+                    &std::fs::File::open(&last)
+                        .with_context(|| format!("opening {}", last.display()))?
+                ),
+                crate::qcow2::ImageKind::Lazy
+            );
+        if !view {
+            return Ok(());
+        }
+        let held = self.chunk_dirs.borrow().get(&named).map(Arc::clone);
+        let dir = match held {
+            Some(dir) => dir,
+            None => {
+                let manifest = crate::qcow2::ViewManifest::read(&named)?;
+                let dir = open_chunks(root, manifest.cache_dir())
+                    .with_context(|| format!("attaching {}", named.display()))?;
+                Arc::new(dir)
+            }
+        };
+        // By the name the cache has for it, which [`Self::release`] forgets it by, and by the
+        // one the chain has, which a VM asks for.
+        self.read_from(&named, Arc::clone(&dir));
+        if last != named {
+            self.read_from(&last, dir);
+            self.aliases.borrow_mut().insert(last, named);
+        }
+        Ok(())
+    }
+
+    /// Have the VMs over the view `view` read its chunks from `dir`, which it was made over.
+    pub fn read_from(&self, view: &Path, dir: Arc<Dir>) {
+        self.chunk_dirs.borrow_mut().insert(view, dir);
+    }
+
+    /// The directories held for the views the entries read.
+    pub fn chunk_dirs(&self) -> ChunkDirs {
+        self.chunk_dirs.borrow().clone()
+    }
+
+    /// References of their own over the same directories, with no entry referenced yet.
+    pub fn with_dirs_of(other: &Refs) -> Refs {
+        Refs {
+            chunk_dirs: other.chunk_dirs().into(),
+            ..Refs::default()
+        }
+    }
+
     /// Drop this reference to the entry `dir`, if it holds one.
     pub fn release(&self, dir: &Path) {
-        self.0.borrow_mut().remove(dir);
+        self.entries.borrow_mut().remove(dir);
+        // What is made there next is another view.
+        let mut chunk_dirs = self.chunk_dirs.borrow_mut();
+        chunk_dirs.remove_below(dir);
+        self.aliases.borrow_mut().retain(|alias, view| {
+            let kept = !view.starts_with(dir);
+            if !kept {
+                chunk_dirs.remove_below(alias);
+            }
+            kept
+        });
     }
 
     /// Whether this references the entry `dir`.
     #[cfg(test)]
     pub fn holds(&self, dir: &Path) -> bool {
-        self.0.borrow().contains_key(dir)
+        self.entries.borrow().contains_key(dir)
     }
 
     /// The references, for a caller that keeps them past the build or job that took them.
-    pub fn into_guards(self) -> Vec<crate::cachelock::Guard> {
-        (self.0.into_inner().into_values())
-            .map(|held| held.guard)
-            .collect()
+    pub fn into_held(self) -> HeldEntries {
+        HeldEntries {
+            guards: (self.entries.into_inner().into_values())
+                .map(|held| held.guard)
+                .collect(),
+            chunk_dirs: self.chunk_dirs.into_inner(),
+        }
     }
 }
 
 /// The entries of the host's Windows cache that `disks` stand on, referenced
 /// ([`Refs::reference_reached`]) for a VM over them: none for disks no build here made. A local
 /// scope's are its job's to hold.
-pub fn reference_disks(disks: &[PathBuf]) -> Result<Vec<crate::cachelock::Guard>> {
+pub fn reference_disks(disks: &[PathBuf]) -> Result<HeldEntries> {
     let root = crate::run::located_windows_cache()?;
     let refs = Refs::default();
     for disk in disks {
         refs.reference_reached(&root, disk, || {})?;
     }
-    Ok(refs.into_guards())
+    Ok(refs.into_held())
+}
+
+/// The directory `path` a view names, of a Windows cache at `root`. In the cache's own chunk
+/// store it is reached as a pull or a sweep does, through no link in place of it. Elsewhere, a
+/// registry's store on this host, it is named by whoever set that up, and is read whatever the
+/// state of the cache.
+fn open_chunks(root: &Path, path: &Path) -> Result<Dir> {
+    let opening = |dir: &Path| format!("opening {}", dir.display());
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let named = Dir::open(parent).with_context(|| opening(parent))?;
+        let own = (Dir::open(root).with_context(|| opening(root)))
+            .and_then(|root| part(&root, TIER))
+            .and_then(|tier| match tier {
+                Some(tier) => Ok(id_of(&tier)? == id_of(&named)?),
+                None => Ok(false),
+            });
+        let own = match own {
+            // By its name it is the cache's own, which has to be there and be that one.
+            own if parent == root.join(TIER) => {
+                if !own? {
+                    bail!("{} was replaced or removed meanwhile", parent.display());
+                }
+                true
+            }
+            own => own.unwrap_or(false),
+        };
+        if own {
+            return named.dir(name.as_ref()).with_context(|| opening(path));
+        }
+    }
+    Dir::open(path).with_context(|| format!("opening the chunk cache {}", path.display()))
 }
 
 /// A kind's directory as a chain is matched against it: its device and inode, and its path.
@@ -541,7 +657,8 @@ fn reached_kinds(root: &Path) -> Result<Vec<KindId>> {
 
 /// Walk `disk`'s backing chain in a Windows cache whose entries' kinds are `kinds`, those of
 /// [`CHAINED`] there. Pass each entry under one to `enter` before opening its disk, then add it
-/// to `entries` once.
+/// to `entries` once. Returns the last disk, as the one over it names it, and by the name the
+/// cache has for it when it is in an entry.
 /// Stop at a disk with no backing, including a pulled layer, which needs only its chunks.
 /// An unreadable disk leaves the rest of the chain unknown. Return an error and retain the
 /// entries already found.
@@ -550,11 +667,12 @@ fn walk_chain(
     disk: &Path,
     entries: &mut Vec<PathBuf>,
     mut enter: impl FnMut(&Path) -> Result<()>,
-) -> Result<()> {
+) -> Result<(PathBuf, PathBuf)> {
     use std::os::unix::fs::MetadataExt;
     let mut visited = std::collections::HashSet::new();
-    let mut next = Some(disk.to_path_buf());
-    while let Some(disk) = next.take() {
+    let mut disk = disk.to_path_buf();
+    loop {
+        let mut named = None;
         if let Some((entry, name)) = place_of(kinds, &disk)? {
             if !entries.contains(&entry) {
                 enter(&entry)?;
@@ -562,6 +680,7 @@ fn walk_chain(
             }
             // Opened by its path below, and by a VM later: not through a link.
             has(&entry, &name)?;
+            named = Some(entry.join(name));
         }
         let meta = look(&disk)?
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
@@ -569,9 +688,11 @@ fn walk_chain(
         if !visited.insert((meta.dev(), meta.ino())) {
             bail!("{}: its backing chain loops", disk.display());
         }
-        next = crate::qcow2::backing_name(&disk)?;
+        match crate::qcow2::backing_name(&disk)? {
+            Some(backing) => disk = backing,
+            None => return Ok((disk.clone(), named.unwrap_or(disk))),
+        }
     }
-    Ok(())
 }
 
 /// The entry of one of `kinds` that `disk` lies in, as the cache names it, and the disk's name
@@ -736,25 +857,31 @@ impl HeldChunks {
         Scratch::make(make_part(&self.root, kind)?, key.as_ref())
     }
 
-    /// Publish what was pulled into `tmp` ([`Scratch::publish`]). The view in it names the
-    /// store by its path, for whoever opens it later, so both have to be there still. A
-    /// reference `refs` has on the entry has to be in the directory it goes in, or it would
-    /// protect another.
-    pub fn publish(&self, tmp: &Scratch, refs: &Refs) -> Result<()> {
-        self.still_there()?;
-        if let Some(held) = refs.0.borrow().get(&tmp.entry())
+    /// Publish what was pulled into `tmp` ([`Scratch::publish`]), a view over the chunks in
+    /// `from`, which `refs` then has it read from. The view names that directory by its path,
+    /// for whoever opens it later, so both have to be there still, and the cache too. An entry
+    /// published first by a concurrent pull may read another one: `refs` finds out which when
+    /// it references the entry's chain. A reference `refs` has on the entry has to be in the
+    /// directory it goes in, or it would protect another.
+    pub fn publish(&self, tmp: &Scratch, from: Arc<Dir>, refs: &Refs) -> Result<()> {
+        self.still_there(&from)?;
+        if let Some(held) = refs.entries.borrow().get(&tmp.entry())
             && !held.kind.same(tmp.at.dir())?
         {
             let kind = held.kind.shown().display();
             bail!("{kind} was replaced or removed meanwhile");
         }
-        tmp.publish()
+        if tmp.publish()? {
+            refs.read_from(&tmp.entry().join(PULLED_DISK), from);
+        }
+        Ok(())
     }
 
-    /// That the cache and its store are still what their paths name.
-    fn still_there(&self) -> Result<()> {
+    /// That the cache, its store and `from` are still what their paths name.
+    fn still_there(&self, from: &Dir) -> Result<()> {
         still_named(&self.root)?;
-        still_named(self.cache.tier())
+        still_named(self.cache.tier())?;
+        still_named(from)
     }
 }
 
@@ -895,18 +1022,20 @@ impl Scratch {
     }
 
     /// Publish the finished entry. When a concurrent build published the same key first, theirs
-    /// stays and this goes: the key names the content, so either will do.
-    pub fn publish(&self) -> Result<()> {
+    /// stays and this goes: the key names the content, so either will do. Returns whether this
+    /// one is the entry. An error if another directory took the place of the entries': nothing
+    /// published here would be found.
+    pub fn publish(&self) -> Result<bool> {
         let publishing = || format!("renaming {} into place", self.at);
         if !self.at.binds(&self.dir).with_context(publishing)? {
             bail!("{} was replaced or removed meanwhile", self.at);
         }
         still_named(self.at.dir())?;
         match self.at.rename(&self.at.dir().hold(&self.key)) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(e) if matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) => {
                 self.remove();
-                Ok(())
+                Ok(false)
             }
             Err(e) => Err(e).with_context(publishing),
         }
@@ -1992,8 +2121,8 @@ mod tests {
         std::fs::create_dir_all(&pulled).unwrap();
         let held = hold_chunks(&host_b).unwrap();
         let scratch = held.scratch(LAYERS, &key(2)).unwrap();
-        let meta = pull(rg, &held, &key(2), None, &scratch).unwrap().unwrap();
-        held.publish(&scratch, &Refs::default()).unwrap();
+        let (meta, from) = pull(rg, &held, &key(2), None, &scratch).unwrap().unwrap();
+        held.publish(&scratch, from, &Refs::default()).unwrap();
         assert_eq!(meta["password"], "pa");
         assert_eq!(password(&pulled).unwrap().as_deref(), Some("pa"));
         assert!(layer_disk(&pulled).unwrap().ends_with(PULLED_DISK));
@@ -2026,8 +2155,8 @@ mod tests {
         let again = tmp.join("c/layers").join(key(3));
         let held_c = hold_chunks(&tmp.join("c")).unwrap();
         let scratch = held_c.scratch(LAYERS, &key(3)).unwrap();
-        let meta = pull(rg, &held_c, &key(3), None, &scratch).unwrap().unwrap();
-        held_c.publish(&scratch, &Refs::default()).unwrap();
+        let (meta, from) = pull(rg, &held_c, &key(3), None, &scratch).unwrap().unwrap();
+        held_c.publish(&scratch, from, &Refs::default()).unwrap();
         assert_eq!(meta["password"], "pb");
         assert_eq!(
             contents(&layer_disk(&again).unwrap(), tmp),
@@ -2212,8 +2341,102 @@ mod tests {
         refs.reference_chain(&root, &bundle.join("disk.qcow2"))
             .unwrap();
         assert!(refs.holds(&step) && refs.holds(&install));
-        assert_eq!(refs.into_guards().len(), 2);
+        assert_eq!(refs.into_held().guards.len(), 2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A chain that ends on a pulled layer is read from the directory its view named when the
+    /// chain was referenced, or from the one the pull held: not from what takes its path
+    /// later. A layer released is forgotten, as another may be made there.
+    #[test]
+    fn a_chain_keeps_the_directory_its_chunks_are_in() {
+        let root = vk_testtmp::Scratch::dir("vk-wincache-chunk-dirs");
+        let (cache, away) = (root.join("registry/chunks"), root.join("away"));
+        std::fs::create_dir_all(&cache).unwrap();
+        let (pulled, step) = (
+            root.join("layers").join(key(1)),
+            root.join("layers").join(key(2)),
+        );
+        for dir in [&pulled, &step] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let view = pulled.join(PULLED_DISK);
+        let layout = crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT;
+        crate::registry::write_vk_ro_img(&view, 1 << 20, layout, &cache, &[]).unwrap();
+        let disk = step.join(BUILT_DISK);
+        crate::qcow2::create_overlay(&disk, &view).unwrap();
+
+        let made_over = Dir::open(&cache).unwrap();
+        let refs = Refs::default();
+        refs.reference_chain(&root, &disk).unwrap();
+        std::fs::rename(&cache, &away).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        // A later build step references the chain again, and a bundle takes the build's.
+        refs.reference_chain(&root, &disk).unwrap();
+        let bundle = Refs::with_dirs_of(&refs);
+        bundle.reference_chain(&root, &disk).unwrap();
+        for refs in [&refs, &bundle] {
+            let held = refs.chunk_dirs().open(&view, &cache).unwrap();
+            assert!(held.same(&made_over).unwrap());
+        }
+        let held = bundle.into_held();
+        assert_eq!(held.guards.len(), 2);
+        assert!(
+            held.chunk_dirs
+                .get(&view)
+                .unwrap()
+                .same(&made_over)
+                .unwrap()
+        );
+
+        refs.release(&pulled);
+        assert!(refs.chunk_dirs().is_empty());
+        // The pull's own directory comes before the path.
+        refs.read_from(&view, Arc::new(Dir::open(&away).unwrap()));
+        refs.reference_chain(&root, &disk).unwrap();
+        assert!(
+            refs.chunk_dirs()
+                .get(&view)
+                .unwrap()
+                .same(&made_over)
+                .unwrap()
+        );
+    }
+
+    /// A disk that names a pulled layer through an alias of the cache reads it from the
+    /// directory held for the layer already, and the layer is one whatever its name: released,
+    /// it is forgotten under both.
+    #[test]
+    fn a_layer_named_through_an_alias_keeps_its_chunk_directory() {
+        let root = vk_testtmp::Scratch::dir("vk-wincache-chunk-alias");
+        let (cache, away) = (root.join("registry/chunks"), root.join("away"));
+        std::fs::create_dir_all(&cache).unwrap();
+        let pulled = root.join("layers").join(key(1));
+        std::fs::create_dir_all(&pulled).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(root.join("layers"), &alias).unwrap();
+        let view = pulled.join(PULLED_DISK);
+        let layout = crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT;
+        crate::registry::write_vk_ro_img(&view, 1 << 20, layout, &cache, &[]).unwrap();
+        let by_alias = alias.join(key(1)).join(PULLED_DISK);
+        let disk = root.join("disk.qcow2");
+        crate::qcow2::create_overlay(&disk, &by_alias).unwrap();
+
+        let made_over = Dir::open(&cache).unwrap();
+        let refs = Refs::default();
+        refs.reference_chain(&root, &view).unwrap();
+        std::fs::rename(&cache, &away).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        refs.reference_chain(&root, &disk).unwrap();
+        for view in [&view, &by_alias] {
+            let dir = refs.chunk_dirs().open(view, &cache).unwrap();
+            assert!(dir.same(&made_over).unwrap(), "{}", view.display());
+        }
+        refs.release(&pulled);
+        assert!(refs.chunk_dirs().is_empty());
+        refs.reference_chain(&root, &disk).unwrap();
+        refs.release(&pulled);
+        assert!(refs.chunk_dirs().is_empty());
     }
 
     /// A part of the cache behind a link that leads nowhere concerns only the disks standing on
@@ -2233,7 +2456,7 @@ mod tests {
             with_link(&layers, to, || {
                 let refs = Refs::default();
                 refs.reference_reached(&root, &elsewhere, || {}).unwrap();
-                assert_eq!(refs.into_guards().len(), 0);
+                assert_eq!(refs.into_held().guards.len(), 0);
                 let refs = Refs::default();
                 assert!(refs.reference_reached(&root, &over, || {}).is_err());
             });
@@ -2351,7 +2574,7 @@ mod tests {
         std::fs::write(step.join("raw.img"), vec![0u8; 512]).unwrap();
         let refs = Refs::default();
         refs.reference_chain(&root, &step.join("raw.img")).unwrap();
-        assert_eq!(refs.into_guards().len(), 1);
+        assert_eq!(refs.into_held().guards.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2528,9 +2751,9 @@ mod tests {
         let build = std::thread::spawn(move || {
             let refs = Refs::default();
             let taken = Referenced::take_in(hooked, &key)?;
-            refs.0.borrow_mut().insert(entry.clone(), taken);
+            refs.entries.borrow_mut().insert(entry.clone(), taken);
             refs.reference_chain(&from, &entry.join(BUILT_DISK))
-                .map(|()| refs.into_guards().len())
+                .map(|()| refs.into_held().guards.len())
         });
         // Dropped unsent, had the lock not been held.
         waiting.recv().expect("a reference waits for the sweep");
@@ -2809,9 +3032,93 @@ mod tests {
             let refs = Refs::default();
             refs.reference_chain(&root, disk).unwrap();
             assert!(refs.holds(view.parent().unwrap()), "{disk:?}");
+            // By its name in the cache, which releasing the layer forgets.
+            assert!(refs.chunk_dirs().get(&view).is_some());
+            refs.release(view.parent().unwrap());
+            assert!(refs.chunk_dirs().is_empty());
         }
         let endless = link(&bundle.join("endless"), "endless");
         assert!(Refs::default().reference_chain(&root, &endless).is_err());
+    }
+
+    /// A view is read from the directory it was referenced over by the name the chain gives it,
+    /// though what led from the cache to it does no more.
+    #[test]
+    fn a_view_is_read_from_what_it_was_referenced_over_once_its_alias_changed() {
+        let tmp = vk_testtmp::Scratch::dir("wincache-changed-alias");
+        let root = tmp.join("root");
+        let (volume, other) = (tmp.join("volume"), tmp.join("other"));
+        for dir in [&volume, &other, &root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let layers = root.join(LAYERS);
+        std::os::unix::fs::symlink(&volume, &layers).unwrap();
+        let chunks = root.join("registry/chunks");
+        std::fs::create_dir_all(&chunks).unwrap();
+        let view = volume.join(key(1)).join(PULLED_DISK);
+        let layout = crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT;
+        crate::registry::write_vk_ro_img(&view, 1 << 20, layout, &chunks, &[]).unwrap();
+        let disk = tmp.join("disk.qcow2");
+        crate::qcow2::create_overlay(&disk, &view).unwrap();
+
+        let refs = Refs::default();
+        refs.reference_chain(&root, &disk).unwrap();
+        let referenced = Dir::open(&chunks).unwrap();
+        std::fs::remove_file(&layers).unwrap();
+        std::os::unix::fs::symlink(&other, &layers).unwrap();
+        std::fs::rename(&chunks, tmp.join("away")).unwrap();
+        std::fs::create_dir(&chunks).unwrap();
+
+        // As the VM's disks are matched to what is held for them.
+        let end = crate::qcow2::chain_end(&disk).unwrap();
+        let dirs = refs.chunk_dirs().only([end.clone()]);
+        let read = dirs.get(&end).expect("held by the name the chain gives it");
+        assert!(read.same_mount(&referenced).unwrap());
+    }
+
+    /// A pulled layer's chunks are read through a link in place of the cache's `registry`, as
+    /// they are pulled and swept, and not through one in place of its chunks. A view over a
+    /// registry's own store is read as that one is named.
+    #[test]
+    fn a_linked_chunk_directory_is_not_read_through() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-linked-chunks");
+        let (root, store) = (tmp.join("root"), tmp.join("store"));
+        let tier = tmp.join("tier");
+        for dir in [&store, &tier.join("chunks"), &root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&tier, root.join(TIER)).unwrap();
+        let alias = tmp.join("alias");
+        std::os::unix::fs::symlink(&store, &alias).unwrap();
+        let view = |n, over: &Path| {
+            let view = root.join(LAYERS).join(key(n)).join(PULLED_DISK);
+            let layout = crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT;
+            crate::registry::write_vk_ro_img(&view, 1 << 20, layout, over, &[]).unwrap();
+            view
+        };
+        let read = |view: &Path| {
+            let refs = Refs::default();
+            refs.reference_chain(&root, view)?;
+            anyhow::Ok(Arc::clone(refs.chunk_dirs().get(view).unwrap()))
+        };
+        let (pulled, local) = (view(1, &root.join("registry/chunks")), view(2, &alias));
+        let chunks = Dir::open(&tier.join("chunks")).unwrap();
+        assert!(read(&pulled).unwrap().same(&chunks).unwrap());
+        std::fs::rename(tier.join("chunks"), tmp.join("moved")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("moved"), tier.join("chunks")).unwrap();
+        let err = read(&pulled).unwrap_err();
+        assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
+        let store = Dir::open(&store).unwrap();
+        assert!(read(&local).unwrap().same(&store).unwrap());
+
+        // Nor is the cache's own store needed to read one, or a cache.
+        std::fs::rename(&tier, tmp.join("unmounted")).unwrap();
+        assert!(read(&local).unwrap().same(&store).unwrap());
+        assert!(read(&pulled).is_err());
+        let outside = tmp.join(PULLED_DISK);
+        std::fs::rename(&local, &outside).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(read(&outside).unwrap().same(&store).unwrap());
     }
 
     /// Unreadable media, ISOs and stray dotted files cannot back other entries or block
@@ -3287,15 +3594,24 @@ mod tests {
         let (root, held) = (tmp.join("root"), tmp.join("held"));
         let [_, unread] = read_and_unread(&root);
         let pull = hold_chunks(&root).unwrap();
-        pull.still_there().unwrap();
+        let from = pull.cache.dir().unwrap();
+        pull.still_there(&from).unwrap();
+        // The chunks replaced alone.
+        let chunks = root.join("registry/chunks");
+        std::fs::rename(&chunks, tmp.join("chunks")).unwrap();
+        std::fs::create_dir(&chunks).unwrap();
+        assert!(pull.still_there(&from).is_err());
+        std::fs::remove_dir(&chunks).unwrap();
+        std::fs::rename(tmp.join("chunks"), &chunks).unwrap();
+        pull.still_there(&from).unwrap();
         std::fs::rename(&root, &held).unwrap();
-        let err = pull.still_there().unwrap_err();
+        let err = pull.still_there(&from).unwrap_err();
         assert!(
             format!("{err:#}").contains("replaced or removed"),
             "{err:#}"
         );
         read_and_unread(&root);
-        assert!(pull.still_there().is_err());
+        assert!(pull.still_there(&from).is_err());
         let (idle, now) = (
             std::time::Duration::from_secs(60),
             std::time::SystemTime::now(),
@@ -3326,7 +3642,8 @@ mod tests {
         let decoy = first.path().join("theirs");
         std::fs::create_dir_all(&decoy).unwrap();
         write_new(first.dir(), "complete", 0o666, b"").unwrap();
-        let err = held.publish(&first, &Refs::default()).unwrap_err();
+        let from = held.cache.dir().unwrap();
+        let err = held.publish(&first, from, &Refs::default()).unwrap_err();
         assert!(
             format!("{err:#}").contains("replaced or removed"),
             "{err:#}"
@@ -3374,13 +3691,51 @@ mod tests {
         // Pulled into the directory there now, which the reference is not in.
         let held = hold_chunks(&root).unwrap();
         let pulled = held.scratch(LAYERS, &key(1)).unwrap();
-        replaced(held.publish(&pulled, &refs).unwrap_err());
+        let from = held.cache.dir().unwrap();
+        replaced(held.publish(&pulled, Arc::clone(&from), &refs).unwrap_err());
         assert!(!entry.exists() && !away.join(key(1)).exists());
         // Made again by a build that references it there.
         let refs = Refs::default();
         refs.reference(&entry).unwrap();
-        held.publish(&pulled, &refs).unwrap();
+        held.publish(&pulled, from, &refs).unwrap();
         assert!(entry.exists());
+    }
+
+    /// Of two pulls of one entry, the one published first is what is there: the other reads
+    /// what that one's view names, not the directory it pulled its own chunks into.
+    #[test]
+    fn a_pull_published_second_reads_the_first_s_chunks() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-second");
+        let root = tmp.join("root");
+        let theirs = tmp.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let held = hold_chunks(&root).unwrap();
+        let ours = held.cache.dir().unwrap();
+        let entry = root.join(LAYERS).join(key(1));
+        let view = |scratch: &Scratch, cache: &Path| {
+            let layout = crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT;
+            let at = scratch.path().join(PULLED_DISK);
+            crate::registry::write_vk_ro_img(&at, 1 << 20, layout, cache, &[]).unwrap();
+        };
+        let mine = held.scratch(LAYERS, &key(1)).unwrap();
+        view(&mine, ours.shown());
+        let first = Scratch::beside(&entry).unwrap();
+        view(&first, &theirs);
+        assert!(first.publish().unwrap());
+        let refs = Refs::default();
+        held.publish(&mine, Arc::clone(&ours), &refs).unwrap();
+        refs.reference_chain(&root, &layer_disk(&entry).unwrap())
+            .unwrap();
+        let dirs = refs.chunk_dirs();
+        let read = dirs.get(&entry.join(PULLED_DISK)).unwrap();
+        assert!(read.same(&Dir::open(&theirs).unwrap()).unwrap());
+        // Alone, it reads its own.
+        let other = held.scratch(LAYERS, &key(2)).unwrap();
+        view(&other, &theirs);
+        held.publish(&other, Arc::clone(&ours), &refs).unwrap();
+        let read = refs.chunk_dirs();
+        let read = read.get(&root.join(LAYERS).join(key(2)).join(PULLED_DISK));
+        assert!(read.unwrap().same(&ours).unwrap());
     }
 
     /// An attempt's directory replaced while a step runs: what vk writes and removes when it is
@@ -3454,8 +3809,8 @@ mod tests {
         for (scratch, content) in [(&first, "first"), (&second, "second")] {
             write_new(scratch.dir(), "f", 0o666, content.as_bytes()).unwrap();
         }
-        first.publish().unwrap();
-        second.publish().unwrap();
+        assert!(first.publish().unwrap());
+        assert!(!second.publish().unwrap());
         assert!(!first.path().exists() && !second.path().exists());
         assert_eq!(std::fs::read_to_string(entry.join("f")).unwrap(), "first");
         assert!(theirs.join("theirs").exists());
@@ -3571,8 +3926,7 @@ mod tests {
         write_new(first.dir(), "f", 0o666, b"").unwrap();
         let second = make().unwrap();
         assert!(first.path().join("f").exists() && second.path().exists());
-        first.publish().unwrap();
-        second.publish().unwrap();
+        assert!(first.publish().unwrap() && !second.publish().unwrap());
 
         // With the directory of its kind gone, it fails.
         std::fs::remove_dir_all(&layers).unwrap();

@@ -9,12 +9,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use anyhow::{Context, Result};
 use vk_core::addr::SocketAddr;
 // The deterministic MAC for a switch address (`52:54:00` + the low three octets), the
 // identity the switch's per-MAC DHCP reservations and this module's NICs agree on.
 use vk_core::net::mac_for_ip;
+use vk_fs::Dir;
+use vk_ro_img::ChunkDirs;
 
 /// Env var carrying the JSON `VmSpec` to a libkrun boot child. It rides the environment
 /// (not argv) so `ps aux` shows just the VM's process name; its presence also selects the
@@ -906,6 +909,15 @@ pub struct VmSpec {
     /// `flock` locks on `disk` volumes and persistent bundle disks until the VMM exits.
     #[serde(default)]
     pub pass_fds: Vec<i32>,
+    /// The directories the chunks of the `.vk_ro_img` views in the disks' chains are read
+    /// from, held by whoever made or checked the views. [`Libkrun`] has the VMM inherit those
+    /// its disks stand on ([`Self::chunk_fds`]). The VMM opens the path a view's manifest gives when the view is
+    /// not in here.
+    #[serde(skip)]
+    pub chunk_dirs: ChunkDirs,
+    /// Those of [`Self::chunk_dirs`] the VMM inherits. Set by [`Libkrun`] alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_fds: Vec<ChunkFd>,
     /// Process name for the VMM subprocess: sets `comm` (top/htop, 15-char capped) and
     /// argv[0] (`ps aux`). Derived from `--vm-name` (default `vk:{name}`) via
     /// [`resolve_proc_name`].
@@ -996,6 +1008,146 @@ pub struct VmSpec {
     pub bios_nt5: bool,
 }
 
+/// A directory of [`VmSpec::chunk_dirs`], inherited by the VMM.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChunkFd {
+    /// The view read from it, as the disk or the overlay over it names it.
+    pub view: PathBuf,
+    /// The path it was opened at, for messages.
+    pub dir: PathBuf,
+    /// The descriptor, shared by the views of one directory.
+    pub fd: i32,
+    /// The directory it is of, for the process that takes it to tell.
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// `dirs` as a process inherits them ([`inherit_chunk_dirs`]), for it to take
+/// ([`take_chunk_dirs`]).
+pub fn chunk_fds(dirs: &ChunkDirs) -> Result<Vec<ChunkFd>> {
+    use std::os::fd::AsRawFd;
+
+    dirs.iter()
+        .map(|(view, dir)| {
+            let shown = dir.shown();
+            let st = dir
+                .stat()
+                .with_context(|| format!("looking at {}", shown.display()))?;
+            Ok(ChunkFd {
+                view: view.to_path_buf(),
+                dir: shown.to_path_buf(),
+                fd: dir.as_raw_fd(),
+                dev: st.dev,
+                ino: st.ino,
+            })
+        })
+        .collect()
+}
+
+/// Have the process `cmd` starts inherit `dirs`, at the numbers they have here. The command
+/// holds them for as long as it lives.
+pub fn inherit_chunk_dirs(cmd: &mut Command, dirs: ChunkDirs) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    if dirs.is_empty() {
+        return;
+    }
+    // SAFETY: the hook only reads the directories it owns and calls fcntl(2), which is
+    // async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            dirs.iter()
+                .try_for_each(|(_, dir)| crate::kmods::inherit(dir.as_raw_fd()))
+        })
+    };
+}
+
+/// The directories this process inherited as `fds`, which are close-on-exec again and belong to
+/// what this returns. To call before anything else is opened or started. Each must be inherited,
+/// so none is taken twice, and the directory it was handed over as, and a view has one; if not,
+/// none is taken or closed.
+pub fn take_chunk_dirs(fds: &[ChunkFd]) -> Result<ChunkDirs> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let mut views = std::collections::HashMap::new();
+    for ChunkFd {
+        view,
+        dir,
+        fd,
+        dev,
+        ino,
+    } in fds
+    {
+        let mut ours = || {
+            // SAFETY: F_GETFD reads a descriptor's flags and touches no memory.
+            let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if flags & libc::FD_CLOEXEC != 0 {
+                return Err(std::io::Error::other("not inherited"));
+            }
+            // SAFETY: a zeroed stat is a valid value for fstat to overwrite.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: fstat writes only into `st`.
+            if unsafe { libc::fstat(*fd, &mut st) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if (st.st_dev, st.st_ino) != (*dev, *ino) {
+                return Err(std::io::Error::other("another file"));
+            }
+            if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            // Under the name `ChunkDirs` has it by.
+            match views.insert(std::path::absolute(view)?, (*dev, *ino)) {
+                Some(other) if other != (*dev, *ino) => {
+                    Err(std::io::Error::other("handed over with another one"))
+                }
+                _ => Ok(()),
+            }
+        };
+        ours().with_context(|| {
+            let (view, dir) = (view.display(), dir.display());
+            format!("the chunk directory {dir} handed over for {view}")
+        })?;
+    }
+    let mut dirs = ChunkDirs::default();
+    let mut taken = std::collections::HashMap::<i32, Arc<Dir>>::new();
+    for ChunkFd { view, dir, fd, .. } in fds {
+        let held = match taken.get(fd) {
+            Some(held) => Arc::clone(held),
+            None => {
+                // SAFETY: the directory this process inherited, as seen above, and taken once.
+                let fd = unsafe { OwnedFd::from_raw_fd(*fd) };
+                Arc::new(Dir::from_fd(fd, dir.clone())?)
+            }
+        };
+        taken.insert(*fd, Arc::clone(&held));
+        dirs.insert(view, held);
+    }
+    Ok(dirs)
+}
+
+/// The directories of `spec.chunk_dirs` its disks stand on, each under the name the chain has for
+/// the view: a build holds those of all its stages, more than one VM is to be told of. Only a
+/// disk attached as a qcow2 has a chain.
+pub(crate) fn spec_chunk_dirs(spec: &VmSpec) -> Result<ChunkDirs> {
+    if spec.chunk_dirs.is_empty() {
+        return Ok(ChunkDirs::default());
+    }
+    let mut views = Vec::new();
+    for disk in &spec.disks {
+        match disk.format {
+            DiskFormat::Raw => {}
+            DiskFormat::VkLazyChunks => views.push(disk.path.clone()),
+            DiskFormat::Qcow2 => views.push(vk_disk::qcow2::chain_end(&disk.path)?),
+        }
+    }
+    Ok(spec.chunk_dirs.only(views))
+}
+
 impl VmSpec {
     /// Clone the spec for relaunch, clearing only [`VmSpec::bios_cdroms`] unless
     /// [`VmSpec::bios_cdroms_kept`] is set.
@@ -1018,8 +1170,9 @@ fn default_rng() -> bool {
 /// can be held across the async boot-wait loop (the multi-threaded runtime).
 pub trait Vmm: Send {
     /// Build the un-spawned [`Command`] that boots `spec`. Only arguments are set;
-    /// the caller owns stdio and spawn/lifecycle semantics.
-    fn command(&self, spec: &VmSpec) -> Command;
+    /// the caller owns stdio and spawn/lifecycle semantics. Fails when a disk's chain cannot be
+    /// read to tell which of its chunk directories the VM needs.
+    fn command(&self, spec: &VmSpec) -> Result<Command>;
 
     /// Backend name, for user-facing log lines.
     fn name(&self) -> &'static str;
@@ -1032,7 +1185,7 @@ pub trait Vmm: Send {
 pub struct Libkrun;
 
 impl Vmm for Libkrun {
-    fn command(&self, spec: &VmSpec) -> Command {
+    fn command(&self, spec: &VmSpec) -> Result<Command> {
         use std::os::unix::process::CommandExt;
 
         // Attach the module disk before serializing the boot spec if it fits.
@@ -1040,6 +1193,11 @@ impl Vmm for Libkrun {
         let (spec, modules) = match &modules {
             Some((with_modules, fd)) => (with_modules, Some(*fd)),
             None => (spec, None),
+        };
+        let dirs = spec_chunk_dirs(spec)?;
+        let spec = &VmSpec {
+            chunk_fds: chunk_fds(&dirs)?,
+            ..spec.clone()
         };
         let json = serde_json::to_string(spec).expect("serializing VmSpec to JSON");
         // self_exe() is always the running binary — never a different `vk` resolved
@@ -1054,13 +1212,14 @@ impl Vmm for Libkrun {
             // SAFETY: the hook only calls fcntl(2), which is async-signal-safe.
             unsafe { cmd.pre_exec(move || crate::kmods::inherit(fd)) };
         }
+        inherit_chunk_dirs(&mut cmd, dirs);
         // A quiet run's VMM is quiet too; set here so no other child inherits it.
         if crate::quiet::on() {
             cmd.env(crate::quiet::ENV, "1");
         } else {
             cmd.env_remove(crate::quiet::ENV);
         }
-        cmd
+        Ok(cmd)
     }
 
     fn name(&self) -> &'static str {

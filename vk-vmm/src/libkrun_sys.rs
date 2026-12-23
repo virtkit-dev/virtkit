@@ -33,6 +33,7 @@ use krun::{
     VmmBuilder, VmmError, VmmHandle, VsockDevice, port_io,
 };
 use vk_core::unixpath::SocketPath;
+use vk_ro_img::ChunkDirs;
 
 use crate::vmm::{Disk, DiskSync, FsShare, Net, VmSpec};
 
@@ -183,7 +184,12 @@ fn agent_socket(ports: &[crate::vmm::VsockPort]) -> Option<&Path> {
 /// Boot `spec` under libkrun in this process, resuming `spec.restore_from` only when `restore`.
 /// Returns only if setup fails; once the guest runs, libkrun ends the process with its exit
 /// code.
-fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
+fn boot(
+    spec: &VmSpec,
+    chunk_dirs: &ChunkDirs,
+    tap_fd: Option<&OwnedFd>,
+    restore: bool,
+) -> Result<()> {
     // Before any thread exists, so every thread libkrun spawns inherits the mask and the
     // signal stays pending for the power-button thread.
     block_sigterm();
@@ -256,7 +262,7 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
     devices.add(console.build().map_err(krun("console"))?);
 
     for (i, disk) in spec.disks.iter().enumerate() {
-        devices.add(block_device(i, disk, &mut sockets)?);
+        devices.add(block_device(i, disk, chunk_dirs, &mut sockets)?);
     }
     for share in &spec.shares {
         devices.add(fs_device(share)?);
@@ -460,7 +466,14 @@ fn boot(spec: &VmSpec, tap_fd: Option<&OwnedFd>, restore: bool) -> Result<()> {
     bail!("libkrun: the VM event loop ended before the guest exited")
 }
 
-fn block_device(index: usize, disk: &Disk, sockets: &mut Vec<SocketPath>) -> Result<BlockDevice> {
+/// The device of `disk`, the guest's `index`th. The chunks of the views it stands on are read
+/// from `chunk_dirs`.
+fn block_device(
+    index: usize,
+    disk: &Disk,
+    chunk_dirs: &ChunkDirs,
+    sockets: &mut Vec<SocketPath>,
+) -> Result<BlockDevice> {
     let id = format!("vd{}", disk_letter(index)?);
     let format = match disk.format {
         crate::vmm::DiskFormat::Raw => DiskFormat::Raw,
@@ -483,6 +496,7 @@ fn block_device(index: usize, disk: &Disk, sockets: &mut Vec<SocketPath>) -> Res
         block.set_dirty_control_socket(path_str(socket.as_path())?);
         sockets.push(socket);
     }
+    block.set_chunk_dirs(chunk_dirs.clone());
     Ok(block)
 }
 
@@ -706,6 +720,8 @@ fn refresh_boot_disk(spec: &VmSpec) -> Result<()> {
 /// immediately. SIGKILL ends only the keeper, so the child receives SIGTERM and can keep
 /// running until the guest powers off or its grace expires. Returns the process exit code.
 pub fn keep(spec: &VmSpec) -> Result<i32> {
+    // Every boot's, whose process inherits them by the fork.
+    let chunk_dirs = crate::vmm::take_chunk_dirs(&spec.chunk_fds)?;
     // Claim the actual queue before any guest boots. Keep it across resets too: each boot
     // inherits this open description, so another VMM cannot take the tap in between.
     let tap_fd = match &spec.net {
@@ -716,7 +732,7 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
         // No in-place reboot: boot once. `boot` execs libkrun and never returns on a
         // normal end (libkrun `_exit`s with the guest's code), so this is effectively
         // the whole process; a return here means setup failed before the guest ran.
-        boot(spec, tap_fd.as_ref(), true)?;
+        boot(spec, &chunk_dirs, tap_fd.as_ref(), true)?;
         return Ok(0);
     }
 
@@ -783,7 +799,7 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
             }
-            let code = match boot(spec, tap_fd.as_ref(), restore) {
+            let code = match boot(spec, &chunk_dirs, tap_fd.as_ref(), restore) {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("virtkit: libkrun boot: {e:#}");
@@ -969,11 +985,258 @@ fn wait_for(pid: i32) -> Wait {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        KRUN_EXIT_GUEST_RESET, KernelFormat, Wait, agent_socket, console_cmdline,
-        detect_kernel_format, disk_letter, mem_mib, reboots,
-    };
-    use crate::vmm::VsockPort;
+    use super::*;
+    use crate::vmm::{ChunkFd, VsockPort};
+    use std::sync::Arc;
+    use vk_fs::Dir;
+
+    /// A VM's disks read the chunks of the views they stand on, at any depth, from the
+    /// directories their producer held, though the paths the views give were taken by others
+    /// since: chunks of the same names and lengths, other bytes. The VMM is this test, run
+    /// again as its command. It is handed what its disks need alone, each directory once, and
+    /// leaves nothing of it to what it may run.
+    #[test]
+    fn the_vmm_reads_the_producers_chunk_directories() {
+        const TEST: &str = "libkrun_sys::tests::the_vmm_reads_the_producers_chunk_directories";
+        const SIZE: u64 = 64 << 10;
+        let digest = [0xab; 32];
+        if let Ok(json) = std::env::var(crate::vmm::BOOT_SPEC_ENV) {
+            let spec: VmSpec = serde_json::from_str(&json).unwrap();
+            let mut fds: Vec<_> = spec.chunk_fds.iter().map(|c| c.fd).collect();
+            assert_eq!(fds.len(), 3, "the views of the three disks held for");
+            fds.sort_unstable();
+            fds.dedup();
+            assert_eq!(fds.len(), 2, "two of them in one directory");
+            let dirs = crate::vmm::take_chunk_dirs(&spec.chunk_fds).unwrap();
+            for fd in fds {
+                // SAFETY: fcntl on a descriptor number.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+            }
+            // As the keeper boots a guest that resets: the directories serve every boot.
+            for _ in 0..2 {
+                for (i, disk) in spec.disks.iter().enumerate() {
+                    let block = block_device(i, disk, &dirs, &mut Vec::new()).unwrap();
+                    let view = vk_disk::qcow2::chain_end(&disk.path).unwrap();
+                    let manifest = vk_disk::qcow2::ViewManifest::read(&view).unwrap();
+                    let dir = (block.chunk_dirs().open(&view, manifest.cache_dir())).unwrap();
+                    let chunks = vk_ro_img::Chunks::new(dir, vk_ro_img::LAYOUT_FLAT);
+                    let mut file = chunks.open(vk_ro_img::CODEC_RAW, &digest).1.unwrap();
+                    let mut read = String::new();
+                    std::io::Read::read_to_string(&mut file, &mut read).unwrap();
+                    println!("{} reads {read}", disk.path.file_stem().unwrap().display());
+                }
+            }
+            // The device opens on them alone: a view over a directory that is missing does not.
+            for (i, disk) in spec.disks.iter().enumerate() {
+                let view = vk_disk::qcow2::chain_end(&disk.path).unwrap();
+                let manifest = vk_disk::qcow2::ViewManifest::read(&view).unwrap();
+                let _ = std::fs::remove_dir_all(manifest.cache_dir());
+                let opened = |dirs| {
+                    let block = block_device(i, disk, dirs, &mut Vec::new()).unwrap();
+                    block.open().is_ok()
+                };
+                assert_eq!(
+                    opened(&dirs),
+                    dirs.get(&view).is_some(),
+                    "{}",
+                    disk.path.display()
+                );
+                assert!(!opened(&ChunkDirs::default()));
+            }
+            return;
+        }
+
+        let tmp = vk_testtmp::Scratch::dir("chunk-dirs-handed-over");
+        let fill = |cache: &Path, text: &str| {
+            std::fs::create_dir(cache).unwrap();
+            std::fs::write(cache.join(vk_ro_img::hex(&digest)), text).unwrap();
+        };
+        let mut spec = bare_spec();
+        for name in ["one", "two", "path", "undisked"] {
+            fill(&tmp.join(format!("{name}.cache")), name);
+        }
+        let open = |cache: &str| Arc::new(Dir::open(&tmp.join(cache)).unwrap());
+        for (disk, cache, held) in [
+            ("one", "one.cache", true),
+            ("two", "two.cache", true),
+            // Another view in the first's directory.
+            ("shared", "one.cache", true),
+            ("path", "path.cache", false),
+            // Another stage's of the build, which this VM has no disk on.
+            ("undisked", "undisked.cache", true),
+        ] {
+            let view = tmp.join(format!("{disk}.vk_ro_img"));
+            let layout = vk_ro_img::LAYOUT_FLAT;
+            vk_disk::vk_ro_img::write_vk_ro_img(&view, SIZE, layout, &tmp.join(cache), &[])
+                .unwrap();
+            if held {
+                spec.chunk_dirs.insert(&view, open(cache));
+            }
+            let mut top = view;
+            // One of them two overlays deep.
+            let lower = (disk == "two").then_some("lower");
+            for name in lower.into_iter().chain([disk]) {
+                let overlay = tmp.join(format!("{name}.qcow2"));
+                vk_disk::qcow2::create_overlay(&overlay, &top).unwrap();
+                top = overlay;
+            }
+            if disk != "undisked" {
+                spec.disks.push(Disk::for_image(top, true).unwrap());
+            }
+        }
+
+        let mut cmd = crate::vmm::Vmm::command(&crate::vmm::Libkrun, &spec).unwrap();
+        // The command alone holds the directories now.
+        drop(spec);
+        for name in ["one", "two", "path"] {
+            let cache = tmp.join(format!("{name}.cache"));
+            std::fs::rename(&cache, tmp.join(format!("{name}.away"))).unwrap();
+            fill(&cache, "decoy");
+        }
+        let out = cmd.args(["--exact", TEST, "--nocapture"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // What is not handed over is read by path.
+        for line in [
+            "one reads one",
+            "two reads two",
+            "shared reads one",
+            "path reads decoy",
+        ] {
+            assert_eq!(said.matches(line).count(), 2, "{line}: {said}");
+        }
+    }
+
+    /// A raw disk has no backing chain, whatever a guest wrote into it, and a chain that cannot
+    /// be read is an error.
+    #[test]
+    fn only_a_qcow2_disk_is_followed_to_its_view() {
+        let tmp = vk_testtmp::Scratch::dir("vmm-chains");
+        let view = tmp.join("disk.vk_ro_img");
+        vk_disk::vk_ro_img::write_vk_ro_img(&view, 1 << 16, 0, &tmp, &[]).unwrap();
+        let overlay = |name: &str| {
+            let at = tmp.join(name);
+            vk_disk::qcow2::create_overlay(&at, &view).unwrap();
+            at
+        };
+        let mut spec = bare_spec();
+        spec.chunk_dirs
+            .insert(&view, Arc::new(Dir::open(&tmp).unwrap()));
+        spec.disks = vec![Disk::raw(overlay("artifact.img"), false)];
+        assert!(crate::vmm::spec_chunk_dirs(&spec).unwrap().is_empty());
+        spec.disks
+            .push(Disk::for_image(overlay("os.qcow2"), true).unwrap());
+        assert!(!crate::vmm::spec_chunk_dirs(&spec).unwrap().is_empty());
+        std::fs::remove_file(&view).unwrap();
+        assert!(crate::vmm::spec_chunk_dirs(&spec).is_err());
+        assert!(crate::vmm::Vmm::command(&crate::vmm::Libkrun, &spec).is_err());
+        // With nothing held, the VMM is left to say it.
+        spec.chunk_dirs = ChunkDirs::default();
+        assert!(crate::vmm::Vmm::command(&crate::vmm::Libkrun, &spec).is_ok());
+    }
+
+    /// Only the directories handed over are taken, and once: a descriptor that is not open, was
+    /// opened since, or is of something else fails the boot rather than read another cache, and
+    /// is left to whoever has it.
+    #[test]
+    fn a_chunk_directory_is_taken_only_if_it_is_the_one_handed_over() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let take = |fds: &[ChunkFd]| crate::vmm::take_chunk_dirs(fds);
+        let open = |fd: i32| {
+            // SAFETY: fcntl on a descriptor number.
+            unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+        };
+        assert!(
+            take(&bare_spec().chunk_fds).unwrap().is_empty(),
+            "an older spec"
+        );
+
+        let tmp = vk_testtmp::Scratch::dir("chunk-dirs-taken");
+        let (own, other) = (tmp.join("own"), tmp.join("other"));
+        for dir in [&own, &other] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let dir = Dir::open(&own).unwrap();
+        // As a child inherits it.
+        let inherited = |file: &dyn AsRawFd| {
+            let fd = file.as_raw_fd();
+            crate::kmods::inherit(fd).unwrap();
+            fd
+        };
+        let mut dirs = ChunkDirs::default();
+        dirs.insert(
+            &tmp.join("view.vk_ro_img"),
+            Arc::new(dir.try_clone().unwrap()),
+        );
+        let [good] = &crate::vmm::chunk_fds(&dirs).unwrap()[..] else {
+            panic!("one directory")
+        };
+        let of = |fd| ChunkFd { fd, ..good.clone() };
+        let refused = |fds: &[ChunkFd]| {
+            let err = format!("{:#}", take(fds).unwrap_err());
+            assert!(err.contains("own handed over"), "{err}");
+        };
+        refused(&[of(-1)]);
+        // Opened here: close-on-exec.
+        refused(std::slice::from_ref(good));
+        let other = Dir::open(&other).unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        for fd in [inherited(&other), inherited(&file)] {
+            refused(&[of(fd)]);
+            assert!(open(fd), "not ours to close");
+        }
+        // Handed over as what it is, but no directory.
+        let id = file.metadata().unwrap();
+        refused(&[ChunkFd {
+            dev: id.dev(),
+            ino: id.ino(),
+            ..of(file.as_raw_fd())
+        }]);
+        assert!(open(file.as_raw_fd()));
+        // None is taken with one that is wrong beside it.
+        inherited(&dir);
+        refused(&[of(dir.as_raw_fd()), of(other.as_raw_fd())]);
+        assert!(open(dir.as_raw_fd()));
+        // Two directories for one view, under two spellings.
+        let id = std::fs::metadata(tmp.join("other")).unwrap();
+        let second = ChunkFd {
+            view: tmp.join("./view.vk_ro_img"),
+            dev: id.dev(),
+            ino: id.ino(),
+            ..of(other.as_raw_fd())
+        };
+        refused(&[of(dir.as_raw_fd()), second]);
+        assert!(open(dir.as_raw_fd()) && open(other.as_raw_fd()));
+        let fd = dir.as_fd().try_clone_to_owned().unwrap().into_raw_fd();
+        crate::kmods::inherit(fd).unwrap();
+        let _taken = take(&[of(fd)]).unwrap();
+        refused(&[of(fd)]);
+    }
+
+    /// A spec as an older `vk` would write it, with no disk.
+    fn bare_spec() -> VmSpec {
+        serde_json::from_value(serde_json::json!({
+            "kernel": "",
+            "cmdline": "",
+            "disks": [],
+            "initramfs": null,
+            "shares": [],
+            "vsock_ports": [],
+            "cpus": 1,
+            "mem": "1G",
+            "net": "None",
+            "balloon": false,
+            "serial_log": "/dev/null",
+            "control": "/dev/null",
+        }))
+        .unwrap()
+    }
 
     #[test]
     fn the_agent_is_behind_the_first_listening_port() {

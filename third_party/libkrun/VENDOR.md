@@ -275,7 +275,9 @@ reader of the format. New in this tree. Covered by
 opened once, with the disk, and every look for a chunk starts from that descriptor: a chunk's
 digest is not checked, so another directory put at the path must not be read.
 `BlockDevice::set_chunk_dirs` (Rust API only) hands over directories already open, by the path
-of the view, in place of the paths the manifests give. A view over a missing directory now
+of the view, in place of the paths the manifests give; `BlockDevice::chunk_dirs` returns them, and
+`BlockDevice::open` makes the device without a VM.
+A view over a missing directory now
 fails the disk's open. `vk-fs`, below `vk-ro-img`, builds for Linux only, so `blk` does too. New
 in this tree. Covered by `chunks_come_from_the_directory_attached_to`,
 `a_chain_reads_the_chunk_directories_handed_over` and

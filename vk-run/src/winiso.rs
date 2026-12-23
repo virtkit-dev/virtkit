@@ -1089,7 +1089,7 @@ fn remote_base(rg: &crate::config::Registry, dir: &Path, key: &str) -> Lookup<Ba
 }
 
 /// Pull the base layer `key`, the build cache's manifest `digest`, into its directory under
-/// `cache`, with its record. `refs` references the base.
+/// `cache`, with its record. What boots over it with `refs` reads the chunks pulled.
 pub fn pull_base(
     rg: &crate::config::Registry,
     cache: &Path,
@@ -1106,8 +1106,8 @@ pub fn pull_base(
     let chunks = crate::wincache::hold_chunks(root)?;
     let tmp = chunks.scratch(crate::wincache::SETTLED, key)?;
     let placed = (|| {
-        let record =
-            crate::wincache::pull(rg, &chunks, key, Some(digest), &tmp)?.with_context(|| {
+        let (record, from) = crate::wincache::pull(rg, &chunks, key, Some(digest), &tmp)?
+            .with_context(|| {
                 format!(
                     "base {}: gone from the build cache since this build found it there; build \
                      again",
@@ -1115,7 +1115,7 @@ pub fn pull_base(
                 )
             })?;
         write_base_record(tmp.dir(), &record)?;
-        chunks.publish(&tmp, refs)
+        chunks.publish(&tmp, from, refs)
     })();
     if placed.is_err() {
         tmp.remove();
@@ -1448,6 +1448,7 @@ fn install(scratch: &Scratch, media: &Medium, disk_size: u64, cpus: u32, mem: &s
         cpus,
         mem,
         Vec::new(),
+        Default::default(),
         bios_media,
     )?;
     let started = Instant::now();
@@ -1570,6 +1571,7 @@ fn settle(scratch: &Scratch, disk: &Path, cpus: u32, mem: &str, source: &Source)
         cpus,
         mem,
         Vec::new(),
+        Default::default(),
         bios.then(|| crate::uefi::BiosMedia {
             nt5: source.nt5(),
             ..Default::default()

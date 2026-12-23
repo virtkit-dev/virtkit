@@ -30,6 +30,8 @@ pub struct Provisioned {
     /// prediction here at all: it takes the entry from its build, because the stage key it
     /// would recompute need not be the one prepare's build used (`vm::plan_services`).
     pub ext4: PathBuf,
+    /// For a Windows bundle, the directories held for the chunk views its disks stand on.
+    pub chunk_dirs: vk_ro_img::ChunkDirs,
     /// static address, `ip/prefix`
     pub ip: String,
     /// the same address without the prefix, for deriving the MAC / DHCP reservation.
@@ -408,6 +410,7 @@ pub fn provisioned(
         name: unit.name.clone(),
         hostname: unit.hostname.clone(),
         ext4,
+        chunk_dirs: Default::default(),
         ip: format!("{ip}/{prefix}"),
         addr: ip,
         prefix,
@@ -973,6 +976,8 @@ pub fn boot_unit(
                 .chain(&root_lock)
                 .map(std::os::fd::AsRawFd::as_raw_fd)
                 .collect(),
+            chunk_dirs: Default::default(),
+            chunk_fds: Vec::new(),
             proc_name: crate::vmm::resolve_proc_name(&svc.name),
             // A compose service reboots in place on a guest reset (see keep()).
             reboot: true,

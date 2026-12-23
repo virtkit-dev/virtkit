@@ -134,7 +134,7 @@ pub struct Booted {
     /// Hold disk locks until the VMM exits. A new machine has none.
     pub locks: Vec<std::fs::File>,
     /// Hold what the disks stand on in the host's Windows cache until the VMM exits.
-    pub entries: Vec<crate::cachelock::Guard>,
+    pub entries: crate::wincache::HeldEntries,
     /// Memory assigned at boot.
     pub mem: String,
 }
@@ -222,6 +222,7 @@ fn boot_as(
         &mem,
         restore,
     )?;
+    spec.chunk_dirs = svc.chunk_dirs.clone();
     crate::uefi::machine_spec(&mut spec, dir, &bundle.manifest, trim.as_deref());
     spec.usb = usb;
     spec.pass_fds = locks.iter().map(AsRawFd::as_raw_fd).collect();

@@ -38,7 +38,7 @@ struct UnitState {
     /// The locks on a machine unit's disks, held while its VMM runs.
     locks: Vec<std::fs::File>,
     /// What a bundle unit's disks stand on in the host's Windows cache, held as `locks` are.
-    entries: Vec<crate::cachelock::Guard>,
+    entries: Option<crate::wincache::HeldEntries>,
     /// Memory assigned at the last bundle boot. `vm.json` may change while the VMM runs.
     booted_mem: Option<String>,
     /// Bundle boot count: provisioning runs without the units lock and must not drive
@@ -57,7 +57,7 @@ impl UnitState {
         self.exited = None;
         self.firmware = booted.firmware;
         self.locks = booted.locks;
-        self.entries = booted.entries;
+        self.entries = Some(booted.entries);
         self.booted_mem = Some(booted.mem);
         self.healthy = false;
         self.boots += 1;
@@ -184,7 +184,7 @@ impl Manager {
                                 guard: None,
                                 firmware: None,
                                 locks: Vec::new(),
-                                entries: Vec::new(),
+                                entries: None,
                                 booted_mem: None,
                                 boots: 0,
                                 healthy: false,
@@ -711,7 +711,7 @@ impl Manager {
         st.guard = None;
         st.firmware = None;
         st.locks.clear();
-        st.entries.clear();
+        st.entries = None;
         Reply::ok(match (was_running, killed) {
             (false, _) => format!("{name} not running"),
             (true, None) => format!("stopped {name}"),
@@ -804,7 +804,7 @@ impl Manager {
             st.guard = None;
             st.firmware = None;
             st.locks.clear();
-            st.entries.clear();
+            st.entries = None;
         }
     }
 
@@ -951,7 +951,7 @@ fn state_of(st: &mut UnitState) -> &'static str {
             st.firmware = None;
             // Release the disks for a restart or another run of the persistent bundle.
             st.locks.clear();
-            st.entries.clear();
+            st.entries = None;
             "stopped"
         }
         None => "stopped",
@@ -1637,7 +1637,7 @@ mod tests {
                 child,
                 firmware: None,
                 locks: Vec::new(),
-                entries: Vec::new(),
+                entries: Default::default(),
                 mem: "5G".into(),
             });
         assert_eq!(

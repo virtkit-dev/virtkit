@@ -1699,19 +1699,18 @@ impl BlockDevice {
     pub fn set_chunk_dirs(&mut self, dirs: devices::virtio::ChunkDirs) {
         self.chunk_dirs = dirs;
     }
-}
 
-#[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
-#[cfg_attr(not(feature = "ffi"), cfg(feature = "blk"))]
-impl<'a> AttachDevice<'a> for BlockDevice {
-    #[cfg_attr(feature = "ffi", ffier(skip))]
-    fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
-        use devices::virtio::CacheType;
+    /// What [`Self::set_chunk_dirs`] gave.
+    pub fn chunk_dirs(&self) -> &devices::virtio::ChunkDirs {
+        &self.chunk_dirs
+    }
 
-        let block = devices::virtio::Block::new(
+    /// The device, its disk opened, as attaching it makes it.
+    pub fn open(self) -> Result<devices::virtio::Block, VmmError> {
+        devices::virtio::Block::new(
             self.id,
             None,
-            CacheType::auto(&self.disk_image_path),
+            devices::virtio::CacheType::auto(&self.disk_image_path),
             self.disk_image_path,
             self.format,
             self.is_read_only,
@@ -1720,7 +1719,16 @@ impl<'a> AttachDevice<'a> for BlockDevice {
             self.dirty_control_socket,
             self.chunk_dirs,
         )
-        .map_err(|e| VmmError::Internal(format!("block: {e}")))?;
+        .map_err(|e| VmmError::Internal(format!("block: {e}")))
+    }
+}
+
+#[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
+#[cfg_attr(not(feature = "ffi"), cfg(feature = "blk"))]
+impl<'a> AttachDevice<'a> for BlockDevice {
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
+        let block = self.open()?;
         // The paravirtual BIOS serves the disk too, on x86_64 Linux.
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let block = {

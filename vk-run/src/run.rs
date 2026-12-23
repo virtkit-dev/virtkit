@@ -3736,6 +3736,8 @@ async fn build_and_boot(
             .into_iter()
             .chain((disk_locks.iter().chain(&root_lock)).map(std::os::fd::AsRawFd::as_raw_fd))
             .collect(),
+        chunk_dirs: Default::default(),
+        chunk_fds: Vec::new(),
         proc_name: crate::vmm::resolve_proc_name(&unit_name),
         // A `vk run` session reboots in place on a guest reset (see keep()).
         reboot: true,
@@ -6621,7 +6623,7 @@ pub fn spawn_vmm(
     }
     check_boot_mem(spec)?;
     let log = std::fs::File::create(spec.serial_log.with_extension("vmm.log"))?;
-    let mut cmd = vmm.command(spec);
+    let mut cmd = vmm.command(spec)?;
     cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -7172,6 +7174,8 @@ pub async fn boot_session(
     mem: &str,
     boot_timeout_secs: u64,
     sources: &[PathBuf],
+    // The directories held for the `.vk_ro_img` views `image` and `sources` read.
+    chunk_dirs: vk_ro_img::ChunkDirs,
     context: Option<&Path>,
     // `Some` → attach this caller-owned ext4 as a disk-backed /tmp scratch (the default; off
     // under --build-tmp-tmpfs); `None` → a RAM tmpfs /tmp (no device attached, no
@@ -7372,6 +7376,8 @@ pub async fn boot_session(
         pmu: false,
         nested: false,
         pass_fds,
+        chunk_dirs,
+        chunk_fds: Vec::new(),
         // `stem` is the stage ext4's name — the closest identity this build VM has.
         proc_name: crate::vmm::resolve_proc_name(stem),
         // A build stage VM ends on a guest reset rather than rebooting in place.
@@ -10532,15 +10538,16 @@ mod tests {
                 "1G",
                 120,
                 &[data],
-                None, // context
-                None, // tmp_disk
-                None, // scratch_disk
-                None, // image_kernel (--kernel=image)
-                None, // out_disk (--disk)
-                None, // audit_log
-                None, // bytes_log
-                None, // record
-                None, // cancel
+                Default::default(), // chunk_dirs
+                None,               // context
+                None,               // tmp_disk
+                None,               // scratch_disk
+                None,               // image_kernel (--kernel=image)
+                None,               // out_disk (--disk)
+                None,               // audit_log
+                None,               // bytes_log
+                None,               // record
+                None,               // cancel
                 &Timings::new(),
             )
             .await
@@ -10575,10 +10582,10 @@ mod tests {
     /// Stands in for a VMM: `cat`s the first disk — i.e. opens a boot medium by path.
     struct CatVmm;
     impl crate::vmm::Vmm for CatVmm {
-        fn command(&self, spec: &crate::vmm::VmSpec) -> Command {
+        fn command(&self, spec: &crate::vmm::VmSpec) -> Result<Command> {
             let mut cmd = Command::new("cat");
             cmd.arg(&spec.disks[0].path);
-            cmd
+            Ok(cmd)
         }
         fn name(&self) -> &'static str {
             "cat"
@@ -10611,6 +10618,8 @@ mod tests {
             pmu: false,
             nested: false,
             pass_fds: Vec::new(),
+            chunk_dirs: Default::default(),
+            chunk_fds: Vec::new(),
             proc_name: "vk:test".into(),
             reboot: false,
             numa: crate::numa::Numa::Auto,

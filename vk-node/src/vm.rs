@@ -428,7 +428,7 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
             validate_service_egress(ctx, &unit)?;
             let windows = windows_build(&unit)?;
             if let Some(build) = &windows {
-                warm_guards.extend(build_windows_unit(ctx, &unit, build)?.1);
+                warm_guards.extend(build_windows_unit(ctx, &unit, build)?.1.guards);
             } else if matches!(unit.source, crate::compose::Source::Build { .. }) {
                 let (rootfs, _, guard) = build_compose_unit(ctx, &unit)
                     .with_context(|| format!("service {}", unit.name))?;
@@ -1252,7 +1252,7 @@ fn build_windows_unit(
     ctx: &JobCtx,
     unit: &crate::compose::Unit,
     build: &WindowsBuild,
-) -> Result<(PathBuf, Vec<crate::cachelock::Guard>)> {
+) -> Result<(PathBuf, crate::wincache::HeldEntries)> {
     let out = windows_bundle_dir(ctx, &unit.name);
     let disk = out.join("disk.qcow2");
     if out.join(crate::uefi::MANIFEST).is_file()
@@ -1261,11 +1261,11 @@ fn build_windows_unit(
         let root = job_windows_root(&ctx.cache_dest().local)?;
         let refs = crate::wincache::Refs::default();
         refs.reference_chain(&root, &disk)?;
-        let guards = refs.into_guards();
+        let held = refs.into_held();
         // No references means the chain uses another cache than the job's now: its scope
         // changed since prepare, or its token expired. Rebuild rather than leave it to the sweep.
-        if !guards.is_empty() {
-            return Ok((out, guards));
+        if !held.guards.is_empty() {
+            return Ok((out, held));
         }
         eprintln!(
             "virtkit: {}: the prepared Windows build stands on another cache now, building it again",
@@ -2055,6 +2055,8 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         // with the grant — it is here so the two paths cannot drift apart.
         nested: crate::run::effective_nested(cfg.executor.vm.nested, primary_nested),
         pass_fds: Vec::new(),
+        chunk_dirs: Default::default(),
+        chunk_fds: Vec::new(),
         // The CI job runs in its own process (no `--vm-name`), so the default template
         // applies: `vk:<hostname>`.
         proc_name: crate::vmm::resolve_proc_name(&cfg.executor.vm.hostname),
@@ -2627,15 +2629,16 @@ fn plan_services(
             extra_ips,
         };
         if let Some(build) = windows_build {
-            let (bundle, refs) = build_windows_unit(ctx, &unit, &build)?;
+            let (bundle, held) = build_windows_unit(ctx, &unit, &build)?;
             // Held for the job's life: its machine's overlays stand on these layers.
-            guards.extend(refs);
+            guards.extend(held.guards);
             let manifest = crate::uefi::Bundle::open(&bundle)?.manifest;
             refuse_job_usb(&unit.name, &manifest.usb)?;
             size_windows_service(&ctx.cfg, &mut unit, manifest.cpus, manifest.mem)?;
             let config = crate::compose::merged_config(&Default::default(), &unit);
-            let prov =
+            let mut prov =
                 crate::units::provisioned(&unit, bundle, config, siting(slot, extra_ips), None)?;
+            prov.chunk_dirs = held.chunk_dirs;
             let dir = ctx.job_dir.join(format!("svc-{}", unit.name));
             windows.insert(
                 unit.name.clone(),

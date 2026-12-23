@@ -473,8 +473,9 @@ fn stage_mem(stage: &Stage, mem: &str) -> String {
 
 /// Build `opts` and write its bundle.
 /// Returns the references on the cache entries the bundle stands on, and only those, for a
-/// caller that must keep them past the build ([`crate::wincache::gc`]).
-pub fn build(opts: &Options) -> Result<Vec<crate::cachelock::Guard>> {
+/// caller that must keep them past the build ([`crate::wincache::gc`]), with the directories a
+/// VM over the bundle reads its chunks from.
+pub fn build(opts: &Options) -> Result<crate::wincache::HeldEntries> {
     match build_with(opts) {
         Err(e) if opts.pull_layers && e.chain().any(|c| c.is::<PullFailed>()) => {
             eprintln!(
@@ -501,7 +502,7 @@ pub fn scope_root(shared: &Path, scope: &str) -> PathBuf {
 pub const SCOPES: &str = "scopes";
 
 /// [`build`], once.
-fn build_with(opts: &Options) -> Result<Vec<crate::cachelock::Guard>> {
+fn build_with(opts: &Options) -> Result<crate::wincache::HeldEntries> {
     let text = std::fs::read_to_string(&opts.dockerfile)
         .with_context(|| format!("reading {}", opts.dockerfile.display()))?;
     let stages =
@@ -550,9 +551,9 @@ fn build_with(opts: &Options) -> Result<Vec<crate::cachelock::Guard>> {
         started.elapsed().as_secs()
     );
     // Taken while the build's own are still held, so the bundle's chain is never unreferenced.
-    let bundle = Refs::default();
+    let bundle = Refs::with_dirs_of(&refs);
     bundle.reference_chain(&cache, &layer.disk)?;
-    Ok(bundle.into_guards())
+    Ok(bundle.into_held())
 }
 
 /// Refuse what `stage` asks for that a Windows build does not do, before anything boots.
@@ -1686,7 +1687,7 @@ fn remote_step(rg: &crate::config::Registry, key: &str) -> Lookup<Remote> {
 }
 
 /// Pull layer `key`, the manifest `digest` in `rg`, into its directory under `cache`; false
-/// when the registry does not have it. `refs` references the layer.
+/// when the registry does not have it. What boots over it with `refs` reads the chunks pulled.
 fn pull_step(
     rg: &crate::config::Registry,
     cache: &Path,
@@ -1697,7 +1698,8 @@ fn pull_step(
     let chunks = crate::wincache::hold_chunks(cache)?;
     let tmp = chunks.scratch(crate::wincache::LAYERS, key)?;
     let pulled = (|| -> Result<bool> {
-        let Some(meta) = crate::wincache::pull(rg, &chunks, key, Some(digest), &tmp)? else {
+        let Some((meta, from)) = crate::wincache::pull(rg, &chunks, key, Some(digest), &tmp)?
+        else {
             return Ok(false);
         };
         // Without the password of its install the layer cannot be logged into.
@@ -1713,7 +1715,7 @@ fn pull_step(
             crate::wincache::write_new(tmp.dir(), EVALUATION, 0o666, evaluation.as_bytes())?;
         }
         crate::wincache::write_new(tmp.dir(), "complete", 0o666, b"")?;
-        chunks.publish(&tmp, refs)?;
+        chunks.publish(&tmp, from, refs)?;
         Ok(true)
     })();
     if !matches!(pulled, Ok(true)) {
@@ -1821,6 +1823,7 @@ fn make_step(
         steps.cpus,
         steps.mem,
         nics,
+        steps.refs.chunk_dirs(),
         layer.bios.then(|| crate::uefi::BiosMedia {
             nt5: layer.nt5,
             ..Default::default()
@@ -3044,7 +3047,14 @@ mod tests {
         let dir = cache.join("layers").join(&key);
         let remote = remote_step(&rg, &key).found().unwrap();
         assert_eq!(remote.password, "the install's");
-        assert!(pull_step(&rg, &cache, &key, &remote.digest, &Refs::default()).unwrap());
+        let refs = Refs::default();
+        assert!(pull_step(&rg, &cache, &key, &remote.digest, &refs).unwrap());
+        // Over a local store, the view reads the store itself.
+        let disk = crate::wincache::layer_disk(&dir).unwrap();
+        let from = refs.chunk_dirs().get(&disk).cloned().expect("held");
+        let manifest = crate::qcow2::ViewManifest::read(&disk).unwrap();
+        let named = vk_fs::Dir::open(manifest.cache_dir()).unwrap();
+        assert!(from.same(&named).unwrap());
         assert_eq!(
             crate::wincache::password(&dir).unwrap().as_deref(),
             Some("the install's")

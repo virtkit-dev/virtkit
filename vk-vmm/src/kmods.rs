@@ -248,7 +248,8 @@ fn has_room(spec: &VmSpec) -> bool {
     devices(spec) < DEVICE_SLOTS && spec.disks.len() < 26
 }
 
-/// In a child about to exec the VMM: let it inherit the module image [`attach`] returned.
+/// In a child about to exec the VMM: let it inherit `fd`, the module image [`attach`] returned
+/// or another descriptor the boot spec names.
 pub fn inherit(fd: RawFd) -> std::io::Result<()> {
     // SAFETY: fcntl on a descriptor number; async-signal-safe, as a pre-exec hook needs.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {

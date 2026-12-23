@@ -1923,6 +1923,21 @@ pub fn backing_name(path: &Path) -> Result<Option<PathBuf>> {
     read_backing_name(&file, &h, path)
 }
 
+/// The last image of the backing chain of `disk`: `disk` itself when it has no backing.
+pub fn chain_end(disk: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut visited = std::collections::HashSet::new();
+    let mut disk = disk.to_path_buf();
+    while let Some(backing) = backing_name(&disk)? {
+        let meta = std::fs::metadata(&disk).with_context(|| format!("stat {}", disk.display()))?;
+        if !visited.insert((meta.dev(), meta.ino())) {
+            bail!("{}: its backing chain loops", disk.display());
+        }
+        disk = backing;
+    }
+    Ok(disk)
+}
+
 /// Resolve a backing-file name (often absolute, as this tool writes it) relative to the
 /// referencing image's directory when it is relative.
 fn resolve_backing(image: &Path, name: &str) -> std::path::PathBuf {

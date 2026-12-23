@@ -555,7 +555,7 @@ pub struct MachineFiles {
     pub locks: Vec<File>,
     /// The entries of the host's Windows cache the disks stand on, for as long as the machine
     /// runs.
-    pub entries: Vec<crate::cachelock::Guard>,
+    pub entries: crate::wincache::HeldEntries,
 }
 
 /// Prepare `bundle`'s disk overlays ([`overlays`]), or its own disks if it is persistent
@@ -1010,6 +1010,8 @@ pub fn guest_spec(
         pmu: false,
         nested: false,
         pass_fds: Vec::new(),
+        chunk_dirs: Default::default(),
+        chunk_fds: Vec::new(),
         proc_name: crate::vmm::resolve_proc_name(name),
         reboot: true,
         numa: crate::numa::Numa::Auto,
@@ -1322,7 +1324,9 @@ impl Guest {
     /// Boot `disks` as the guest `name`, with `work` as its run directory and `nics` on a
     /// switch (empty for no network). For `bios`, `None` selects UEFI and `Some` selects
     /// the paravirtual BIOS even with no CDs. The BIOS boots the first attached CD.
-    /// Resets drop the CDs unless [`BiosMedia::kept`]. Build guests have no TPM.
+    /// Resets drop the CDs unless [`BiosMedia::kept`]. Build guests have no TPM. The chunk
+    /// views `disks` stand on are read from `chunk_dirs` ([`VmSpec::chunk_dirs`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn boot(
         work: &Path,
         name: &str,
@@ -1330,6 +1334,7 @@ impl Guest {
         cpus: u32,
         mem: &str,
         nics: Vec<crate::vmm::Nic>,
+        chunk_dirs: vk_ro_img::ChunkDirs,
         bios: Option<BiosMedia>,
     ) -> Result<Guest> {
         let firmware = match bios {
@@ -1342,6 +1347,7 @@ impl Guest {
         spec.bios_cdroms_kept = bios.kept;
         spec.bios_nt5 = bios.nt5;
         spec.nics = nics;
+        spec.chunk_dirs = chunk_dirs;
         let vmm = crate::vmm::selected();
         let ch = crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal)?;
         Ok(Guest {
@@ -2110,7 +2116,10 @@ mod tests {
             .join("XDG_CACHE_HOME/virtkit/windows/layers")
             .join("a".repeat(64));
         let disk = layer.join("disk.qcow2");
-        for (n, persistent) in [false, true].into_iter().enumerate() {
+        for (n, (persistent, linked)) in [(false, false), (true, false), (false, true)]
+            .into_iter()
+            .enumerate()
+        {
             std::fs::create_dir_all(&layer).unwrap();
             // Dated, as a sweep leaves an undated entry once.
             drop(crate::wincache::reference(&layer).unwrap());
@@ -2124,7 +2133,10 @@ mod tests {
             );
             let of_bundle = bundle.dir.join("d");
             std::fs::remove_file(&of_bundle).unwrap();
-            crate::qcow2::create_overlay(&of_bundle, &disk).unwrap();
+            match linked {
+                true => std::os::unix::fs::symlink(&disk, &of_bundle).unwrap(),
+                false => crate::qcow2::create_overlay(&of_bundle, &disk).unwrap(),
+            }
             let files = machine_files(&tmp.path().join("run"), &bundle, false).unwrap();
             let sweep = || {
                 crate::wincache::gc_all(
@@ -2133,11 +2145,29 @@ mod tests {
                 )
             };
             sweep();
-            assert!(disk.exists(), "held: persistent={persistent}");
+            assert!(
+                disk.exists(),
+                "held: persistent={persistent} linked={linked}"
+            );
             drop(files);
             sweep();
             assert!(!layer.exists());
         }
+    }
+
+    /// A bundle's own disk is what its header says, whatever its name.
+    #[test]
+    fn a_disk_named_as_a_view_is_attached_as_what_it_is() {
+        let tmp = Scratch::new("named-as-a-view");
+        let bundle = vars_bundle(
+            &tmp,
+            r#"{"firmware": "uefi", "disks": ["d", "data.vk_ro_img"], "persistent": true}"#,
+        );
+        std::fs::write(bundle.dir.join("data.vk_ro_img"), vec![0u8; 1 << 20]).unwrap();
+        let work = tmp.path().join("run");
+        let files = machine_files(&work, &bundle, false).unwrap();
+        assert_eq!(files.disks.len(), 2);
+        assert!(files.entries.chunk_dirs.is_empty());
     }
 
     /// A machine of a bundle elsewhere starts with parts of the host's Windows cache behind links

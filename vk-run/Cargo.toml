@@ -39,6 +39,7 @@ vk-config = { path = "../vk-config" }
 vk-core = { path = "../vk-core" }
 vk-disk = { path = "../vk-disk" }
 vk-fs = { path = "../vk-fs" }
+vk-ro-img = { path = "../vk-ro-img" }
 vk-guest = { path = "../vk-guest" }
 vk-host = { path = "../vk-host" }
 vk-hub-proto = { path = "../vk-hub-proto" }

@@ -805,6 +805,9 @@ pub struct MicroVm {
     /// like `images` (a fork reads its parent's view): held until the last worker is dropped,
     /// past every guest that reads one.
     lease: Arc<crate::registry::BuildLease>,
+    /// The directories the build's lazy views were made over, shared across workers like
+    /// `lease`: every guest that reads one is handed them.
+    chunk_dirs: Arc<Mutex<vk_ro_img::ChunkDirs>>,
     /// the current stage's long-lived guest (booted on its first RUN, reused for the
     /// rest, committed + torn down by `stage_end`). `None` between stages.
     session: Option<crate::run::VmSession>,
@@ -1537,6 +1540,7 @@ impl MicroVm {
             images: Arc::new(Mutex::new(HashMap::new())),
             image_locks: Arc::new(Mutex::new(HashMap::new())),
             lease: Arc::clone(&lease),
+            chunk_dirs: Arc::default(),
             session: None,
             stage_image_kernel: false,
             image_kernel_boot: None,
@@ -1671,6 +1675,7 @@ impl MicroVm {
             images: Arc::clone(&self.images),
             image_locks: Arc::clone(&self.image_locks),
             lease: Arc::clone(&self.lease),
+            chunk_dirs: Arc::clone(&self.chunk_dirs),
             stage_last_digest: Arc::clone(&self.stage_last_digest),
             timings: Arc::clone(&self.timings),
             net: self.net.clone(),
@@ -1856,6 +1861,7 @@ impl MicroVm {
             .image_kernel_boot
             .as_ref()
             .map(|b| (b.kernel.as_path(), b.initramfs.as_path()));
+        let chunk_dirs = self.chunk_dirs.lock().unwrap().clone();
         let s = block_on(crate::run::boot_session(
             &self.kernel,
             &self.agent,
@@ -1866,6 +1872,7 @@ impl MicroVm {
             &self.mem,
             self.boot_timeout_secs,
             &source_paths,
+            chunk_dirs,
             Some(&context),
             tmp_disk.as_deref(),
             scratch_disk.as_deref(),
@@ -2063,6 +2070,8 @@ impl MicroVm {
             return Ok(None);
         };
         if view.protected {
+            let mut dirs = self.chunk_dirs.lock().unwrap();
+            dirs.insert(&lazy, view.dir);
             return Ok(Some((lazy, view.digest, true)));
         }
         let _ = std::fs::remove_file(&lazy);
@@ -3977,6 +3986,16 @@ mod tests {
         assert!(lazy && view.extension().is_some_and(|e| e == "vk_ro_img"));
         let leases = || std::fs::read_dir(root.join("leases")).unwrap().count();
         assert_eq!(leases(), 1);
+        // Every guest of the build gets the store the view was made over, whatever took its
+        // path since.
+        let made_over = vk_fs::Dir::open(&root).unwrap();
+        let away = dir.join("away");
+        std::fs::rename(&root, &away).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let held = ex.chunk_dirs.lock().unwrap().open(&view, &root).unwrap();
+        assert!(held.same(&made_over).unwrap());
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&away, &root).unwrap();
         drop(worker);
         assert_eq!(leases(), 1, "the build still holds it");
         // A stage's last push outlives the build's backends, and may read those blobs until the
