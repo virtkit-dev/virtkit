@@ -405,6 +405,123 @@ async fn exec_ends_when_a_leftover_process_holds_the_pipes() {
     assert_eq!(stdout, b"bye\n");
 }
 
+/// Let `dd` fill the pipe or pty without reading its output, then kill it.
+/// Return the session and the last sampled write count, or `None` without `/proc/<pid>/io`.
+async fn kill_blocked_writer(
+    addr: &SocketAddr,
+    tag: &str,
+    tty: Option<Tty>,
+) -> Option<(SerStream, DeSink, usize)> {
+    /// Bytes from completed writes, including the shell's PID file write.
+    fn written(pid: i32) -> usize {
+        let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+        let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+        count.unwrap().parse().unwrap()
+    }
+
+    if !std::path::Path::new("/proc/self/io").exists() {
+        eprintln!("skipping {tag}: no /proc/<pid>/io");
+        return None;
+    }
+    let pid_file = scratch().join(format!("{tag}.pid"));
+    let script = r#"echo $$ >"$1"; exec dd if=/dev/zero bs=4096"#;
+    let args = [pid_file.to_str().unwrap()];
+    let (stream, sink) = start_exec_args(addr, script, &args, tty).await;
+
+    let mut wrote = 0;
+    timeout(DEADLINE, async {
+        // Once the count exceeds what the shell wrote to the PID file, two equal
+        // samples suggest that `dd` has filled the pipe or pty.
+        let pid: i32 = loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            let Ok(pid) = pid.trim().parse() else {
+                continue;
+            };
+            let before = std::mem::replace(&mut wrote, written(pid));
+            if wrote == before && wrote > 4096 {
+                break pid;
+            }
+        };
+        // SAFETY: `kill` takes an integer PID and signal, with no pointer arguments.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        // The agent has seen the exit once it has reaped the command.
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    Some((stream, sink, wrote))
+}
+
+/// The client gets the command's output over pipes and a pty even if it starts
+/// reading output only after SIGKILL.
+#[tokio::test]
+async fn a_killed_commands_output_is_delivered() {
+    let addr = start_server("exec-killed").await;
+    let tty = Tty {
+        term: None,
+        rows: 24,
+        cols: 80,
+        modes: vec![],
+    };
+    for (tag, tty) in [("exec-killed-pipes", None), ("exec-killed-pty", Some(tty))] {
+        let Some((mut stream, _sink, wrote)) = kill_blocked_writer(&addr, tag, tty).await else {
+            return;
+        };
+        let mut received = 0;
+        let ended = timeout(DEADLINE, async {
+            loop {
+                match stream.next().await.unwrap().unwrap() {
+                    Message::Data { msg, .. } => received += msg.len(),
+                    Message::ExecDone(result) => return result,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ended.signal, Some(libc::SIGKILL), "{tag}");
+        assert!(received + 16 >= wrote, "{tag}: {received} of {wrote} bytes");
+    }
+}
+
+/// Disconnecting after exit frees the slot even with unread output.
+#[tokio::test]
+async fn a_client_gone_with_output_left_frees_its_slot() {
+    let tty = Tty {
+        term: None,
+        rows: 24,
+        cols: 80,
+        modes: vec![],
+    };
+    for (tag, tty) in [("exec-gone-pipes", None), ("exec-gone-pty", Some(tty))] {
+        let addr = serve(
+            tag,
+            None,
+            vec![],
+            vec![],
+            None,
+            Limits {
+                max_concurrent: std::num::NonZeroUsize::new(1),
+                ..Limits::default()
+            },
+        );
+        let Some(session) = kill_blocked_writer(&addr, tag, tty).await else {
+            return;
+        };
+        drop(session);
+        timeout(DEADLINE, async {
+            while let Message::StartErr { .. } = first_reply(&addr, "true", false).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{tag}: the session still holds its slot"));
+    }
+}
+
 /// `CmdConnect` end to end at the protocol level: dial an echo server through the
 /// agent and get bytes back framed as an exec session's Stdout would be.
 #[tokio::test]

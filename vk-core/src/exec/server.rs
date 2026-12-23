@@ -7,7 +7,7 @@ use crate::pty;
 use crate::status::get_status;
 use anyhow::anyhow;
 use bytes::{Bytes, BytesMut};
-use futures::{Sink, SinkExt, Stream, StreamExt};
+use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use log::{debug, error, info, warn};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, AsRawFd};
@@ -22,7 +22,7 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::select;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::{task, time};
 
 #[derive(Clone)]
@@ -1006,35 +1006,63 @@ fn apply_user(command: &mut Command, cmd: &CmdExec, user: SessionUser) {
     }
 }
 
-/// Once the command exits, its trailing output is already sitting in the pipe or pty
-/// buffer, so draining it to the client takes milliseconds. Bound that drain anyway:
-/// the reader tasks end on end-of-file, and a process the command left behind — a
-/// daemon, or anything that survives the SIGHUP the kernel sends when a pty's session
-/// leader exits — holds the other end open and never lets that happen, so an unbounded
-/// drain would leave the session hanging after the command itself is long gone. The
-/// bound is wall clock, not progress: a client too slow to take 500ms of output loses
-/// the tail, which beats hanging on it.
-const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// A daemon or a process that survives the SIGHUP the kernel sends when a pty's
+/// session leader exits can hold stdio open indefinitely. For each output stream,
+/// only time spent waiting for reads counts toward this limit ([`Drain`]).
+const LEFTOVER_GRACE: Duration = Duration::from_millis(500);
 
-/// Wait for one of a command's stdio tasks to run out of work, giving up at `deadline`;
-/// the returned flag says whether it got there on its own. Reaps the task either way —
-/// that is what drops its end of the command's stdio, so the pipe or pty is closed by
-/// the time the session ends — and propagates a panic inside it, which must not pass
-/// for a clean drain.
-async fn drain_until(
-    handle: &mut task::JoinHandle<()>,
-    deadline: time::Instant,
-) -> Result<bool, task::JoinError> {
-    if let Ok(joined) = time::timeout_at(deadline, &mut *handle).await {
-        return joined.map(|()| true);
+/// Per-stream read limits after command exit. The command's unread output is already
+/// in the pipe or pty, ahead of any later writes. Sends to a slow client can take as
+/// long as needed. As during execution, a client that stops reading can hold the
+/// session open.
+struct Drain {
+    /// Time left to wait for input.
+    wait: Duration,
+    /// Bytes left to read, even if a surviving process writes continuously.
+    bytes: usize,
+}
+
+impl Drain {
+    /// Minimum read budget, enough for a full pty or default pipe.
+    const BYTES: usize = 1 << 20;
+
+    /// Allow one byte beyond `capacity` to check for EOF after draining a full pipe.
+    fn new(capacity: usize) -> Self {
+        Drain {
+            wait: LEFTOVER_GRACE,
+            bytes: Self::BYTES.max(capacity.saturating_add(1)),
+        }
     }
-    handle.abort();
-    match handle.await {
-        Ok(()) => Ok(false),
-        // the cancellation we just asked for
-        Err(err) if err.is_cancelled() => Ok(false),
-        Err(err) => Err(err),
+
+    /// Return the result of [`super::read_chunk`] or `None` if the wait expires.
+    async fn read(
+        &mut self,
+        src: &mut (impl AsyncRead + Unpin),
+        buf: &mut BytesMut,
+        size: usize,
+    ) -> Option<std::io::Result<Option<Bytes>>> {
+        let next = super::read_chunk(src, buf, size.min(self.bytes));
+        let read = if self.wait.is_zero() {
+            // Even a zero timeout can wait until the next millisecond for input.
+            task::unconstrained(next).now_or_never()
+        } else {
+            let started = time::Instant::now();
+            let read = time::timeout(self.wait, next).await.ok();
+            self.wait = self.wait.saturating_sub(started.elapsed());
+            read
+        };
+        if let Some(Ok(Some(chunk))) = &read {
+            self.bytes = self.bytes.saturating_sub(chunk.len());
+        }
+        read
     }
+}
+
+/// Pipe capacity in bytes, or zero if the query fails.
+fn pipe_capacity(fd: &impl AsFd) -> usize {
+    // SAFETY: F_GETPIPE_SZ takes no argument, and `fd` is open.
+    let size = unsafe { libc::fcntl(fd.as_fd().as_raw_fd(), libc::F_GETPIPE_SZ) };
+    usize::try_from(size).unwrap_or(0)
 }
 
 /// `exec --tty`: run the command on a pty. One output stream (the terminal, sent as
@@ -1128,17 +1156,16 @@ async fn srv_run_cmd_tty(
 
     let writer = tokio::spawn(writer_task(rx, sink, req_id));
 
-    let tx_out = tx.clone();
-    let mut copy_out = tokio::spawn(async move {
-        reader_task(
-            req_id,
-            crate::messages::Fd::Stdout,
-            master_read,
-            tx_out,
-            chunks,
-        )
-        .await;
-    });
+    let (exited, on_exit) = watch::channel(false);
+    let mut copy_out = tokio::spawn(reader_task(
+        req_id,
+        crate::messages::Fd::Stdout,
+        master_read,
+        tx.clone(),
+        chunks,
+        on_exit,
+        |_| 0,
+    ));
 
     // The reader reports a client that went away; the hang-up is this task's, which
     // reaps the command, so no signal can reach a group whose leader was reaped.
@@ -1193,6 +1220,7 @@ async fn srv_run_cmd_tty(
             hangup_and_reap(&mut child).await?
         }
     };
+    exited.send_replace(true);
 
     debug!("command [{req_id}] exit status: {status}");
     // Await the reader's end, which drops its half of the master.
@@ -1202,15 +1230,9 @@ async fn srv_run_cmd_tty(
         .await
         .inspect_err(|e| error!("command [{req_id}] client stream reader: {e}"))
         .ok();
-    if hung_up {
-        // the output copy is gone already
-    } else if status.signal().is_some() {
-        copy_out.abort();
-        let _ = copy_out.await;
-    } else if !drain_until(&mut copy_out, time::Instant::now() + OUTPUT_DRAIN_GRACE).await? {
-        // no EIO within the grace period: a process outliving the command still holds a
-        // slave handle. Report the exit rather than wait on a pty nobody is reading.
-        info!("command [{req_id}] pty still held after exit, ending the session anyway");
+    // The hang-up path already awaited `copy_out`.
+    if !hung_up {
+        copy_out.await?;
     }
     // both halves of the master are dropped by now, so the pty is closed and whatever
     // still holds a slave sees its terminal go away
@@ -1284,19 +1306,31 @@ async fn srv_run_cmd(
     // other tasks can use tx clones to send messages
     let writer = tokio::spawn(writer_task(rx, sink, req_id));
 
+    let (exited, on_exit) = watch::channel(false);
+
     // async task to read from stdout
-    let tx_out = tx.clone();
     let stdout = child.stdout.take().unwrap();
-    let mut copy_out = tokio::spawn(async move {
-        reader_task(req_id, crate::messages::Fd::Stdout, stdout, tx_out, chunks).await;
-    });
+    let copy_out = tokio::spawn(reader_task(
+        req_id,
+        crate::messages::Fd::Stdout,
+        stdout,
+        tx.clone(),
+        chunks,
+        on_exit.clone(),
+        pipe_capacity,
+    ));
 
     // async task to read from stderr
-    let tx_err = tx.clone();
     let stderr = child.stderr.take().unwrap();
-    let mut copy_err = tokio::spawn(async move {
-        reader_task(req_id, crate::messages::Fd::Stderr, stderr, tx_err, chunks).await;
-    });
+    let copy_err = tokio::spawn(reader_task(
+        req_id,
+        crate::messages::Fd::Stderr,
+        stderr,
+        tx.clone(),
+        chunks,
+        on_exit,
+        pipe_capacity,
+    ));
 
     // stdin writing thread
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Bytes>(chunks.capacity);
@@ -1370,6 +1404,7 @@ async fn srv_run_cmd(
         stream
     });
 
+    let mut hung_up = false;
     let status = select! {
         status = child.wait() => status?,
         // Nobody is listening anymore: kill the command instead of letting it run
@@ -1378,10 +1413,17 @@ async fn srv_run_cmd(
         // kill(pid) would orphan grandchildren (e.g. `sh -c '...; sleep 60'`).
         Ok(()) = &mut gone => {
             info!("command [{req_id}] client disconnected, killing its process group");
+            hung_up = true;
             signal_group(&child, libc::SIGKILL);
             child.wait().await?
         }
     };
+    exited.send_replace(true);
+    if hung_up {
+        copy_out.abort();
+        copy_err.abort();
+        write_stdin.abort();
+    }
 
     debug!("command [{req_id}] exit status: {status}");
     let _ = tx
@@ -1397,18 +1439,21 @@ async fn srv_run_cmd(
         .await
         .inspect_err(|e| error!("command [{req_id}] client stream reader: {e}"))
         .ok();
-    if status.signal().is_some() {
-        copy_out.abort();
-        copy_err.abort();
+    // Only a leftover process could still take the command's input.
+    let feed = async {
+        if let Ok(joined) = time::timeout(LEFTOVER_GRACE, &mut write_stdin).await {
+            return joined;
+        }
         write_stdin.abort();
-    } else {
-        // one budget for the three of them, not one each
-        let deadline = time::Instant::now() + OUTPUT_DRAIN_GRACE;
-        let drained = drain_until(&mut copy_out, deadline).await?
-            & drain_until(&mut copy_err, deadline).await?
-            & drain_until(&mut write_stdin, deadline).await?;
-        if !drained {
-            info!("command [{req_id}] stdio still held after exit, ending the session anyway");
+        write_stdin.await
+    };
+    let (fed, out, err) = tokio::join!(feed, copy_out, copy_err);
+    for joined in [fed, out, err] {
+        // Ignore cancellation and propagate panics.
+        if let Err(err) = joined
+            && !err.is_cancelled()
+        {
+            return Err(err.into());
         }
     }
     end_session(req_id, tx, writer, permits, status, stream).await?;
@@ -1610,17 +1655,43 @@ async fn relay_connect(
     Ok(())
 }
 
+/// Forward `src` to `tx` until EOF or the [`Drain`] limit after `exited`.
+/// `capacity` returns the pipe size or zero for a pty or unknown size.
 async fn reader_task<T: AsyncRead + Unpin>(
     req_id: usize,
     fd_kind: crate::messages::Fd,
     mut src: T,
     tx: mpsc::Sender<Message>,
     chunks: Chunks,
+    mut exited: watch::Receiver<bool>,
+    capacity: impl Fn(&T) -> usize,
 ) {
     let mut read_count = 0;
     let mut buf = BytesMut::new();
+    let mut drain: Option<Drain> = None;
     loop {
-        match super::read_chunk(&mut src, &mut buf, chunks.size).await {
+        let read = match &mut drain {
+            None => select! {
+                biased;
+                _ = exited.wait_for(|exited| *exited) => {
+                    drain = Some(Drain::new(capacity(&src)));
+                    continue;
+                }
+                read = super::read_chunk(&mut src, &mut buf, chunks.size) => read,
+            },
+            Some(left) if left.bytes == 0 => {
+                info!("command [{req_id}] a leftover process keeps writing to {fd_kind}, ending");
+                break;
+            }
+            Some(left) => match left.read(&mut src, &mut buf, chunks.size).await {
+                Some(read) => read,
+                None => {
+                    info!("command [{req_id}] {fd_kind} still held after exit, ending anyway");
+                    break;
+                }
+            },
+        };
+        match read {
             Ok(Some(msg)) => {
                 let size = msg.len();
                 match tx.send(Message::Data { fd: fd_kind, msg }).await {
@@ -1748,6 +1819,77 @@ mod tests {
 
     /// How long a test waits for a state before it fails.
     const DEADLINE: Duration = Duration::from_secs(30);
+
+    /// Run [`super::reader_task`] on `src` after exit and return its output channel.
+    fn drain(
+        src: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        capacity: usize,
+    ) -> tokio::sync::mpsc::Receiver<crate::messages::Message> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (exited, on_exit) = tokio::sync::watch::channel(true);
+        let chunks = super::Chunks {
+            size: 100,
+            capacity: 1,
+        };
+        tokio::spawn(async move {
+            let _exited = exited;
+            let fd = crate::messages::Fd::Stdout;
+            super::reader_task(0, fd, src, tx, chunks, on_exit, move |_| capacity).await;
+        });
+        rx
+    }
+
+    /// Collect forwarded bytes, waiting `pause` before each receive.
+    async fn drained(
+        mut rx: tokio::sync::mpsc::Receiver<crate::messages::Message>,
+        pause: Duration,
+    ) -> Vec<u8> {
+        let mut got = Vec::new();
+        loop {
+            if !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
+            match rx.recv().await {
+                Some(crate::messages::Message::Data { msg, .. }) => got.extend_from_slice(&msg),
+                Some(_) => {}
+                None => return got,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_gets_all_an_exited_command_wrote() {
+        use tokio::io::AsyncWriteExt;
+        // The write end stays open, as in a leftover process.
+        let (mut leftover, src) = tokio::io::duplex(4096);
+        let wrote: Vec<u8> = (0..4000u32).map(|i| i as u8).collect();
+        leftover.write_all(&wrote).await.unwrap();
+        assert_eq!(
+            drained(drain(src, 0), super::LEFTOVER_GRACE * 2).await,
+            wrote
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leftover_process_that_keeps_writing_is_cut() {
+        use tokio::io::AsyncWriteExt;
+        let (mut leftover, src) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            while leftover.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(super::LEFTOVER_GRACE / 5).await;
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let got = drained(drain(src, 0), Duration::ZERO).await;
+        assert!((5..=6).contains(&got.len()), "{}", got.len());
+        assert!(started.elapsed() < super::LEFTOVER_GRACE * 2);
+
+        let most = super::Drain::BYTES;
+        for (capacity, want) in [(0, most), (2 * most, 2 * most + 1)] {
+            let got = drained(drain(tokio::io::repeat(b'y'), capacity), Duration::ZERO).await;
+            assert_eq!(got.len(), want);
+        }
+    }
 
     /// Test channels for client requests and agent replies, plus the session and its permit.
     struct ConnectSession {
