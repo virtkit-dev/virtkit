@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use futures::SinkExt;
 use vk_core::addr::SocketAddr;
+use vk_core::messages::{CmdExec, Message, RunMode};
 
 use crate::guestexec::{GUEST_ROOT, OutputSink};
 use crate::vmm::{Disk, VsockPort};
@@ -73,7 +75,8 @@ pub struct Network {
 }
 
 /// Run `network` setup in a separate unit so the agent can answer while the guest
-/// configures its network. Failures go to the `vk-network.service` journal.
+/// configures its network. Failures go to the `vk-network.service` journal, or to
+/// `/run/vk-network.failed` if the unit could not be created.
 /// Without `network`, remove only vk's previous name server before starting the agent.
 fn start_script(network: Option<&Network>) -> String {
     let mut script = "#!/bin/sh\n".to_string();
@@ -86,9 +89,14 @@ fn start_script(network: Option<&Network>) -> String {
         // Support systemd 219. `--no-block` came later and `-p After=` needs 233.
         let mac = vk_core::net::mac_for_ip(*addr);
         let gateway = gateway.map_or("none".to_string(), |ip| ip.to_string());
+        // On restart, retry setup only if it never finished and the unit is not loaded.
         script.push_str(&format!(
-            "[ -e /run/vk-network ] || systemd-run --quiet --unit=vk-network \\\n\
-             \t/run/vk-agent/network {mac} {addr}/{prefix} {gateway}\n"
+            "rm -f /run/vk-network.failed\n\
+             [ -e /run/vk-network ] ||\n\
+             \tsystemctl show -p LoadState vk-network.service | grep -q =loaded ||\n\
+             \terror=$(systemd-run --quiet --unit=vk-network \\\n\
+             \t\t/run/vk-agent/network {mac} {addr}/{prefix} {gateway} 2>&1) ||\n\
+             \tprintf 'systemd-run: %s\\n' \"$error\" | tee /run/vk-network.failed >&2\n"
         ));
     } else {
         script.push_str("/run/vk-agent/network\n");
@@ -152,16 +160,62 @@ pub fn addr_if_any(work: &Path) -> Option<SocketAddr> {
 
 /// Ask the guest at `addr` to power off without waiting for shutdown to finish.
 pub async fn power_off(addr: &SocketAddr) -> Result<()> {
-    let command = ["systemctl", "--no-block", "poweroff"].map(String::from);
-    let quiet = OutputSink::Routed(std::sync::Arc::new(|_, _| {}));
-    let ask = crate::guestexec::exec_command(addr, &command, Vec::new(), None, &quiet);
-    let ended = tokio::time::timeout(Duration::from_secs(10), ask)
-        .await
-        .context("vk-agent did not answer")??;
-    match ended.code {
-        Some(0) => Ok(()),
-        code => bail!("systemctl poweroff failed ({code:?})"),
+    match systemctl(addr, "poweroff").await? {
+        Asked::Accepted => Ok(()),
+        Asked::CutOff => bail!("systemctl poweroff was cut off"),
     }
+}
+
+/// Ask the guest at `addr` to reboot without waiting for the restart to finish. Shutdown stops
+/// vk-agent and its commands, so a `systemctl` cut off after it started counts as accepted.
+pub async fn reboot(addr: &SocketAddr) -> Result<()> {
+    systemctl(addr, "reboot").await.map(drop)
+}
+
+/// How a `systemctl` that started in the guest ended, unless it failed.
+enum Asked {
+    Accepted,
+    /// A signal killed it, or the connection to vk-agent was lost first.
+    CutOff,
+}
+
+async fn systemctl(addr: &SocketAddr, verb: &str) -> Result<Asked> {
+    let ask = async {
+        let (mut stream, mut sink) = vk_core::net::connect(addr)
+            .await
+            .context("connecting to vk-agent")?;
+        sink.send(Message::CmdExec(CmdExec {
+            name: "systemctl".into(),
+            args: ["--no-block", verb].map(String::from).to_vec(),
+            env: Vec::new(),
+            clear_env: false,
+            mode: RunMode::Interactive,
+            dir: None,
+            tty: None,
+            user: None,
+            raw: false,
+        }))
+        .await?;
+        match crate::guestexec::next(&mut stream).await? {
+            Message::StartOK => {}
+            Message::StartErr { msg } => bail!("starting systemctl: {msg}"),
+            other => bail!("unexpected reply to exec: {other:?}"),
+        }
+        loop {
+            match crate::guestexec::next(&mut stream).await {
+                Ok(Message::ExecDone(ended)) => match ended.code {
+                    Some(0) => return Ok(Asked::Accepted),
+                    Some(code) => bail!("systemctl {verb} exited {code}"),
+                    None => return Ok(Asked::CutOff),
+                },
+                Ok(_) => {}
+                Err(_) => return Ok(Asked::CutOff),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), ask)
+        .await
+        .context("vk-agent did not answer")?
 }
 
 /// How long [`ROUTE`] waits for a default route.
@@ -193,6 +247,34 @@ has_server() {
 wait_for "$1" has_route || exit 1
 wait_for "$2" has_server || :"#;
 
+/// Time allowed for the guest's own network setup followed by [`Network`] configuration.
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Wait for `network.sh` to finish with `sh -c NETWORK_UP vk <seconds>`.
+const NETWORK_UP: &str = r#"
+for try in $(seq "$1"); do
+	[ ! -e /run/vk-network ] || exit 0
+	if [ -e /run/vk-network.failed ]; then
+		cat /run/vk-network.failed
+		exit 1
+	fi
+	if systemctl is-failed --quiet vk-network.service; then
+		journalctl --no-pager -o cat -n 20 -u vk-network.service
+		exit 1
+	fi
+	sleep 1
+done
+if ! systemctl is-active --quiet network.target; then
+	echo "network.target is not reached yet; waiting for:"
+	systemctl list-jobs --no-pager --no-legend
+fi
+echo "vk-network.service has not finished:"
+journalctl --no-pager -o cat -n 20 -u vk-network.service
+exit 1"#;
+
+/// Root-only directory for service secrets on tmpfs.
+const SECRETS_DIR: &str = "/run/secrets";
+
 /// `sh -c CREATE vk <path> <mode>` creates the parent directories and file,
 /// then reads the first bytes from stdin.
 const CREATE: &str = r#"umask 022
@@ -200,7 +282,7 @@ if [ -d "$1" ]; then
 	echo "it is a directory: a destination that ends with / copies into it"
 	exit 1
 fi
-mkdir -p "${1%/*}/" && rm -f "$1" && : >"$1" && chmod "$2" "$1" && cat >>"$1""#;
+mkdir -p "${1%/*}/" && rm -f "$1" && umask 077 && { chmod "$2" "$1" && cat; } >>"$1""#;
 
 /// Keep only the tail of guest output to bound host memory use.
 #[derive(Default)]
@@ -222,7 +304,7 @@ impl Write for Tail {
     }
 }
 
-/// How long one of vk's own commands may take: a guest may answer and then hang.
+/// A guest can answer and then hang. Allow enough time for vk's longest check, [`NETWORK_UP`].
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Runs commands as root through the vk-agent of a guest.
@@ -241,7 +323,7 @@ impl Agent {
 
     /// Wait up to `timeout` for the agent at `addr` while the guest is `running`.
     /// Use `label` in progress messages.
-    fn connect(
+    pub fn connect(
         addr: SocketAddr,
         timeout: Duration,
         label: &str,
@@ -376,6 +458,31 @@ impl Agent {
         Ok(code == 0)
     }
 
+    /// Wait until the guest has the address its [`Network`] gives it.
+    pub fn wait_network(&self) -> Result<()> {
+        let seconds = NETWORK_TIMEOUT.as_secs().to_string();
+        self.check(NETWORK_UP, &[&seconds], Vec::new())
+            .context("the guest's network is not set up")
+    }
+
+    /// Write `secrets` (name, content) to a fresh [`SECRETS_DIR`], readable by root alone.
+    pub fn put_secrets(&self, secrets: &[(String, Vec<u8>)]) -> Result<()> {
+        if secrets.is_empty() {
+            return Ok(());
+        }
+        const MAKE: &str = r#"rm -rf "$1" && mkdir -m 700 "$1""#;
+        self.check(MAKE, &[SECRETS_DIR], Vec::new())
+            .with_context(|| format!("creating {SECRETS_DIR}"))?;
+        for (name, content) in secrets {
+            self.put(
+                &format!("{SECRETS_DIR}/{name}"),
+                0o400,
+                &mut content.as_slice(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Copy `src` to `path` in the guest, creating parent directories and setting mode `mode`.
     pub fn put(&self, path: &str, mode: u32, src: &mut dyn Read) -> Result<()> {
         /// How much of a file is held in memory at once.
@@ -504,18 +611,86 @@ mod tests {
         };
         let script = start_script(Some(&network));
         assert!(script.ends_with(serve), "{script}");
-        let setup = "/run/vk-agent/network 52:54:00:a8:7f:02 192.168.127.2/24 192.168.127.1\n";
+        let setup = "/run/vk-agent/network 52:54:00:a8:7f:02 192.168.127.2/24 192.168.127.1 ";
         assert!(script.contains(setup), "{script}");
         network.gateway = None;
         let script = start_script(Some(&network));
-        assert!(script.contains(" 192.168.127.2/24 none\n"), "{script}");
-        for script in [script.as_str(), NETWORK] {
+        assert!(script.contains(" 192.168.127.2/24 none "), "{script}");
+        for script in [script.as_str(), NETWORK, NETWORK_UP] {
             let parsed = std::process::Command::new("sh")
                 .args(["-n", "-c", script])
                 .status()
                 .unwrap();
             assert!(parsed.success(), "{script}");
         }
+        // Setup and the wait loop must agree on the completion marker.
+        assert!(
+            NETWORK.contains(">/run/vk-network\n") && NETWORK_UP.contains("-e /run/vk-network ")
+        );
+    }
+
+    #[test]
+    fn a_network_that_is_not_set_up_is_reported_with_its_cause() {
+        let guest = FakeGuest::new("diskagent-up");
+        std::fs::create_dir(guest.0.join("run/vk-agent")).unwrap();
+        guest.stub("run/vk-agent/vk-agent", "");
+        guest.stub("bin/journalctl", "echo journal of $7");
+        guest.stub(
+            "bin/systemctl",
+            r#"case "$*" in
+"show -p LoadState vk-network.service") echo "LoadState=$(cat load)" ;;
+"is-failed --quiet vk-network.service") [ -e unit-failed ] ;;
+"is-active --quiet network.target") [ -e target-reached ] ;;
+"list-jobs "*) echo "12 wait-online.service start running" ;;
+esac"#,
+        );
+        guest.stub(
+            "bin/systemd-run",
+            "[ ! -e refused ] || { echo 'Unknown assignment' >&2; exit 1; }",
+        );
+        let network = Network {
+            addr: Ipv4Addr::new(192, 168, 127, 2),
+            prefix: 24,
+            gateway: None,
+        };
+        let start = || {
+            guest.write("log", "");
+            assert!(guest.sh(&start_script(Some(&network)), &[]).0);
+            let log = guest.read("log");
+            assert!(log.ends_with("vk-agent --socket vsock://4444 serve\n"));
+            log.contains("systemd-run ")
+        };
+        let up = |tries: &str| guest.sh(NETWORK_UP, &[tries]);
+
+        // A systemd-run failure is visible immediately and still lets the agent start.
+        guest.write("load", "not-found");
+        guest.write("refused", "");
+        assert!(start());
+        let reason = "systemd-run: Unknown assignment\n".to_string();
+        assert_eq!(up("1"), (false, reason));
+
+        // Restart clears the error and retries unless the unit is already loaded.
+        std::fs::remove_file(guest.0.join("refused")).unwrap();
+        assert!(start());
+        assert!(!guest.0.join("run/vk-network.failed").exists());
+        guest.write("load", "loaded");
+        assert!(!start());
+
+        // On timeout, report network.target only if the guest has yet to reach it.
+        let journal = "vk-network.service has not finished:\njournal of vk-network.service\n";
+        let (ok, said) = up("0");
+        assert!(!ok && said.ends_with(journal), "{said}");
+        assert!(said.starts_with("network.target is not reached yet"));
+        assert!(said.contains("wait-online.service"), "{said}");
+        guest.write("target-reached", "");
+        assert_eq!(up("0"), (false, journal.to_string()));
+
+        guest.write("unit-failed", "");
+        let failed = "journal of vk-network.service\n".to_string();
+        assert_eq!(up("1"), (false, failed));
+        guest.write("run/vk-network", "");
+        assert_eq!(up("1"), (true, String::new()));
+        assert!(!start());
     }
 
     /// Private `/sys`, `/etc` and `/run` for [`NETWORK`]. Stubs log commands that
@@ -555,31 +730,47 @@ esac"#;
 	fi ;;
 "is-active --quiet NetworkManager") [ -e networkmanager ] ;;
 esac"#;
-            for (command, does) in [
-                ("ip", IP),
-                ("systemctl", SYSTEMCTL),
-                ("udevadm", ""),
-                ("nm-online", ""),
-            ] {
-                let at = guest.0.display();
-                let stub = format!("#!/bin/sh\ncd '{at}'\necho \"{command} $*\" >>log\n{does}\n");
-                let path = guest.0.join("bin").join(command);
-                // Write the stub in a child so another test's fork can't inherit a writable
-                // descriptor and make execution fail with ETXTBSY.
-                let written = std::process::Command::new("sh")
-                    .args(["-c", r#"printf %s "$2" >"$1" && chmod 755 "$1""#, "sh"])
-                    .arg(&path)
-                    .arg(&stub)
-                    .status()
-                    .unwrap();
-                assert!(written.success());
-            }
+            guest.stub("bin/ip", IP);
+            guest.stub("bin/systemctl", SYSTEMCTL);
+            guest.stub("bin/udevadm", "");
+            guest.stub("bin/nm-online", "");
             guest.card("lo", "00:00:00:00:00:00", false);
             guest.card("eth0", "52:54:00:00:00:01", true);
             guest.card("eth1", FakeGuest::MAC, true);
             // A VLAN takes the MAC of its card.
             guest.card("eth1.5", FakeGuest::MAC, false);
             guest
+        }
+
+        /// Create the command `path`, which logs its name and arguments, then runs `does`.
+        fn stub(&self, path: &str, does: &str) {
+            let at = self.0.display();
+            let path = self.0.join(path);
+            let command = path.file_name().unwrap().display();
+            let stub = format!("#!/bin/sh\ncd '{at}'\necho \"{command} $*\" >>log\n{does}\n");
+            // Write the stub in a child so another test's fork can't inherit a writable
+            // descriptor and make execution fail with ETXTBSY.
+            let written = std::process::Command::new("sh")
+                .args(["-c", r#"printf %s "$2" >"$1" && chmod 755 "$1""#, "sh"])
+                .arg(&path)
+                .arg(&stub)
+                .status()
+                .unwrap();
+            assert!(written.success());
+        }
+
+        /// Run `script` with the fake guest's `/run`. Return success and stdout.
+        fn sh(&self, script: &str, args: &[&str]) -> (bool, String) {
+            let at = self.0.display();
+            let path = std::env::var("PATH").unwrap();
+            let ran = std::process::Command::new("sh")
+                .args(["-c", &script.replace("/run/", &format!("{at}/run/")), "vk"])
+                .args(args)
+                .env("PATH", format!("{at}/bin:{path}"))
+                .output()
+                .unwrap();
+            let said = String::from_utf8(ran.stdout).unwrap();
+            (ran.status.success(), said)
         }
 
         fn card(&self, name: &str, mac: &str, device: bool) {

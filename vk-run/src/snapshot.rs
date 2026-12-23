@@ -252,7 +252,8 @@ fn service_machine(snapshot: &Path, dir: &Path) -> Result<Machine> {
 type Services = Vec<(String, PathBuf)>;
 
 /// Split `run_dir`'s bundle services into Windows services and machines
-/// (`x-virtkit.machine`), each in name order. Only bundle services have a qemu-ga socket.
+/// (`x-virtkit.machine`), each in name order. Only bundles have a qemu-ga socket.
+/// Keep machines in their own list and skip other Linux services running vk-agent.
 fn run_services(run_dir: &Path) -> Result<(Services, Services)> {
     Ok(crate::vms::service_vms(run_dir)?
         .into_iter()
@@ -260,6 +261,12 @@ fn run_services(run_dir: &Path) -> Result<(Services, Services)> {
             control
                 .with_file_name(crate::uefi::GUEST_AGENT_SOCKET)
                 .exists()
+        })
+        .filter(|(_, control)| {
+            control.with_file_name(crate::uefi::MACHINE).exists()
+                || control
+                    .parent()
+                    .is_none_or(|dir| crate::diskagent::addr_if_any(dir).is_none())
         })
         .partition(|(_, control)| !control.with_file_name(crate::uefi::MACHINE).exists()))
 }
@@ -651,21 +658,33 @@ mod tests {
             "svc-dc",
             "svc-member1",
             "svc-nas",
+            "svc-old",
             "svc-web",
             "svc-db",
             "other",
         ] {
             std::fs::create_dir_all(dir.join(svc)).unwrap();
         }
-        // A Windows service needs both sockets. Only dc, member1 and nas have both.
-        for svc in ["svc-member1", "svc-dc", "svc-nas", "svc-db", "other"] {
+        // A Windows service needs both sockets. Only dc, member1, nas and old have both.
+        for svc in [
+            "svc-member1",
+            "svc-dc",
+            "svc-nas",
+            "svc-old",
+            "svc-db",
+            "other",
+        ] {
             std::fs::write(dir.join(svc).join(crate::vmm::CONTROL_SOCKET), "").unwrap();
         }
-        for svc in ["svc-member1", "svc-dc", "svc-nas", "svc-web"] {
+        for svc in ["svc-member1", "svc-dc", "svc-nas", "svc-old", "svc-web"] {
             std::fs::write(dir.join(svc).join(crate::uefi::GUEST_AGENT_SOCKET), "").unwrap();
         }
         // A machine has both too, and is told apart.
         std::fs::write(dir.join("svc-nas").join(crate::uefi::MACHINE), "").unwrap();
+        // Both nas and old run vk-agent. Only nas is listed because it is a machine.
+        for svc in ["svc-nas", "svc-old"] {
+            std::fs::write(dir.join(svc).join(crate::diskagent::DISK), "").unwrap();
+        }
         let names =
             |services: Services| -> Vec<String> { services.into_iter().map(|s| s.0).collect() };
         let (windows, machines) = run_services(&dir).unwrap();

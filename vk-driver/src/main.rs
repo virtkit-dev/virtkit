@@ -34,9 +34,9 @@ use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, w
 #[cfg(test)]
 use vk_run::manager;
 use vk_run::{
-    atop_attach, autogc, build, bundle, check, console, dockerhash, ensure, hostexec, mkoci,
-    namematch, names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units, vmlist,
-    vms, vmstate,
+    atop_attach, autogc, build, bundle, check, console, diskagent, dockerhash, ensure, hostexec,
+    mkoci, namematch, names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units,
+    vmlist, vms, vmstate,
 };
 // The compose model, reachable as `crate::compose`.
 use vk_compose::compose;
@@ -7667,7 +7667,7 @@ fn resolve_state_dir(action: PublishAction) -> anyhow::Result<PublishAction> {
 /// option can select a compose service.
 enum ExecTarget {
     Addr(SocketAddr),
-    /// a Windows service's live qemu-ga socket, right under the directory the REF names
+    /// a bundle service's live qemu-ga socket, right under the directory the REF names
     Qga(PathBuf),
     Ref {
         sel: vms::Selector,
@@ -7715,10 +7715,12 @@ fn running_vm<'a>(
 fn resolve_exec_addr(target: &ExecTarget) -> anyhow::Result<SocketAddr> {
     match target {
         ExecTarget::Addr(addr) => Ok(addr.clone()),
-        ExecTarget::Qga(socket) => anyhow::bail!(
-            "that service is a bundle's guest: it has no vk-agent, only qemu-ga at {}",
-            socket.display()
-        ),
+        ExecTarget::Qga(socket) => bundle_service_agent(socket).ok_or_else(|| {
+            anyhow::anyhow!(
+                "that service is a bundle's guest: it has no vk-agent, only qemu-ga at {}",
+                socket.display()
+            )
+        }),
         ExecTarget::Ref { sel, vm, service } => {
             let entry = running_vm(sel, vm)?;
             match service {
@@ -7770,8 +7772,9 @@ fn console_target(target: Option<&str>) -> anyhow::Result<(PathBuf, Option<vms::
 
 /// The VM's qemu-ga socket, or a service's socket under `svc-<service>/` in its state dir.
 /// [`exec_target`] checks a directory REF (default cwd) first. A name or pid selects only
-/// its own run. Raw addresses and vk-agent guests, including Linux services, yield `None`.
-/// A stale socket or a lookup that requires a missing running VM is an error.
+/// its own run. Raw addresses and guests without a qemu-ga socket yield `None`. A bundle's
+/// guest has one even if it runs vk-agent ([`agentless_exec_socket`]). A stale socket or a
+/// lookup that requires a missing running VM is an error.
 fn windows_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>> {
     let (sel, vm, service) = match target {
         ExecTarget::Addr(_) => return Ok(None),
@@ -7791,6 +7794,11 @@ fn windows_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>> {
     }
 }
 
+/// Look for the bundle service's vk-agent beside its qemu-ga `socket`.
+fn bundle_service_agent(socket: &Path) -> Option<SocketAddr> {
+    diskagent::addr_if_any(socket.parent()?)
+}
+
 /// Use [`windows_exec_socket`] only for guests without vk-agent.
 /// A bundle running vk-agent needs no qemu-ga.
 fn agentless_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>> {
@@ -7803,7 +7811,7 @@ fn agentless_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>>
     {
         return Ok(None);
     }
-    windows_exec_socket(target)
+    Ok(windows_exec_socket(target)?.filter(|socket| bundle_service_agent(socket).is_none()))
 }
 
 /// [`windows_exec_socket`] for a service: its socket under `named`, else under the run
@@ -9850,11 +9858,35 @@ mod tests {
         let target = exec_target(run.to_str(), Some("win")).unwrap();
         assert!(matches!(&target, ExecTarget::Qga(s) if *s == socket));
         assert_eq!(windows_exec_socket(&target).unwrap(), Some(socket));
+        assert_eq!(
+            agentless_exec_socket(&target).unwrap(),
+            windows_exec_socket(&target).unwrap()
+        );
         assert!(resolve_exec_addr(&target).is_err());
         // No socket for that service: the registry decides, and nothing runs there.
         let target = exec_target(run.to_str(), Some("db")).unwrap();
         assert!(matches!(&target, ExecTarget::Ref { vm: None, .. }));
         assert!(windows_exec_socket(&target).is_err());
+        std::fs::remove_dir_all(&run).unwrap();
+    }
+
+    // The agent disk identifies Linux for both run directory and name lookups.
+    #[test]
+    fn a_bundle_service_with_vk_agent_is_reached_through_it() {
+        let homes = crate::testutil::Homes::new("iso-service");
+        let (run, _live) = run_with_sockets("iso-service", &[("old", true)]);
+        let run = std::fs::canonicalize(run).unwrap();
+        homes.name(&run, "lab");
+        let dir = run.join("svc-old");
+        std::fs::write(dir.join(diskagent::DISK), "").unwrap();
+        let target = exec_target(run.to_str(), Some("old")).unwrap();
+        assert!(matches!(&target, ExecTarget::Qga(_)));
+        assert_eq!(agentless_exec_socket(&target).unwrap(), None);
+        assert_eq!(resolve_exec_addr(&target).unwrap(), diskagent::addr(&dir));
+
+        let target = exec_target(Some("lab/old"), None).unwrap();
+        assert!(matches!(&target, ExecTarget::Ref { .. }));
+        assert_eq!(agentless_exec_socket(&target).unwrap(), None);
         std::fs::remove_dir_all(&run).unwrap();
     }
 

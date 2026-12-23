@@ -1299,9 +1299,12 @@ A machine accepts `cpus`, `mem`, `reclaim`, `usb`, `depends_on`, `profiles` and 
 - `tap` makes the switch port a second NIC with a lease but no route. In Windows, vk sets
   a static `ip:` and adds the other services' names to the hosts file. If qemu-ga cannot
   identify the OS, vk still tries Windows setup for a static `ip:` but skips it for DHCP.
-  On other systems, set the address in the guest.
+  On other systems, set the address in the guest. [`FROM iso:`](#linux-systems-installed-from-their-iso)
+  guests reject both `ip:` and `vk run --tap-ip`.
 - `hostname` names the machine on the run's LAN without changing the guest's hostname.
 - `healthcheck` runs through qemu-ga. Outside Windows, use the exec form (`["CMD", …]`).
+  For [`FROM iso:`](#linux-systems-installed-from-their-iso) guests, vk-agent runs both
+  shell and exec health checks.
 
 Machines such as a Windows desktop or the Home Assistant OS appliance below accept no
 `command`, `environment`, `env_file`, `secrets` or `volumes`.
@@ -1473,18 +1476,40 @@ Server stages.
   `COPY` skips empty directories, follows file symlinks and rejects directory symlinks
   inside a copied tree. End the destination with `/` to copy a file into an existing directory.
 - vk shares the installed base and layers through the same build cache registry as Windows.
-  `vk build --reinstall` repeats the installation. Use `vk run` to boot the bundle and
-  `vk exec` to run commands. Compose services, CI jobs, `vk cp` and `vk snapshot` are unsupported.
+  `vk build --reinstall` repeats the installation. Use `vk run` or a compose service to boot the
+  bundle and `vk exec` to run commands. CI jobs, `vk cp` and `vk snapshot` are unsupported.
 
-**Networking.** At each boot, `vk run --net` assigns the guest an address even without
-DHCP. vk waits for the guest's network setup or a timeout, then sets the address on the
-interface or its bridge or bond. Without a tap, vk adds a missing default route and
-supplies a name server if needed. If `/etc/resolv.conf` has no `nameserver` line, vk adds
-one and marks it for replacement or removal at the next boot. If the file lists only the
-systemd-resolved stub and it has no upstream server, vk configures one until shutdown.
+**Networking.** With `vk run --net` or a compose service, vk assigns the guest an address
+at every boot, even without DHCP. vk waits for the guest's network setup or a timeout, then
+sets the address on the interface or its bridge or bond. Without a tap, vk adds a missing
+default route and supplies a name server if needed. If `/etc/resolv.conf` has no
+`nameserver` line, vk adds one and marks it for replacement or removal at the next boot. If
+the file lists only the systemd-resolved stub and it has no upstream server, vk configures
+one until shutdown.
 
-Check the `vk-network.service` journal for failures. Builds skip this setup.
+Check the `vk-network.service` journal for failures. If the unit is missing, check the
+`vk-agent.service` journal. Builds skip this setup.
 `RUN --network=default` still relies on the guest to request a DHCP lease.
+
+**Compose services.** Set `image: ./box` to boot the bundle. The
+[Windows service rules](#windows-guests) apply with these exceptions.
+
+- vk-agent runs provisioning as root with the image's `ENV`. vk passes a `command:` list
+  directly and splits a string into words as Docker does. Without `command:`, vk runs the
+  image's `CMD` under `/bin/sh -c`. Provisioning can start during boot. To wait for startup,
+  begin with `systemctl is-system-running --wait || :` (systemd 240 or later). It exits
+  non-zero if any unit failed. Provisioning must exit with status 0 and leave the system
+  running without a restart.
+- Only root can read `secrets:` in `/run/secrets/<target>`. They disappear on reboot.
+- vk-agent runs `healthcheck:` with the same environment and `WORKDIR` as provisioning.
+  `vk exec --service` also uses vk-agent, without the image's `ENV` or the service's
+  `environment:`.
+- Only [machines](#windows-guests) accept `x-virtkit.tap`. Omit `ip:` and configure the
+  tap's address in the guest. vk does not add the other services' names to its hosts file.
+- Before version 246, systemd-resolved (as on Ubuntu 20.04) does not forward single-label
+  service names to DNS. Add the names you need to `/etc/hosts` during provisioning.
+
+Only `vk build` can build a `FROM iso:` stage. CI jobs cannot build these services yet.
 
 ## Operational behavior
 

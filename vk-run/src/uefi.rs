@@ -573,6 +573,18 @@ fn refuse_unsupported(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// Reject static `tap` addresses for vk-agent guests. vk sets them only through qemu-ga
+/// on Windows.
+pub fn check_tap(manifest: &Manifest, tap: Option<&TapNet>) -> Result<()> {
+    if manifest.agent == Agent::VkAgent && tap.is_some_and(|tap| tap.addr.is_some()) {
+        bail!(
+            "vk sets a static tap address in Windows guests only: configure it in this Linux \
+             guest and give the tap none"
+        );
+    }
+    Ok(())
+}
+
 /// What [`machine_files`] prepared.
 pub struct MachineFiles {
     pub disks: Vec<Disk>,
@@ -1607,6 +1619,7 @@ pub async fn run(
     bundle: Bundle,
 ) -> Result<()> {
     refuse_unsupported(args)?;
+    check_tap(&bundle.manifest, args.tap.as_ref()).context("--tap-ip")?;
     crate::run::check_taps(cfg, args.tap.as_ref(), args.net, &[], None)?;
     crate::bundle::build::windows::warn_evaluation(&bundle.dir, &bundle.dir.display().to_string());
     let firmware = bundle.manifest.firmware.image()?;
@@ -1743,7 +1756,7 @@ pub async fn run(
     );
     if restore {
         set_clock_when_up(work.join(GUEST_AGENT_SOCKET));
-    } else if let Some(tap) = args.tap.clone() {
+    } else if let (false, Some(tap)) = (vk_agent, args.tap.clone()) {
         set_tap_address_when_up(
             "the guest".into(),
             work.to_path_buf(),

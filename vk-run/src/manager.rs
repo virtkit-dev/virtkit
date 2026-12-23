@@ -44,6 +44,8 @@ struct UnitState {
     /// Bundle boot count: provisioning runs without the units lock and must not drive
     /// a guest replaced by a later start.
     boots: u64,
+    /// Where a bundle's health checks run, as of its last boot.
+    health: Option<crate::health::Target>,
     /// Its healthcheck has passed since it started: a later dependent does not probe again.
     healthy: bool,
     /// How many times it was asked to stop: a start waiting on its dependencies gives up once
@@ -59,6 +61,7 @@ impl UnitState {
         self.locks = booted.locks;
         self.entries = Some(booted.entries);
         self.booted_mem = Some(booted.mem);
+        self.health = Some(booted.health);
         self.healthy = false;
         self.boots += 1;
     }
@@ -97,7 +100,7 @@ pub struct ManagerDirs {
 /// The manager owns the declared service units. Because `units::boot_unit` is synchronous,
 /// the lock is held only during synchronous boot and stop operations, never across an await.
 /// Requests run off the runtime threads because a stop can hold the lock through
-/// `shutdown::STOP_GRACE` (`bundle::service::STOP_GRACE` on Windows) and forced shutdown.
+/// `shutdown::STOP_GRACE` (`bundle::service::STOP_GRACE` for bundles) and forced shutdown.
 pub struct Manager {
     kernel: PathBuf,
     net_port: u32,
@@ -189,6 +192,7 @@ impl Manager {
                                 entries: None,
                                 booted_mem: None,
                                 boots: 0,
+                                health: None,
                                 healthy: false,
                                 stops: 0,
                             },
@@ -448,7 +452,7 @@ impl Manager {
         Ok(())
     }
 
-    /// Boot the Windows unit `st` and return its provisioning, with the boot it is for.
+    /// Boot bundle unit `st` and return its provisioning and boot number.
     fn boot_windows(
         &self,
         st: &mut UnitState,
@@ -460,7 +464,7 @@ impl Manager {
         Ok((provisioning, st.boots))
     }
 
-    /// Provision Windows unit `name`'s boot `boot`, then reply. Failure leaves the guest
+    /// Provision boot `boot` of bundle unit `name`, then reply. Failure leaves the guest
     /// running, as for a Linux unit whose agent never answers.
     fn provision_windows(
         &self,
@@ -475,7 +479,7 @@ impl Manager {
         }
     }
 
-    /// Whether Windows unit `name`'s boot `boot` still runs. Provisioning must not drive
+    /// Whether `name` still runs boot `boot`. Provisioning must not drive
     /// a replacement guest from a later stop and start.
     fn boot_running(&self, name: &str, boot: u64) -> bool {
         // As in `still_running`: a busy lock's holder is the one changing the state. So while a
@@ -510,8 +514,7 @@ impl Manager {
     /// Images with `EXPOSE`d ports delay the channel until those ports accept connections,
     /// which the CI executor also relies on when waiting for services.
     async fn wait_ready(&self, name: &str, dir: &Path) -> Result<()> {
-        // A Windows unit's start already waited for its provisioning, and a machine is up once
-        // its VMM runs; neither has vk-agent.
+        // Bundle starts wait for provisioning. Machines are ready when their VMM starts.
         if self.is_bundle(name) {
             return Ok(());
         }
@@ -581,12 +584,16 @@ impl Manager {
                 .clone()
                 .with_context(|| format!("{name} declares no healthcheck to be healthy by"))?;
             let target = match st.unit.source {
-                crate::compose::Source::Bundle { .. } => {
-                    crate::health::Target::GuestAgent(st.dir.join(crate::uefi::GUEST_AGENT_SOCKET))
-                }
+                crate::compose::Source::Bundle { .. } => st
+                    .health
+                    .clone()
+                    .with_context(|| format!("{name} was not started"))?,
+                // The agent runs the test in the service's environment.
                 _ => crate::health::Target::Agent {
                     addr: unit_addr(&st.dir),
                     user: st.unit.user.clone(),
+                    env: Vec::new(),
+                    dir: None,
                 },
             };
             (check, target, st.dir.join(crate::run::CONSOLE_LOG))
@@ -681,7 +688,7 @@ impl Manager {
     }
 
     /// Power off a unit's guest, then kill and reap its VMM and helpers. Hold the units lock
-    /// for up to `shutdown::STOP_GRACE` (`bundle::service::STOP_GRACE` for a Windows unit) so
+    /// for up to `shutdown::STOP_GRACE` (`bundle::service::STOP_GRACE` for a bundle unit) so
     /// another start cannot race the stopping guest for its overlay and sockets.
     pub fn stop(&self, name: &str) -> Reply {
         let mut u = self.units_guard();
@@ -759,7 +766,7 @@ impl Manager {
 
     /// Block new starts and cancel pending builds. [`Self::finish_starts`] waits for them.
     /// Power off guests concurrently within `shutdown::STOP_GRACE` (`bundle::service::STOP_GRACE`
-    /// for Windows), then kill and reap remaining VMMs and helpers.
+    /// for bundles), then kill and reap remaining VMMs and helpers.
     pub fn stop_all(&self) {
         {
             let mut starts = self.starts_guard();
@@ -777,7 +784,7 @@ impl Manager {
         // so both iterators have the same order and `zip` aligns.
         let addrs: Vec<_> = units.values().map(|st| unit_addr(&st.dir)).collect();
         let mut vmms: Vec<(&str, &SocketAddr, &mut Child)> = Vec::new();
-        // Bundle units try the power button before qemu-ga. Stop each on
+        // Bundle units try the power button before their agent. Stop each on
         // a thread of its own, alongside the others.
         let mut windows: Vec<(&str, &Path, &mut Child)> = Vec::new();
         for ((name, st), addr) in units.iter_mut().zip(&addrs) {
@@ -1647,6 +1654,7 @@ mod tests {
                 locks: Vec::new(),
                 entries: Default::default(),
                 mem: "5G".into(),
+                health: crate::health::Target::GuestAgent(PathBuf::new()),
             });
         assert_eq!(
             mem().as_deref(),

@@ -131,7 +131,8 @@ pub struct Unit {
     pub persist_root_backing: Option<PathBuf>,
     /// eth0 on a host tap (compose `x-virtkit.tap`), applied identically primary or sibling:
     /// the guest holds an address on the tap's LAN, its switch ports follow as eth1 upward
-    /// and the run's service names are pinned in its `/etc/hosts`. `None` = switch only.
+    /// and the run's service names are pinned in its `/etc/hosts` (not in a `FROM iso:`
+    /// machine's). `None` = switch only.
     pub tap: Option<crate::net::TapNet>,
     /// What `init: image` hands PID 1 to (compose `x-virtkit.init_argv`), applied identically
     /// primary or sibling; empty = the image's `/sbin/init`. Rides the boot config.
@@ -142,11 +143,11 @@ pub struct Unit {
     /// How `/` is mounted when `init: image` hands PID 1 over (compose `x-virtkit.root`),
     /// applied identically primary or sibling.
     pub root: crate::fullvm::RootMode,
-    /// The service's `secrets:`, resolved against the top-level declarations. A Linux guest
-    /// reads each at `/run/secrets/<target>` through a read-only
-    /// single-file bind in [`Self::volumes`]; a Windows one gets a copy at
-    /// `C:\ProgramData\Docker\secrets\<target>`, readable by SYSTEM and administrators only,
-    /// before its provisioning runs.
+    /// The service's `secrets:`, resolved against the top-level declarations. A microVM
+    /// reads each at `/run/secrets/<target>` through a read-only single-file bind in
+    /// [`Self::volumes`]. A bundle's guest gets a copy before its provisioning runs: at
+    /// `/run/secrets/<target>` for root only in a `FROM iso:` system, at
+    /// `C:\ProgramData\Docker\secrets\<target>` for SYSTEM and administrators only in Windows.
     pub secrets: Vec<Secret>,
     /// How to tell the service is healthy (compose `healthcheck`), for a service that waits
     /// on it with `depends_on: {condition: service_healthy}`.
@@ -209,13 +210,13 @@ pub enum Source {
         target: Option<String>,
         args: Vec<(String, String)>,
     },
-    /// A UEFI bundle directory (`vm.json` + disks — what `vk build` makes of a Windows
-    /// Dockerfile), named by an `image:` path; booted by `bundle::service`.
+    /// `image:` points to a UEFI or BIOS bundle (`vm.json` and disks) booted by `bundle::service`.
+    /// `vk build` creates these bundles from `FROM winiso:` or `FROM iso:` Dockerfiles.
     Bundle {
         dir: PathBuf,
-        /// the compose `command:` as a Windows command line (`CreateProcess`'s), which
-        /// replaces the image's provisioning
-        command: Option<String>,
+        /// The compose `command:` overrides image provisioning. Keep strings intact until
+        /// the OS is known ([`Cmd::windows_line`], [`Cmd::into_argv`]).
+        command: Option<Cmd>,
         /// `dir` is the service's snapshot (`vk run --compose --from-snapshot`), which resumes
         /// provisioned already
         snapshot: bool,
@@ -1783,19 +1784,12 @@ fn map_service(
             if let Some((_, key)) = unsupported.iter().find(|(set, _)| *set) {
                 bail!("service {name:?} boots a bundle, which takes no `{key}`");
             }
-            *command = svc.command.map(|cmd| match cmd {
-                Cmd::Str(line) => line,
-                Cmd::List(argv) => argv
-                    .iter()
-                    .map(|a| crate::winexec::quote_arg(a))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            });
+            *command = svc.command;
             None
         }
         _ => svc.command.map(Cmd::into_argv).transpose()?,
     };
-    // A Linux guest reads its secrets through read-only single-file binds.
+    // MicroVMs use read-only single-file binds. Provisioning copies secrets into bundle guests.
     if !matches!(source, Source::Bundle { .. }) {
         volumes.extend(secrets.iter().map(|secret| Volume {
             host: secret.file.clone(),
@@ -1811,12 +1805,6 @@ fn map_service(
             persist_backing: None,
             named: None,
         }));
-    }
-    // A Windows guest runs a shell-form test from a batch file, which a newline would end.
-    if let (Source::Bundle { .. }, Some(HealthTest::Shell(line))) =
-        (&source, healthcheck.as_ref().map(|c| &c.test))
-    {
-        crate::winexec::check_line(line, None).context("healthcheck")?;
     }
     Ok(Unit {
         name: name.to_string(),
@@ -3348,15 +3336,28 @@ impl Scalar {
 }
 
 /// compose command/entrypoint: an argv list, or a string split shell-words style.
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
-enum Cmd {
+pub enum Cmd {
     List(Vec<String>),
     Str(String),
 }
 
 impl Cmd {
-    fn into_argv(self) -> Result<Vec<String>> {
+    /// Build a Windows `CreateProcess` command line, preserving a string verbatim.
+    pub fn windows_line(&self) -> String {
+        match self {
+            Cmd::Str(line) => line.clone(),
+            Cmd::List(argv) => argv
+                .iter()
+                .map(|a| crate::winexec::quote_arg(a))
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+
+    /// Build a Linux argument vector, splitting strings into words as Docker does.
+    pub fn into_argv(self) -> Result<Vec<String>> {
         match self {
             Cmd::List(v) => Ok(v),
             Cmd::Str(s) => shell_words(&s),
@@ -3574,7 +3575,7 @@ mod tests {
             Source::Bundle { dir, command, .. } => {
                 assert_eq!(*dir, bundle);
                 assert_eq!(by(name).command, None);
-                command.clone()
+                command.as_ref().map(Cmd::windows_line)
             }
             other => panic!("{name}: {other:?}"),
         };

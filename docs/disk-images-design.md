@@ -4,8 +4,8 @@
 the installer directly from the unmodified ISO. The stage must name `--kernel` and
 `--initrd` and supply the distribution's answers and hooks ([examples](../examples/iso)).
 The hooks call `finish`, which installs the launcher and reports success on the console.
-The installed system starts vk-agent as in §1 (`diskagent.rs`) for `vk run` and `vk exec`.
-`vk cp`, compose services, CI jobs and the capture described in §3 remain unimplemented.
+The installed system starts vk-agent as in §1 (`diskagent.rs`) for `vk run`, `vk exec`
+and compose services. CI jobs, `vk cp` and the capture described in §3 remain unimplemented.
 
 Two CI needs, one mechanism:
 

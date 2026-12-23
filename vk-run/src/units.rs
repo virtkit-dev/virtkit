@@ -346,7 +346,7 @@ pub fn provision(
                 crate::compose::merged_config(&RunConfig::default(), unit),
             )
         }
-        // A Windows unit: `ext4` is its bundle directory, which `bundle::service` boots.
+        // `ext4` is the bundle directory, which `bundle::service` boots.
         crate::compose::Source::Bundle { dir, .. } => (
             dir.clone(),
             crate::compose::merged_config(&RunConfig::default(), unit),

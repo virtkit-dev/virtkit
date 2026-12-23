@@ -1,5 +1,4 @@
-//! Compose service health: a unit's `healthcheck` test, run in its guest — through vk-agent in
-//! a Linux guest, through qemu-ga in a Windows one.
+//! Run compose `healthcheck` tests in the guest through vk-agent when present, otherwise qemu-ga.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,6 +16,10 @@ pub enum Target {
     Agent {
         addr: SocketAddr,
         user: Option<String>,
+        /// `NAME=value` additions and overrides for the agent's environment.
+        env: Vec<String>,
+        /// The working directory, if not the agent's default.
+        dir: Option<String>,
     },
     /// A Windows guest's qemu-ga socket.
     GuestAgent(PathBuf),
@@ -33,7 +36,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A test that cannot run, or runs out of time, is an error saying why.
 pub fn probe(target: &Target, test: &HealthTest, timeout: Duration) -> Result<i32> {
     match target {
-        Target::Agent { addr, user } => probe_agent(addr, user.clone(), test, timeout),
+        Target::Agent {
+            addr,
+            user,
+            env,
+            dir,
+        } => probe_agent(addr, user.clone(), env.clone(), dir.clone(), test, timeout),
         Target::GuestAgent(socket) => probe_guest_agent(socket, test, timeout),
     }
 }
@@ -59,6 +67,8 @@ fn linux_argv(test: &HealthTest) -> Vec<String> {
 fn probe_agent(
     addr: &SocketAddr,
     user: Option<String>,
+    env: Vec<String>,
+    dir: Option<String>,
     test: &HealthTest,
     timeout: Duration,
 ) -> Result<i32> {
@@ -66,7 +76,8 @@ fn probe_agent(
     let addr = addr.clone();
     let run = crate::shutdown::on_own_runtime(move || async move {
         let quiet = crate::guestexec::OutputSink::Routed(std::sync::Arc::new(|_, _| {}));
-        let exec = crate::guestexec::exec_script(&addr, &argv, Vec::new(), user, &quiet, None);
+        let exec =
+            crate::guestexec::exec_in(&addr, &argv, env, dir, Vec::new(), user, &quiet, None);
         let result = tokio::time::timeout(timeout, exec)
             .await
             .map_err(|_| anyhow!("timed out after {timeout:?}"))??;

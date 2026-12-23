@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use super::{Provisioning, START_TIMEOUT};
+use super::{Command, Provisioning, START_TIMEOUT};
 use crate::compose::SECRETS_DIR;
 use crate::uefi::GUEST_AGENT_SOCKET;
 
@@ -29,7 +29,7 @@ pub(super) fn provision(
             .with_context(|| format!("service {}", p.name))?;
     }
     put_secrets(p, &mut ga)?;
-    let Some(command) = &p.command else {
+    let Some(Command::Line(command)) = &p.command else {
         return Ok(());
     };
     let mut restarts = 0;
@@ -170,6 +170,7 @@ mod tests {
             command: None,
             workdir: None,
             env: Vec::new(),
+            linux: false,
             secrets: vec![crate::compose::Secret {
                 target: "join".into(),
                 file: dir.join("pw.txt"),
