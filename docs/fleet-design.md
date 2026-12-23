@@ -241,11 +241,11 @@ with the source `detected` where the host's size supplied or held down the value
   namespaces moves the nodes on.
 
   Holding no credential, the node pulls a placed job's images from the registry — `virtkit/`
-  bundles, `pipeline/build/` images, and Docker images it offers the registry's relay first —
+  bundles, `pipeline/` images, and Docker images it offers the registry's relay first —
   with the job's token, as it does on any node lending guests the job's token with no
   credential of its own; so the hub's namespaces must grant jobs read where their images live,
   and a relay the token cannot read falls back to a direct pull. Past the token's expiry the
-  node pulls them with its own token, below; `pipeline/build/` images and the job's caches
+  node pulls them with its own token, below; `pipeline/` images and the job's caches
   need the job's token, and fail once it expired.
 
   Outside placed jobs the node uses a [token of its own](registry-hub.md#4d-node-tokens): the

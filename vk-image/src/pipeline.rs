@@ -1,7 +1,7 @@
 //! A hub-placed job's pipeline scope: the images the pipeline's jobs built, named
-//! `pipeline/build/<name>[:job-<id>][@sha256:…]`, which live in the pipeline namespace the
+//! `pipeline/<name>[:job-<id>][@sha256:…]`, which live in the pipeline namespace the
 //! hub named in the job's start ([`JobRegistry::pipeline_prefix`]) under
-//! `<prefix>/builds/<name>`, and the refusal of any reference written straight into that
+//! `<prefix>/images/<name>`, and the refusal of any reference written straight into that
 //! namespace. See `docs/pipeline-images-design.md`.
 
 use std::path::Path;
@@ -12,30 +12,37 @@ use vk_hub_proto::dispatch::JobRegistry;
 use crate::config::Config;
 use crate::image::ResolvedImage;
 
-/// What a pipeline's built images are named by.
-pub const BUILD_REF: &str = "pipeline/build/";
+/// What a pipeline's images are named by.
+pub const PIPELINE_REF: &str = "pipeline/";
 
-/// The prefix reserved for a pipeline's images, built ones and captures.
-const PIPELINE_REF: &str = "pipeline/";
+/// The repository holding a pipeline's images, one per name, below its prefix.
+const IMAGES: &str = "images";
 
-/// The repository holding a pipeline's built images, one per name, below its prefix.
-const BUILDS: &str = "builds";
+/// What releases up to 0.142 put before a name, as `pipeline/build/<name>`, and where they
+/// published the image, in place of [`IMAGES`]. Read, never written.
+const FORMER: &str = "build/";
+const FORMER_IMAGES: &str = "builds";
 
 /// The tag of the image last published under a name.
 const CURRENT: &str = "current";
 
-/// `pipeline/build/<name>[:job-<id>][@sha256:…]`.
+/// `pipeline/<name>[:job-<id>][@sha256:…]`.
 #[derive(Debug, PartialEq, Eq)]
-pub struct BuildRef {
+pub struct PipelineRef {
     pub name: String,
     /// The producer job, from `:job-<id>`.
     pub job: Option<String>,
     pub digest: Option<String>,
+    /// Written in the [`FORMER`] form.
+    pub former: bool,
 }
 
-impl BuildRef {
-    /// Parse what follows [`BUILD_REF`].
-    pub fn parse(spec: &str) -> Result<BuildRef> {
+impl PipelineRef {
+    /// Parse `image`; `None` when it does not start with [`PIPELINE_REF`].
+    pub fn parse(image: &str) -> Result<Option<PipelineRef>> {
+        let Some(spec) = image.strip_prefix(PIPELINE_REF) else {
+            return Ok(None);
+        };
         let (rest, digest) = match spec.split_once('@') {
             // Lowercase only, as OCI writes digests: the registry's is compared to it as a string.
             Some((rest, d)) => match crate::image::parse_digest(d) {
@@ -53,14 +60,19 @@ impl BuildRef {
             },
             None => (rest, None),
         };
+        let (name, former) = match name.strip_prefix(FORMER) {
+            Some(name) => (name, true),
+            None => (name, false),
+        };
         if !valid_name(name) {
             bail!("invalid pipeline image name {name:?} (want {NAME_RULE})");
         }
-        Ok(BuildRef {
+        Ok(Some(PipelineRef {
             name: name.to_string(),
             job,
             digest,
-        })
+            former,
+        }))
     }
 
     /// The tag it resolves by: the producer's, else [`CURRENT`].
@@ -72,9 +84,10 @@ impl BuildRef {
     }
 }
 
-impl std::fmt::Display for BuildRef {
+impl std::fmt::Display for PipelineRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{BUILD_REF}{}", self.name)?;
+        let former = if self.former { FORMER } else { "" };
+        write!(f, "{PIPELINE_REF}{former}{}", self.name)?;
         if let Some(id) = &self.job {
             write!(f, ":job-{id}")?;
         }
@@ -91,10 +104,16 @@ pub const NAME_RULE: &str = "one repository name component (lowercase letters, d
 
 /// Check the final component of a pipeline image's repository name. The registry reserves
 /// [`RESERVED_COMPONENTS`](vk_hub_proto::token::RESERVED_COMPONENTS) for its own directories.
-/// [`builds`] checks the length of the full path, including the pipeline prefix.
+/// [`images`] checks the length of the full path, including the pipeline prefix.
 pub fn valid_name(name: &str) -> bool {
     use vk_hub_proto::token::{MAX_PREFIX_LEN, RESERVED_COMPONENTS, valid_component};
     name.len() <= MAX_PREFIX_LEN && valid_component(name) && !RESERVED_COMPONENTS.contains(&name)
+}
+
+/// The NAME of `--as pipeline/NAME` or `--as NAME`; `None` unless it is a [`valid_name`].
+pub fn name_given(as_name: &str) -> Option<&str> {
+    let name = as_name.strip_prefix(PIPELINE_REF).unwrap_or(as_name);
+    valid_name(name).then_some(name)
 }
 
 /// GitLab job IDs are numbers, written without leading zeros so one job has one tag.
@@ -110,8 +129,8 @@ fn job_tag(id: &str) -> String {
 fn prefix(job: Option<&JobRegistry>) -> Result<&str> {
     let Some(prefix) = job.and_then(|j| j.pipeline_prefix.as_deref()) else {
         bail!(
-            "{BUILD_REF} images need a job the hub placed with a pipeline namespace; this job has \
-             none"
+            "{PIPELINE_REF} images need a job the hub placed with a pipeline namespace; this job \
+             has none"
         );
     };
     checked(prefix)
@@ -125,15 +144,16 @@ fn checked(prefix: &str) -> Result<&str> {
     Ok(prefix)
 }
 
-/// The node's `[registry]` at `<prefix>/builds`, with `token` in place of its credential when
-/// given. `<prefix>/builds/<name>` must pass [`vk_hub_proto::token::servable_prefix`].
-fn builds(
+/// The node's `[registry]` at `<prefix>/<dir>`, with `token` in place of its credential when
+/// given. `<prefix>/<dir>/<name>` must pass [`vk_hub_proto::token::servable_prefix`].
+fn images(
     cfg: &Config,
     prefix: &str,
+    dir: &str,
     name: &str,
     token: Option<crate::config::JobToken>,
 ) -> Result<crate::config::Registry> {
-    if !vk_hub_proto::token::servable_prefix(&format!("{prefix}/{BUILDS}/{name}")) {
+    if !vk_hub_proto::token::servable_prefix(&format!("{prefix}/{dir}/{name}")) {
         bail!(
             "pipeline image name {name:?} does not fit under this pipeline's namespace {prefix}: \
              a repository name has at most {} bytes and {} components",
@@ -144,46 +164,50 @@ fn builds(
     let rg = cfg
         .registry
         .as_ref()
-        .with_context(|| format!("{BUILD_REF} images need a [registry] on this node"))?;
-    crate::registry::at_path(rg, &format!("{prefix}/{BUILDS}"), token)
-        .with_context(|| format!("{BUILD_REF} images need a remote [registry] on this node"))
+        .with_context(|| format!("{PIPELINE_REF} images need a [registry] on this node"))?;
+    crate::registry::at_path(rg, &format!("{prefix}/{dir}"), token)
+        .with_context(|| format!("{PIPELINE_REF} images need a remote [registry] on this node"))
 }
 
-/// Resolve a job's or one of its services' image: `pipeline/build/…` in the job's pipeline
-/// namespace, any other `pipeline/…` refused as reserved, anything else through
-/// [`crate::image::resolve_ref`] once [`refuse_direct`] has let it through. `job` is the
-/// registry access in the job's start.
+/// Resolve a job's or one of its services' image: `pipeline/…` in the job's pipeline
+/// namespace, anything else through [`crate::image::resolve_ref`] once [`refuse_direct`] has
+/// let it through. `job` is the registry access in the job's start.
 pub fn resolve_ref(
     cfg: &Config,
     state_dir: &Path,
     job: Option<&JobRegistry>,
     image: &str,
 ) -> Result<ResolvedImage> {
-    if let Some(spec) = image.strip_prefix(BUILD_REF) {
-        return resolve_build(cfg, state_dir, job, spec);
-    }
-    if image.starts_with(PIPELINE_REF) {
-        bail!(
-            "image {image}: {PIPELINE_REF} is reserved for the pipeline's images, and \
-             `pipeline/<name>` captures are not supported yet"
-        );
+    if let Some(r) = PipelineRef::parse(image)? {
+        return resolve_own(cfg, state_dir, job, &r);
     }
     refuse_direct(cfg, job, image)?;
     crate::image::resolve_ref(cfg, state_dir, image)
 }
 
-/// `pipeline/build/<spec>`, pulled with the job's token ([`pull_registry`]), always by tag.
-fn resolve_build(
+/// The image `r`, pulled with the job's token ([`pull_registry`]), always by tag. A ref in the
+/// [`FORMER`] form is looked up in [`IMAGES`], then in [`FORMER_IMAGES`].
+fn resolve_own(
     cfg: &Config,
     state_dir: &Path,
     job: Option<&JobRegistry>,
-    spec: &str,
+    r: &PipelineRef,
 ) -> Result<ResolvedImage> {
-    let r = BuildRef::parse(spec)?;
-    let rg = pull_registry(cfg, job, &r.name)?;
-    let found =
+    let resolve = |dir: &str| {
+        let rg = pull_registry(cfg, job, dir, &r.name)?;
         crate::registry::resolve_tag(cfg, state_dir, &rg, &r.name, &r.tag(), r.digest.as_deref())
-            .with_context(|| format!("image {r}"))?;
+            .with_context(|| format!("image {r}"))
+    };
+    let mut found = resolve(IMAGES)?;
+    if r.former {
+        eprintln!(
+            "virtkit: warning: image {r}: {PIPELINE_REF}{FORMER} is deprecated; once every node of \
+             the fleet is upgraded, use {PIPELINE_REF} instead"
+        );
+        if found.is_none() {
+            found = resolve(FORMER_IMAGES)?;
+        }
+    }
     match (found, &r.job) {
         (Some(image), _) => Ok(image),
         (None, Some(id)) => bail!(
@@ -196,18 +220,20 @@ fn resolve_build(
     }
 }
 
-/// For pulls from `builds/<name>`, use the job token scoped by the hub to this pipeline,
+/// For pulls from `<dir>/<name>`, use the job token scoped by the hub to this pipeline,
 /// as [`publication`] does. The token is required: past its expiry the pull fails, rather
 /// than reach the pipeline namespace with any of the node's own credentials.
 fn pull_registry(
     cfg: &Config,
     job: Option<&JobRegistry>,
+    dir: &str,
     name: &str,
 ) -> Result<crate::config::Registry> {
     let prefix = prefix(job)?;
-    builds(
+    images(
         cfg,
         prefix,
+        dir,
         name,
         job.map(|j| crate::config::JobToken::of(j).required()),
     )
@@ -215,7 +241,7 @@ fn pull_registry(
 
 /// Refuse `image` when one of the node's credentials would pull it from a repository in the
 /// pipeline namespace, by tag or by digest: a job reaches pipeline images through
-/// `pipeline/build/` alone, which stays inside its own pipeline.
+/// `pipeline/` alone, which stays inside its own pipeline.
 ///
 /// The node does not know the namespace's path template, so it cannot tell which components
 /// name a pipeline. It refuses everything under `[registry] pipeline_root`, the path's root as
@@ -241,7 +267,7 @@ pub fn refuse_direct(cfg: &Config, job: Option<&JobRegistry>, image: &str) -> Re
         if vk_hub_proto::token::under(root, &repo) {
             bail!(
                 "image {image}: {repo} is in the pipeline namespace ({root}/); name the \
-                 pipeline's images as {BUILD_REF}<name>"
+                 pipeline's images as {PIPELINE_REF}<name>"
             );
         }
     }
@@ -310,23 +336,24 @@ fn host_and_path(repo: &str, insecure: bool) -> Option<(String, &str)> {
 }
 
 /// Publish the bundle `dir` as the image `name` of the job `job_id`'s pipeline: pushed to
-/// `<prefix>/builds/<name>` with the job's token, tagged `job-<job id>`, then `current` moved
+/// `<prefix>/images/<name>` with the job's token, tagged `job-<job id>`, then `current` moved
 /// onto it. Refused when the job already published `name`. Returns the reference to it,
-/// `pipeline/build/<name>:job-<job id>@<digest>`.
+/// `pipeline/<name>:job-<job id>@<digest>`.
 pub fn publish_build(
     cfg: &Config,
     job: Option<&JobRegistry>,
     job_id: &str,
     name: &str,
     dir: &Path,
-) -> Result<BuildRef> {
+) -> Result<PipelineRef> {
     let rg = publication(cfg, job, job_id, name)?;
     let digest = crate::registry::push_once_then_tag(&rg, dir, name, &job_tag(job_id), CURRENT)
-        .with_context(|| format!("publishing {BUILD_REF}{name}:{}", job_tag(job_id)))?;
-    Ok(BuildRef {
+        .with_context(|| format!("publishing {PIPELINE_REF}{name}:{}", job_tag(job_id)))?;
+    Ok(PipelineRef {
         name: name.to_string(),
         job: Some(job_id.to_string()),
         digest: Some(digest),
+        former: false,
     })
 }
 
@@ -346,13 +373,13 @@ pub fn check_publishable(
     let tag = job_tag(job_id);
     Ok(match crate::registry::tag_digest_of(&rg, name, &tag)? {
         Some(digest) => Err(anyhow::anyhow!(
-            "this job already published {BUILD_REF}{name}:{tag} ({digest}); a job publishes a name once"
+            "this job already published {PIPELINE_REF}{name}:{tag} ({digest}); a job publishes a name once"
         )),
         None => Ok(()),
     })
 }
 
-/// Where the job `job_id` publishes `name`: its pipeline's `builds/` with its token.
+/// Where the job `job_id` publishes `name`: its pipeline's `images/` with its token.
 fn publication(
     cfg: &Config,
     job: Option<&JobRegistry>,
@@ -370,7 +397,7 @@ fn publication(
         .filter(|j| vk_peer::now_secs() < j.expires_at)
         .map(|j| crate::config::JobToken::of(j).required())
         .context("the job's registry token has expired")?;
-    builds(cfg, prefix, name, Some(token))
+    images(cfg, prefix, IMAGES, name, Some(token))
 }
 
 #[cfg(test)]
@@ -408,24 +435,31 @@ mod tests {
 
     const D: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    fn parsed(image: &str) -> PipelineRef {
+        PipelineRef::parse(image).unwrap().unwrap()
+    }
+
     #[test]
-    fn build_refs_parse_in_every_form() {
-        let r = BuildRef::parse("runner").unwrap();
+    fn pipeline_refs_parse_in_every_form() {
+        for image in ["pipelines/runner", "virtkit/runner", "runner"] {
+            assert_eq!(PipelineRef::parse(image).unwrap(), None, "{image}");
+        }
+        let r = parsed("pipeline/runner");
         assert_eq!(
             (r.name.as_str(), r.job.as_deref(), r.digest.as_deref()),
             ("runner", None, None)
         );
         assert_eq!(r.tag(), "current");
-        let r = BuildRef::parse("runner:job-1234").unwrap();
+        let r = parsed("pipeline/runner:job-1234");
         assert_eq!(r.job.as_deref(), Some("1234"));
         assert_eq!(r.tag(), "job-1234");
-        let r = BuildRef::parse(&format!("runner:job-1234@{D}")).unwrap();
+        let r = parsed(&format!("pipeline/runner:job-1234@{D}"));
         assert_eq!(
             (r.job.as_deref(), r.digest.as_deref()),
             (Some("1234"), Some(D))
         );
-        assert_eq!(r.to_string(), format!("pipeline/build/runner:job-1234@{D}"));
-        let r = BuildRef::parse(&format!("my_img.v2@{D}")).unwrap();
+        assert_eq!(r.to_string(), format!("pipeline/runner:job-1234@{D}"));
+        let r = parsed(&format!("pipeline/my_img.v2@{D}"));
         assert_eq!(
             (r.tag().as_str(), r.digest.as_deref()),
             ("current", Some(D))
@@ -433,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_build_refs_are_refused() {
+    fn bad_pipeline_refs_are_refused() {
         for bad in [
             "",
             "Runner",
@@ -461,20 +495,21 @@ mod tests {
             ),
             &format!("runner@{}F", &D[..D.len() - 1]),
         ] {
-            assert!(BuildRef::parse(bad).is_err(), "{bad:?}");
+            let image = format!("{PIPELINE_REF}{bad}");
+            assert!(PipelineRef::parse(&image).is_err(), "{image:?}");
         }
     }
 
     #[test]
-    fn build_refs_need_a_pipeline_prefix() {
+    fn pipeline_refs_need_a_pipeline_prefix() {
         let c = cfg("[registry]\nrepo = \"reg.example/team\"\n");
         let dir = std::env::temp_dir();
         for job in [None, Some(job(None))] {
-            let msg = refusal(resolve_ref(&c, &dir, job.as_ref(), "pipeline/build/runner"));
+            let msg = refusal(resolve_ref(&c, &dir, job.as_ref(), "pipeline/runner"));
             assert!(msg.contains("pipeline namespace"), "{msg}");
         }
         let bad = job(Some("../x"));
-        let msg = refusal(resolve_ref(&c, &dir, Some(&bad), "pipeline/build/runner"));
+        let msg = refusal(resolve_ref(&c, &dir, Some(&bad), "pipeline/runner"));
         assert!(msg.contains("not a repository name"), "{msg}");
         let err = publish_build(&c, None, "7", "runner", &dir).unwrap_err();
         assert!(format!("{err:#}").contains("pipeline namespace"), "{err:#}");
@@ -484,19 +519,64 @@ mod tests {
         assert!(format!("{err:#}").contains("pipeline namespace"), "{err:#}");
     }
 
-    /// Every other `pipeline/` name is reserved, refused before anything is pulled.
+    /// The form of earlier releases, in the same grammar.
     #[test]
-    fn other_pipeline_refs_are_reserved() {
-        let c = cfg("[registry]\nrepo = \"reg.example/team\"\n");
-        let own = job(Some("ci-pipeline/gl/42/7"));
-        for image in [
-            "pipeline/runner",
-            "pipeline/runner:current",
-            "pipeline/build",
-        ] {
-            let msg = refusal(resolve_ref(&c, &std::env::temp_dir(), Some(&own), image));
-            assert!(msg.contains("not supported yet"), "{image}: {msg}");
+    fn the_former_form_of_a_ref_still_parses() {
+        for tail in ["", ":job-7", &format!(":job-7@{D}")] {
+            let image = format!("pipeline/build/runner{tail}");
+            let r = parsed(&image);
+            assert_eq!((r.name.as_str(), r.former), ("runner", true), "{image}");
+            assert_eq!(r.to_string(), image);
         }
+        // An image named `build`.
+        let r = parsed("pipeline/build:job-7");
+        assert_eq!((r.name.as_str(), r.former), ("build", false));
+        for bad in ["", "a/b", "build/x", "tags", "Runner", "runner:latest"] {
+            let image = format!("pipeline/build/{bad}");
+            assert!(PipelineRef::parse(&image).is_err(), "{image:?}");
+        }
+    }
+
+    /// `pipeline/build/<name>` names an image this release published, else one an earlier
+    /// release did; `pipeline/<name>` never the latter.
+    #[test]
+    fn the_former_form_reaches_images_of_both_releases() {
+        let dir = tmpdir("former");
+        let c = Config {
+            registry: Some(crate::registry::testutil::served_store(&dir.join("store"))),
+            ..Default::default()
+        };
+        let state = dir.join("state");
+        let own = job(Some("ci-pipeline/gl/42/7"));
+        let rootfs = |image: &str| {
+            let ResolvedImage::Disk { rootfs, .. } =
+                resolve_ref(&c, &state, Some(&own), image).unwrap();
+            std::fs::read(rootfs).unwrap()[0]
+        };
+        // As a job on a node of an earlier release publishes.
+        let builds = pull_registry(&c, Some(&own), FORMER_IMAGES, "runner").unwrap();
+        let old = bundle(&dir, 1);
+        let digest =
+            crate::registry::push_once_then_tag(&builds, &old, "runner", "job-11", CURRENT)
+                .unwrap();
+        for tail in ["", ":job-11", &format!(":job-11@{digest}")] {
+            assert_eq!(rootfs(&format!("pipeline/build/runner{tail}")), 1, "{tail}");
+        }
+        let msg = refusal(resolve_ref(&c, &state, Some(&own), "pipeline/runner"));
+        assert!(msg.contains("not in this pipeline"), "{msg}");
+        let missing = "pipeline/build/runner:job-99";
+        let msg = refusal(resolve_ref(&c, &state, Some(&own), missing));
+        assert!(
+            msg.contains(missing) && msg.contains("rerun job 99"),
+            "{msg}"
+        );
+
+        publish_build(&c, Some(&own), "12", "runner", &bundle(&dir, 2)).unwrap();
+        for tail in ["", ":job-12"] {
+            assert_eq!(rootfs(&format!("pipeline/build/runner{tail}")), 2, "{tail}");
+        }
+        assert_eq!(rootfs("pipeline/build/runner:job-11"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -505,7 +585,7 @@ mod tests {
         let refused =
             |c: &Config, j: Option<&JobRegistry>, image: &str| refuse_direct(c, j, image).is_err();
         // The node's registry repo inside the namespace: every `virtkit/` name lands there.
-        let inside = cfg("[registry]\nrepo = \"reg.example:5000/ci-pipeline/gl/42/7/builds\"\n");
+        let inside = cfg("[registry]\nrepo = \"reg.example:5000/ci-pipeline/gl/42/7/images\"\n");
         assert!(refused(&inside, Some(&own), "virtkit/runner:current"));
         assert!(refused(&inside, Some(&own), &format!("virtkit/runner@{D}")));
         // Under a host-only repo, the namespace root itself is a refused repository.
@@ -515,9 +595,9 @@ mod tests {
         assert!(!refused(&host, Some(&own), "virtkit/runner"));
         // A raw ref naming the registry: own pipeline, another one, by tag or digest.
         for image in [
-            "reg.example:5000/ci-pipeline/gl/42/7/builds/runner:current".to_string(),
-            "REG.example:5000/ci-pipeline/gl/43/9/builds/runner".to_string(),
-            format!("reg.example:5000/ci-pipeline/gl/42/8/builds/runner:job-1@{D}"),
+            "reg.example:5000/ci-pipeline/gl/42/7/images/runner:current".to_string(),
+            "REG.example:5000/ci-pipeline/gl/43/9/images/runner".to_string(),
+            format!("reg.example:5000/ci-pipeline/gl/42/8/images/runner:job-1@{D}"),
         ] {
             assert!(refused(&host, Some(&own), &image), "{image}");
         }
@@ -538,7 +618,7 @@ mod tests {
         assert!(refused(
             &routed,
             Some(&own),
-            "ci-pipeline/gl/43/9/builds/runner"
+            "ci-pipeline/gl/43/9/images/runner"
         ));
         assert!(refused(&routed, Some(&own), "docker/ci-pipeline"));
         assert!(!refused(&routed, Some(&own), "alpine:3"));
@@ -562,7 +642,7 @@ mod tests {
             assert!(refused(
                 &rooted,
                 j.as_ref(),
-                "reg.example:5000/org/pipelines/gl/1/2/builds/x"
+                "reg.example:5000/org/pipelines/gl/1/2/images/x"
             ));
             assert!(!refused(
                 &rooted,
@@ -586,8 +666,8 @@ mod tests {
             Some(&job(None)),
             "reg.example:5000/ci-pipeline/gl/1/2/x"
         ));
-        // `pipeline/build/` is the way in.
-        assert!(!refused(&host, Some(&own), "pipeline/build/runner"));
+        // `pipeline/` is the way in.
+        assert!(!refused(&host, Some(&own), "pipeline/runner"));
         // A prefix outside the repository grammar refuses every image.
         for bad in ["../x", "Ci-pipeline/gl/1/2", "/ci-pipeline", ""] {
             assert!(refused(&host, Some(&job(Some(bad))), "alpine:3"), "{bad:?}");
@@ -602,11 +682,11 @@ mod tests {
         let refused = |c: &Config, image: &str| refuse_direct(c, Some(&own), image).is_err();
         // `[docker] repo` on the registry's host, no `[registry]`.
         let docker = cfg("[docker]\nrepo = \"reg.example:5000\"\n");
-        assert!(refused(&docker, "ci-pipeline/gl/43/9/builds/runner"));
+        assert!(refused(&docker, "ci-pipeline/gl/43/9/images/runner"));
         assert!(refused(&docker, "docker/ci-pipeline"));
         assert!(refused(
             &docker,
-            "reg.example:5000/ci-pipeline/gl/43/9/builds/runner"
+            "reg.example:5000/ci-pipeline/gl/43/9/images/runner"
         ));
         assert!(!refused(&docker, "alpine:3"));
         assert!(!refused(&docker, "virtkit/ci-pipeline"));
@@ -614,44 +694,44 @@ mod tests {
         let team = cfg("[docker]\nrepo = \"reg.example:5000/team\"\n");
         assert!(!refused(
             &team,
-            "reg.example:5000/ci-pipeline/gl/43/9/builds/runner"
+            "reg.example:5000/ci-pipeline/gl/43/9/images/runner"
         ));
         // `[docker.mirror] repo` on that host, for a Docker Hub name.
         let mirror = cfg("[docker.mirror]\nrepo = \"reg.example:5000\"\n");
-        assert!(refused(&mirror, "ci-pipeline/gl/43/9/builds/runner"));
+        assert!(refused(&mirror, "ci-pipeline/gl/43/9/images/runner"));
         assert!(refused(
             &mirror,
-            "docker.io/ci-pipeline/gl/43/9/builds/runner"
+            "docker.io/ci-pipeline/gl/43/9/images/runner"
         ));
         assert!(!refused(&mirror, "alpine:3"));
         let hub = cfg("[docker.mirror]\nrepo = \"reg.example:5000/hub\"\n");
-        assert!(!refused(&hub, "ci-pipeline/gl/43/9/builds/runner"));
+        assert!(!refused(&hub, "ci-pipeline/gl/43/9/images/runner"));
         // An explicit default port is the same host, for the section's scheme.
         let tls = cfg("[registry]\nrepo = \"reg.example\"\n");
         assert!(refused(
             &tls,
-            "reg.example:443/ci-pipeline/gl/43/9/builds/runner"
+            "reg.example:443/ci-pipeline/gl/43/9/images/runner"
         ));
         assert!(!refused(
             &tls,
-            "reg.example:80/ci-pipeline/gl/43/9/builds/runner"
+            "reg.example:80/ci-pipeline/gl/43/9/images/runner"
         ));
         let tls = cfg("[registry]\nrepo = \"reg.example:443/team\"\n");
         assert!(refused(
             &tls,
-            "reg.example/ci-pipeline/gl/43/9/builds/runner"
+            "reg.example/ci-pipeline/gl/43/9/images/runner"
         ));
         let http = cfg("[registry]\nrepo = \"reg.example\"\ninsecure = true\n");
         assert!(refused(
             &http,
-            "reg.example:80/ci-pipeline/gl/43/9/builds/runner"
+            "reg.example:80/ci-pipeline/gl/43/9/images/runner"
         ));
         assert!(!refused(
             &http,
-            "reg.example:443/ci-pipeline/gl/43/9/builds/runner"
+            "reg.example:443/ci-pipeline/gl/43/9/images/runner"
         ));
         let docker = cfg("[docker]\nrepo = \"reg.example:443\"\n");
-        assert!(refused(&docker, "ci-pipeline/gl/43/9/builds/runner"));
+        assert!(refused(&docker, "ci-pipeline/gl/43/9/images/runner"));
         assert!(refused(&docker, "docker/ci-pipeline"));
     }
 
@@ -671,10 +751,10 @@ mod tests {
         p
     }
 
-    const BUILDS_REPO: &str = "ci-pipeline/gl/42/7/builds/runner";
+    const IMAGES_REPO: &str = "ci-pipeline/gl/42/7/images/runner";
 
     fn tag_file(store: &Path, tag: &str) -> std::path::PathBuf {
-        store.join("repos").join(BUILDS_REPO).join("tags").join(tag)
+        store.join("repos").join(IMAGES_REPO).join("tags").join(tag)
     }
 
     /// Published under the job's tag, then `current`; once per job and name.
@@ -692,7 +772,7 @@ mod tests {
             .unwrap();
         let r1 = publish_build(&c, Some(&own), "11", "runner", &bundle(&dir, 1)).unwrap();
         let d1 = r1.digest.clone().unwrap();
-        assert_eq!(r1.to_string(), format!("pipeline/build/runner:job-11@{d1}"));
+        assert_eq!(r1.to_string(), format!("pipeline/runner:job-11@{d1}"));
         assert_eq!(
             std::fs::read_to_string(tag_file(&store, "job-11")).unwrap(),
             d1
@@ -760,10 +840,10 @@ mod tests {
                 resolve_ref(&c, &state, Some(&own), image).unwrap();
             std::fs::read(rootfs).unwrap()
         };
-        assert_eq!(rootfs("pipeline/build/runner"), vec![2u8; 100_000]);
-        assert_eq!(rootfs("pipeline/build/runner:job-11"), vec![1u8; 100_000]);
+        assert_eq!(rootfs("pipeline/runner"), vec![2u8; 100_000]);
+        assert_eq!(rootfs("pipeline/runner:job-11"), vec![1u8; 100_000]);
         assert_eq!(
-            rootfs(&format!("pipeline/build/runner:job-11@{d1}")),
+            rootfs(&format!("pipeline/runner:job-11@{d1}")),
             vec![1u8; 100_000]
         );
 
@@ -778,7 +858,7 @@ mod tests {
                 .unwrap()
         };
         set_old();
-        rootfs("pipeline/build/runner:job-11");
+        rootfs("pipeline/runner:job-11");
         let mtime = || {
             std::fs::metadata(tag_file(&store, "job-11"))
                 .unwrap()
@@ -787,14 +867,14 @@ mod tests {
         };
         assert!(mtime() > old, "a cached image's tag is read");
         set_old();
-        rootfs(&format!("pipeline/build/runner:job-11@{d1}"));
+        rootfs(&format!("pipeline/runner:job-11@{d1}"));
         assert!(
             mtime() > old,
             "a digest-pinned image is resolved by its tag"
         );
 
         // The digest must be the tag's.
-        let pinned = format!("pipeline/build/runner:job-11@{d2}");
+        let pinned = format!("pipeline/runner:job-11@{d2}");
         let msg = refusal(resolve_ref(&c, &state, Some(&own), &pinned));
         assert!(msg.contains(&format!("not {d2}")), "{msg}");
 
@@ -803,21 +883,21 @@ mod tests {
             &c,
             &state,
             Some(&own),
-            "pipeline/build/runner:job-99",
+            "pipeline/runner:job-99",
         ));
         assert!(
-            msg.contains("pipeline/build/runner:job-99") && msg.contains("rerun job 99"),
+            msg.contains("pipeline/runner:job-99") && msg.contains("rerun job 99"),
             "{msg}"
         );
-        let msg = refusal(resolve_ref(&c, &state, Some(&own), "pipeline/build/other"));
+        let msg = refusal(resolve_ref(&c, &state, Some(&own), "pipeline/other"));
         assert!(
-            msg.contains("pipeline/build/other") && !msg.contains("rerun"),
+            msg.contains("pipeline/other") && !msg.contains("rerun"),
             "{msg}"
         );
 
         // Another pipeline's job resolves in its own namespace only.
         let other = job(Some("ci-pipeline/gl/42/8"));
-        assert!(resolve_ref(&c, &state, Some(&other), "pipeline/build/runner").is_err());
+        assert!(resolve_ref(&c, &state, Some(&other), "pipeline/runner").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -896,7 +976,7 @@ mod tests {
             .unwrap()
             .digest
             .unwrap();
-        let pinned = format!("pipeline/build/runner:job-11@{d}");
+        let pinned = format!("pipeline/runner:job-11@{d}");
         assert!(resolve_ref(&for_node, &dir.join("s1"), Some(&own), &pinned).is_err());
         resolve_ref(&for_job, &dir.join("s2"), Some(&own), &pinned).unwrap();
         let expired = JobRegistry {
@@ -935,16 +1015,18 @@ mod tests {
         let long = "n".repeat(255);
         let err = publish_build(&c, Some(&own), "7", &long, &dir).unwrap_err();
         assert!(format!("{err:#}").contains("does not fit"), "{err:#}");
-        let image = format!("{BUILD_REF}{long}");
-        let err = refusal(resolve_ref(&c, &dir, Some(&own), &image));
-        assert!(err.contains("does not fit"), "{err}");
-        // The limits themselves: 255 bytes and 16 components with `/builds/<name>`.
+        for form in [PIPELINE_REF, "pipeline/build/"] {
+            let image = format!("{form}{long}");
+            let err = refusal(resolve_ref(&c, &dir, Some(&own), &image));
+            assert!(err.contains("does not fit"), "{err}");
+        }
+        // The limits themselves: 255 bytes and 16 components with `/images/<name>`.
         let prefix = "ci-pipeline/gl/42/7";
-        let fits = "n".repeat(255 - format!("{prefix}/{BUILDS}/").len());
-        assert!(builds(&c, prefix, &fits, None).is_ok());
-        assert!(builds(&c, prefix, &format!("{fits}n"), None).is_err());
-        assert!(builds(&c, &["a"; 14].join("/"), "n", None).is_ok());
-        assert!(builds(&c, &["a"; 15].join("/"), "n", None).is_err());
+        let fits = "n".repeat(255 - format!("{prefix}/{IMAGES}/").len());
+        assert!(images(&c, prefix, IMAGES, &fits, None).is_ok());
+        assert!(images(&c, prefix, IMAGES, &format!("{fits}n"), None).is_err());
+        assert!(images(&c, &["a"; 14].join("/"), IMAGES, "n", None).is_ok());
+        assert!(images(&c, &["a"; 15].join("/"), IMAGES, "n", None).is_err());
         for bad in ["", "dev", "7a", "-7", "0", "07"] {
             assert!(
                 publish_build(&c, Some(&own), bad, "runner", &dir).is_err(),

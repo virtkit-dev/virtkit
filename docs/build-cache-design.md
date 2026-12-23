@@ -411,7 +411,7 @@ between images), no change to boot or export.
   project's builds and is left out of the scope here; it needs its own change.
 - **Pulled images by digest.** A pulled bundle is cached at `<state>/registry/<name>/<digest>`,
   `<name>` relative to the registry prefix it came from, and one found there by digest is
-  used without asking the registry. A `pipeline/build/runner` pulled from one pipeline's
+  used without asking the registry. A `pipeline/runner` pulled from one pipeline's
   namespace therefore satisfies another project's `virtkit/runner@sha256:<that digest>` on
   the same node. This predates build caches; [the content store](#content-once-an-index-per-scope)
   fixes it.

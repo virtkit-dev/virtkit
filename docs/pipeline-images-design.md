@@ -24,7 +24,7 @@ In the producer job:
 
 ```sh
 ref=$(vk-agent build -f docker/runner.Dockerfile --target runner \
-        --build-arg VERSION="$VERSION" --as runner ./out)
+        --build-arg VERSION="$VERSION" --as pipeline/runner ./out)
 echo "RUNNER_IMAGE=$ref" >> build.env
 ```
 
@@ -37,19 +37,19 @@ build-debs:
 test:
   needs: [build-debs]
   variables:
-    MICROVM_IMAGE: $RUNNER_IMAGE    # pipeline/build/runner:job-1234@sha256:…
+    MICROVM_IMAGE: $RUNNER_IMAGE    # pipeline/runner:job-1234@sha256:…
 ```
 
-- `vk-agent build [-f FILE] [--target STAGE] [--build-arg NAME=VALUE]… --as NAME CONTEXT`.
+- `vk-agent build [-f FILE] [--target STAGE] [--build-arg NAME=VALUE]… --as pipeline/NAME CONTEXT`.
   `-f` defaults to `CONTEXT/Dockerfile` and may lie outside the context, as with
   `docker build`. `NAME` is one repository name component.
 - Build output goes to stderr. On success, stdout is one line:
-  `pipeline/build/<name>:job-<job id>@sha256:…`, the published bundle's tag and digest.
-- A consumer names that reference, or `pipeline/build/<name>` for the last one published in
+  `pipeline/<name>:job-<job id>@sha256:…`, the published bundle's tag and digest.
+- A consumer names that reference, or `pipeline/<name>` for the last one published in
   the pipeline. The full form is the one to pass along: a retried producer publishes a new
   image under its own job ID, and a consumer holding the old reference keeps the old image.
-- `pipeline/build/` is apart from `pipeline/<name>`, which names a service capture
-  (disk images §3), so a build and a capture of the same name never meet.
+- Service captures (disk images §3) share these names: `pipeline/<name>` is an image of the
+  pipeline, however a job made it.
 
 ## Host side
 
@@ -95,7 +95,7 @@ A build runs in four steps.
    in the job's events. `build_git_image` splits into resolving sources (checkout and
    `dockerfile:` spec, or the unpacked guest context) and building them, so both callers
    share the second half.
-3. **Publication.** The bundle goes to `<pipeline prefix>/builds/<name>`, under the prefix
+3. **Publication.** The bundle goes to `<pipeline prefix>/images/<name>`, under the prefix
    the hub sent in `JobRegistry.pipeline_prefix`, whatever path the operator gave the
    `ci-pipeline` namespace. The push uses the job's registry token, which reaches only that
    pipeline's namespace and those the hub grants it. It tags `job-<job id>`, then moves
@@ -103,7 +103,7 @@ A build runs in four steps.
    `job-<job id>` already exists under it, the build is refused before the context is read,
    so a returned reference never changes and its digest keeps its root. A job without a
    pipeline prefix is refused the same way.
-4. **Reply and cleanup.** The reference, as `pipeline/build/<name>:job-<job id>@sha256:…`.
+4. **Reply and cleanup.** The reference, as `pipeline/<name>:job-<job id>@sha256:…`.
    The context directory is removed when the build ends, whether it succeeds, fails or the
    guest disconnects, and with the job dir in any case.
 
@@ -117,7 +117,7 @@ Limits:
 
 ## Resolution
 
-`pipeline/build/<name>[:job-<id>][@sha256:…]` resolves to `<pipeline prefix>/builds/<name>`,
+`pipeline/<name>[:job-<id>][@sha256:…]` resolves to `<pipeline prefix>/images/<name>`,
 by tag: `job-<id>` when given, else `current`. A digest given alongside must equal the
 tag's, or the job fails. The prefix comes from the job's start as the node received it,
 never from the guest or the job's variables. Any reference written directly into the
@@ -126,9 +126,13 @@ or by digest, is refused, so a job reaches another pipeline's images only by nam
 and cannot name them. The comparison is by host name: another name for the registry's host
 is not refused, and pulls anonymously or through the relay under its origin's name. The
 node refuses everything under its `[registry] pipeline_root` (default `ci-pipeline`), which the operator sets to the root of
-the namespace's path, for every job, and under the first component of a job's prefix. Every
-other `pipeline/` name is reserved: disk images §3's capture resolver adds `pipeline/<name>`
-beside it.
+the namespace's path, for every job, and under the first component of a job's prefix.
+
+Releases up to 0.142 named an image `pipeline/build/<name>` and published it to
+`<pipeline prefix>/builds/<name>`. That form still resolves, with a warning: to
+`images/<name>`, else to `builds/<name>`. Later releases never publish to `builds/`, and
+`pipeline/<name>` never reads it. While nodes of both kinds publish a name, `images/` is
+preferred even where `builds/` has the later image.
 
 Resolution always asks the registry for the tag, even when the bundle is in the node's
 cache: the registry dates a tag's last use when it is read by tag (`Store::get_manifest`),
@@ -139,14 +143,14 @@ The node's bundle cache is keyed by name and digest, not by repository: once a n
 That is no wider than the registry's own reads, under which a digest is readable by the
 fleet's jobs (below).
 
-The job's token also lets its guest push to `builds/` directly through the proxy, tags
+The job's token also lets its guest push to `images/` directly through the proxy, tags
 included, bypassing `vk-agent build`. That stays within the pipeline, whose jobs already
 share its namespace with write (registry hub 4c): a pipeline's images are as trusted as its
 jobs, and no more.
 
-A `pipeline/build/` pull uses the job's token, as its publication does, so the node's
-credential need not read the pipeline namespace; it applies only once the token has
-expired. The resolver still guards names, not digests: a digest is readable through any
+A `pipeline/` pull uses the job's token, as its publication does, so the node's
+credential need not read the pipeline namespace; once the token has expired, the pull
+fails. The resolver still guards names, not digests: a digest is readable through any
 repository the caller may read, held there or not, as long as the caller may read some
 repository that holds it, and through any repository at all when the credential has no
 per-repository scopes (`vk-registry`'s `readable_through`). A node credential that reads
@@ -166,7 +170,7 @@ retention_days = 2`, matching the namespace's path.
 
 A consumer resolving a reference keeps its tag alive (see above). One starting after expiry
 fails with a message naming the image and, from the reference's `job-<id>`, the producer job
-to rerun; a bare `pipeline/build/<name>` names the image only.
+to rerun; a bare `pipeline/<name>` names the image only.
 
 Layers shared with the build cache stay as long as the cache keeps them; only the bundle's
 own blobs go with the pipeline.
@@ -175,7 +179,7 @@ own blobs go with the pipeline.
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| 1 | Pipeline scope on the node: read `pipeline_prefix`, `pipeline/build/` resolution by tag, refusal of direct references into the namespace, the `job-<id>`/`current` publication helper | a bundle pushed by hand under a pipeline's `builds/` boots from `pipeline/build/<name>` in that pipeline only |
+| 1 | Pipeline scope on the node: read `pipeline_prefix`, `pipeline/` resolution by tag, refusal of direct references into the namespace, the `job-<id>`/`current` publication helper | a bundle pushed by hand under a pipeline's `images/` boots from `pipeline/<name>` in that pipeline only |
 | 2 | Split `build_git_image` into source resolution and build | `dockerfile:` jobs unchanged; the build half takes any source directory |
 | 3 | The wrapper's `--allow`, with `exec` alone reproducing today's channel | `guest_service_exec = false` with `build` allowed refuses `exec --service` |
 | 4 | The `build` form: context transfer and unpacking, `vk-agent build`, `[executor] guest_build*`, the credential precondition | `vk-agent build` in a job prints a reference the next job boots |
@@ -190,9 +194,9 @@ own blobs go with the pipeline.
   and the producer cannot report a digest.
 - **`docker build` and `docker push` in the guest.** Needs a Docker daemon in the job image
   and a registry credential in the guest, and builds outside virtkit's cache.
-- **One `pipeline/<name>` for builds and captures.** Shorter, but a build and a capture of
-  the same name would overwrite each other's `current`, and publication would need a lock
-  across both kinds to refuse the clash.
+- **Separate names for builds and captures** (`pipeline/build/<name>`, as first released). A
+  build and a capture could then share a name, at the price of a second form to learn. With a
+  single form, `current` is the last image published under the name, build or capture.
 
 ## Open questions
 

@@ -236,7 +236,7 @@
 # insecure = false                 # plain HTTP (a local/insecure registry)
 # pipeline_root = "ci-pipeline"    # the root of the hub's ci-pipeline namespace path on this
 #                                  # registry: a job image naming a repository under it is
-#                                  # refused, pipeline/build/ being the way in
+#                                  # refused, pipeline/ being the way in
 
 # [docker]               # OCI images booted directly on demand (native OCI client, no
 #                        # docker daemon). MICROVM_IMAGE is `docker/<name>[:tag|@digest]`;
@@ -326,7 +326,7 @@
 #                        # process per request; false gives the job VM no host channel
 # guest_build = true     # a job the hub placed with a pipeline namespace builds an image from
 #                        # a context of its own: `vk-agent build --as NAME CONTEXT`, built on
-#                        # the host and published as pipeline/build/NAME. Unset: on, unless
+#                        # the host and published as pipeline/NAME. Unset: on, unless
 #                        # [registry] proxy_guests lends this node's credential (refused
 #                        # beside one when set to true)
 # guest_build_max_context = "8G"  # the most a context may take on the wire, per job: concurrent

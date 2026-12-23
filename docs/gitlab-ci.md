@@ -168,13 +168,13 @@ job's plain GitLab `image:` is read the same way):
 - unset → `local/default` (the baked default bundle);
 - `local/<name>` — a bundle directory under `[local] dir`;
 - `virtkit/<name>[:tag|@sha256:…]` — a bundle in the `[registry]` repo;
-- `pipeline/build/<name>[:job-<id>][@sha256:…]` — a bundle in the job's pipeline namespace
-  (`<prefix>/builds/<name>`), for a job the hub placed with one: tag `job-<id>` when given,
+- `pipeline/<name>[:job-<id>][@sha256:…]` — a bundle in the job's pipeline namespace
+  (`<prefix>/images/<name>`), for a job the hub placed with one: tag `job-<id>` when given,
   else `current`, the last one published. A digest given beside it must be the tag's. A
   reference written straight into the pipeline namespace is refused: anything under
   `[registry] pipeline_root` (default `ci-pipeline`, set it to the root of the namespace's
   path when the hub's config moves it) or under the first component of the job's prefix.
-  Other `pipeline/` names are reserved;
+  `pipeline/build/<name>`, the form of releases up to 0.142, still works but is deprecated;
 - `docker/<name>[:tag|@sha256:…]` — an OCI image from the `[docker]` repo, booted
   directly (embedded kernel + agent). A reference `[docker]` does not route — and every
   one of them when that section is absent — is offered first to the vk-registry this
@@ -242,7 +242,7 @@ in the same pipeline to boot:
 
 ```sh
 ref=$(vk-agent build -f docker/runner.Dockerfile --target runner \
-        --build-arg VERSION="$VERSION" --as runner ./out)
+        --build-arg VERSION="$VERSION" --as pipeline/runner ./out)
 echo "RUNNER_IMAGE=$ref" >> build.env
 ```
 
@@ -255,19 +255,25 @@ build-debs:
 test:
   needs: [build-debs]
   variables:
-    MICROVM_IMAGE: $RUNNER_IMAGE    # pipeline/build/runner:job-1234@sha256:…
+    MICROVM_IMAGE: $RUNNER_IMAGE    # pipeline/runner:job-1234@sha256:…
 ```
 
-`vk-agent build [-f FILE] [--target STAGE] [--build-arg NAME=VALUE]… --as NAME CONTEXT` sends
-`CONTEXT`, less what its `.dockerignore` excludes, and the Dockerfile (`-f`, by default
+`vk-agent build [-f FILE] [--target STAGE] [--build-arg NAME=VALUE]… --as pipeline/NAME CONTEXT`
+sends `CONTEXT`, less what its `.dockerignore` excludes, and the Dockerfile (`-f`, by default
 `CONTEXT/Dockerfile`, which may lie outside the context) to the host over the VM's host
 command channel. The host builds them as it builds a `dockerfile:` image — the build tier,
 `[build] cache_registry`, the build phase's egress — pushes the bundle to
-`<prefix>/builds/NAME` in the pipeline namespace with the job's registry token, tagged
+`<prefix>/images/NAME` in the pipeline namespace with the job's registry token, tagged
 `job-<job id>`, then moves `current` onto it. The build's output goes to stderr; stdout is one
-line, `pipeline/build/NAME:job-<job id>@sha256:…`. Pass that full reference on: a retried
-producer publishes under its own job ID, and `pipeline/build/NAME` alone names whichever
+line, `pipeline/NAME:job-<job id>@sha256:…`. Pass that full reference on: a retried
+producer publishes under its own job ID, and `pipeline/NAME` alone names whichever
 image was published last, which may change between a consumer's preparation and its boot.
+
+During a fleet upgrade, pass `--as NAME`, which every release accepts, and that reference:
+upgraded nodes boot images built by earlier ones. Where a job names the image itself, use
+`pipeline/build/NAME`, but it may give an older image if nodes of both releases published the
+name. A node still on 0.142 refuses `pipeline/NAME` and finds no image built by an upgraded
+one: retry the job once the node is upgraded.
 
 - The context holds regular files and directories only: a symlink or a special file left in
   is refused by its path (`.dockerignore` can leave it out), and so is a symlinked

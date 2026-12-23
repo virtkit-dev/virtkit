@@ -31,7 +31,7 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   download), `cache` (miss then hit across two pipelines), `registry` (a job's token through
   `registry.vk`: its pipeline's namespace takes a push and a lock, `images` refuses both),
   `pipeline_build` (`vk-agent build` in one job, the image booted by later jobs of its
-  pipeline by full reference and as `pipeline/build/runner`; a second build of the name, a
+  pipeline by full reference and as `pipeline/runner`; a second build of the name, a
   symlink in the context or as the Dockerfile, a direct reference into the pipeline
   namespace and the image from another pipeline refused),
   `build_cache` (the hub's `ci-build` replaced by one isolating a branch; a `vk-agent build`

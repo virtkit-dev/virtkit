@@ -148,7 +148,7 @@ vk-agent snapshot cypress-runner --offline --as runner    # in the job VM
   identity as the node received it, never from the guest. A pipeline's captures live in
   its pipeline namespace, laid out as in
   [the registry hub design](registry-hub.md#4c-pipeline-caches-and-captures):
-  `ci-pipeline/<gitlab>/<project id>/<pipeline id>/services/<name>`. Where the identity
+  `ci-pipeline/<gitlab>/<project id>/<pipeline id>/images/<name>`. Where the identity
   and the credential come from depends on how the job reached the node:
   - **Placed by the hub.** The job's start names its pipeline namespace, and the push uses
     the job's registry token, which only reaches that pipeline's namespace and those the

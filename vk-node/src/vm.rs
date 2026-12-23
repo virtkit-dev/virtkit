@@ -388,7 +388,7 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
 
     // Resolve (and, for a `dockerfile:` image, build) the boot media in the runner-visible process;
     // the supervisor re-resolves from the same env (a fingerprint hit for a build). A ref by
-    // tag alone, such as a bare `pipeline/build/<name>` (`current`), may move in between.
+    // tag alone, such as a bare `pipeline/<name>` (`current`), may move in between.
     let mut plan = resolve_media(ctx)?;
     // The supervisor checks the full command line, but its log is not the job's.
     check_job_cmdline_floor(cfg, &job_kernel_args(ctx, plan.kernel_args.clone())?)?;
@@ -7278,12 +7278,12 @@ mod tests {
 
     #[test]
     fn a_kernel_image_ref_is_refused_where_an_image_ref_is() {
-        // The resolver plan_services hands `kernel_image`: a pipeline ref outside
-        // `pipeline/build/` and a local name leaving `[local] dir` are refused before any pull.
+        // The resolver plan_services hands `kernel_image`: a bad pipeline ref and a local name
+        // leaving `[local] dir` are refused before any pull.
         let cfg = Config::default();
         let state = std::env::temp_dir().join(format!("vk-vm-kimage-{}", std::process::id()));
         for (from, want) in [
-            ("pipeline/x:1", "is reserved for the pipeline's images"),
+            ("pipeline/x:1", "invalid pipeline image tag"),
             ("local/../../etc", "invalid local image name"),
             ("local/.hidden", "invalid local image name"),
         ] {

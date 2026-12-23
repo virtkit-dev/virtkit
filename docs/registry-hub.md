@@ -997,7 +997,7 @@ though within them it can claim protection.
   node's credential); only under `"job"` does it run without caches, with a warning in its
   trace.
 - **Unchanged in this step.** These keep the node's credential: image pulls and relays
-  (a `pipeline/build/` pull uses the job's token, as its publication does),
+  (a `pipeline/` pull uses the job's token, as its publication does),
   `vk build`'s build cache, and the build-once locks and failure memos `vk` takes around a
   build. Under `"job"`, a node without its own credential uses the placed job's token for image
   pulls, relays and locks; this includes nodes using the registry their hub names
@@ -1095,18 +1095,17 @@ though within them it can claim protection.
   to need something builds it once while the others wait for it. Inside it, the layout is
   fixed, so the node finds its way without asking the hub:
   - `<prefix>/cache`, the pipeline's caches, one tag per key;
-  - `<prefix>/services/<name>`, the service captures of
-    [the disk images design](disk-images-design.md) (§3), each tagged `job-<job id>` by the
-    job that captured it and `current` for the last one published;
-  - `<prefix>/builds/<name>`, the images a job built from its own context, tagged the same
-    way ([the pipeline images design](pipeline-images-design.md)).
+  - `<prefix>/images/<name>`, the images a job built from its own context
+    ([the pipeline images design](pipeline-images-design.md)) and the services it captured
+    ([the disk images design](disk-images-design.md), §3), each tagged `job-<job id>` by the
+    job that made it and `current` for the last one published.
 - **Caches from `.gitlab-ci.yml`.** A cache whose key starts with `vk-pipeline/` goes to
   `<prefix>/cache` instead of `ci-cache`, tagged with the sha256 of the rest of the key.
   `policy`, `when` and `fallback_keys` behave as for other caches, and a job may mix both
   kinds. Under gitlab-runner, off the fleet, the same entry is an ordinary cache, so a
   pipeline keeps working there.
 - **Captures.** `vk-agent snapshot <service> --offline --as <name>` pushes to
-  `<prefix>/services/<name>` with the job's token, and `pipeline/<name>` names the `current`
+  `<prefix>/images/<name>` with the job's token, and `pipeline/<name>` names the `current`
   capture in a later job's images. The disk images design covers capture and publication;
   this step gives them a namespace and a credential.
 - **From inside the guest.** The same namespace is reachable through `$VK_REGISTRY`, as OCI
@@ -1285,7 +1284,7 @@ retention_days = 2   # or retention_hours = 48
    the job's token.
 8. The proxy forwarding `/lock/` and plain files under a job token, and the two variables
    (4b).
-9. `vk-pipeline/` cache keys, and captures under `services/` with the job's token (4c).
+9. `vk-pipeline/` cache keys, and captures under `images/` with the job's token (4c).
 10. End-to-end tests in `tests/gitlab/fleet.sh`:
     - a guest push outside its grants is refused;
     - a lock outside its prefixes is refused;
@@ -1413,7 +1412,7 @@ an anonymous request.
 Each request `vk` makes of the registry — bundles, `vk registry pull`, the Docker relay, the
 CI cache, build locks and failure memos, and `vk build`'s base images on its host — picks its
 credential again: a job's token while
-live; past its expiry, an error for the job's own content (`pipeline/build/` images, its CI
+live; past its expiry, an error for the job's own content (`pipeline/` images, its CI
 and build caches), the next one for anything else; then the section's own `token_file` or
 Basic pair; then the node's token. A refusal of the job's token is final. A lock held across a
 renewal is renewed and released with the new token; a memo is never recorded with the node's,
