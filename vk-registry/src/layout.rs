@@ -286,6 +286,8 @@ pub(crate) mod hook {
     pub(crate) const LOCKED: &str = "vk-registry.locked";
     /// [`super::initialise`] holds the store lock, the layout not looked at again yet.
     pub(crate) const INITIALISING: &str = "vk-registry.initialising";
+    /// A gc pass has marked what tags reach, and lists the blobs next.
+    pub(crate) const MARKED: &str = "vk-registry.marked";
     /// A gc pass has planned what to sweep, on the thread it planned on, before any
     /// exclusive spell.
     pub(crate) const PLANNED: &str = "vk-registry.planned";

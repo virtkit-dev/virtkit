@@ -1866,6 +1866,7 @@ impl Store {
             for (b, _) in manifest.into_iter().flat_map(|(_, refs)| &refs.blobs) {
                 add(b);
             }
+            true
         });
         Some(out)
     }
@@ -2448,6 +2449,41 @@ impl Store {
             return Ok(spells.short(report));
         }
 
+        // The folds of files nothing reaches: each only if that still holds once the mark is
+        // refreshed, and its tag is as read. Its blobs, marked in this pass, go in the next, by
+        // when the removal of the tag is durable.
+        let mut orphans: Vec<String> = (plan.folds.iter())
+            .filter(|(_, f)| !f.reached && !f.kept && !plan.broken)
+            .map(|(file, _)| file.to_string())
+            .collect();
+        orphans.sort_unstable();
+        let folds_done = spells.run(Phase::Folds, &mut plan, orphans, |plan, _, file| {
+            let fold = plan.folds.get(&Hex::of(&file)).filter(|f| !f.reached);
+            let Some(fold) = fold.filter(|_| !plan.broken) else {
+                return Ok(());
+            };
+            let Some((dir, name)) = swept_parent(&self.root.at(&fold.tag.path))? else {
+                return Ok(());
+            };
+            let tag = dir.at(&name);
+            if !fold.tag.unchanged(&tag) {
+                return Ok(());
+            }
+            remove_at(&tag)?;
+            if dry_run {
+                plan.gone_tags.insert(fold.tag.path.clone());
+            } else {
+                let gone = artifacts::durable::log::Event::Removed(dir.shown().join(&name));
+                artifacts::durable::log::event(gone)?;
+                artifacts::durable::sync_dir(&dir)?;
+            }
+            report.folds_dropped += 1;
+            Ok(())
+        })?;
+        if folds_done == Done::Short {
+            return Ok(spells.short(report));
+        }
+
         // Sweep both storage forms of unmarked, unleased blobs past the grace window.
         // On a dry run `remove` leaves files in place, so track which blobs would lose
         // their last form. Membership checks also consult the disk for blobs already missing.
@@ -2725,6 +2761,9 @@ impl Store {
             !idle(tag, window)
         };
         let windows = self.prefix_windows();
+        // In any other store a fold is a tag like any other: its manifest keeps the fold, and the
+        // file keeps its chunks.
+        let folding = self.is_artifact_store()?;
 
         let mut plan = GcPlan::default();
         let mut kept_tags: Vec<KeptTag> = Vec::new();
@@ -2739,6 +2778,9 @@ impl Store {
                 .and_then(Path::to_str);
             let window = name.and_then(|name| prefix_window(&windows, name));
             let build_cache = name.is_some_and(|n| n.rsplit('/').next() == Some(BUILD_CACHE_REPO));
+            let folded = name
+                .filter(|_| folding)
+                .and_then(artifacts::objects::fold::file_of);
             for tag in self.root_dir_files(&tags_dir)? {
                 // Every tag is read, even an idle one: only its manifest can say it is
                 // kept, and a kept tag left unrooted would have its blobs swept.
@@ -2763,6 +2805,22 @@ impl Store {
                                 .iter()
                                 .any(|p| n.starts_with(p.as_str()))
                         });
+                // An image, or a later release's kind of fold, may have that name too: it is a
+                // tag like any other, whose manifest says how long it is kept.
+                if let Some(file) = folded
+                    && seen.path.file_name() == Some(artifacts::dirs::CURRENT.as_ref())
+                    && self.is_fold(hex)?
+                {
+                    self.sync_fold_tag(&seen.path)?;
+                    let fold = GcFold {
+                        tag: seen,
+                        reached: false,
+                        kept: protected,
+                        whole: Cell::new(None),
+                    };
+                    plan.folds.insert(Hex::of(file), fold);
+                    continue;
+                }
                 let mut by_age = false;
                 let kept = if protected {
                     true
@@ -2820,7 +2878,15 @@ impl Store {
             }
         }
         if policy.max_bytes.is_some() || policy.free_bytes.is_some() {
-            self.cap_tags(policy, now, &man_dirs, &mut kept_tags, &leased, report)?;
+            let folds = &plan.folds;
+            self.cap_tags(
+                policy,
+                now,
+                &man_dirs,
+                &mut kept_tags,
+                (&leased, folds),
+                report,
+            )?;
         }
         let mut roots: HashSet<String> = HashSet::new();
         for t in kept_tags {
@@ -2867,7 +2933,9 @@ impl Store {
         // too. A root that does not parse aborts: sweeping with incomplete marks would delete
         // live data. A child that does not read as a manifest is kept and references nothing
         // (see `walk_manifests`).
-        self.mark(&roots, &mut plan)?;
+        let folded = self.mark_planned(&roots, &mut plan)?;
+        #[cfg(test)]
+        layout::fire(&self.root, layout::hook::MARKED)?;
 
         // Read strictly, like the tag and manifest listings above: this listing is what the
         // sweeps delete against, so an unreadable blob directory would leave the membership
@@ -2880,6 +2948,13 @@ impl Store {
                 }
                 Ok(())
             })?;
+        }
+        // After the listing, so that every candidate is there for the folds to be judged by. A
+        // chunk uploaded since is no candidate.
+        if !folded.is_empty() || plan.broken {
+            self.mark_folded(folded, &mut plan)?;
+            let marked = &plan.marked;
+            plan.candidates.retain(|(_, hex)| !marked.contains(hex));
         }
         #[cfg(test)]
         layout::fire(&self.root, layout::hook::PLANNED)?;
@@ -2902,41 +2977,214 @@ impl Store {
         Ok((tags_dirs, man_dirs))
     }
 
-    /// Mark what `roots` reach, those not yet walked, into `plan`.
+    /// Whether a tag where a fold's would be, naming the manifest `hex`, is to be taken as one.
+    /// A missing or malformed manifest is; one that says it is something else, or is too large,
+    /// is not.
+    fn is_fold(&self, hex: &str) -> Result<bool> {
+        match self
+            .read_blob_capped(hex, MAX_MANIFEST_BYTES)
+            .with_context(|| format!("reading the fold sha256:{hex}"))?
+        {
+            Some(bytes) => Ok(!artifacts::objects::fold::is_another(&bytes)),
+            None => Ok(self.locate_blob(hex)?.is_none()),
+        }
+    }
+
+    /// Whether this is an artifact store, where a gc knows folds. The marker is the directory of
+    /// lock files, which the registry makes durably whenever it opens an artifact store and which
+    /// no other store has: a gc needs no configuration to tell.
+    fn is_artifact_store(&self) -> Result<bool> {
+        let at = self.root.at(artifacts::dirs::DIR_LOCKS);
+        match at.stat() {
+            Ok(m) => Ok(m.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("looking at {at}")),
+        }
+    }
+
+    /// Mark what `roots` reach, those not yet walked, into `plan`. A file with a fold keeps
+    /// its chunks here as any other: only [`Store::mark_planned`] leaves them out.
     fn mark(&self, roots: &HashSet<String>, plan: &mut GcPlan) -> Result<()> {
+        self.mark_to_files(roots, plan, false).map(drop)
+    }
+
+    /// The mark of the plan: what `roots` reach, but nothing below a file with a fold, which is
+    /// returned for [`Store::mark_folded`]. Every fold's own blobs are marked, those of a fold
+    /// whose file nothing reaches included.
+    ///
+    /// Only the plan leaves chunks out: what a later spell finds rooted keeps its chunks until
+    /// the next pass.
+    fn mark_planned(&self, roots: &HashSet<String>, plan: &mut GcPlan) -> Result<HashSet<String>> {
+        let files = self.mark_to_files(roots, plan, true)?;
+        // What a fold lacks is told when it is checked, and hides no file from this pass.
+        let broken = plan.broken;
+        let folds: HashSet<String> = plan.folds.values().filter_map(GcFold::names).collect();
+        self.mark(&folds, plan)?;
+        plan.broken = broken;
+        if broken {
+            eprintln!(
+                "vk-registry: gc: a manifest that a tag or a directory needs is missing: \
+                 keeping every fold, and every file with one, chunks included"
+            );
+        }
+        Ok(files)
+    }
+
+    /// Mark what `files`, each with a fold, keep: all but their chunks if the fold can stand in
+    /// for these, else everything. To call once the candidates are listed: a chunk this finds
+    /// absent is then none of them.
+    fn mark_folded(&self, files: HashSet<String>, plan: &mut GcPlan) -> Result<()> {
+        // The walk may have missed files that only a missing object names: take every folded one.
+        let mut whole: HashSet<String> = match plan.broken {
+            true => plan.folds.keys().map(Hex::to_string).collect(),
+            false => HashSet::new(),
+        };
+        for file in files {
+            let fold = plan.folds.get(&Hex::of(&file)).filter(|_| !plan.broken);
+            let stands_in = match fold {
+                Some(fold) => self.fold_stands_in(&file, fold)?,
+                None => None,
+            };
+            let (Some(fold), Some(stands_in)) = (fold, stands_in) else {
+                whole.insert(file);
+                continue;
+            };
+            // The walk of the tags may have missed what was stored since.
+            stands_in.needs().for_each(|h| plan.marked.insert(h));
+            // Once the chunks are gone, the fold is all there is: read it whole while there are
+            // any to free, so once per fold as a rule.
+            let mut frees = false;
+            for chunk in stands_in.spares() {
+                if !plan.marked.contains(&Hex::of(chunk)) && self.locate_blob(chunk)?.is_some() {
+                    frees = true;
+                    break;
+                }
+            }
+            if frees && !self.fold_is_whole(&file, fold, &stands_in)? {
+                whole.insert(file);
+            }
+        }
+        self.mark(&whole, plan)
+    }
+
+    /// `fold`, if it can stand in for the chunks of the file object `file`
+    /// ([`Store::check_fold`]). Prints why if not.
+    fn fold_stands_in(
+        &self,
+        file: &str,
+        fold: &GcFold,
+    ) -> Result<Option<artifacts::folds::StandIn>> {
+        let named = fold.names().unwrap_or_default();
+        let checked = self
+            .check_fold(file, &named)
+            .with_context(|| format!("checking the fold of sha256:{file}"))?;
+        Ok(match checked {
+            Ok(stands_in) => Some(stands_in),
+            Err(why) => {
+                keeping_chunks(file, &why);
+                None
+            }
+        })
+    }
+
+    /// Whether every blob of `fold`, which stands in for the chunks of `file`, matches its size
+    /// and digest. Prints which does not. The blobs are read once in a pass.
+    fn fold_is_whole(
+        &self,
+        file: &str,
+        fold: &GcFold,
+        stands_in: &artifacts::folds::StandIn,
+    ) -> Result<bool> {
+        if let Some(whole) = fold.whole.get() {
+            return Ok(whole);
+        }
+        let checked = self
+            .check_fold_blobs(&stands_in.fold)
+            .with_context(|| format!("checking the fold of sha256:{file}"))?;
+        if let Err(why) = &checked {
+            keeping_chunks(file, why);
+        }
+        fold.whole.set(Some(checked.is_ok()));
+        Ok(checked.is_ok())
+    }
+
+    /// [`Store::mark`]. With `stop`, a file with a fold is marked alone, nothing below it: the
+    /// files so left are returned.
+    fn mark_to_files(
+        &self,
+        roots: &HashSet<String>,
+        plan: &mut GcPlan,
+        stop: bool,
+    ) -> Result<HashSet<String>> {
+        let mut left = HashSet::new();
         let fresh: HashSet<String> = roots
             .iter()
             .filter(|r| !plan.walked.contains(&Hex::of(r)))
             .cloned()
             .collect();
         if fresh.is_empty() {
-            return Ok(());
+            return Ok(left);
         }
-        let marked = &mut plan.marked;
+        let (marked, folds) = (&mut plan.marked, &mut plan.folds);
+        let mut missing: Vec<String> = Vec::new();
         // Walked only once read: a root whose manifest is missing now — a dangling tag, a
         // sidecar whose blob is gone — is walked again once it is pushed.
         let mut read: HashSet<String> = HashSet::new();
         self.walk_manifests(&fresh, true, |hex, manifest| {
             marked.insert(hex);
+            let folded = !folds.is_empty()
+                && folds
+                    .get_mut(&Hex::of(hex))
+                    .map(|f| f.reached = true)
+                    .is_some();
             if let Some((_, refs)) = manifest {
+                if folded && stop {
+                    left.insert(hex.to_string());
+                    return false;
+                }
                 for (h, _) in &refs.blobs {
                     marked.insert(h);
                 }
                 if fresh.contains(hex) {
                     read.insert(hex.to_string());
                 }
+            } else if !folds.is_empty() && !fresh.contains(hex) {
+                missing.push(hex.to_string());
             }
+            true
         })
         .context("walking the manifests the gc mark keeps")?;
+        self.note_missing(missing, plan)?;
         for hex in fresh {
             if read.contains(&hex) {
                 plan.unread.remove(&hex);
-            } else {
-                plan.unread.insert(hex);
+            } else if !left.contains(&hex) && plan.unread.insert(hex) {
+                plan.broken |= !plan.folds.is_empty();
             }
         }
         plan.walked.extend(read.iter().map(|h| Hex::of(h)));
+        Ok(left)
+    }
+
+    /// Take note in `plan` of those of `missing`, listed objects a walk did not read, that hide
+    /// what they list.
+    fn note_missing(&self, missing: Vec<String>, plan: &mut GcPlan) -> Result<()> {
+        for hex in missing {
+            if self.listed(&hex)? != Listed::Nothing {
+                plan.broken = true;
+                plan.absent.insert(hex);
+            }
+        }
         Ok(())
+    }
+
+    /// What `hex`, a listed object a walk did not read, is now.
+    fn listed(&self, hex: &str) -> Result<Listed> {
+        Ok(match self.read_blob_capped(hex, MAX_MANIFEST_BYTES)? {
+            Some(bytes) if manifest_references(&bytes).is_ok() => Listed::Back,
+            None if self.locate_blob(hex)?.is_none() => Listed::Absent,
+            _ => Listed::Nothing,
+        })
     }
 
     /// Under the exclusive lock, bring `plan`'s mark up to date with what changed since it was
@@ -2946,6 +3194,14 @@ impl Store {
     fn refresh_mark(&self, policy: &GcPolicy, plan: &mut GcPlan) -> Result<()> {
         let (tags_dirs, man_dirs) = self.gc_dirs()?;
         let mut roots: HashSet<String> = plan.unread.clone();
+        // A root only once it is known to parse: a child that does not aborts no pass.
+        for hex in std::mem::take(&mut plan.absent) {
+            match self.listed(&hex)? {
+                Listed::Absent => plan.absent.insert(hex),
+                Listed::Back => roots.insert(hex),
+                Listed::Nothing => false,
+            };
+        }
         for tags_dir in tags_dirs {
             if plan.unchanged(&self.root.at(&tags_dir)) {
                 continue;
@@ -3036,7 +3292,7 @@ impl Store {
         now: SystemTime,
         man_dirs: &[PathBuf],
         kept: &mut [KeptTag],
-        leased: &HashSet<String>,
+        (leased, folds): (&HashSet<String>, &HashMap<Hex, GcFold>),
         report: &mut GcReport,
     ) -> Result<()> {
         // hex → (bytes on disk, of them the bytes this pass may remove once nothing marks it)
@@ -3079,12 +3335,18 @@ impl Store {
                 }
             }
         }
+        // No fold is dropped for size, and each keeps its blobs in this pass.
+        fixed_roots.extend(folds.values().filter_map(GcFold::names));
         // Every manifest any of them reaches, read once: a manifest's blobs and the manifests
         // it lists (an index's children).
         let mut roots = fixed_roots.clone();
         roots.extend(kept.iter().filter(|t| t.cappable).map(|t| t.hex.clone()));
-        let mut graph: HashMap<String, (Vec<Hex>, Vec<String>)> = HashMap::new();
+        let mut graph: Graph = HashMap::new();
+        let mut missing: HashSet<String> = HashSet::new();
         self.walk_manifests(&roots, true, |hex, manifest| {
+            if manifest.is_none() && !folds.is_empty() {
+                missing.insert(hex.to_string());
+            }
             let edges = manifest.map_or_else(Default::default, |(_, r)| {
                 (
                     r.blobs.iter().map(|(h, _)| Hex::of(h)).collect(),
@@ -3092,30 +3354,16 @@ impl Store {
                 )
             });
             graph.insert(hex.to_string(), edges);
+            true
         })
         .context("walking the manifests the size cap weighs")?;
-        let closure_of = |root: &str, into: &mut dyn FnMut(Hex)| {
-            let mut seen: HashSet<&str> = HashSet::new();
-            let mut pending = vec![root];
-            while let Some(hex) = pending.pop() {
-                if !seen.insert(hex) {
-                    continue;
-                }
-                into(Hex::of(hex));
-                if let Some((blobs, children)) = graph.get(hex) {
-                    for b in blobs {
-                        into(b.clone());
-                    }
-                    pending.extend(children.iter().map(String::as_str));
-                }
-            }
-        };
-        let mut fixed: HashSet<Hex> = leased.iter().map(|h| Hex::of(h)).collect();
-        for root in &fixed_roots {
-            closure_of(root, &mut |h| {
-                fixed.insert(h);
-            });
+        if !folds.is_empty() {
+            self.weigh_folds(folds, &roots, &missing, &sizes, &mut graph)?;
         }
+        let mut fixed: HashSet<Hex> = leased.iter().map(|h| Hex::of(h)).collect();
+        reach(&graph, &fixed_roots, |h| {
+            fixed.insert(h);
+        });
 
         // Each droppable tag's closure beyond `fixed`, its blobs numbered so thousands of tags
         // over thousands of chunks each stay small; and how many tags reference each blob.
@@ -3128,7 +3376,7 @@ impl Store {
         let mut closures: Vec<Vec<usize>> = Vec::with_capacity(order.len());
         for &i in &order {
             let mut closure = Vec::new();
-            closure_of(&kept[i].hex, &mut |h| {
+            reach(&graph, [&kept[i].hex], |h| {
                 if fixed.contains(&h) {
                     return;
                 }
@@ -3188,9 +3436,76 @@ impl Store {
         Ok(())
     }
 
+    /// Have `graph`, what each manifest reached from `roots` lists, say what the mark will keep
+    /// of the files `folds` stand in for: what the fold needs instead of the chunks. `sizes`
+    /// has every stored blob, `missing` the manifests the walk could not read.
+    ///
+    /// Chunks the mark then keeps must not be weighed as freed, or a full store would drop no
+    /// tag and free nothing, pass after pass.
+    fn weigh_folds(
+        &self,
+        folds: &HashMap<Hex, GcFold>,
+        roots: &HashSet<String>,
+        missing: &HashSet<String>,
+        sizes: &HashMap<Hex, (u64, u64)>,
+        graph: &mut Graph,
+    ) -> Result<()> {
+        // As the mark, look below no folded file before its fold is judged.
+        let mut files = Vec::new();
+        for (file, fold) in folds {
+            let file = file.to_string();
+            if let Some(lists) = graph.get_mut(&file) {
+                files.push((std::mem::take(lists), file, fold));
+            }
+        }
+        let mut reached: HashSet<Hex> = HashSet::new();
+        reach(graph, roots, |h| {
+            reached.insert(h);
+        });
+        // What a fold lacks makes that fold unfit; what anything else lacks, all of them.
+        let mut of_folds: HashSet<String> = HashSet::new();
+        for fold in folds.values().filter_map(GcFold::names) {
+            let parts = graph.get(&fold).into_iter().flat_map(|(_, parts)| parts);
+            of_folds.extend(parts.cloned());
+            of_folds.insert(fold);
+        }
+        let mut broken = false;
+        for hex in missing.iter().filter(|h| !of_folds.contains(*h)) {
+            broken |= reached.contains(&Hex::of(hex)) && self.listed(hex)? != Listed::Nothing;
+        }
+        let mut stand_ins = Vec::new();
+        for (lists, file, fold) in files {
+            let stands_in = match broken {
+                true => None,
+                false => self.fold_stands_in(&file, fold)?,
+            };
+            let Some(stands_in) = stands_in else {
+                graph.insert(file, lists);
+                continue;
+            };
+            let needs = stands_in.needs().map(Hex::of).collect();
+            graph.insert(file.clone(), (needs, Vec::new()));
+            stand_ins.push((file, fold, stands_in, lists));
+        }
+        let mut kept: HashSet<Hex> = HashSet::new();
+        reach(graph, roots, |h| {
+            kept.insert(h);
+        });
+        for (file, fold, stands_in, lists) in stand_ins {
+            let mut chunks = stands_in.spares().map(Hex::of);
+            if chunks.any(|h| sizes.contains_key(&h) && !kept.contains(&h))
+                && !self.fold_is_whole(&file, fold, &stands_in)?
+            {
+                graph.insert(file, lists);
+            }
+        }
+        Ok(())
+    }
+
     /// Walk manifests reachable from `roots`, including nested image indexes, once each.
     /// Call `visit(hex, manifest)` for each digest with its bytes and references if it parses,
-    /// or `None` otherwise. Shared by gc and size reports to count the references gc keeps.
+    /// or `None` otherwise; it says whether to go on to the manifests it lists. Shared by gc and
+    /// size reports to count the references gc keeps.
     ///
     /// Read roots whole, even when first reached as index children. Cap child reads at
     /// [`MAX_MANIFEST_BYTES`]; an unparseable child references nothing. An index can name any
@@ -3202,7 +3517,7 @@ impl Store {
         &self,
         roots: &HashSet<String>,
         strict: bool,
-        mut visit: impl FnMut(&str, Option<(&[u8], &ManifestReferences)>),
+        mut visit: impl FnMut(&str, Option<(&[u8], &ManifestReferences)>) -> bool,
     ) -> Result<()> {
         let mut walked: HashSet<Hex> = HashSet::new();
         let mut pending: Vec<String> = roots.iter().cloned().collect();
@@ -3227,13 +3542,16 @@ impl Store {
             };
             match manifest_references(&bytes) {
                 Ok(refs) => {
-                    visit(&hex, Some((&bytes, &refs)));
-                    pending.extend(refs.manifests);
+                    if visit(&hex, Some((&bytes, &refs))) {
+                        pending.extend(refs.manifests);
+                    }
                 }
                 Err(e) if strict && root => {
                     return Err(e.context(format!("parsing manifest {hex}")));
                 }
-                Err(_) => visit(&hex, None),
+                Err(_) => {
+                    visit(&hex, None);
+                }
             }
         }
         Ok(())
@@ -3300,12 +3618,18 @@ impl Store {
                 s.referenced_ondisk += path.metadata().map(|m| m.len()).unwrap_or(0);
             }
         };
+        let folding = self.is_artifact_store().unwrap_or(false);
+        // The place in the report of the one entry for all the folds.
+        let mut folds_at: Option<usize> = None;
         for repo_dir in repo_dirs {
             let name = repo_dir
                 .strip_prefix(base)
                 .unwrap_or(repo_dir.as_path())
                 .to_string_lossy()
                 .into_owned();
+            // Folds have a repository each, reported as one. Their content is that of files
+            // counted where those are named, so their blobs only count as referenced.
+            let folded = folding && artifacts::objects::fold::file_of(&name).is_some();
             let mut r = RepoStat {
                 name,
                 ..Default::default()
@@ -3363,12 +3687,23 @@ impl Store {
             // an index's child manifests as the gc mark walks them, deduped within the repo;
             // `logical_naive`/`referenced_ondisk` accumulate globally.
             let mut repo_seen: HashSet<String> = HashSet::new();
+            let folded = folded
+                && !manifest_hexes.is_empty()
+                && manifest_hexes
+                    .iter()
+                    .all(|h| self.is_fold(h).unwrap_or(false));
             // Not strict, so the walk cannot fail: what it could not read references nothing.
             let _ = self.walk_manifests(&manifest_hexes, false, |hex, manifest| {
                 ondisk(hex, &mut s, &mut referenced);
                 let Some((bytes, refs)) = manifest else {
-                    return;
+                    return true;
                 };
+                if folded {
+                    for (dhex, _) in &refs.blobs {
+                        ondisk(dhex, &mut s, &mut referenced);
+                    }
+                    return true;
+                }
                 // the manifest blob is in `referenced_ondisk` (above), so its own bytes
                 // count toward the logical total too — keeps the packing ratio symmetric.
                 s.logical_naive += bytes.len() as u64;
@@ -3379,6 +3714,7 @@ impl Store {
                         r.logical_bytes += size;
                     }
                 }
+                true
             });
             for hex in stage_hexes {
                 if let Ok(Some(bytes)) = self.get_blob(&hex)
@@ -3392,6 +3728,18 @@ impl Store {
             s.total_tags += r.tags;
             s.total_manifests += r.manifests;
             s.total_members += r.members;
+            if folded {
+                r.name = artifacts::objects::fold::REPOSITORIES.to_string();
+                r.latest_tag = None;
+                if let Some(at) = folds_at {
+                    let all: &mut RepoStat = &mut s.repos[at];
+                    all.tags += r.tags;
+                    all.manifests += r.manifests;
+                    all.members += r.members;
+                    continue;
+                }
+                folds_at = Some(s.repos.len());
+            }
             s.repos.push(r);
         }
         Ok(s)
@@ -3843,6 +4191,9 @@ pub struct GcReport {
     pub blobs_leased: usize,
     /// the space they take on disk (allocated blocks)
     pub bytes_leased: u64,
+    /// folds of an artifact store's files dropped because nothing reaches the file; not in
+    /// `tags_dropped`
+    pub folds_dropped: usize,
     /// tags dropped by the size phase (see [`GcPolicy::max_bytes`]); not in `tags_dropped`
     pub tags_capped: usize,
     /// with a size phase: the stored bytes of every blob before the pass, and what the pass
@@ -3867,6 +4218,7 @@ impl GcReport {
         self.blob_markers_dropped += other.blob_markers_dropped;
         self.blobs_leased += other.blobs_leased;
         self.bytes_leased += other.bytes_leased;
+        self.folds_dropped += other.folds_dropped;
         self.tags_capped += other.tags_capped;
         self.longest_hold = self.longest_hold.max(other.longest_hold);
         self.incomplete |= other.incomplete;
@@ -3874,7 +4226,7 @@ impl GcReport {
 
     /// Removal counts and blob size for the `gc` command and hub log, including dry runs.
     pub(crate) fn dropped(&self, dry_run: bool) -> String {
-        format!(
+        let mut dropped = format!(
             "{} {} tag(s), {} manifest(s), {} blob(s) ({:.1} MiB), {} upload(s), \
              {} membership record(s)",
             if dry_run { "would drop" } else { "dropped" },
@@ -3884,7 +4236,11 @@ impl GcReport {
             self.bytes_freed as f64 / f64::from(1u32 << 20),
             self.uploads_dropped,
             self.blob_markers_dropped,
-        )
+        );
+        if self.folds_dropped > 0 {
+            dropped.push_str(&format!(", {} fold(s)", self.folds_dropped));
+        }
+        dropped
     }
 }
 
@@ -3991,6 +4347,67 @@ impl SeenTag {
     }
 }
 
+/// The fold of a file of an artifact store, its tag as [`Store::gc_plan`] read it. It cannot
+/// change during the pass: whoever changes one holds [`GC_LOCK`].
+struct GcFold {
+    tag: SeenTag,
+    /// Whether anything marked so far reaches the file, by its whole digest: a mark's hash may
+    /// collide. The fold then stays.
+    reached: bool,
+    /// Out of the policy's scope, or protected by it: the pass does not drop it.
+    kept: bool,
+    /// Whether its blobs match their digests, once read: [`Store::fold_is_whole`].
+    whole: Cell<Option<bool>>,
+}
+
+/// What a listed object that a walk did not read is now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    Absent,
+    /// It came back: it reads as a manifest, whose references the walk did not see.
+    Back,
+    /// It is stored, but is no manifest.
+    Nothing,
+}
+
+/// The blobs and the manifests that each manifest lists.
+type Graph = HashMap<String, (Vec<Hex>, Vec<String>)>;
+
+/// Tell `into` each manifest that `graph` reaches from `roots`, and the blobs those list.
+fn reach<'g>(
+    graph: &'g Graph,
+    roots: impl IntoIterator<Item = &'g String>,
+    mut into: impl FnMut(Hex),
+) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&str> = roots.into_iter().map(String::as_str).collect();
+    while let Some(hex) = pending.pop() {
+        if !seen.insert(hex) {
+            continue;
+        }
+        into(Hex::of(hex));
+        if let Some((blobs, children)) = graph.get(hex) {
+            for b in blobs {
+                into(b.clone());
+            }
+            pending.extend(children.iter().map(String::as_str));
+        }
+    }
+}
+
+/// Say why gc keeps the chunks of the file object `file`, which has a fold.
+fn keeping_chunks(file: &str, why: &str) {
+    eprintln!("vk-registry: gc: keeping the chunks of file sha256:{file}: {why}");
+}
+
+impl GcFold {
+    /// The hex of the fold object the tag names.
+    fn names(&self) -> Option<String> {
+        let hex = tag_hex(std::str::from_utf8(&self.tag.bytes).ok()?)?;
+        is_blob_hex(hex).then(|| hex.to_string())
+    }
+}
+
 /// What [`Store::gc_plan`] decided and found, for the exclusive spells of [`Store::gc_with`] to
 /// act on and keep up to date.
 #[derive(Default)]
@@ -4003,10 +4420,21 @@ struct GcPlan {
     dropping: HashMap<PathBuf, (Vec<u8>, Option<SystemTime>)>,
     /// Every sidecar seen, its manifest, and whether something roots it.
     sidecars: HashMap<PathBuf, (String, bool)>,
-    /// The manifests walked, and every blob they reach.
+    /// The folds of an artifact store, by the hex of the file object. A fold keeps its own blobs
+    /// for the pass, but is no root for its file.
+    folds: HashMap<Hex, GcFold>,
+    /// Whether, in a store with folds, a manifest that a tag, a sidecar or another manifest names
+    /// was missing when walked: which files it names, this pass cannot tell until it is back.
+    /// What a fold lacks does not count, as it names no file.
+    broken: bool,
+    /// The roots walked and read.
     walked: HashSet<Hex>,
     /// Roots whose manifest was missing when walked, tried again by every spell.
     unread: HashSet<String>,
+    /// In a store with folds, the manifests listed by others that were missing when walked,
+    /// parts of files and folds included: looked for by every spell, and walked once back.
+    absent: HashSet<String>,
+    /// Every blob the walks reached, but the chunks folds stand in for.
     marked: Marks,
     /// Blob files unmarked at listing time, each with its zstd flag and name.
     candidates: Vec<(bool, Hex)>,
@@ -4042,6 +4470,8 @@ impl GcPlan {
 enum Phase {
     /// Dropping the tags the plan decided on.
     Drops,
+    /// Dropping the folds of files nothing reaches.
+    Folds,
     /// Sweeping the blobs nothing marks.
     Sweep,
     /// Removing the sidecars, markers and uploads left without their content.
@@ -4397,7 +4827,8 @@ pub struct RepoStat {
     pub tags: usize,
     pub manifests: usize,
     pub latest_tag: Option<String>,
-    /// size of the blobs this repo's tagged manifests reference, deduped within the repo
+    /// size of the blobs this repo's tagged manifests reference, deduped within the repo; none
+    /// for an artifact store's `folds`, whose files are counted in the repos naming them
     pub logical_bytes: u64,
     /// membership markers this repo holds — one inode per blob it may serve, which is the
     /// only on-disk cost repo-scoping adds
@@ -12439,7 +12870,7 @@ mod tests {
                 l.add(&held, [hex(&leased).as_str()]).unwrap();
                 *lease.borrow_mut() = Some(l);
             }
-            Phase::Sweep => {}
+            Phase::Folds | Phase::Sweep => {}
             Phase::Last => {
                 if c.store.find_blob(&hex(&redone_manifest)).is_none() {
                     c.tag("repo", "@", &[&redone]);
