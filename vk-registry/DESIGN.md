@@ -1249,12 +1249,25 @@ finds them present. The probe's answer says so with `any_cut: true`. A registry 
 compared file objects, so the same bytes cut another way conflicted: an agent that does not
 see `any_cut` cuts as agents did then.
 
+**Chunk sizes.** The registry takes any cut of at most 16 MiB a chunk. Agents and imports cut
+with FastCDC at a class chosen by the file's size (`vk_core::cdc`): an average of 64 KiB up to
+1 GiB, 256 KiB up to 4 GiB, 1 MiB up to 16 GiB and 4 MiB beyond, with a minimum of a quarter
+and a maximum of four times the average. A class aims at about 16,384 chunks a file on
+average, a target rather than a limit: the count depends on the content, and a file past
+64 GiB averages more, up to the 262,144 a file takes. 16,384 chunk descriptors make about
+2 MiB of file object, stored as parts of at most 1 MiB, an object's limit. From 80% to 125% of a class boundary, an agent also cuts the file at the class across
+it and keeps the cut leaving fewer bytes to upload, so a version on the other side still
+deduplicates; an import cuts at the file's own class only. The same bytes can therefore make
+different file objects, which compare equal (above). An agent that does not see `any_cut`
+cuts every file at the 4 MiB class.
+
 **Bases.** A probe or completion may name up to 16 bases (`bases`, else 400), each a path
 the job reads as `GET` would (`space/<path>`, `export:<id>/<path>`, `<root>:<top>/<path>`, or
 presenting a delegation `delegated/<path>`): one it may not read
 is 403, one naming nothing holds nothing. A base holds the chunks of every file below it, or
 of the file it names, excluding revoked files and blocked chunks. More than 1,048,576
-distinct chunks in one base returns 413. The registry caches sets in memory by tree or
+distinct chunks in one base returns 413: about 64 GiB of distinct content cut at 64 KiB, 4 TiB
+at 4 MiB, so a base names the earlier build itself rather than the directory of every build. The registry caches sets in memory by tree or
 file digest and revocation generation. It evicts the oldest sets first to stay within
 about four million chunks and 1,024 sets. Concurrent requests share the computation
 for each cached set.
@@ -1757,8 +1770,9 @@ mounts. Imports accept only regular files, directories and links. By default, ev
 must be able to read each file and to read and search every directory from the anchor
 down. The scan skips invalid names, paths beyond the tree's depth limit, the registry's
 stores, configuration and accounts directories, and files younger than the minimum age.
-A single pass uses the same chunker as `vk-agent artifact put`, so identical bytes yield
-identical chunks and file objects. The import skips files whose identity, size or times
+A single pass uses the same chunker as `vk-agent artifact put`, at the file's own class, so
+identical bytes yield the chunks and file object an agent makes at that class; an agent may
+have cut them at another (above), which compares equal all the same. The import skips files whose identity, size or times
 change between the scan and the end of the read.
 
 The import checks every path prefix from the top's root without following links. It adds

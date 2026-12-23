@@ -213,7 +213,8 @@ impl<'a, 'c> Ingest<'a, 'c> {
         let mut outcome: Option<Got> = None;
         // A failure of the store, not of the source: it fails the run.
         let mut failed: Option<anyhow::Error> = None;
-        let cut = vk_core::cdc::cut(&mut src, |c| {
+        let class = vk_core::cdc::class(item.stat.size);
+        let cut = vk_core::cdc::cut(&mut src, class, |c| {
             if !chunks.is_empty() {
                 (self.ctl.between_chunks)();
             }

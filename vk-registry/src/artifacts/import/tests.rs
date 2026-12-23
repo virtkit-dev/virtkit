@@ -709,7 +709,7 @@ fn upload_cut(a: &Artifacts, ci: &vk_hub_proto::token::CiClaims, bytes: &[u8]) -
         pipeline: ci.pipeline,
     };
     let mut digests = Vec::new();
-    vk_core::cdc::cut(bytes, |c| {
+    vk_core::cdc::cut(bytes, vk_core::cdc::class(bytes.len() as u64), |c| {
         a.put_chunk(&staging, &c.digest, c.data).unwrap().unwrap();
         digests.push(c.digest);
         Ok(())
@@ -902,7 +902,7 @@ fn an_imported_file_is_the_one_a_job_uploads() {
         pipeline: ci.pipeline,
     };
     let mut digests = Vec::new();
-    vk_core::cdc::cut(&bytes[..], |c| {
+    vk_core::cdc::cut(&bytes[..], vk_core::cdc::class(bytes.len() as u64), |c| {
         fx.a.put_chunk(&staging, &c.digest, c.data)
             .unwrap()
             .unwrap();

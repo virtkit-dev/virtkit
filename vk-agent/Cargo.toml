@@ -49,6 +49,8 @@ tokio = { workspace = true, features = [
 
 [dev-dependencies]
 vk-testtmp = { path = "../vk-testtmp" }
+# A test that lowers the process's descriptor limit runs in a process of its own.
+vk-testchild = { path = "../vk-testchild" }
 # `vk-agent artifact` against an in-process registry and the job tokens it takes.
 vk-hub-proto = { path = "../vk-hub-proto" }
 vk-peer = { path = "../vk-peer" }

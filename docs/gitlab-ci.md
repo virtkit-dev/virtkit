@@ -360,12 +360,18 @@ vk-agent artifact rm -r qa/
   names a sealed export, `handoff:<path>` what a handoff ticket hands over, and
   `delegated:<path>` a path of the parent pipeline's space (all below). `put` and `rm` write
   the space, or a delegated path, only; `publish` writes publication directories.
-- **`put`** cuts each file into content-defined chunks (FastCDC, 1 MiB minimum, 4 MiB average,
-  16 MiB maximum), asks which the registry lacks, and uploads only those: a rebuilt ISO that
-  changed in a few places costs a few chunks. Chunks this pipeline uploaded in the last day
+- **`put`** cuts each file into content-defined chunks (FastCDC), asks which the registry
+  lacks, and uploads only those: a rebuilt ISO that changed in a few places costs a few
+  chunks. The average chunk grows with the file: 64 KiB up to 1 GiB, 256 KiB up to 4 GiB,
+  1 MiB up to 16 GiB and 4 MiB beyond, with a minimum of a quarter and a maximum of four
+  times the average. From 80% to 125% of one of those sizes, `put` cuts the file both ways
+  and keeps the cut that leaves less to upload. A registry older than this release gets
+  every file cut at 4 MiB, as before. Chunks this pipeline uploaded in the last day
   count, and so do those of each `--base` (up to 16), a path the job reads, such as the last
-  published build; a base naming nothing yet holds nothing, and nothing else counts. A file
-  holds at most 262,144 chunks (about 1 TiB at the average size), and quotas apply.
+  published build; a base naming nothing yet holds nothing, and nothing else counts. A base
+  holds at most 1,048,576 distinct chunks, about 64 GiB of files cut at 64 KiB: name the last
+  build rather than the directory of every build. A file holds at most 262,144 chunks
+  (about 1 TiB at the 4 MiB average), and quotas apply.
   Each batch becomes visible as a whole and holds up to 4096 operations and 16 MiB of
   metadata. Files replace their own paths, leaving other entries intact. Empty directories
   leave no entry. A symlink or special file inside a directory fails the upload.

@@ -1,6 +1,6 @@
 //! `vk-agent artifact`: a CI job's files in its pipeline's space on the registry, through the
-//! guest's registry proxy. `put` cuts a file into content-defined chunks (FastCDC, 1/4/16 MiB),
-//! asks which chunks the pipeline's staging and the bases it names lack, uploads only those,
+//! guest's registry proxy. `put` cuts a file into content-defined chunks (FastCDC, at a size
+//! class chosen by its length), asks which chunks the pipeline's staging and the bases it names lack, uploads only those,
 //! completes the file and adds it to the space in a batch; `get` streams a file, or a
 //! directory's files, out; `ls` lists; `rm` removes through a batch. `delegate` hands the
 //! pipelines this one triggers a path of its space, which they name `delegated:<path>`.
@@ -12,6 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -24,8 +25,8 @@ pub mod http;
 
 use http::{Answer, Client, Retry};
 
-/// FastCDC's sizes, as the registry's other chunked content uses them.
-pub use vk_core::cdc::{AVG as CDC_AVG, MAX as CDC_MAX, MIN as CDC_MIN};
+/// The FastCDC sizes a file is cut at.
+pub use vk_core::cdc::Class;
 
 /// The variable naming the job's space: set only where the node routes `/artifacts/` for it.
 pub const SPACE_VAR: &str = "VK_ARTIFACTS";
@@ -239,10 +240,10 @@ pub struct Chunk {
     pub digest: String,
 }
 
-/// Chunk `reader` with the shared FastCDC parameters ([`vk_core::cdc`]).
-pub fn chunks(reader: impl Read) -> Result<Vec<Chunk>> {
+/// Chunk `reader` at `class` ([`vk_core::cdc`]).
+pub fn chunks(reader: impl Read, class: Class) -> Result<Vec<Chunk>> {
     let mut out = Vec::new();
-    vk_core::cdc::cut(reader, |c| {
+    vk_core::cdc::cut(reader, class, |c| {
         out.push(Chunk {
             offset: c.offset,
             len: c.data.len(),
@@ -251,6 +252,90 @@ pub fn chunks(reader: impl Read) -> Result<Vec<Chunk>> {
         Ok(())
     })?;
     Ok(out)
+}
+
+/// The regular file at `path`, opened without waiting: what was put there may be a FIFO.
+fn open_regular(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let what = || path.display().to_string();
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(what)?;
+    if !file.metadata().with_context(what)?.is_file() {
+        bail!("{}: not a regular file", path.display());
+    }
+    Ok(file)
+}
+
+/// A file read from an offset of its own through a descriptor others read too.
+struct ReadAt<'a> {
+    file: &'a std::fs::File,
+    at: u64,
+}
+
+impl Read for ReadAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let n = self.file.read_at(buf, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+/// Which file a descriptor reads, and what its metadata says of its contents: they changed
+/// if this did. A write within the clock tick of the last one that keeps the size escapes it;
+/// a chunk read again is checked against its digest besides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    file: (u64, u64),
+    size: u64,
+    mtime: (i64, i64),
+}
+
+impl Stamp {
+    fn of(file: &std::fs::File) -> std::io::Result<Stamp> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(Stamp {
+            file: (m.dev(), m.ino()),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+        })
+    }
+}
+
+/// Of `cuts`, each of a whole file, the one leaving the fewest bytes to upload when the
+/// registry lacks `missing`, each distinct chunk counted once: the first, the file's own
+/// class, unless another leaves strictly fewer.
+fn fewest_missing(cuts: &[Vec<Chunk>], missing: &HashSet<String>) -> usize {
+    let lacking = |cut: &Vec<Chunk>| -> u64 {
+        let mut seen = HashSet::new();
+        cut.iter()
+            .filter(|c| missing.contains(&c.digest) && seen.insert(&c.digest))
+            .map(|c| c.len as u64)
+            .sum()
+    };
+    let mut best = (0, cuts.first().map_or(0, lacking));
+    for (i, cut) in cuts.iter().enumerate().skip(1) {
+        let n = lacking(cut);
+        if n < best.1 {
+            best = (i, n);
+        }
+    }
+    best.0
+}
+
+/// Read `c` of `file` into `buf`, refusing bytes that no longer match its digest.
+fn read_chunk(file: &std::fs::File, path: &Path, c: &Chunk, buf: &mut [u8]) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, c.offset)
+        .with_context(|| path.display().to_string())?;
+    if format!("sha256:{}", hex(&Sha256::digest(&*buf))) != c.digest {
+        bail!("{} changed while it was put", path.display());
+    }
+    Ok(())
 }
 
 fn hex(b: &[u8]) -> String {
@@ -403,8 +488,91 @@ pub struct Published {
 /// A file to put: where it is, its chunks as they were cut, and where it goes.
 struct Plan {
     src: PathBuf,
+    /// `src`, opened once: the cuts and the uploads up to the file's completion read it
+    /// through this; [`Plan::close`] lets it go, for a batch holds thousands of plans.
+    file: std::sync::Mutex<Option<Arc<std::fs::File>>>,
+    /// What `file` was when it was opened; the put fails if it changes before the file
+    /// completes, and a repair after that reads only the same file, unchanged.
+    stamp: Stamp,
     at: Target,
     chunks: Vec<Chunk>,
+    /// What the registry lacked of `chunks` when the class was chosen, until the first
+    /// completion takes it.
+    missing: std::sync::Mutex<Option<HashSet<String>>>,
+}
+
+impl Plan {
+    /// The file the chunks were cut from: as opened, or opened again for the caller alone if
+    /// it was let go, then only if it is the same file, unchanged.
+    fn file(&self) -> Result<Arc<std::fs::File>> {
+        let held = self.file.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let file = match held {
+            Some(f) => f,
+            None => Arc::new(open_regular(&self.src)?),
+        };
+        self.unchanged(&file)?;
+        Ok(file)
+    }
+
+    /// Let the file go until [`Plan::file`] asks for it again.
+    fn close(&self) {
+        *self.file.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Fail if `file` is not what the chunks were cut from.
+    fn unchanged(&self, file: &std::fs::File) -> Result<()> {
+        let now = Stamp::of(file).with_context(|| self.src.display().to_string())?;
+        if now != self.stamp {
+            bail!("{} changed while it was put", self.src.display());
+        }
+        Ok(())
+    }
+}
+
+/// Whether the registry compares files by their bytes, however cut ([`vk_core::cdc`]), as its
+/// last probe answered: in [`Artifacts::any_cut`].
+const UNASKED: u8 = 0;
+const OBJECTS: u8 = 1;
+const BYTES: u8 = 2;
+
+/// Where a test stops a put ([`Hooks::reach`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    /// Cut `n` of a file is about to read it.
+    Cutting(usize),
+    /// Cut `n` of a file has read it.
+    Cut(usize),
+    /// A file's chunks are uploaded, its completion not asked for yet.
+    Complete,
+}
+
+/// What a test changes of a put; nothing outside tests.
+#[derive(Clone, Default)]
+struct Hooks {
+    #[cfg(test)]
+    at: Option<Arc<dyn Fn(Point) + Send + Sync>>,
+    /// The classes a file of a size is cut at, for one far smaller than a boundary.
+    #[cfg(test)]
+    classes: Option<fn(u64) -> Vec<Class>>,
+}
+
+impl Hooks {
+    /// The put reached `_p`.
+    fn reach(&self, _p: Point) {
+        #[cfg(test)]
+        if let Some(at) = &self.at {
+            at(_p);
+        }
+    }
+
+    /// [`vk_core::cdc::candidates`].
+    fn candidates(&self, size: u64) -> Vec<Class> {
+        #[cfg(test)]
+        if let Some(classes) = self.classes {
+            return classes(size);
+        }
+        vk_core::cdc::candidates(size)
+    }
 }
 
 /// The job's artifact space through its registry proxy.
@@ -420,6 +588,9 @@ pub struct Artifacts {
     /// The directory its batches change: [`SPACE`], or [`DELEGATED`] for the view
     /// [`Artifacts::through`] gives of `delegated:` paths.
     writes: &'static str,
+    /// [`UNASKED`], [`OBJECTS`] or [`BYTES`].
+    any_cut: AtomicU8,
+    hooks: Hooks,
 }
 
 /// What a command names that the job reaches only by presenting something.
@@ -515,6 +686,8 @@ impl Artifacts {
             handoff: None,
             view: false,
             writes: SPACE,
+            any_cut: AtomicU8::new(UNASKED),
+            hooks: Hooks::default(),
         })
     }
 
@@ -574,6 +747,8 @@ impl Artifacts {
                 true => DELEGATED,
                 false => SPACE,
             },
+            any_cut: AtomicU8::new(self.any_cut.load(Ordering::Relaxed)),
+            hooks: self.hooks.clone(),
         }))
     }
 
@@ -866,6 +1041,8 @@ impl Artifacts {
             handoff: None,
             view: false,
             writes: SPACE,
+            any_cut: AtomicU8::new(UNASKED),
+            hooks: Hooks::default(),
         })
     }
 
@@ -942,8 +1119,9 @@ impl Artifacts {
             let mut plans = Vec::with_capacity(size);
             let mut ops = Vec::with_capacity(size);
             for (src, at) in files.by_ref().take(size) {
-                let plan = self.cut(src, at).await?;
+                let plan = self.cut(src, at, &bases).await?;
                 let (digest, len) = self.complete(&plan, &bases, &mut sent).await?;
+                plan.close();
                 ops.push(put_op(&plan.at.space_path(), &digest));
                 sent.files += 1;
                 sent.chunks += plan.chunks.len();
@@ -955,25 +1133,99 @@ impl Artifacts {
         Ok(sent)
     }
 
-    /// `src`'s chunks, to put at `at`.
-    async fn cut(&self, src: PathBuf, at: Target) -> Result<Plan> {
+    /// `src`'s chunks, to put at `at`. Near a class boundary the file is cut at both
+    /// classes, and the cut leaving fewer bytes to upload, given the pipeline's staging and
+    /// `bases`, wins: an earlier version on the other side of the boundary still deduplicates.
+    /// A registry comparing file objects gets the one cut older agents made ([`cdc::LEGACY`]).
+    ///
+    /// [`cdc::LEGACY`]: vk_core::cdc::LEGACY
+    async fn cut(&self, src: PathBuf, at: Target, bases: &[String]) -> Result<Plan> {
+        let any_cut = self.any_cut().await?;
+        let hooks = self.hooks.clone();
         let path = src.clone();
-        let chunks = tokio::task::spawn_blocking(move || -> Result<Vec<Chunk>> {
-            let f = std::fs::File::open(&path).with_context(|| path.display().to_string())?;
-            chunks(std::io::BufReader::with_capacity(1 << 20, f))
-                .with_context(|| path.display().to_string())
+        let (file, stamp, cuts) = tokio::task::spawn_blocking(move || {
+            let what = || path.display().to_string();
+            let file = open_regular(&path)?;
+            let stamp = Stamp::of(&file).with_context(what)?;
+            let classes = match any_cut {
+                true => hooks.candidates(stamp.size),
+                false => vec![vk_core::cdc::LEGACY],
+            };
+            // Each class on a thread of its own, reading the file through the one descriptor
+            // from an offset of its own.
+            let cuts = std::thread::scope(|s| {
+                let cuts: Vec<_> = (classes.into_iter().enumerate())
+                    .map(|(n, class)| {
+                        let (file, what, hooks) = (&file, &what, &hooks);
+                        s.spawn(move || -> Result<Vec<Chunk>> {
+                            hooks.reach(Point::Cutting(n));
+                            // A byte past the size it had, or one short of it, fails the cut.
+                            let from = ReadAt { file, at: 0 }.take(stamp.size.saturating_add(1));
+                            let cut =
+                                chunks(std::io::BufReader::with_capacity(1 << 20, from), class)
+                                    .with_context(what)?;
+                            hooks.reach(Point::Cut(n));
+                            let len: u64 = cut.iter().map(|c| c.len as u64).sum();
+                            if len != stamp.size {
+                                bail!("{} changed while it was put", what());
+                            }
+                            Ok(cut)
+                        })
+                    })
+                    .collect();
+                cuts.into_iter()
+                    .map(|t| {
+                        t.join()
+                            .unwrap_or_else(|_| bail!("cutting {} failed", what()))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            anyhow::Ok((file, stamp, cuts))
         })
         .await??;
+        let (chunks, missing) = match <[_; 1]>::try_from(cuts) {
+            Ok([chunks]) => (chunks, None),
+            Err(cuts) => {
+                let digests: Vec<String> =
+                    cuts.iter().flatten().map(|c| c.digest.clone()).collect();
+                let missing = self.probe(&digests, bases).await?;
+                let best = fewest_missing(&cuts, &missing);
+                let chunks = cuts.into_iter().nth(best).unwrap_or_default();
+                let own: HashSet<&String> = chunks.iter().map(|c| &c.digest).collect();
+                let missing = missing.into_iter().filter(|d| own.contains(d)).collect();
+                (chunks, Some(missing))
+            }
+        };
         if chunks.len() > MAX_FILE_CHUNKS {
             bail!(
                 "{}: more than {MAX_FILE_CHUNKS} chunks, larger than the registry takes",
                 src.display()
             );
         }
-        Ok(Plan { src, at, chunks })
+        let plan = Plan {
+            src,
+            file: std::sync::Mutex::new(Some(Arc::new(file))),
+            stamp,
+            at,
+            chunks,
+            missing: std::sync::Mutex::new(missing),
+        };
+        plan.file()?;
+        Ok(plan)
+    }
+
+    /// Whether the registry compares files by their bytes, however cut: as its last probe
+    /// answered, or a probe of nothing asks.
+    async fn any_cut(&self) -> Result<bool> {
+        if self.any_cut.load(Ordering::Relaxed) == UNASKED {
+            self.probe_part(&[], &[]).await?;
+        }
+        Ok(self.any_cut.load(Ordering::Relaxed) == BYTES)
     }
 
     /// Upload what the registry lacks of `plan` and complete it: the file's digest and size.
+    /// The first completion takes what the probe that chose the cut found lacking, if one did;
+    /// a later one probes again.
     async fn complete(
         &self,
         plan: &Plan,
@@ -981,8 +1233,17 @@ impl Artifacts {
         sent: &mut Sent,
     ) -> Result<(String, u64)> {
         let digests: Vec<String> = plan.chunks.iter().map(|c| c.digest.clone()).collect();
-        let missing = self.probe(&digests, bases).await?;
+        let probed = plan
+            .missing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let missing = match probed {
+            Some(m) => m,
+            None => self.probe(&digests, bases).await?,
+        };
         self.send_chunks(plan, &missing, sent).await?;
+        self.hooks.reach(Point::Complete);
         let body = chunk_list(&digests, bases);
         let what = || format!("completing {}", plan.src.display());
         for round in 0..=ROUNDS {
@@ -997,6 +1258,9 @@ impl Artifacts {
                         .as_str()
                         .context("the registry named no file")?
                         .to_string();
+                    // What the chunks were cut from must still be the file, though none
+                    // was read again.
+                    plan.file()?;
                     return Ok((digest, json["size"].as_u64().unwrap_or_default()));
                 }
                 StatusCode::CONFLICT if a.json()["missing"].is_array() && round < ROUNDS => {
@@ -1021,26 +1285,7 @@ impl Artifacts {
         }
         let mut missing = HashSet::new();
         for part in unique.chunks(PROBE_CHUNKS) {
-            let body = chunk_list(part, bases);
-            let a = self
-                .client
-                .post_json("/artifacts/chunks", &body, Retry::Always)
-                .await?;
-            if a.status != StatusCode::OK {
-                return Err(refused_bases(
-                    "asking which chunks the registry lacks",
-                    &a,
-                    bases,
-                ));
-            }
-            let present = a.json()["present"].as_array().cloned().unwrap_or_default();
-            if present.len() != part.len() {
-                bail!(
-                    "the registry answered a probe of {} chunks with {}",
-                    part.len(),
-                    present.len()
-                );
-            }
+            let present = self.probe_part(part, bases).await?;
             for (d, p) in part.iter().zip(present) {
                 if p != serde_json::Value::Bool(true) {
                     missing.insert((*d).clone());
@@ -1048,6 +1293,42 @@ impl Artifacts {
             }
         }
         Ok(missing)
+    }
+
+    /// What the registry answers a probe of `part`, one answer for each, noting what it
+    /// advertises.
+    async fn probe_part(
+        &self,
+        part: &[&String],
+        bases: &[String],
+    ) -> Result<Vec<serde_json::Value>> {
+        let body = chunk_list(part, bases);
+        let a = self
+            .client
+            .post_json("/artifacts/chunks", &body, Retry::Always)
+            .await?;
+        if a.status != StatusCode::OK {
+            return Err(refused_bases(
+                "asking which chunks the registry lacks",
+                &a,
+                bases,
+            ));
+        }
+        let json = a.json();
+        let any_cut = match json["any_cut"] == serde_json::Value::Bool(true) {
+            true => BYTES,
+            false => OBJECTS,
+        };
+        self.any_cut.store(any_cut, Ordering::Relaxed);
+        let present = json["present"].as_array().cloned().unwrap_or_default();
+        if present.len() != part.len() {
+            bail!(
+                "the registry answered a probe of {} chunks with {}",
+                part.len(),
+                present.len()
+            );
+        }
+        Ok(present)
     }
 
     /// Upload the chunks of `plan` that `missing` names, each once, each checked against its
@@ -1074,8 +1355,7 @@ impl Artifacts {
         if todo.is_empty() {
             return Ok(());
         }
-        let src = &plan.src;
-        let file = Arc::new(std::fs::File::open(src).with_context(|| src.display().to_string())?);
+        let (src, file) = (&plan.src, &plan.file()?);
         let mut set = tokio::task::JoinSet::new();
         let mut todo = todo.into_iter();
         loop {
@@ -1083,19 +1363,14 @@ impl Artifacts {
                 let Some(c) = todo.next() else { break };
                 let (client, file, path) = (
                     Arc::clone(&self.client),
-                    Arc::clone(&file),
+                    Arc::clone(file),
                     src.to_path_buf(),
                 );
                 set.spawn(async move {
                     let digest = c.digest.clone();
                     let bytes = tokio::task::spawn_blocking(move || -> Result<Bytes> {
-                        use std::os::unix::fs::FileExt;
                         let mut buf = vec![0u8; c.len];
-                        file.read_exact_at(&mut buf, c.offset)
-                            .with_context(|| path.display().to_string())?;
-                        if format!("sha256:{}", hex(&Sha256::digest(&buf))) != c.digest {
-                            bail!("{} changed while it was put", path.display());
-                        }
+                        read_chunk(&file, &path, &c, &mut buf)?;
                         Ok(Bytes::from(buf))
                     })
                     .await??;

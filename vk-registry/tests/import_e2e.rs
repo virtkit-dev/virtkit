@@ -303,7 +303,7 @@ fn upload(a: &Artifacts, ci: &CiClaims, bytes: &[u8]) -> String {
         pipeline: ci.pipeline,
     };
     let mut digests = Vec::new();
-    vk_core::cdc::cut(bytes, |c| {
+    vk_core::cdc::cut(bytes, vk_core::cdc::class(bytes.len() as u64), |c| {
         a.put_chunk(&staging, &c.digest, c.data).unwrap().unwrap();
         digests.push(c.digest);
         Ok(())
@@ -392,11 +392,11 @@ fn reads_back(a: &Artifacts, dir: &Directory) {
 
 /// A source tree of each kind of entry.
 fn fixture(root: &Path) {
-    put(root, "main/a.iso", &noise(300 << 10, 1), 1_600_000_000);
+    put(root, "main/a.iso", &noise(12 << 10, 1), 1_600_000_000);
     put(
         root,
         "main/a.iso.sha256sum",
-        format!("{}  a.iso\n", sha256(&noise(300 << 10, 1))).as_bytes(),
+        format!("{}  a.iso\n", sha256(&noise(12 << 10, 1))).as_bytes(),
         1_600_000_001,
     );
     put(root, "main/notes/readme.txt", b"notes", 1_600_000_002);
@@ -563,7 +563,8 @@ fn a_crash_mid_ingest_is_run_again() {
 #[test]
 fn a_crash_inside_the_commit_is_run_again() {
     let mut r = Registry::new("crash-commit");
-    // Files of one chunk each: the hold catches the run only in its commit.
+    // Files of one chunk each, below the smallest class's minimum: the hold catches the run
+    // only in its commit.
     fixture(&r.import.join("one"));
     r.start();
     r.hold();

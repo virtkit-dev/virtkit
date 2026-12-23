@@ -9,6 +9,10 @@ All notable changes to virtkit will be documented in this file.
 - **A registry batch adding a file where the same bytes already are, however they were
   cut, is a retry** instead of a conflict: the entry stays as it is, unless the batch claims
   it for its ref. An import finds such a file present.
+- **Artifact uploads can deduplicate better between builds.** `vk-agent artifact put` cuts
+  most files into smaller chunks than before, so a small change in a rebuilt file can cost
+  less to upload and store. Against a registry older than this release it cuts files as
+  before.
 
 ## [0.141.2] - 2026-12-23
 

@@ -26,6 +26,12 @@ fn scratch(tag: &str) -> PathBuf {
 /// A registry serving an artifact store under `dir`, with `quota` on each pipeline, and a
 /// publication root `release`; its URL and the key signing its tokens.
 fn registry(dir: &Path, quota: PipelineQuotas) -> (String, Signer) {
+    let (url, signer, _) = registry_of(dir, quota);
+    (url, signer)
+}
+
+/// [`registry`], and its artifact store.
+fn registry_of(dir: &Path, quota: PipelineQuotas) -> (String, Signer, Arc<Store>) {
     let _ = vk_tls::install_default();
     let signer = Signer::generate(&dir.join("token-key")).unwrap();
     let store = Arc::new(vk_registry::Store::new(dir.join("store")).unwrap());
@@ -42,7 +48,7 @@ fn registry(dir: &Path, quota: PipelineQuotas) -> (String, Signer) {
         ..ArtifactsSpec::default()
     };
     let artifacts = Arc::new(Store::open(&spec, &dir.join("store")).unwrap());
-    store.bind_artifacts(artifacts).unwrap();
+    store.bind_artifacts(Arc::clone(&artifacts)).unwrap();
     let state = Arc::new(ServerState {
         store,
         upstreams: vec![],
@@ -67,7 +73,7 @@ fn registry(dir: &Path, quota: PipelineQuotas) -> (String, Signer) {
             let _ = vk_registry::serve_on(l, state).await;
         });
     });
-    (format!("http://{addr}"), signer)
+    (format!("http://{addr}"), signer, artifacts)
 }
 
 /// The token of a job of `pipeline`, reading and writing `release:iso/main/`.
@@ -186,16 +192,17 @@ fn paths_name_the_space_or_a_publication_root() {
 #[test]
 fn chunks_are_cut_as_the_registry_takes_them() {
     let data = noise(40 << 20, 1);
-    let cut = chunks(&data[..]).unwrap();
+    let class = vk_core::cdc::class(data.len() as u64);
+    let cut = chunks(&data[..], class).unwrap();
     assert!(cut.len() > 2);
     assert_eq!(cut.iter().map(|c| c.len).sum::<usize>(), data.len());
     for c in &cut {
-        assert!(c.len <= CDC_MAX);
+        assert!(c.len <= class.max);
         let bytes = &data[c.offset as usize..c.offset as usize + c.len];
         assert_eq!(c.digest, format!("sha256:{}", hex(&Sha256::digest(bytes))));
     }
-    assert!(cut[..cut.len() - 1].iter().all(|c| c.len >= CDC_MIN));
-    assert!(chunks(&[][..]).unwrap().is_empty());
+    assert!(cut[..cut.len() - 1].iter().all(|c| c.len >= class.min));
+    assert!(chunks(&[][..], class).unwrap().is_empty());
 }
 
 /// A pipeline's ISO, changed in one place and put again, uploads only the chunks around the
@@ -286,7 +293,14 @@ async fn a_changed_iso_uploads_only_its_changed_chunks() {
 
 /// How many distinct chunks the file `new` holds that `old` does not, and their bytes.
 fn changed_chunks(old: &Path, new: &Path) -> (usize, u64) {
-    let cut = |p: &Path| chunks(std::io::BufReader::new(std::fs::File::open(p).unwrap())).unwrap();
+    let class = vk_core::cdc::class(std::fs::metadata(new).unwrap().len());
+    let cut = |p: &Path| {
+        chunks(
+            std::io::BufReader::new(std::fs::File::open(p).unwrap()),
+            class,
+        )
+        .unwrap()
+    };
     let before: HashSet<String> = cut(old).into_iter().map(|c| c.digest).collect();
     let mut seen = HashSet::new();
     cut(new)
@@ -745,16 +759,34 @@ async fn a_put_completes_again_what_expired_before_its_batch() {
     let file = dir.join("build.log");
     std::fs::write(&file, noise(3 << 20, 9)).unwrap();
     let plan = job
-        .cut(file.clone(), Target::parse("logs/build.log").unwrap())
+        .cut(file.clone(), Target::parse("logs/build.log").unwrap(), &[])
         .await
         .unwrap();
     let mut sent = Sent::default();
     let (digest, _) = job.complete(&plan, &[], &mut sent).await.unwrap();
+    // Let go, as a put lets go of a file once complete: the repair opens it again.
+    plan.close();
     // A day and more on: its completion and its chunks no longer count.
-    let ci_dir = dir.join("artifacts/repos");
+    assert!(age_markers(&dir) > 0, "markers to age");
+    let ops = [put_op("logs/build.log", &digest)];
+    let before = sent.uploaded;
+    job.batch(&ops, &[(digest, plan)], &[], &mut sent)
+        .await
+        .unwrap();
+    assert!(sent.uploaded > before, "uploaded again: {sent:?}");
+    let back = dir.join("back.log");
+    job.get(&Target::parse("logs/build.log").unwrap(), &back)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&file).unwrap());
+}
+
+/// Make every staging and completion marker of the registry under `dir` three days old, so
+/// none counts: how many there were.
+fn age_markers(dir: &Path) -> usize {
     let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
     let mut aged = 0;
-    let mut stack = vec![ci_dir];
+    let mut stack = vec![dir.join("artifacts/repos")];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).unwrap() {
             let e = e.unwrap();
@@ -771,18 +803,374 @@ async fn a_put_completes_again_what_expired_before_its_batch() {
             }
         }
     }
-    assert!(aged > 0, "markers to age");
-    let ops = [put_op("logs/build.log", &digest)];
-    let before = sent.uploaded;
-    job.batch(&ops, &[(digest, plan)], &[], &mut sent)
+    aged
+}
+
+/// A chunk of `len` bytes, named by `name`.
+fn chunk(name: &str, len: usize) -> Chunk {
+    Chunk {
+        offset: 0,
+        len,
+        digest: name.into(),
+    }
+}
+
+/// Of two cuts the one leaving fewer bytes to upload wins, each distinct chunk counted once
+/// whatever the other cut shares, and the file's own class, first, on a tie.
+#[test]
+fn the_cut_leaving_the_fewest_bytes_wins() {
+    let missing = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
+    let own = vec![chunk("a", 10), chunk("b", 10), chunk("c", 10)];
+    let other = vec![chunk("x", 25), chunk("c", 10)];
+    assert_eq!(
+        fewest_missing(&[own.clone(), other.clone()], &missing(&[])),
+        0
+    );
+    assert_eq!(
+        fewest_missing(&[own.clone(), other.clone()], &missing(&["a", "b"])),
+        1
+    );
+    assert_eq!(
+        fewest_missing(&[own.clone(), other.clone()], &missing(&["x"])),
+        0
+    );
+    assert_eq!(
+        fewest_missing(&[own.clone(), other.clone()], &missing(&["a", "b", "c"])),
+        1
+    );
+    // Fewer chunks missing, but more bytes: the other loses.
+    assert_eq!(
+        fewest_missing(&[own.clone(), other.clone()], &missing(&["a", "b", "x"])),
+        0
+    );
+    // A chunk the cut repeats is uploaded once.
+    let repeats = vec![chunk("y", 15), chunk("y", 15), chunk("y", 15)];
+    assert_eq!(
+        fewest_missing(&[own.clone(), repeats.clone()], &missing(&["a", "b", "y"])),
+        1
+    );
+    assert_eq!(
+        fewest_missing(&[repeats, own.clone()], &missing(&["a", "y"])),
+        1
+    );
+    // A chunk both cuts hold counts for each.
+    assert_eq!(
+        fewest_missing(&[own.clone(), other.clone()], &missing(&["c"])),
+        0
+    );
+    assert_eq!(
+        fewest_missing(&[other.clone(), own.clone()], &missing(&["c"])),
+        0
+    );
+    let tie = vec![chunk("z", 20), chunk("c", 10)];
+    assert_eq!(
+        fewest_missing(&[own.clone(), tie.clone()], &missing(&["a", "b", "z"])),
+        0
+    );
+    assert_eq!(fewest_missing(&[tie, own], &missing(&["a", "b", "z"])), 0);
+    assert_eq!(fewest_missing(&[other], &missing(&["x"])), 0);
+    assert_eq!(fewest_missing(&[], &missing(&["x"])), 0);
+}
+
+/// A registry that does not say it compares files by their bytes compares file objects: a
+/// put there cuts as older agents did, so a retried publication of the same bytes names the
+/// same file object and stays a retry. Seeing it, a put cuts at the file's own class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_cuts_as_before_for_a_registry_comparing_file_objects() {
+    use vk_registry::artifacts::Advertised;
+    let dir = scratch("artifact-mixed-versions");
+    let (url, signer, store) = registry_of(dir.as_path(), PipelineQuotas::default());
+    store.set_advertised(Advertised { any_cut: false });
+    let out = dir.as_path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let iso = out.join("a.iso");
+    let bytes = noise(512 << 10, 4);
+    std::fs::write(&iso, &bytes).unwrap();
+    let old = chunks(&bytes[..], vk_core::cdc::LEGACY).unwrap();
+    assert_eq!(old.len(), 1);
+    let at = || Target::parse("out/a.iso").unwrap();
+    async fn publish(job: Artifacts, iso: &Path) -> Published {
+        job.put(&[iso.to_path_buf()], "out/a.iso", &[])
+            .await
+            .unwrap();
+        let add = Change::Add {
+            path: "a.iso".into(),
+            from: "out/a.iso".into(),
+        };
+        job.publish("release:iso/main/", &[add]).await.unwrap()
+    }
+    let job = || Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+
+    let plan = job().cut(iso.clone(), at(), &[]).await.unwrap();
+    assert_eq!(plan.chunks, old, "the legacy cut");
+    let (legacy, _) = job()
+        .complete(&plan, &[], &mut Sent::default())
         .await
         .unwrap();
-    assert!(sent.uploaded > before, "uploaded again: {sent:?}");
-    let back = dir.join("back.log");
-    job.get(&Target::parse("logs/build.log").unwrap(), &back)
+    assert_eq!(publish(job(), &iso).await.applied, 1);
+    // The job retried: the same file object, a retry to an older registry.
+    assert_eq!(publish(job(), &iso).await.unchanged, 1);
+
+    store.set_advertised(Advertised::default());
+    let plan = job().cut(iso.clone(), at(), &[]).await.unwrap();
+    assert!(plan.chunks.len() > 1, "{}", plan.chunks.len());
+    let (recut, _) = job()
+        .complete(&plan, &[], &mut Sent::default())
         .await
         .unwrap();
-    assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&file).unwrap());
+    assert_ne!(recut, legacy);
+    assert_eq!(publish(job(), &iso).await.unchanged, 1, "the same bytes");
+}
+
+/// The classes of a file near a boundary, whatever its size: the 256 KiB class, then 64 KiB.
+fn across(_: u64) -> Vec<Class> {
+    vec![vk_core::cdc::CLASSES[1], vk_core::cdc::CLASSES[0]]
+}
+
+/// Near a boundary a put cuts the file both ways and keeps the cut its earlier version left
+/// less of to upload. Chunks that probe found but that went missing before the completion
+/// are uploaded then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_near_a_boundary_keeps_the_cut_lacking_less() {
+    let dir = scratch("artifact-two-cuts");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let file = dir.as_path().join("a.iso");
+    let mut bytes = noise(8 << 20, 6);
+    std::fs::write(&file, &bytes).unwrap();
+    // The earlier version, cut at 64 KiB alone.
+    let mut first = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    first.hooks.classes = Some(|_| vec![vk_core::cdc::CLASSES[0]]);
+    first
+        .put(std::slice::from_ref(&file), "a.iso", &[])
+        .await
+        .unwrap();
+    let old = bytes.clone();
+    bytes[(4 << 20)..(4 << 20) + 100].copy_from_slice(&noise(100, 7));
+    std::fs::write(&file, &bytes).unwrap();
+    let mut next = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    next.hooks.classes = Some(across);
+    let changed = changed_at(&old, &bytes, vk_core::cdc::CLASSES[0]);
+    assert!(changed.0 > 0);
+    let sent = next
+        .put(std::slice::from_ref(&file), "a.iso", &[])
+        .await
+        .unwrap();
+    assert_eq!((sent.uploaded, sent.uploaded_bytes), changed);
+    // Its chunks expire between the probe that chose the cut and the completion.
+    let old = bytes.clone();
+    bytes[(2 << 20)..(2 << 20) + 100].copy_from_slice(&noise(100, 8));
+    let changed = changed_at(&old, &bytes, vk_core::cdc::CLASSES[0]);
+    std::fs::write(&file, &bytes).unwrap();
+    let mut late = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    late.hooks.classes = Some(across);
+    let root = dir.as_path().to_path_buf();
+    late.hooks.at = Some(Arc::new(move |p| {
+        if p == Point::Complete {
+            age_markers(&root);
+        }
+    }));
+    let sent = late
+        .put(std::slice::from_ref(&file), "a.iso", &[])
+        .await
+        .unwrap();
+    // What the probe found lacking, then every chunk again.
+    assert_eq!(sent.uploaded, changed.0 + sent.chunks, "{sent:?}");
+    let back = dir.as_path().join("back.iso");
+    late.get(&Target::parse("a.iso").unwrap(), &back)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), bytes);
+}
+
+/// How many distinct chunks `new` holds that `old` does not, both cut at `class`, and their
+/// bytes.
+fn changed_at(old: &[u8], new: &[u8], class: Class) -> (usize, u64) {
+    let before: HashSet<String> = (chunks(old, class).unwrap().into_iter())
+        .map(|c| c.digest)
+        .collect();
+    let mut seen = HashSet::new();
+    (chunks(new, class).unwrap().into_iter())
+        .filter(|c| !before.contains(&c.digest) && seen.insert(c.digest.clone()))
+        .fold((0, 0), |(n, b), c| (n + 1, b + c.len as u64))
+}
+
+/// Every cut and upload of a put reads the file it opened first: one renamed over it between
+/// the two cuts is not read, though its chunks are all staged and the second cut would win
+/// with them, and one changed in place fails the put, even when nothing is left to upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_reads_one_file_or_fails() {
+    let dir = scratch("artifact-source");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let file = dir.as_path().join("a.iso");
+    let bytes = noise(2 << 20, 10);
+    let replacement = dir.as_path().join("replacement.iso");
+    std::fs::write(&replacement, noise(2 << 20, 11)).unwrap();
+    let mut staged = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    staged.hooks.classes = Some(|_| vec![vk_core::cdc::CLASSES[0]]);
+    staged
+        .put(std::slice::from_ref(&replacement), "replacement.iso", &[])
+        .await
+        .unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let mut job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    job.hooks.classes = Some(across);
+    let path = file.clone();
+    let (read, first_read) = std::sync::mpsc::channel();
+    let (read, first_read) = (
+        std::sync::Mutex::new(read),
+        std::sync::Mutex::new(first_read),
+    );
+    job.hooks.at = Some(Arc::new(move |p| match p {
+        Point::Cut(0) => read.lock().unwrap().send(()).unwrap(),
+        // The second cut starts once the first has read the file, which is then replaced.
+        Point::Cutting(1) => {
+            let first = first_read.lock().unwrap();
+            first
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap();
+            std::fs::rename(&replacement, &path).unwrap();
+        }
+        _ => {}
+    }));
+    job.put(std::slice::from_ref(&file), "a.iso", &[])
+        .await
+        .unwrap();
+    let back = dir.as_path().join("back.iso");
+    job.get(&Target::parse("a.iso").unwrap(), &back)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), bytes, "what was opened");
+
+    // Put again, every chunk staged already: the file grows before its completion.
+    let bytes = std::fs::read(&file).unwrap();
+    let mut job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    job.put(std::slice::from_ref(&file), "b.iso", &[])
+        .await
+        .unwrap();
+    let path = file.clone();
+    job.hooks.at = Some(Arc::new(move |p| {
+        if p == Point::Complete {
+            use std::io::Write;
+            let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+            f.write_all(b"more").unwrap();
+        }
+    }));
+    let e = job
+        .put(std::slice::from_ref(&file), "b.iso", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("changed while it was put"),
+        "{e:#}"
+    );
+    let back = dir.as_path().join("back-b.iso");
+    job.get(&Target::parse("b.iso").unwrap(), &back)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), bytes);
+
+    // One that grows or shrinks while it is cut fails it, though its size and modification
+    // time are back as they were by the time the cut ends.
+    for len in [bytes.len() as u64 + 1, bytes.len() as u64 - 1] {
+        std::fs::write(&file, &bytes).unwrap();
+        let path = file.clone();
+        let size = bytes.len() as u64;
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        job.hooks.at = Some(Arc::new(move |p| {
+            let f = || std::fs::File::options().write(true).open(&path).unwrap();
+            match p {
+                Point::Cutting(0) => f().set_len(len).unwrap(),
+                Point::Cut(0) => {
+                    let f = f();
+                    f.set_len(size).unwrap();
+                    f.set_modified(mtime).unwrap();
+                }
+                _ => {}
+            }
+        }));
+        let e = job
+            .put(std::slice::from_ref(&file), "c.iso", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("changed while it was put"),
+            "{len}: {e:#}"
+        );
+    }
+}
+
+/// A repair opens a file let go again only if it is the regular file it cut, unchanged: a FIFO
+/// or another file renamed over it fails it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_opens_only_the_file_it_cut() {
+    let dir = scratch("artifact-reopen");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+    let file = dir.join("build.log");
+    std::fs::write(&file, noise(1 << 20, 12)).unwrap();
+    let plan = (job.cut(file.clone(), Target::parse("build.log").unwrap(), &[]))
+        .await
+        .unwrap();
+    job.complete(&plan, &[], &mut Sent::default())
+        .await
+        .unwrap();
+    plan.close();
+    plan.file().unwrap();
+    // The original kept under another name, so no file replacing it can take its inode; the
+    // other file of its size and modification time, so only its identity tells them apart.
+    std::fs::hard_link(&file, dir.join("kept")).unwrap();
+    let other = dir.join("other");
+    std::fs::write(&other, noise(1 << 20, 12)).unwrap();
+    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    (std::fs::File::options().write(true).open(&other).unwrap())
+        .set_modified(mtime)
+        .unwrap();
+    let fifo = dir.join("fifo");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    std::fs::rename(&fifo, &file).unwrap();
+    let e = plan.file().unwrap_err();
+    assert!(format!("{e:#}").contains("not a regular file"), "{e:#}");
+    std::fs::rename(&other, &file).unwrap();
+    let e = plan.file().unwrap_err();
+    assert!(
+        format!("{e:#}").contains("changed while it was put"),
+        "{e:#}"
+    );
+}
+
+/// A put lets each file go once it completes: a batch of more files than the job may hold
+/// open at once goes through.
+#[test]
+fn a_put_holds_no_file_past_its_completion() {
+    if vk_testchild::rerun_alone("artifact::tests::a_put_holds_no_file_past_its_completion") {
+        return;
+    }
+    const FILES: usize = 400;
+    let limit = libc::rlimit {
+        rlim_cur: 256,
+        rlim_max: 256,
+    };
+    // SAFETY: setrlimit reads the struct it is given; this process runs this test alone.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let dir = scratch("artifact-many-files");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let out = dir.as_path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    for n in 0..FILES {
+        std::fs::write(out.join(n.to_string()), n.to_string()).unwrap();
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sent = rt.block_on(async {
+        let job = Artifacts::with_token(&url, &token(&signer, 100)).unwrap();
+        job.put(std::slice::from_ref(&out), "", &[]).await.unwrap()
+    });
+    assert_eq!(sent.files, FILES);
 }
 
 #[test]
