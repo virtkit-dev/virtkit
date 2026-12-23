@@ -3208,7 +3208,7 @@ fn rollout(h: &mut Html, r: &Rollout, views: &[NodeView], steer: bool, now: u64)
     }
     h.raw("<table class=\"grid\"><thead><tr><th>wave</th><th>node</th><th>status</th>")
         .raw("<th>profile</th></tr></thead><tbody>");
-    for n in &row.nodes {
+    for n in r.by_wave() {
         h.raw("<tr class=\"")
             .raw(n.status.name())
             .raw("\"><td>")

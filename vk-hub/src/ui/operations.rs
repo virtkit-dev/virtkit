@@ -627,7 +627,10 @@ fn plan_detail(plan: &RolloutPlan, release: &Release, nodes: &[RolloutNode]) -> 
         } else {
             ""
         })
-        .raw(".</p><ul>");
+        .raw(
+            ". This plan can change. As each wave starts, the hub may swap nodes \
+             between waves to update less busy nodes first.</p><ul>",
+        );
     for wave in 0..waves {
         h.raw("<li>wave ").text(wave).raw(": ");
         for (i, n) in to_update.iter().filter(|n| n.wave == wave).enumerate() {

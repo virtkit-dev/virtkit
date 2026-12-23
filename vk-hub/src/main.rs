@@ -2558,7 +2558,7 @@ pub(crate) fn rollout_node_status(s: &rollout::NodeStatus, now: u64) -> String {
 /// `vk-hub rollout status <id>`: the rollout, then each node by wave.
 fn render_rollout(r: &rollout::Rollout, now: u64) -> String {
     let mut out = format!("{}\n", rollout_line(r));
-    for n in &r.row.nodes {
+    for n in r.by_wave() {
         out.push_str(&format!(
             "  wave {}  {}  {:<16}  {}  [{}]\n",
             n.wave,

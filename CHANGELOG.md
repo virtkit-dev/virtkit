@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **`vk-hub` rollouts now favor the least busy nodes.** Each wave, including the
+  canary wave, can depart from the planned order to update connected nodes with
+  fewer CI jobs first. Automatic updates to the target release also go to the
+  node with the fewest jobs.
+
 ## [0.142.0] - 2026-12-23
 
 ### Added

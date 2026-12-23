@@ -735,6 +735,19 @@ stdout. A hardware profile is the CPU model, the RAM rounded to the nearest powe
 GiB, and the speed classes declared for the job and checkout filesystems: what makes hosts
 behave differently under one `vk`, and nothing a heartbeat moves.
 
+As each wave starts, the hub can swap pending nodes between waves so idle nodes can
+update while busier ones finish their jobs. Swaps preserve wave sizes. With canaries
+enabled, the hub picks the least busy node in each hardware profile for wave 0.
+
+The hub ranks `ready` or `drained` nodes with a current report first, then connected
+nodes yet to report, then offline nodes. Nodes in other states or with an update of
+their own rank last. Within each group, fewer CI jobs come first. The hub adds the
+running and waiting jobs in the last heartbeat's admission ledger and compares that
+sum with the number of CI VMs in the last workload report. It uses the higher count.
+An unknown count ranks last in its group. Only a node in the first group can move
+up by swapping with a busier node. On a tie,
+nothing changes.
+
 A node's update succeeds when its command is `done`, it reports the release's sha256 (its
 version, for a node that reports none), and it is back to work: `ready`, or `drained` — the
 state it was in when the update was issued, unless an operator drained or undrained it
@@ -766,7 +779,7 @@ recorded issue-time version, the hub also checks the version before delivery. It
 update if the version is unchanged or below the release version. A later answer from the
 node overrides a refusal by the hub. Before each
 wave, the hub rechecks successful updates. It waits for offline nodes to reconnect and report.
-A different release, quarantine or removal from the hub counts as a failure. The next
+A different release, quarantine or removal from the hub counts as a failure. The least busy
 pending node of the same profile replaces a skipped canary.
 `rollout status [<id>]`, `pause`, `resume` and `abort` steer it; pausing or aborting issues
 nothing more, and updates under way finish and are still recorded. `rollout delete <id>`
@@ -796,7 +809,8 @@ Afterwards the hub's rollout task, on each pass, updates one node behind the tar
 one that reports an older version — joined since, skipped by the rollout, or taken back by hand
 — and is ready and connected, as it reported in its current session, and has no update under
 way, once no rollout is running, paused or
-still finishing an update it issued; the first by hostname goes first. The update is an ordinary
+still finishing an update it issued. The hub picks the node with the fewest jobs,
+breaking ties by hostname and then node ID. The update is an ordinary
 one, issued as `auto-update` with the same windows and judged as a rollout judges its nodes:
 done once the node runs the release and is back. A node running a newer version is left alone;
 one running a version that is not `MAJOR.MINOR.PATCH`, such as a pre-release or a development

@@ -3356,6 +3356,7 @@ fn node_facts<'a>(
 ) -> Result<std::collections::HashMap<String, Facts>> {
     let nodes = txn.open_table(NODES)?;
     let commands = txn.open_table(COMMANDS)?;
+    let workloads = txn.open_table(WORKLOADS)?;
     let mut facts = std::collections::HashMap::new();
     for (id, status) in nodes_of {
         let Some(node) = nodes.get(id)? else {
@@ -3385,6 +3386,7 @@ fn node_facts<'a>(
         facts.insert(
             id.to_string(),
             Facts {
+                jobs: jobs_of(&workloads, id, &node)?,
                 outcome,
                 // Only the phase of this rollout's command: one before it says nothing of it.
                 phase: node
@@ -3401,6 +3403,23 @@ fn node_facts<'a>(
         );
     }
     Ok(facts)
+}
+
+/// Estimate [`Facts::jobs`] from the larger of the admission ledger's running plus
+/// waiting jobs and the listed CI VMs. A VM can outlive its job's ledger entry.
+/// Ignore a workload list that fails to decode.
+fn jobs_of(
+    workloads: &impl ReadableTable<&'static str, &'static [u8]>,
+    id: &str,
+    node: &NodeRow,
+) -> Result<Option<u32>> {
+    let listed = (workloads.get(id)?)
+        .and_then(|g| decode::<Workloads>(g.value()).ok())
+        .map(|w| {
+            let ci = |w: &&Workload| w.kind == vk_hub_proto::WorkloadKind::CiJob;
+            u32::try_from(w.listed.iter().filter(ci).count()).unwrap_or(u32::MAX)
+        });
+    Ok(Facts::of(node).jobs.max(listed))
 }
 
 /// Release `sha256` as `txn` holds it.
@@ -4850,6 +4869,47 @@ mod tests {
             kept[MAX_TOOLS_LOG_LINES - 1],
             "x".repeat(MAX_TOOLS_LOG_LINE)
         );
+    }
+
+    /// Use the higher available count, or unknown if both are missing.
+    /// Exclude dev and run VMs from the workload count.
+    #[test]
+    fn a_node_s_jobs_are_its_ledger_s_or_its_ci_vms() {
+        use vk_hub_proto::WorkloadKind::{CiJob, Dev, Run};
+        let db = Db::open_memory().unwrap();
+        let id = enrolled(&db);
+        let jobs = |ledger: Option<(u32, u32)>| {
+            let node = NodeRow {
+                heartbeat: ledger.map(|(running, waiting)| Heartbeat {
+                    admission: Some(vk_hub_proto::Admission {
+                        running,
+                        waiting,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..NodeRow::default()
+            };
+            let txn = db.db.begin_read().unwrap();
+            jobs_of(&txn.open_table(WORKLOADS).unwrap(), &id, &node).unwrap()
+        };
+        assert_eq!(jobs(None), None);
+        assert_eq!(jobs(Some((2, 1))), Some(3));
+        let listed = [CiJob, CiJob, Dev, Run].into_iter().enumerate();
+        let listed = listed.map(|(i, kind)| {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("{i:016x}"), "kind": kind, "state_dir": "/s",
+            }))
+            .unwrap()
+        });
+        let report = Report {
+            workloads: Some(listed.collect()),
+            ..Report::default()
+        };
+        db.record_report(&id, report, 2).unwrap();
+        assert_eq!(jobs(None), Some(2));
+        assert_eq!(jobs(Some((0, 0))), Some(2));
+        assert_eq!(jobs(Some((2, 1))), Some(3));
     }
 
     /// A stored list or set of memory readings that does not decode does not fail a listing,

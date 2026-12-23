@@ -1,6 +1,7 @@
 //! Rollouts: one release to many nodes, a wave at a time — one canary per hardware profile
 //! first when asked, then batches — each wave's nodes updated and back where they were before
-//! the next wave starts. Before each wave, recheck successful updates. Wait for each node to
+//! the next wave starts. Before each wave, recheck successful updates, then favor the least
+//! busy pending nodes ([`take_least_busy`]). Wait for each node to
 //! report the release and return to ready or drained in its current session. A different
 //! release, quarantine or removal from the hub counts as a failure. The next pending node of
 //! the same profile replaces a skipped canary. A failure pauses the rollout for review.
@@ -273,6 +274,13 @@ impl Rollout {
     pub fn wave(&self) -> Option<u32> {
         current_wave(&self.row)
     }
+
+    /// Nodes in current wave order, with skipped nodes last.
+    pub fn by_wave(&self) -> Vec<&RolloutNode> {
+        let mut nodes: Vec<&RolloutNode> = self.row.nodes.iter().collect();
+        nodes.sort_by_key(|n| (matches!(n.status, NodeStatus::Skipped { .. }), n.wave));
+        nodes
+    }
 }
 
 /// What the database says of a rollout's node when a step runs.
@@ -298,7 +306,13 @@ pub struct Facts {
     pub stale: bool,
     /// Whether it is in session, reported since or not.
     pub connected: bool,
+    /// Estimated CI jobs a drain may wait for. This guides update order only.
+    /// `None` means the job count is unknown.
+    pub jobs: Option<u32>,
 }
+
+/// Only nodes in this [`Facts::busyness`] tier can swap into an earlier wave.
+const READY: u8 = 0;
 
 impl Facts {
     /// What `node`'s row says of it, short of its commands.
@@ -314,8 +328,26 @@ impl Facts {
                 Some(vk_hub_proto::RunnerMode::Managed | vk_hub_proto::RunnerMode::None)
             ),
             protocol: node.protocol,
+            jobs: (node.heartbeat.as_ref())
+                .and_then(|h| h.admission.as_ref())
+                .map(|a| a.running.saturating_add(a.waiting)),
             ..Facts::default()
         }
+    }
+
+    /// Among ready or drained nodes, rank current reports first, then connected
+    /// nodes awaiting a report, then offline nodes. Other states and nodes with
+    /// their own update under way rank last. Each tier sorts by increasing job
+    /// count, with unknown counts last.
+    pub fn busyness(&self) -> (u8, u32) {
+        let settled = matches!(self.state, Some(NodeState::Ready | NodeState::Drained));
+        let tier = match () {
+            () if !settled || self.own_update => 3,
+            () if !self.connected => 2,
+            () if self.stale => 1,
+            () => READY,
+        };
+        (tier, self.jobs.unwrap_or(u32::MAX))
     }
 
     /// Whether it runs the release `sha256`, of `version`: by sha256, or by version for a node
@@ -541,6 +573,7 @@ pub fn step(
         if !still_updated(row, &target, facts, now, &mut effects) {
             return effects;
         }
+        take_least_busy(row, wave, facts);
         let mut waiting = false;
         for (index, node) in row.nodes.iter_mut().enumerate() {
             if !in_wave(node) || node.status != NodeStatus::Pending {
@@ -590,7 +623,7 @@ pub fn step(
             effects.push(Effect::Issue { index, resume });
         }
         if wave == 0 && row.canary_per_profile {
-            replace_skipped_canaries(row, &mut effects);
+            replace_skipped_canaries(row, facts, &mut effects);
         }
         if waiting || effects.iter().any(|e| matches!(e, Effect::Issue { .. })) {
             return effects;
@@ -684,8 +717,59 @@ fn still_updated(
     back && none_failed
 }
 
-/// If every canary for a profile was skipped, move its first pending node into wave 0.
-fn replace_skipped_canaries(row: &mut RolloutRow, effects: &mut Vec<Effect>) {
+/// Rank removed nodes after all [`Facts::busyness`] tiers. Their wave skips them.
+fn busyness(facts: &HashMap<String, Facts>, node: &RolloutNode) -> (u8, u32) {
+    (facts.get(&node.id)).map_or((u8::MAX, u32::MAX), Facts::busyness)
+}
+
+/// Swap pending nodes so idle nodes can update while busier ones finish their jobs.
+/// Swaps preserve wave sizes and keep canaries within their hardware profiles.
+/// Only a strictly less busy node in the [`READY`] tier can move up. Ties keep the
+/// plan stable, and reconnecting nodes awaiting reports cannot keep swapping places
+/// and restarting each other's timeout in [`crate::fleet_update`].
+fn take_least_busy(row: &mut RolloutRow, wave: u32, facts: &HashMap<String, Facts>) {
+    let canaries = wave == 0 && row.canary_per_profile;
+    let mut pools: std::collections::BTreeMap<Option<&str>, Vec<usize>> = Default::default();
+    for (index, node) in row.nodes.iter().enumerate() {
+        if node.status == NodeStatus::Pending {
+            let pool = canaries.then_some(node.profile.as_str());
+            pools.entry(pool).or_default().push(index);
+        }
+    }
+    let mut trades = Vec::new();
+    for mut pool in pools.into_values() {
+        let node = |i: usize| row.nodes.get(i);
+        let taken = |i: usize| node(i).is_some_and(|n| n.wave == wave);
+        let size = pool.iter().filter(|i| taken(**i)).count();
+        pool.sort_by_key(|i| {
+            let n = node(*i);
+            (n.map(|n| busyness(facts, n)), n.map(|n| n.wave), *i)
+        });
+        let (first, rest) = pool.split_at(size.min(pool.len()));
+        let ready = |i: usize| node(i).is_some_and(|n| busyness(facts, n).0 == READY);
+        let comes = first.iter().filter(|i| !taken(**i) && ready(**i));
+        // The busiest leaves first.
+        let goes = rest.iter().rev().filter(|i| taken(**i));
+        trades.extend(comes.copied().zip(goes.copied()));
+    }
+    for (comes, goes) in trades {
+        let Some(later) = row.nodes.get(comes).map(|n| n.wave) else {
+            continue;
+        };
+        for (index, wave) in [(comes, wave), (goes, later)] {
+            if let Some(node) = row.nodes.get_mut(index) {
+                node.wave = wave;
+            }
+        }
+    }
+}
+
+/// If every canary for a profile was skipped, move its least busy pending node into wave 0.
+fn replace_skipped_canaries(
+    row: &mut RolloutRow,
+    facts: &HashMap<String, Facts>,
+    effects: &mut Vec<Effect>,
+) {
     let mut profiles: Vec<String> = Vec::new();
     for n in row.nodes.iter().filter(|n| n.wave == 0) {
         if !profiles.contains(&n.profile) {
@@ -704,7 +788,8 @@ fn replace_skipped_canaries(row: &mut RolloutRow, effects: &mut Vec<Effect>) {
         if let Some(node) = row
             .nodes
             .iter_mut()
-            .find(|n| n.wave > 0 && of(n) && n.status == NodeStatus::Pending)
+            .filter(|n| n.wave > 0 && of(n) && n.status == NodeStatus::Pending)
+            .min_by_key(|n| (busyness(facts, n), n.wave))
         {
             node.wave = 0;
             effects.push(Effect::Audit {
@@ -731,7 +816,8 @@ pub fn monitoring_only(version: u32) -> String {
 }
 
 /// Group `nodes` (`id`, `hostname`, `profile`, in any order) into waves sorted by profile
-/// and hostname: optionally one canary per profile in wave 0, then batches of `batch`.
+/// and hostname. Optionally start with one canary per profile in wave 0, then use batches
+/// of `batch`. [`take_least_busy`] may swap nodes as each wave starts.
 pub fn plan(
     mut nodes: Vec<(String, String, String)>,
     batch: u32,
@@ -951,6 +1037,14 @@ mod tests {
         }
     }
 
+    /// A rollout over [`nodes`] one at a time, without canaries.
+    fn one_by_one() -> RolloutRow {
+        RolloutRow {
+            canary_per_profile: false,
+            ..row(plan(nodes(), 1, false), 0)
+        }
+    }
+
     fn ready(on: bool) -> Facts {
         Facts {
             state: Some(NodeState::Ready),
@@ -963,6 +1057,7 @@ mod tests {
             own_update: false,
             stale: false,
             connected: true,
+            jobs: Some(0),
         }
     }
 
@@ -1018,7 +1113,8 @@ mod tests {
             .iter()
             .map(|n| (n.to_string(), ready(false)))
             .collect();
-        facts.get_mut("n1").unwrap().state = Some(NodeState::Quarantined);
+        // n1 already runs the release when its wave starts.
+        facts.insert("n1".into(), ready(true));
         let e = step(&mut r, &facts, 1, 0);
         assert_eq!(issued(&e), [1]);
         assert!(matches!(r.nodes[0].status, NodeStatus::Skipped { .. }));
@@ -1157,11 +1253,128 @@ mod tests {
             .iter()
             .map(|n| (n.to_string(), ready(false)))
             .collect();
-        facts.get_mut("n1").unwrap().stale = true;
+        for f in facts.values_mut() {
+            f.stale = true;
+        }
         assert!(issued(&step(&mut r, &facts, 1, 0)).is_empty());
         assert_eq!(r.nodes[0].status, NodeStatus::Pending);
-        facts.get_mut("n1").unwrap().connected = false;
+        for f in facts.values_mut() {
+            f.connected = false;
+        }
         assert_eq!(issued(&step(&mut r, &facts, 2, 0)), [0]);
+    }
+
+    /// Ready nodes `n1` through `n4`, behind the release, with job counts in ID order.
+    fn with_jobs(jobs: [u32; 4]) -> HashMap<String, Facts> {
+        (["n1", "n2", "n3", "n4"].iter().zip(jobs))
+            .map(|(n, jobs)| {
+                let jobs = Some(jobs);
+                (
+                    n.to_string(),
+                    Facts {
+                        jobs,
+                        ..ready(false)
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Node IDs in update issue order.
+    fn issued_to<'a>(row: &'a RolloutRow, effects: &[Effect]) -> Vec<&'a str> {
+        (issued(effects).into_iter())
+            .map(|i| row.nodes[i].id.as_str())
+            .collect()
+    }
+
+    /// Each wave uses the latest job counts, even when the order changes mid-rollout.
+    #[test]
+    fn each_wave_takes_the_least_busy_nodes_left() {
+        let mut r = one_by_one();
+        // n2 is idle and the only node in its profile.
+        let mut facts = with_jobs([3, 0, 1, 2]);
+        let done = Facts {
+            outcome: Some(Outcome::Done),
+            ..ready(true)
+        };
+        // While n2 updates, n4 takes more jobs and n1 finishes all three.
+        for (now, node, after) in [
+            (1, "n2", [0, 0, 2, 5]),
+            (2, "n1", [0, 0, 2, 5]),
+            (3, "n3", [0, 0, 0, 5]),
+            (4, "n4", [0, 0, 0, 0]),
+        ] {
+            let e = step(&mut r, &facts, now, 0);
+            assert_eq!(issued_to(&r, &e), [node]);
+            apply(&mut r, &e, now);
+            for (n, jobs) in ["n1", "n2", "n3", "n4"].iter().zip(after) {
+                facts.get_mut(*n).unwrap().jobs = Some(jobs);
+            }
+            facts.insert(node.into(), done.clone());
+        }
+        step(&mut r, &facts, 5, 0);
+        assert_eq!(r.state, RolloutState::Done);
+        let mut waves: Vec<u32> = r.nodes.iter().map(|n| n.wave).collect();
+        waves.sort();
+        assert_eq!(waves, [0, 1, 2, 3]);
+    }
+
+    /// Each profile gets its least busy node as canary. The next batch keeps its size.
+    #[test]
+    fn a_canary_is_the_least_busy_of_its_profile() {
+        let mut r = row(plan(nodes(), 2, true), 0);
+        let e = step(&mut r, &with_jobs([4, 9, 4, 1]), 1, 0);
+        let mut to = issued_to(&r, &e);
+        to.sort();
+        assert_eq!(to, ["n2", "n4"]);
+        let later: Vec<&str> = (r.nodes.iter())
+            .filter(|n| n.wave == 1)
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(later, ["n1", "n3"]);
+    }
+
+    /// Ties preserve wave order. A ready, connected node with a known job count
+    /// outranks offline nodes, nodes in maintenance and peers with unknown counts.
+    #[test]
+    fn waves_change_only_for_a_less_busy_node_in_session() {
+        let first = |facts: &HashMap<String, Facts>| {
+            let mut r = one_by_one();
+            let e = step(&mut r, facts, 1, 0);
+            issued_to(&r, &e).join(" ")
+        };
+        assert_eq!(first(&with_jobs([2, 2, 2, 2])), "n1");
+        let mut facts = with_jobs([0, 0, 0, 7]);
+        for n in ["n1", "n2"] {
+            let f = facts.get_mut(n).unwrap();
+            (f.stale, f.connected) = (true, false);
+        }
+        facts.get_mut("n3").unwrap().state = Some(NodeState::Maintenance);
+        assert_eq!(first(&facts), "n4");
+        let mut facts = with_jobs([0, 5, 5, 5]);
+        facts.get_mut("n1").unwrap().jobs = None;
+        assert_eq!(first(&facts), "n3");
+    }
+
+    /// While both nodes await reports, reconnecting cannot swap their waves and
+    /// restart the first node's timeout. The less busy node moves up once it reports.
+    #[test]
+    fn a_node_yet_to_report_keeps_its_wave_from_another_no_readier() {
+        let mut r = one_by_one();
+        r.nodes.truncate(2);
+        let ids = [r.nodes[0].id.clone(), r.nodes[1].id.clone()];
+        let mut facts = with_jobs([5, 5, 5, 5]);
+        facts.get_mut(&ids[0]).unwrap().stale = true;
+        for connected in [true, false, true] {
+            let other = facts.get_mut(&ids[1]).unwrap();
+            (other.jobs, other.stale, other.connected) = (Some(0), true, connected);
+            assert!(issued(&step(&mut r, &facts, 1, 0)).is_empty());
+            assert_eq!((r.nodes[0].wave, r.nodes[1].wave), (0, 1));
+        }
+        facts.get_mut(&ids[1]).unwrap().stale = false;
+        facts.get_mut(&ids[1]).unwrap().connected = true;
+        let e = step(&mut r, &facts, 1, 0);
+        assert_eq!(issued_to(&r, &e), [ids[1].as_str()]);
     }
 
     #[test]

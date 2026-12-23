@@ -208,21 +208,22 @@ pub fn standing(target: &TargetRow, id: &str, node: &NodeRow) -> Standing {
     Standing::Due
 }
 
-/// Which of `nodes` (ID, row, and whether it is connected and has no update of its own under
-/// way) to update alone now: one [`Standing::Due`] and ready, the first by hostname.
+/// Pick one ready [`Standing::Due`] node with the fewest jobs ([`Facts::jobs`]).
+/// Unknown counts rank last. Hostname and then ID break ties.
+/// The flag means the node has a current session report and no update under way.
 pub fn pick<'a>(
     target: &TargetRow,
-    nodes: impl IntoIterator<Item = (&'a str, &'a NodeRow, bool)>,
+    nodes: impl IntoIterator<Item = (&'a str, &'a NodeRow, bool, Option<u32>)>,
 ) -> Option<&'a str> {
     nodes
         .into_iter()
-        .filter(|(id, node, free)| {
+        .filter(|(id, node, free, _)| {
             *free
                 && Facts::of(node).state == Some(vk_hub_proto::NodeState::Ready)
                 && standing(target, id, node) == Standing::Due
         })
-        .min_by(|a, b| (&a.1.hostname, a.0).cmp(&(&b.1.hostname, b.0)))
-        .map(|(id, _, _)| id)
+        .min_by_key(|(id, node, _, jobs)| (jobs.unwrap_or(u32::MAX), &node.hostname, *id))
+        .map(|(id, _, _, _)| id)
 }
 
 #[cfg(test)]
@@ -306,7 +307,7 @@ mod tests {
                 reason: "rolled back".into()
             }
         );
-        assert_eq!(pick(&t, [("n", &n, true)]), None);
+        assert_eq!(pick(&t, [("n", &n, true, None)]), None);
         t.nodes.insert(
             "n".into(),
             NodeStatus::Updating {
@@ -352,15 +353,33 @@ mod tests {
             pick(
                 &t,
                 [
-                    ("d", &d, true),
-                    ("c", &c, true),
-                    ("b", &b, false),
-                    ("a", &a, true)
+                    ("d", &d, true, None),
+                    ("c", &c, true, None),
+                    ("b", &b, false, None),
+                    ("a", &a, true, None)
                 ]
             ),
             Some("c")
         );
-        assert_eq!(pick(&t, [("d", &d, true), ("a", &a, true)]), None);
+        assert_eq!(
+            pick(&t, [("d", &d, true, None), ("a", &a, true, None)]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_node_with_the_fewest_jobs_is_picked_first() {
+        let t = target();
+        let of = |host: &str| node(host, "0.89.0", NodeState::Ready, RunnerMode::None);
+        let (a, b, c, unknown) = (of("a"), of("b"), of("c"), of("0"));
+        let nodes = [
+            ("0", &unknown, true, None),
+            ("a", &a, true, Some(2)),
+            ("b", &b, true, Some(0)),
+            ("c", &c, true, Some(1)),
+        ];
+        assert_eq!(pick(&t, nodes), Some("b"));
+        assert_eq!(pick(&t, [nodes[0], nodes[1]]), Some("a"));
     }
 
     #[test]

@@ -8,9 +8,9 @@ use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use vk_hub_proto::{NodeState, Operation};
 
 use super::{
-    COMMANDS, CommandRow, Db, NODES, NodeRow, ROLLOUTS, Sessions, append_audit, command_range,
-    decode, encode, insert_command, insert_rollout, node_current, node_facts,
-    refuse_active_rollout, release_in, short,
+    COMMANDS, CommandRow, Db, NODES, NodeRow, ROLLOUTS, Sessions, WORKLOADS, append_audit,
+    command_range, decode, encode, insert_command, insert_rollout, jobs_of, node_current,
+    node_facts, refuse_active_rollout, release_in, short,
 };
 use crate::rollout::{self, NodeStatus, RolloutRow, Update};
 use crate::target::{ACTOR, TargetRow};
@@ -325,12 +325,14 @@ impl Db {
                 out
             };
             let commands = txn.open_table(COMMANDS)?;
+            let workloads = txn.open_table(WORKLOADS)?;
             let mut candidates = Vec::new();
             for (id, node) in &nodes {
                 let free = node_current(sessions, id, node) && !updating(&commands, id, now)?;
-                candidates.push((id.as_str(), node, free));
+                let jobs = jobs_of(&workloads, id, node)?;
+                candidates.push((id.as_str(), node, free, jobs));
             }
-            drop(commands);
+            drop((commands, workloads));
             if let Some(id) = crate::target::pick(&row, candidates) {
                 let Some(release) = release_in(&txn, &row.release)? else {
                     bail!("the target's release {} is gone", row.release);

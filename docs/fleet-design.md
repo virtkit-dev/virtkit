@@ -423,7 +423,8 @@ binary; future configuration migrations must separately preserve a form the prev
 can read.
 
 Rollouts go by hardware profile: one canary per profile, then small batches, each node
-updated, validated and back in its state before the next batch starts. Rollout state lives
+updated, validated and back in its state before the next batch starts. Each wave favors the least
+busy nodes left. Rollout state lives
 in the hub's database, so a rollout survives a hub restart. Built:
 [Rollouts](fleet-prototype.md#rollouts).
 
