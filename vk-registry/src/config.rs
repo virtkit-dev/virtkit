@@ -1816,7 +1816,12 @@ impl ServerConfig {
         if self.require_sharded {
             let roots = std::iter::once(&self.root).chain(self.artifacts.iter().map(|a| &a.root));
             for root in roots {
-                crate::layout::check_sharded(root).context("store_layout = \"sharded-v1\"")?;
+                let dir = match vk_fs::Dir::open(root) {
+                    // None yet: a new store is sharded.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    r => r.with_context(|| format!("opening {}", root.display()))?,
+                };
+                crate::layout::check_sharded(&dir).context("store_layout = \"sharded-v1\"")?;
             }
         }
         let store = Arc::new(Store::new(self.root)?.with_stored_frames(self.stored_frames));
@@ -1826,7 +1831,7 @@ impl ServerConfig {
                 .context("store_layout = \"sharded-v1\"")
         };
         if self.require_sharded && !store.is_sharded() {
-            return Err(unsharded(&store.root));
+            return Err(unsharded(store.root.shown()));
         }
         crate::layout::note_unsharded(&store);
         store.set_prefix_windows(
@@ -1839,7 +1844,7 @@ impl ServerConfig {
             store.bind_flat(self.flat, crate::flat::Use::Serve)?;
         }
         if let Some(spec) = &self.artifacts {
-            let artifacts = crate::artifacts::Artifacts::open(spec, &store.root)
+            let artifacts = crate::artifacts::Artifacts::open(spec, store.root.shown())
                 .context("opening the [artifacts] store")?;
             if self.require_sharded && !artifacts.is_sharded() {
                 return Err(unsharded(artifacts.root()));

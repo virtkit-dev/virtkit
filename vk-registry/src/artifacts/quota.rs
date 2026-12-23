@@ -353,7 +353,7 @@ impl Artifacts {
         now: u64,
     ) -> Result<std::result::Result<(u64, u64), String>> {
         let quotas = self.quota.quotas;
-        let stamp = gc_stamp(self.root());
+        let stamp = gc_stamp(&self.store);
         let mut c = self.quota.counts();
         if c.stamp != stamp {
             c.projects.values_mut().for_each(Project::forget);
@@ -450,6 +450,7 @@ impl Artifacts {
             let base = self
                 .store
                 .root
+                .shown()
                 .join("repos")
                 .join(kind)
                 .join(&project.0)

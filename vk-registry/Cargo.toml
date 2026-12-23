@@ -55,6 +55,8 @@ redb.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+# Hooks that replace a store's root between two of its steps.
+vk-fs = { path = "../vk-fs", features = ["test-util"] }
 # Paused time for the idle-body test.
 tokio = { workspace = true, features = ["test-util"] }
 # Isolate the lease test so its child cannot inherit other tests' locks.

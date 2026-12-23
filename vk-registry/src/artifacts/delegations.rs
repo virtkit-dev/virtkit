@@ -246,8 +246,9 @@ impl Stamp {
     }
 }
 
-/// The delegation files read lately, each as its [`Stamp`] then was, so a job's requests do
-/// not each parse its parent's. Bounded: past [`CACHED_FILES`] it starts over.
+/// The delegation files read lately, by their name below the store's root, each as its
+/// [`Stamp`] then was, so a job's requests do not each parse its parent's. Bounded: past
+/// [`CACHED_FILES`] it starts over.
 #[derive(Default)]
 pub(super) struct Cache(std::sync::Mutex<std::collections::HashMap<PathBuf, Read>>);
 
@@ -344,8 +345,9 @@ pub fn narrowed(granted: &Covered, publish: &[Covered]) -> Vec<Covered> {
 }
 
 impl Artifacts {
+    /// The delegations file of `parent`, relative to the store's root.
     fn delegations_file(&self, parent: &DirOwner) -> PathBuf {
-        (self.store.root.join(DIR))
+        Path::new(DIR)
             .join(&parent.gitlab)
             .join(parent.project_id.to_string())
             .join(format!("{}.json", parent.pipeline))
@@ -356,12 +358,13 @@ impl Artifacts {
     fn read_delegations(&self, parent: &DirOwner) -> Result<Arc<Vec<Row>>> {
         use std::io::Read as _;
         let path = self.delegations_file(parent);
-        let reading = || format!("reading {}", path.display());
-        let open = || match std::fs::File::open(&path) {
+        let at = self.store.root.at(&path);
+        let reading = || format!("reading {at}");
+        let open = || match at.open() {
             // Out of descriptors: those the cache holds are the first to go.
             Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
                 (self.delegations.0.lock().unwrap_or_else(|e| e.into_inner())).clear();
-                std::fs::File::open(&path)
+                at.open()
             }
             opened => opened,
         };
@@ -380,9 +383,8 @@ impl Artifacts {
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).with_context(reading)?;
-        let rows = Arc::new(
-            parse_rows(&bytes).with_context(|| format!("the delegations in {}", path.display()))?,
-        );
+        let rows =
+            Arc::new(parse_rows(&bytes).with_context(|| format!("the delegations in {at}"))?);
         let mut cache = self.delegations.0.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= CACHED_FILES {
             cache.clear();
@@ -409,12 +411,17 @@ impl Artifacts {
         let path = self.delegations_file(parent);
         // Whatever the write leaves is read afresh.
         (self.delegations.0.lock().unwrap_or_else(|e| e.into_inner())).remove(&path);
-        let dir = path.parent().context("a delegations file's directory")?;
+        let at = self.store.root.at(&path);
         if rows.is_empty() {
-            return match std::fs::remove_file(&path) {
-                Ok(()) => durable::sync_dir(dir),
+            let (dir, _) = match at.parent() {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e).with_context(|| format!("opening {at}")),
+            };
+            return match at.unlink() {
+                Ok(()) => durable::sync_dir(&dir),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+                Err(e) => Err(e).with_context(|| format!("removing {at}")),
             };
         }
         let raw: Vec<serde_json::Value> = rows
@@ -424,30 +431,26 @@ impl Artifacts {
                 Row::Foreign { raw, .. } => Ok(raw.clone()),
             })
             .collect::<Result<_>>()?;
-        let rel = dir.strip_prefix(&self.store.root)?;
-        durable::mkdirs(&self.store.root, rel)?;
-        durable::replace(
-            &path,
-            &serde_json::to_vec(&raw)?,
-            &self.store.root.join("uploads"),
-        )
+        let dir = path.parent().context("a delegations file's directory")?;
+        durable::mkdirs(&self.store.root, dir)?;
+        durable::replace(&at, &serde_json::to_vec(&raw)?, &self.store.uploads()?)
     }
 
     /// Remove the delegations file `file`, whatever it holds.
     fn forget_delegations(&self, file: &Path) -> Result<()> {
         (self.delegations.0.lock().unwrap_or_else(|e| e.into_inner())).remove(file);
-        match std::fs::remove_file(file) {
+        let at = self.store.root.at(file);
+        match at.unlink() {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("removing {}", file.display())),
+            Err(e) => Err(e).with_context(|| format!("removing {at}")),
         }
     }
 
     /// The locks a change of the delegations in `file` is made under, in this process or
     /// another: the file's; and the store's shared, as a directory's transaction takes it, so
     /// a gc, which sweeps what a change stages, waits for it.
-    fn lock_delegations(&self, file: &Path) -> Result<[crate::LockGuard; 2]> {
-        let rel = file.strip_prefix(&self.store.root)?;
+    fn lock_delegations(&self, rel: &Path) -> Result<[crate::LockGuard; 2]> {
         let own = format!(
             "{DIR_LOCKS}/{}",
             crate::sha256_hex_raw(rel.as_os_str().as_encoded_bytes())
@@ -749,19 +752,12 @@ impl Artifacts {
     /// directories stay, one per project that ever delegated: a change of a file then never
     /// finds its directory gone.
     pub(super) fn sweep_delegations(&self, now: u64) -> Result<usize> {
-        let root = self.store.root.join(DIR);
-        if !root.is_dir() {
+        if !self.store.root.at(DIR).stat().is_ok_and(|m| m.is_dir()) {
             return Ok(0);
         }
-        let entries = |dir: &Path| -> Result<Vec<PathBuf>> {
-            std::fs::read_dir(dir)
-                .with_context(|| format!("reading {}", dir.display()))?
-                .map(|e| Ok(e?.path()))
-                .collect()
-        };
-        let dirs = |dir: &Path| -> Result<Vec<PathBuf>> {
-            Ok(entries(dir)?.into_iter().filter(|p| p.is_dir()).collect())
-        };
+        let root = PathBuf::from(DIR);
+        let entries = |dir: &Path| self.listed(dir, false);
+        let dirs = |dir: &Path| self.listed(dir, true);
         let mut dropped = 0;
         let mut failed = None;
         for instance in dirs(&root)? {
@@ -772,7 +768,7 @@ impl Artifacts {
                         Err(e) => {
                             eprintln!(
                                 "vk-registry: artifacts: leaving the delegations in {}: {e:#}",
-                                file.display()
+                                self.store.root.at(&file)
                             );
                             failed.get_or_insert(e);
                         }
@@ -791,7 +787,8 @@ impl Artifacts {
     /// delegation has expired. Return the number of delegations dropped.
     fn sweep_file(&self, file: &Path, now: u64) -> Result<usize> {
         let _lock = self.lock_delegations(file)?;
-        let read = match std::fs::read(file) {
+        let at = self.store.root.at(file);
+        let read = match at.read() {
             Ok(bytes) => parse_rows(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => Err(e.into()),
@@ -799,14 +796,14 @@ impl Artifacts {
         let rows = match read {
             Ok(rows) => rows,
             Err(e) => {
-                let written = super::files::mtime(&std::fs::metadata(file)?);
+                let written = super::files::mtime_at(&at.stat()?);
                 if written.saturating_add(MAX_EXPORT_TTL.max(SPACE_TTL)) >= now {
                     return Err(e.context("not readable"));
                 }
                 eprintln!(
                     "vk-registry: artifacts: removing the unreadable delegations in {}, all \
                      expired: {e:#}",
-                    file.display()
+                    at
                 );
                 self.forget_delegations(file)?;
                 return Ok(0);
@@ -1014,7 +1011,7 @@ mod tests {
         let gone = denied(a.delegation(&made.handle, &job(205), now).unwrap());
         assert!(gone.contains("unknown, revoked or expired"), "{gone}");
         assert_eq!(a.undelegate_at(one, &job(100), || now).unwrap(), Ok(0));
-        assert!(!a.delegations_file(&d.parent()).exists());
+        assert!(!a.root().join(a.delegations_file(&d.parent())).exists());
     }
 
     /// A delegation names a path of the space or publication directories its job is granted,
@@ -1117,7 +1114,11 @@ mod tests {
         assert_eq!(dropped, MAX_PER_PIPELINE - 5 + 1);
         make(&ask(Some("qa/"), &[], None)).unwrap();
         assert_eq!(a.sweep_delegations(now + 2 * SPACE_TTL).unwrap(), 6);
-        assert!(!a.delegations_file(&live_owner(&parent)).exists());
+        assert!(
+            !a.root()
+                .join(a.delegations_file(&live_owner(&parent)))
+                .exists()
+        );
         // A pipeline at its limit revokes all of its own at once, and no other's.
         for _ in 0..MAX_PER_PIPELINE {
             make(&ask(Some("qa/"), &[], None)).unwrap();
@@ -1137,7 +1138,11 @@ mod tests {
         make(&ask(Some("qa/"), &[], Some(60))).unwrap();
         let late = a.undelegate_at(Revoking::All, &parent, || now + 61);
         assert_eq!(late.unwrap(), Ok(0));
-        assert!(!a.delegations_file(&live_owner(&parent)).exists());
+        assert!(
+            !a.root()
+                .join(a.delegations_file(&live_owner(&parent)))
+                .exists()
+        );
         make(&ask(Some("qa/"), &[], None)).unwrap();
         (a.delegation(&theirs.handle, &job(300), now).unwrap()).unwrap();
     }
@@ -1190,7 +1195,7 @@ mod tests {
                 .unwrap()
         };
         let (kept, restricted) = (make(), make());
-        let file = a.delegations_file(&owner);
+        let file = a.root().join(a.delegations_file(&owner));
         let rewrite = |f: &dyn Fn(&mut Vec<serde_json::Value>)| {
             let mut rows: Vec<serde_json::Value> =
                 serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -1333,7 +1338,12 @@ mod tests {
                 pipeline,
                 ..live_owner(&job(100))
             };
-            assert!(!stores[2].delegations_file(&owner).exists());
+            assert!(
+                !stores[2]
+                    .root()
+                    .join(stores[2].delegations_file(&owner))
+                    .exists()
+            );
         }
     }
 
@@ -1430,11 +1440,12 @@ mod tests {
         let expired = make(60, now - 3600);
         // A blob nothing reaches, idle past the grace.
         let hex = crate::sha256_hex_raw(b"left behind");
-        let path = a.store.blob_path(&hex);
+        let path = crate::path_of(a.store.blob_path(&hex));
         {
             let _shared = a.store.lock_shared().unwrap();
             let mut held = a.reserve(a.allocation(11), false).unwrap();
-            a.put_blob(&hex, &path, b"left behind", &mut held).unwrap();
+            a.put_blob(&hex, &a.store.blob_path(&hex), b"left behind", &mut held)
+                .unwrap();
         }
         let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
         let f = std::fs::File::options().write(true).open(&path).unwrap();

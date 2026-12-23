@@ -686,7 +686,7 @@ fn a_lost_object_is_stored_again() {
         if !once.swap(true, Ordering::SeqCst) {
             let hex = crate::sha256_hex_raw(b"lost and found");
             let (path, _) = fx.a.store.find_blob(&hex).unwrap();
-            std::fs::remove_file(path).unwrap();
+            path.unlink().unwrap();
         }
     };
     let ctl = Control {

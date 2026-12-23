@@ -176,7 +176,7 @@ pub(super) fn accept(link: &Link, command: &Command) -> Result<Outcome, String> 
         );
     }
     let store = &link.state.store;
-    let roots = std::iter::once((store.root.as_path(), store.is_sharded()))
+    let roots = std::iter::once((store.root.shown(), store.is_sharded()))
         .chain(store.artifacts().map(|a| (a.root(), a.is_sharded())));
     reads_stores(roots, version, sha256)?;
     reads_configured(link, version, sha256)?;

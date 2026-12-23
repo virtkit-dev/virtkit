@@ -724,7 +724,7 @@ pub(crate) mod tests {
                 (now, until),
             );
             let handle = made.unwrap().unwrap().handle;
-            let file = a.handles_file(&KIND, &super::owner_of(&ci));
+            let file = a.root().join(a.handles_file(&KIND, &super::owner_of(&ci)));
             let before = std::fs::read(&file).unwrap();
             log::start();
             log::crash_after(1);

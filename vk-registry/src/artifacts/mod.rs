@@ -246,7 +246,7 @@ impl Artifacts {
         let store = Store::new(spec.root.clone())?.with_stored_frames(StoredFrames::Served);
         // Again, now that the root exists to be resolved.
         check_roots(image_root, &spec.root)?;
-        durable::sync_chain(&store.root)?;
+        durable::sync_chain(store.root.shown())?;
         let mut durable_dirs = std::collections::HashSet::new();
         if store.is_sharded() {
             durable::sync_existing(&store.root.join(crate::layout::LAYOUT_FILE))?;
@@ -263,10 +263,11 @@ impl Artifacts {
                 bail!("[[publish.root]] {:?} is configured twice", r.name);
             }
         }
-        use std::os::unix::fs::MetadataExt;
-        let block = std::fs::metadata(&store.root)
-            .with_context(|| store.root.display().to_string())?
-            .blksize()
+        let block = store
+            .root
+            .stat()
+            .with_context(|| store.root.shown().display().to_string())?
+            .blksize
             .max(BLOCK);
         let maintenance = match &spec.maintenance_keys {
             Some(path) => {
@@ -314,10 +315,11 @@ impl Artifacts {
     /// The artifact store at `store`, as `vk-registry gc` compacts it: no cap, no publication
     /// root.
     fn of_store(store: Store) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let block = std::fs::metadata(&store.root)
-            .with_context(|| store.root.display().to_string())?
-            .blksize()
+        let block = store
+            .root
+            .stat()
+            .with_context(|| store.root.shown().display().to_string())?
+            .blksize
             .max(BLOCK);
         Ok(Artifacts {
             store,
@@ -350,19 +352,18 @@ impl Artifacts {
         })
     }
 
-    /// Make the blob directory `dir` (under the store root) durable if this handle has not
-    /// synced its entry: made at open, or by a writer since, which may not have synced it yet
-    /// when another finds it there.
+    /// Make the blob directory `dir` (relative to the store root) durable if this handle has
+    /// not synced its entry: made at open, or by a writer since, which may not have synced it
+    /// yet when another finds it there.
     pub(crate) fn durable_dir(&self, dir: &Path) -> Result<()> {
-        let id = |m: std::fs::Metadata| {
-            use std::os::unix::fs::MetadataExt;
-            (m.dev(), m.ino())
-        };
         let known = |dir: &Path| {
-            std::fs::symlink_metadata(dir)
+            self.store
+                .root
+                .at(dir)
+                .stat()
                 .ok()
-                .filter(std::fs::Metadata::is_dir)
-                .map(id)
+                .filter(vk_fs::Stat::is_dir)
+                .map(|m| (m.dev, m.ino))
         };
         let durable = |i| {
             self.durable_dirs
@@ -373,10 +374,7 @@ impl Artifacts {
         if known(dir).is_some_and(durable) {
             return Ok(());
         }
-        let rel = dir
-            .strip_prefix(&self.store.root)
-            .context("a blob directory outside its store")?;
-        durable::mkdirs(&self.store.root, rel)?;
+        durable::mkdirs(&self.store.root, dir)?;
         if let Some(i) = known(dir) {
             self.durable_dirs
                 .lock()
@@ -386,8 +384,23 @@ impl Artifacts {
         Ok(())
     }
 
+    /// What the directory `dir`, relative to the store's root, holds: its directories only
+    /// when `dirs_only`. Each relative to the store's root too.
+    pub(super) fn listed(&self, dir: &Path, dirs_only: bool) -> Result<Vec<PathBuf>> {
+        let listing = || format!("reading {}", self.store.root.at(dir));
+        let opened = self.store.root.dir(dir).with_context(listing)?;
+        let mut names = Vec::new();
+        for e in opened.entries().with_context(listing)? {
+            let e = e.with_context(listing)?;
+            if !dirs_only || e.kind() == vk_fs::Kind::Dir {
+                names.push(dir.join(e.name()));
+            }
+        }
+        Ok(names)
+    }
+
     pub fn root(&self) -> &Path {
-        &self.store.root
+        self.store.root.shown()
     }
 
     /// Whether the artifact store is sharded ([`Store::is_sharded`]).
@@ -483,7 +496,7 @@ impl Artifacts {
                         past_cap: false,
                     });
                 }
-                let stale = u.stamp != gc_stamp(self.root()) || u.counted.elapsed() > RECOUNT_AFTER;
+                let stale = u.stamp != gc_stamp(&self.store) || u.counted.elapsed() > RECOUNT_AFTER;
                 if attempt > 0 || !may_count || !stale {
                     break;
                 }
@@ -511,7 +524,7 @@ impl Artifacts {
     pub(crate) fn recount_if_stale(&self) -> bool {
         let stale = {
             let u = self.usage();
-            u.stamp != gc_stamp(self.root()) || u.counted.elapsed() > RECOUNT_AFTER
+            u.stamp != gc_stamp(&self.store) || u.counted.elapsed() > RECOUNT_AFTER
         };
         stale && self.recount().is_ok()
     }
@@ -562,7 +575,7 @@ impl Artifacts {
             self.swept_delegations(true);
         }
         if !dry_run {
-            stamp_gc(self.root());
+            stamp_gc(&self.store);
             self.recount()?;
         }
         Ok(report)
@@ -599,11 +612,11 @@ impl Artifacts {
     /// last count kept.
     fn recount(&self) -> Result<()> {
         let _exclusive = self.store.lock_exclusive()?;
-        let stamp = gc_stamp(self.root());
+        let stamp = gc_stamp(&self.store);
         let mut used = 0u64;
         for sub in ["blobs/sha256", "blobs/zstd"] {
             used = used.saturating_add(allocated(
-                &self.store.root.join(sub),
+                &self.store.root.shown().join(sub),
                 self.store.is_sharded(),
             )?);
         }
@@ -618,24 +631,22 @@ impl Artifacts {
 /// Every shard of both pools of the sharded store at `root`, made if missing and its entry
 /// synced: a blob published into one then needs no directory made or synced on its way.
 /// Returns their identities.
-fn make_shards(root: &Path) -> Result<std::collections::HashSet<(u64, u64)>> {
-    use std::os::unix::fs::MetadataExt;
+fn make_shards(root: &vk_fs::Dir) -> Result<std::collections::HashSet<(u64, u64)>> {
     let mut made = std::collections::HashSet::new();
     for sub in ["blobs/sha256", "blobs/zstd"] {
-        let pool = root.join(sub);
+        let pool = root
+            .dir(Path::new(sub))
+            .with_context(|| format!("opening {}", root.shown().join(sub).display()))?;
         for b in 0..=u8::MAX {
-            let shard = pool.join(format!("{b:02x}"));
-            match std::fs::create_dir(&shard) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e).with_context(|| format!("creating {}", shard.display())),
-            }
-            let m = std::fs::symlink_metadata(&shard)
-                .with_context(|| format!("reading {}", shard.display()))?;
-            if !m.is_dir() {
-                bail!("{} is not a directory", shard.display());
-            }
-            made.insert((m.dev(), m.ino()));
+            let name = format!("{b:02x}");
+            let shard = pool
+                .dir_or_create(Path::new(&name), 0o777)
+                .with_context(|| format!("creating {}", pool.shown().join(&name).display()))?;
+            let m = shard
+                .dir()
+                .stat()
+                .with_context(|| format!("reading {}", shard.dir().shown().display()))?;
+            made.insert((m.dev, m.ino));
         }
         durable::sync_dir(&pool)?;
     }
@@ -661,17 +672,17 @@ fn allocated(dir: &Path, sharded: bool) -> Result<u64> {
 }
 
 /// What the gc stamp of the store at `root` says, if there is one.
-fn gc_stamp(root: &Path) -> Option<String> {
-    std::fs::read_to_string(root.join(GC_STAMP)).ok()
+fn gc_stamp(store: &Store) -> Option<String> {
+    store.root.join(GC_STAMP).read_to_string().ok()
 }
 
-/// Say a gc of the store at `root` ran, for the registries serving it to count again.
-fn stamp_gc(root: &Path) {
+/// Say a gc of `store` ran, for the registries serving it to count again.
+fn stamp_gc(store: &Store) {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let _ = crate::atomic_write(
-        &root.join(GC_STAMP),
+    let _ = store.atomic_write(
+        &store.root.join(GC_STAMP),
         format!("{}-{nanos}", std::process::id()).as_bytes(),
     );
 }
@@ -799,7 +810,7 @@ pub fn gc_to(
         if !swept {
             a.swept_delegations(true);
         }
-        stamp_gc(root);
+        stamp_gc(&a.store);
         r
     };
     writeln!(

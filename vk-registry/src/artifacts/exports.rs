@@ -234,7 +234,7 @@ impl Artifacts {
 
     /// The live exports of pipeline `owner`.
     pub fn exports_of(&self, owner: &DirOwner) -> Result<Vec<Export>> {
-        let sealed = (self.store.root.join("repos/export"))
+        let sealed = (self.store.root.shown().join("repos/export"))
             .join(&owner.gitlab)
             .join(owner.project_id.to_string())
             .join(owner.pipeline.to_string());
@@ -459,12 +459,13 @@ pub(crate) mod tests {
         })
         .unwrap();
         txn.put(std::slice::from_ref(&gone)).unwrap();
-        crate::atomic_write(
-            &a.store()
-                .tag_path(&dir.repository().unwrap(), super::super::dirs::CURRENT),
-            gone.digest.as_bytes(),
-        )
-        .unwrap();
+        a.store()
+            .atomic_write(
+                &a.store()
+                    .tag_path(&dir.repository().unwrap(), super::super::dirs::CURRENT),
+                gone.digest.as_bytes(),
+            )
+            .unwrap();
         drop(txn);
         age(&a);
         a.gc(Duration::from_secs(86_400), Duration::from_secs(60), false)

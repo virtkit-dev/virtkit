@@ -132,7 +132,8 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The staging files under `uploads/`.
 fn staged(store: &Store) -> usize {
-    std::fs::read_dir(store.uploads_dir())
+    let uploads = store.uploads_dir();
+    std::fs::read_dir(uploads.base().shown().join(uploads.rel()))
         .unwrap()
         .map(|e| e.unwrap())
         .filter(|e| e.file_type().unwrap().is_file())

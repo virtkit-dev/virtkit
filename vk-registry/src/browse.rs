@@ -1015,7 +1015,7 @@ mod tests {
         let digest = store
             .put_manifest("team-a/app", "v1", MANIFEST_TYPE, b"{}")
             .unwrap();
-        std::fs::write(store.blob_path(&digest[7..]), b"{not json").unwrap();
+        std::fs::write(crate::path_of(store.blob_path(&digest[7..])), b"{not json").unwrap();
         let res = page_at(
             &store,
             "/browse/team-a/app/manifests/v1",

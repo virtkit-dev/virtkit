@@ -10,13 +10,18 @@
 //! Every [`crate::Store`] handle holds [`LAYOUT_LOCK`] shared from before it reads the layout
 //! for as long as it lives; changing the layout takes it exclusive. Neither waits: a store
 //! whose layout is changing refuses to open rather than hang.
+//!
+//! The marker and the locks are reached through a descriptor of the store's root
+//! ([`vk_fs::Dir`]), never through a symlink: a root renamed or replaced meanwhile does not
+//! split them across two directories.
 
 use std::io::Read;
 use std::ops::ControlFlow;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use vk_fs::Dir;
 
 /// The file at a store's root naming its layout ([`Layout`]).
 pub const LAYOUT_FILE: &str = ".layout";
@@ -59,45 +64,37 @@ impl Layout {
 /// The layout [`LAYOUT_FILE`] records at `root`; `None` without one. Anything but a regular
 /// file holding exactly one of the layouts this binary knows is an error, never a store
 /// read as another layout.
-pub(crate) fn recorded(root: &Path) -> Result<Option<Layout>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = root.join(LAYOUT_FILE);
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(&path)
-    {
+pub(crate) fn recorded(root: &Dir) -> Result<Option<Layout>> {
+    let at = root.at(LAYOUT_FILE);
+    let file = match at.open() {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        Err(e) if e.raw_os_error() == Some(libc::EISDIR) => {
+            bail!("{at} is not a regular file")
+        }
+        Err(e) => return Err(e).with_context(|| format!("opening {at}")),
     };
-    if !file
-        .metadata()
-        .with_context(|| format!("reading {}", path.display()))?
-        .is_file()
-    {
-        bail!("{} is not a regular file", path.display());
-    }
     let mut bytes = Vec::new();
     file.take(64)
         .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {}", path.display()))?;
+        .with_context(|| format!("reading {at}"))?;
     match Layout::parse(&bytes) {
         Some(l) => Ok(Some(l)),
         None => bail!(
-            "{}: unsupported store layout {:?}; a newer vk-registry may have written it",
-            path.display(),
+            "{at}: unsupported store layout {:?}; a newer vk-registry may have written it",
             String::from_utf8_lossy(&bytes).trim()
         ),
     }
 }
 
 /// Record `layout` at `root`, durably: the file's bytes, then its name in the root.
-pub(crate) fn record(root: &Path, layout: Layout) -> Result<()> {
-    let path = root.join(LAYOUT_FILE);
+pub(crate) fn record(root: &Dir, layout: Layout) -> Result<()> {
+    let at = root.at(LAYOUT_FILE);
     match layout.contents() {
-        Some(c) => vk_fs::write_atomic_durable(&path, c.as_bytes(), 0o644)
-            .with_context(|| format!("writing {}", path.display())),
+        Some(c) => {
+            vk_fs::write_atomic_durable_in(root.as_fd(), LAYOUT_FILE.as_ref(), c.as_bytes(), 0o644)
+                .with_context(|| format!("writing {at}"))
+        }
         None => bail!("an unsharded store has no {LAYOUT_FILE}"),
     }
 }
@@ -111,14 +108,14 @@ const STORE_DIRS: [&str; 4] = ["blobs/sha256", "blobs/zstd", "uploads", "repos"]
 /// The layout of the store at `root`, if it has one yet. The directories are looked at
 /// before [`LAYOUT_FILE`], which a new store gets before any of them: a root found with
 /// one of them and still no layout file is a store from before shards.
-pub(crate) fn settled(root: &Path) -> Result<Option<Layout>> {
+pub(crate) fn settled(root: &Dir) -> Result<Option<Layout>> {
     let mut established = false;
     for d in STORE_DIRS {
-        let p = root.join(d);
-        match std::fs::symlink_metadata(&p) {
+        let at = root.at(d);
+        match at.stat() {
             Ok(_) => established = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("looking at {}", p.display())),
+            Err(e) => return Err(e).with_context(|| format!("looking at {at}")),
         }
     }
     Ok(match recorded(root)? {
@@ -130,11 +127,11 @@ pub(crate) fn settled(root: &Path) -> Result<Option<Layout>> {
 
 /// That the store at `root` is sharded, or none yet, which a new store will be. A store being
 /// sharded is not: what holds it may still read it unsharded.
-pub(crate) fn check_sharded(root: &Path) -> Result<()> {
+pub(crate) fn check_sharded(root: &Dir) -> Result<()> {
     match settled(root)? {
         None | Some(Layout::Sharded) => Ok(()),
-        Some(Layout::Unsharded) => bail!("{} is an unsharded store", root.display()),
-        Some(Layout::Migrating) => Err(cut_short(root)),
+        Some(Layout::Unsharded) => bail!("{} is an unsharded store", root.shown().display()),
+        Some(Layout::Migrating) => Err(cut_short(root.shown())),
     }
 }
 
@@ -159,13 +156,13 @@ fn selector(root: &Path) -> String {
 /// Say once that `store`, being served, is unsharded and how to shard it, unless it is vk's own
 /// local cache, which stays so.
 pub(crate) fn note_unsharded(store: &crate::Store) {
-    if store.is_sharded() || is_builtin(&store.root) {
+    if store.is_sharded() || is_builtin(store.root.shown()) {
         return;
     }
     eprintln!(
         "vk-registry: the store at {} is unsharded; offline, `vk-registry migrate-layout` shards \
          it for good, once every vk-registry and vk using it is of this release or later",
-        store.root.display()
+        store.root.shown().display()
     );
 }
 
@@ -215,26 +212,28 @@ pub(crate) fn opens_sharded(root: &Path, layout: Layout) -> Result<bool> {
 /// store is sharded. The caller holds [`LAYOUT_LOCK`] shared, so no layout change runs
 /// meanwhile; initialisers take the store lock exclusive between them and look again under
 /// it, so none acts on what it read before another recorded a layout.
-pub(crate) fn initialise(root: &Path) -> Result<bool> {
+pub(crate) fn initialise(root: &Dir) -> Result<bool> {
     // Recorded, but the store's directories not made yet: the initialiser that recorded it
     // may not have synced it. Its lock waits for that; one that died before is done here,
     // before anything is written in that layout.
     let unsynced =
-        |l: Option<Layout>| l == Some(Layout::Sharded) && !root.join(STORE_DIRS[0]).exists();
+        |l: Option<Layout>| l == Some(Layout::Sharded) && root.at(STORE_DIRS[0]).stat().is_err();
+    let shown = root.shown();
     let found = settled(root)?;
     if let Some(l) = found.filter(|_| !unsynced(found)) {
-        return opens_sharded(root, l);
+        return opens_sharded(shown, l);
     }
     let _init = flock(root, crate::STORE_LOCK, Access::Exclusive, true)?;
+    #[cfg(test)]
+    fire(root, hook::INITIALISING)?;
     let found = settled(root)?;
     if unsynced(found) {
-        std::fs::File::open(root)
-            .and_then(|d| d.sync_all())
-            .with_context(|| format!("syncing {}", root.display()))?;
+        root.sync()
+            .with_context(|| format!("syncing {}", shown.display()))?;
         return Ok(true);
     }
     if let Some(l) = found {
-        return opens_sharded(root, l);
+        return opens_sharded(shown, l);
     }
     #[cfg(test)]
     if NEW_UNSHARDED.get() {
@@ -271,6 +270,60 @@ impl Drop for NewUnsharded {
     }
 }
 
+/// The points at which a store's root runs a test's hooks ([`vk_fs::Dir::with_hooks`]),
+/// besides those of [`vk_fs::dir::hook`].
+#[cfg(test)]
+pub(crate) mod hook {
+    /// A lock of the store is taken, its name not looked at again yet.
+    pub(crate) const LOCKED: &str = "vk-registry.locked";
+    /// [`super::initialise`] holds the store lock, the layout not looked at again yet.
+    pub(crate) const INITIALISING: &str = "vk-registry.initialising";
+}
+
+/// Run the hooks `root` carries at `point`.
+#[cfg(test)]
+pub(crate) fn fire(root: &Dir, point: &str) -> std::io::Result<()> {
+    root.hooks().fire(point).map(drop)
+}
+
+/// The lock file `name` below `root`, opened as `how` says: made if missing, with its mode
+/// left to the umask for stores shared by a group, never truncated or followed through a
+/// symlink, and only a regular file.
+pub(crate) fn open_lock(
+    root: &Dir,
+    name: &str,
+    how: vk_fs::Open,
+) -> std::io::Result<std::fs::File> {
+    root.at(name).open_with(how)
+}
+
+/// `lock`, just taken on the file opened as `name` below `root`, if that name still binds
+/// it: a lock taken on a file whose name was replaced meanwhile is no lock the store's other
+/// users share, and is refused.
+pub(crate) fn still_named(
+    root: &Dir,
+    name: &str,
+    lock: vk_fs::LockFile,
+) -> Result<vk_fs::LockFile> {
+    #[cfg(test)]
+    fire(root, hook::LOCKED)?;
+    use std::os::unix::fs::MetadataExt;
+    let at = root.at(name);
+    let held = lock.metadata().with_context(|| format!("reading {at}"))?;
+    match at.stat() {
+        Ok(st) if (st.dev, st.ino) == (held.dev(), held.ino()) => Ok(lock),
+        Ok(_) => bail!(
+            "{at} was replaced while it was being locked: whoever replaced it does not share \
+             the store's locks"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "{at} was removed while it was being locked: whoever removed it does not share \
+             the store's locks"
+        ),
+        Err(e) => Err(e).with_context(|| format!("looking at {at}")),
+    }
+}
+
 /// How [`flock`] takes a lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -293,37 +346,20 @@ impl std::fmt::Display for Busy {
 impl std::error::Error for Busy {}
 
 /// Lock `name` in the store at `root` as `access` says, waiting for it if `wait`, else failing
-/// with [`Busy`]. The file is made if missing, never truncated or followed through a symlink,
-/// and must be a regular file. A shared lock this user cannot open for writing, the file
-/// being another's or the filesystem read-only, is taken on the same file opened read-only:
-/// a lock file this user cannot make fails, rather than leave the handle unlocked.
-pub(crate) fn flock(
-    root: &Path,
-    name: &str,
-    access: Access,
-    wait: bool,
-) -> Result<vk_fs::LockFile> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = root.join(name);
-    // Leave the mode to the umask, for stores shared by a group.
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(&path)
-    {
+/// with [`Busy`]. The file is opened as [`open_lock`] opens it, and the lock kept only if its
+/// name still binds it ([`still_named`]). A shared lock this user cannot open for writing, the
+/// file being another's or the filesystem read-only, is taken on the same file opened
+/// read-only: a lock file this user cannot make fails, rather than leave the handle unlocked.
+pub(crate) fn flock(root: &Dir, name: &str, access: Access, wait: bool) -> Result<vk_fs::LockFile> {
+    use vk_fs::Open;
+    let path = root.shown().join(name);
+    let file = match open_lock(root, name, Open::new().read().write().create(0o666)) {
         Ok(f) => f,
         Err(e)
             if access == Access::Shared
                 && matches!(e.raw_os_error(), Some(libc::EACCES | libc::EROFS)) =>
         {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-                .open(&path)
-            {
+            match open_lock(root, name, Open::new().read()) {
                 Ok(f) => f,
                 Err(r) if r.kind() == std::io::ErrorKind::NotFound => {
                     return Err(e).with_context(|| {
@@ -339,13 +375,6 @@ pub(crate) fn flock(
         }
         Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
     };
-    if !file
-        .metadata()
-        .with_context(|| format!("reading {}", path.display()))?
-        .is_file()
-    {
-        bail!("{} is not a regular file", path.display());
-    }
     let mut op = match access {
         Access::Shared => libc::LOCK_SH,
         Access::Exclusive => libc::LOCK_EX,
@@ -356,7 +385,7 @@ pub(crate) fn flock(
     loop {
         // SAFETY: the fd is owned by `file`, which the returned lock keeps open.
         if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
-            return Ok(vk_fs::LockFile::new(file));
+            return still_named(root, name, vk_fs::LockFile::new(file));
         }
         let e = std::io::Error::last_os_error();
         match e.kind() {
@@ -369,12 +398,12 @@ pub(crate) fn flock(
 
 /// [`LAYOUT_LOCK`] of the store at `root`, as `access` says, without waiting. Busy, the
 /// error says the layout is changing.
-pub(crate) fn lock(root: &Path, access: Access) -> Result<vk_fs::LockFile> {
+pub(crate) fn lock(root: &Dir, access: Access) -> Result<vk_fs::LockFile> {
     flock(root, LAYOUT_LOCK, access, false).map_err(|e| {
         if e.downcast_ref::<Busy>().is_some() {
             e.context(format!(
                 "{}: the store's layout is being changed; open it again once that is done",
-                root.display()
+                root.shown().display()
             ))
         } else {
             e
@@ -411,10 +440,15 @@ impl Pool {
 
     /// Where the file named `name`, a digest's hex, goes in the directory `dir`: in its shard
     /// when `sharded`, else directly in `dir`.
-    pub(crate) fn path(self, dir: &Path, name: &str, sharded: bool) -> PathBuf {
+    pub(crate) fn path<'a>(self, dir: vk_fs::At<'a>, name: &str, sharded: bool) -> vk_fs::At<'a> {
+        dir.join(self.rel(name, sharded))
+    }
+
+    /// [`Pool::path`], relative to the pool's directory.
+    pub(crate) fn rel(self, name: &str, sharded: bool) -> PathBuf {
         match name.get(..self.digits()) {
-            Some(shard) if sharded => dir.join(shard).join(name),
-            _ => dir.join(name),
+            Some(shard) if sharded => Path::new(shard).join(name),
+            _ => PathBuf::from(name),
         }
     }
 }
@@ -425,7 +459,7 @@ fn is_lower_hex(b: u8) -> bool {
 
 /// `hex`'s path in the sharded blob pool `dir`: `dir/<first two hex digits>/hex`.
 pub fn shard_path(dir: &Path, hex: &str) -> PathBuf {
-    Pool::Blobs.path(dir, hex, true)
+    dir.join(Pool::Blobs.rel(hex, true))
 }
 
 /// What a listing of a pool ([`each_entry`]) found.
@@ -575,6 +609,10 @@ mod tests {
         root
     }
 
+    fn pin(root: &Path) -> Dir {
+        Dir::open(root).unwrap()
+    }
+
     fn message(r: Result<impl Sized>) -> String {
         match r {
             Ok(_) => panic!("succeeded"),
@@ -651,7 +689,7 @@ mod tests {
     fn a_store_whose_layout_changes_does_not_open() {
         let root = area("busy");
         drop(Store::new(root.clone()).unwrap());
-        let changing = lock(&root, Access::Exclusive).unwrap();
+        let changing = lock(&pin(&root), Access::Exclusive).unwrap();
         for err in [
             message(Store::new(root.clone())),
             message(Store::open(&root)),
@@ -661,10 +699,10 @@ mod tests {
         drop(changing);
         let store = Store::new(root.clone()).unwrap();
         // Nor does a change start under a handle.
-        let err = message(lock(&root, Access::Exclusive));
+        let err = message(lock(&pin(&root), Access::Exclusive));
         assert!(err.contains("layout is being changed"), "{err}");
         drop(store);
-        drop(lock(&root, Access::Exclusive).unwrap());
+        drop(lock(&pin(&root), Access::Exclusive).unwrap());
     }
 
     /// A layout lock that is a symlink or no regular file is refused, and so is a missing one
@@ -702,7 +740,7 @@ mod tests {
         let store = Store::open(&root);
         mode(&path, 0o644);
         let store = store.unwrap().unwrap();
-        let err = message(lock(&root, Access::Exclusive));
+        let err = message(lock(&pin(&root), Access::Exclusive));
         assert!(err.contains("layout is being changed"), "{err}");
         drop(store);
     }
@@ -857,7 +895,136 @@ mod tests {
             |_| unreachable!(),
         )
         .unwrap();
-        assert_eq!(Pool::Markers.path(&dir, &a, true), dir.join("a").join(&a));
+        let pin = pin(&dir);
+        assert_eq!(
+            Pool::Markers.path(pin.join("x"), &a, true).rel(),
+            Path::new("x/a").join(&a)
+        );
         assert_eq!(shard_path(&dir, &b), dir.join("f3").join(&b));
+    }
+
+    /// What a test puts at a store's name once it has moved the store away.
+    const DECOY: &[u8] = b"not a store\n";
+
+    /// Where [`displace`] moves `root`.
+    fn moved(root: &Path) -> PathBuf {
+        root.with_extension("moved")
+    }
+
+    /// Rename `root` to [`moved`] and put a decoy directory at its name.
+    fn displace(root: &Path) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
+        let root = root.to_path_buf();
+        move || {
+            std::fs::rename(&root, moved(&root))?;
+            std::fs::create_dir(&root)?;
+            std::fs::write(root.join("decoy"), DECOY)
+        }
+    }
+
+    /// That the decoy [`displace`] put at `root` holds what it put there and nothing else.
+    fn assert_decoy(root: &Path) {
+        let names: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["decoy"]);
+        assert_eq!(std::fs::read(root.join("decoy")).unwrap(), DECOY);
+    }
+
+    /// `root`, opened, with [`displace`] run the first time `point` is reached.
+    fn displaced_at(root: &Path, point: &str) -> Dir {
+        let _ = std::fs::remove_dir_all(moved(root));
+        let hooks = vk_fs::Hooks::new();
+        hooks.once(point, displace(root));
+        Dir::open(root).unwrap().with_hooks(hooks)
+    }
+
+    /// A new store's root renamed away and replaced once its layout lock is taken, before its
+    /// layout is looked at, or once the store lock is taken, before the layout is recorded:
+    /// the layout, the locks and the store's directories are all made in the directory
+    /// opened, and the decoy is left as it was, by the store's later locks too.
+    #[test]
+    fn a_new_store_is_made_in_the_directory_opened() {
+        for (name, point) in [
+            ("locked", hook::LOCKED),
+            ("initialising", hook::INITIALISING),
+        ] {
+            let root = area(&format!("displaced-new-{name}"));
+            let store = Store::new_in(displaced_at(&root, point)).unwrap();
+            assert!(store.is_sharded(), "{name}");
+            let moved = moved(&root);
+            assert_eq!(
+                std::fs::read(moved.join(LAYOUT_FILE)).unwrap(),
+                b"sharded-v1\n",
+                "{name}"
+            );
+            for f in [LAYOUT_LOCK, crate::STORE_LOCK] {
+                assert!(moved.join(f).is_file(), "{name}: {f}");
+            }
+            for d in STORE_DIRS {
+                assert!(moved.join(d).is_dir(), "{name}: {d}");
+            }
+            assert_decoy(&root);
+            drop(store.lock_exclusive().unwrap());
+            drop(store.lock_namespace().unwrap());
+            assert_decoy(&root);
+        }
+    }
+
+    /// An existing store's root renamed away and replaced once its layout lock is taken,
+    /// before its layout is read: the handle reads the layout of the directory it locked.
+    #[test]
+    fn an_existing_store_is_read_in_the_directory_opened() {
+        let root = area("displaced-old");
+        std::fs::create_dir_all(root.join("blobs/sha256")).unwrap();
+        let store = Store::open_in(displaced_at(&root, hook::LOCKED))
+            .unwrap()
+            .unwrap();
+        assert!(!store.is_sharded());
+        assert!(moved(&root).join(LAYOUT_LOCK).is_file());
+        assert!(!moved(&root).join(LAYOUT_FILE).exists());
+        assert_decoy(&root);
+    }
+
+    /// A lock taken on a file whose name is replaced, or removed, before the name is looked at
+    /// again is refused, and released: the store's other users lock what the name binds.
+    #[test]
+    fn a_lock_whose_name_is_replaced_once_taken_is_refused() {
+        let root = area("relocked");
+        drop(Store::new(root.clone()).unwrap());
+        let replace = |name: &'static str| {
+            let root = root.clone();
+            move || {
+                let fresh = root.join("fresh");
+                std::fs::write(&fresh, b"")?;
+                std::fs::rename(&fresh, root.join(name))
+            }
+        };
+        let hooks = vk_fs::Hooks::new();
+        let opened = || Dir::open(&root).unwrap().with_hooks(hooks.clone());
+        hooks.once(hook::LOCKED, replace(LAYOUT_LOCK));
+        let err = message(Store::open_in(opened()));
+        assert!(
+            err.contains("was replaced while it was being locked"),
+            "{err}"
+        );
+        assert!(err.contains(LAYOUT_LOCK), "{err}");
+        drop(lock(&pin(&root), Access::Exclusive).unwrap());
+
+        let store = Store::open_in(opened()).unwrap().unwrap();
+        hooks.once(hook::LOCKED, replace(crate::STORE_LOCK));
+        let err = message(store.lock_exclusive());
+        assert!(
+            err.contains("was replaced while it was being locked"),
+            "{err}"
+        );
+        let gone = root.join(crate::STORE_LOCK);
+        hooks.once(hook::LOCKED, move || std::fs::remove_file(&gone));
+        let err = message(store.lock_shared());
+        assert!(
+            err.contains("was removed while it was being locked"),
+            "{err}"
+        );
+        drop(store.lock_exclusive().unwrap());
     }
 }

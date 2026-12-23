@@ -14,8 +14,6 @@
 //! of this server never needs the upstream credentials — the reason a central
 //! `vk-registry` can front a private registry for many runners.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures::StreamExt;
@@ -28,9 +26,6 @@ use crate::{
     Body, ServerState, body_of, error_response, get_blob as serve_blob_local,
     get_manifest as serve_manifest_local,
 };
-
-/// Unique suffix source for a relay's staging temp file (per process).
-static RELAY_TMP: AtomicU64 = AtomicU64::new(0);
 
 /// Manifest media types we accept from upstream (OCI + Docker, image + index) — the same
 /// four as `crate::MANIFEST_MEDIA_TYPES`, which is what we will serve them as — a test
@@ -118,21 +113,11 @@ pub async fn get_blob(
     // while an image config, an attestation or an uncompressed `tar` layer is stored as a
     // zstd frame instead of at full size.
     let hex = digest.trim_start_matches("sha256:");
-    let uploads = state.store.uploads_dir();
-    tokio::fs::create_dir_all(&uploads)
-        .await
-        .with_context(|| format!("creating {}", uploads.display()))?;
-    let tmp = uploads.join(format!(
-        ".relay-{}-{}",
-        std::process::id(),
-        RELAY_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
+    let (tmp, file) = state.store.stage_as(".relay-", 0o666)?;
     // If the request is dropped while it owns the staging file, including while waiting
     // for a slot during gc, the guard unlinks it. Promotion takes ownership on the pool.
-    let mut staging = crate::staging::Staging::new(tmp.clone());
-    let mut file = tokio::fs::File::create(&tmp)
-        .await
-        .with_context(|| format!("creating {}", tmp.display()))?;
+    let mut staging = crate::staging::Staging::new(tmp);
+    let mut file = tokio::fs::File::from_std(file);
     let mut hasher = Sha256::new();
     let mut stream = resp.bytes_stream();
     let mut write_result = Ok(());
@@ -154,12 +139,12 @@ pub async fn get_blob(
     let flush = file.flush().await;
     drop(file);
     if let Err(e) = write_result.and(flush.map_err(Into::into)) {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        drop(staging);
         return Err(e);
     }
     let got = format!("sha256:{}", crate::hex_of(&hasher.finalize()));
     if got != digest {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        drop(staging);
         bail!("upstream blob digest mismatch for {name}: got {got}, want {digest}");
     }
     // Off the runtime: staging compresses, and a multi-gigabyte layer would otherwise

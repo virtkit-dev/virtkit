@@ -84,6 +84,11 @@ fn refusal<T>(r: Result<T>) -> Result<std::result::Result<T, Refused>> {
 }
 
 /// When the file `meta` describes was last modified, in seconds since the epoch.
+/// [`mtime`] of a file looked at below the store's root.
+pub(crate) fn mtime_at(meta: &vk_fs::Stat) -> u64 {
+    u64::try_from(meta.mtime_sec).unwrap_or(0)
+}
+
 pub(crate) fn mtime(meta: &std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -215,7 +220,7 @@ impl Artifacts {
                     (self.marked(&repository, hex, now) == Some(true)
                         || bases.iter().any(|b| b.holds(d)))
                         && self.store.find_blob(hex).is_some_and(|(path, _)| {
-                            std::fs::File::open(path)
+                            path.open()
                                 .and_then(|f| f.set_modified(std::time::SystemTime::now()))
                                 .is_ok()
                         })
@@ -242,7 +247,7 @@ impl Artifacts {
         if self.revocations()?.blocked(digest) {
             return Ok(Err(Refused::Revoked(vec![digest.to_string()])));
         }
-        std::fs::File::open(&path)
+        path.open()
             .and_then(|f| f.set_modified(std::time::SystemTime::now()))
             .with_context(|| format!("restarting the grace of {}", path.display()))?;
         Ok(Ok(self.mark(&repository, hex)?))
@@ -434,8 +439,8 @@ impl Artifacts {
     /// [`quota::STAGED_FOR`] after its creation or renewal hour. An expired marker
     /// returns `Some(false)`, a current one `Some(true)`.
     pub(crate) fn marked(&self, repository: &str, hex: &str, now: u64) -> Option<bool> {
-        let meta = std::fs::metadata(self.store.repo_blob_path(repository, hex)).ok()?;
-        Some(quota::recent(mtime(&meta), now))
+        let meta = self.store.repo_blob_path(repository, hex).metadata().ok()?;
+        Some(quota::recent(mtime_at(&meta), now))
     }
 
     /// Record `hex` in `repository`, durably: mark it, or mark again what was marked too long
@@ -446,10 +451,7 @@ impl Artifacts {
     pub(crate) fn mark(&self, repository: &str, hex: &str) -> Result<Option<u64>> {
         let path = self.store.repo_blob_path(repository, hex);
         // Its directory, the shard of a sharded store included.
-        let markers = path
-            .parent()
-            .and_then(|d| d.strip_prefix(&self.store.root).ok())
-            .context("a marker outside its store")?;
+        let markers = path.rel().parent().context("a marker with no directory")?;
         let now = vk_peer::now_secs();
         let made = match self.marked(repository, hex, now) {
             Some(true) => {
@@ -465,12 +467,10 @@ impl Artifacts {
                     return Ok(None);
                 }
                 let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
-                std::fs::File::options()
-                    .write(true)
-                    .open(&path)
+                path.open_with(vk_fs::Open::new().write())
                     .and_then(|f| f.set_modified(at))
-                    .with_context(|| format!("marking {} again", path.display()))?;
-                durable::log::event(durable::log::Event::Touched(path.clone()))?;
+                    .with_context(|| format!("marking {path} again"))?;
+                durable::log::event(durable::log::Event::Touched(durable::shown(&path)))?;
                 durable::sync_existing(&path)?;
                 true
             }
@@ -482,15 +482,20 @@ impl Artifacts {
         if !made {
             return Ok(None);
         }
-        let meta =
-            std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Some(mtime(&meta)))
+        let meta = path.metadata().with_context(|| format!("reading {path}"))?;
+        Ok(Some(mtime_at(&meta)))
     }
 
     /// Whether `completed` records a file of exactly the chunks `digests` that still counts at
     /// `now`: a retry of its completion, which charges nothing.
     fn completed_lately(&self, completed: &str, digests: &[String], now: u64) -> Result<bool> {
-        let markers = self.store.root.join("repos").join(completed).join("blobs");
+        let markers = self
+            .store
+            .root
+            .shown()
+            .join("repos")
+            .join(completed)
+            .join("blobs");
         let mut found = false;
         self.store.each_marker(&markers, true, |hex, e| {
             if !quota::recent(mtime(&e.metadata()?), now) {
@@ -671,7 +676,8 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             crate::Store::new(dir.join("image")).unwrap();
             let a = open_at(&dir);
-            let marker = (a.store).repo_blob_path(&staging(1).repository().unwrap(), hex);
+            let marker =
+                crate::path_of((a.store).repo_blob_path(&staging(1).repository().unwrap(), hex));
             (a, dir, marker)
         };
         // Where staging the chunk creates its marker.
@@ -805,7 +811,7 @@ mod tests {
         let hex = digest_hex(&d).unwrap().to_string();
         let day = std::time::Duration::from_secs(86_400);
         let age = || {
-            let (path, _) = a.store.find_blob(&hex).unwrap();
+            let path = crate::path_of(a.store.find_blob(&hex).unwrap().0);
             std::fs::File::options()
                 .write(true)
                 .open(path)

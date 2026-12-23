@@ -16,6 +16,8 @@ All notable changes to virtkit will be documented in this file.
   cache of this release leaves blobs outside its subdirectories: `vk gc` then says so and skips
   that cache, until it is removed for `vk` to fill again. A store whose layout is unknown or
   being changed refuses to open instead of waiting or guessing.
+- **A registry or `vk` local store never moves to another directory** put at its path while
+  it is open, and refuses a store directory below its root that is a symbolic link.
 - **`vk-registry migrate-layout` shards an existing store**, offline and for good, after
   every `vk-registry` and `vk` using it is upgraded and stopped; `--repair` puts back what
   a sharded store holds outside its shards. `serve` names it for an unsharded store. It

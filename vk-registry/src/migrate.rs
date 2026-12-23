@@ -88,6 +88,8 @@ struct Prepared {
     named: PathBuf,
     /// As resolved, for every change.
     root: PathBuf,
+    /// The directory locked, which its layout is recorded in.
+    pin: vk_fs::Dir,
     layout: Layout,
     /// `vk`'s own local cache, sharded or not, which the change leaves as it is.
     kept: bool,
@@ -110,7 +112,7 @@ pub fn migrate(sel: &Selected<'_>) -> Result<Vec<Changed>> {
     // Every store found fit before any is marked.
     for s in stores.iter().filter(|s| !s.kept) {
         if s.layout == Layout::Unsharded {
-            layout::record(&s.root, Layout::Migrating)?;
+            layout::record(&s.pin, Layout::Migrating)?;
             step("recorded migrating")?;
         }
     }
@@ -151,7 +153,7 @@ pub fn migrate(sel: &Selected<'_>) -> Result<Vec<Changed>> {
                 }
             }
             step("synced the store")?;
-            layout::record(&s.root, Layout::Sharded)?;
+            layout::record(&s.pin, Layout::Sharded)?;
             step("recorded sharded")?;
         }
     }
@@ -299,12 +301,12 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
             e
         }
     };
+    let pin = vk_fs::Dir::open(&root).with_context(|| format!("opening {}", named.display()))?;
     let held = Held {
-        _layout: layout::flock(&root, layout::LAYOUT_LOCK, Access::Exclusive, false)
+        _layout: layout::flock(&pin, layout::LAYOUT_LOCK, Access::Exclusive, false)
             .map_err(in_use)?,
-        _gc: layout::flock(&root, crate::GC_LOCK, Access::Exclusive, false).map_err(in_use)?,
-        _store: layout::flock(&root, crate::STORE_LOCK, Access::Exclusive, false)
-            .map_err(in_use)?,
+        _gc: layout::flock(&pin, crate::GC_LOCK, Access::Exclusive, false).map_err(in_use)?,
+        _store: layout::flock(&pin, crate::STORE_LOCK, Access::Exclusive, false).map_err(in_use)?,
     };
     // The directory locked is the one looked at.
     if real_dir(&root)?.map(|n| identity(&n)) != Some(identity(&m)) {
@@ -326,13 +328,14 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
             named.display()
         );
     }
-    let layout = layout::settled(&root)?.unwrap_or(Layout::Unsharded);
+    let layout = layout::settled(&pin)?.unwrap_or(Layout::Unsharded);
     if is_builtin && layout == Layout::Migrating {
         return Err(refuse_builtin());
     }
     Ok(Prepared {
         named: named.to_path_buf(),
         root,
+        pin,
         layout,
         kept: is_builtin,
         _held: held,
@@ -585,7 +588,7 @@ fn remove_old(old: &Path, new: &Path, pool: Pool) -> Result<()> {
         let name = e.file_name();
         if !is_staging(&name) {
             let there = match name.to_str().filter(|n| crate::is_blob_hex(n)) {
-                Some(hex) => pool.path(new, hex, true),
+                Some(hex) => new.join(pool.rel(hex, true)),
                 None => new.join(&name),
             };
             // Its shard a real one: a link could reach a file of the same bytes elsewhere.
@@ -643,7 +646,7 @@ fn put_in_place(dir: &Path, pool: Pool) -> Result<u64> {
     }
     let mut moved = 0;
     for (hex, paths) in &groups {
-        let target = pool.path(dir, hex, true);
+        let target = dir.join(pool.rel(hex, true));
         let present = exists(&target)?;
         let reference = if present { &target } else { &paths[0] };
         for p in paths.iter().filter(|p| *p != reference) {
@@ -652,7 +655,7 @@ fn put_in_place(dir: &Path, pool: Pool) -> Result<u64> {
     }
     let mut synced = HashSet::new();
     for (hex, paths) in groups {
-        let target = pool.path(dir, &hex, true);
+        let target = dir.join(pool.rel(&hex, true));
         let shard = parent(&target)?.to_path_buf();
         // With the mode and group of `dir`, as a migration makes them, under a name of a
         // change's until it has them: a cut leaves no shard without them.
@@ -897,6 +900,11 @@ pub(crate) fn step(_what: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::Store;
+
+    /// The store directory at `root`, for the layout functions.
+    fn pin(root: &Path) -> vk_fs::Dir {
+        vk_fs::Dir::open(root).unwrap()
+    }
     use std::os::unix::ffi::OsStrExt;
 
     fn area(name: &str) -> PathBuf {
@@ -1111,7 +1119,7 @@ mod tests {
             let err = message(first);
             assert!(err.contains(&format!("injected cut at {cut}")), "{err}");
             for root in &roots {
-                match (layout::recorded(root).unwrap(), Store::open(root)) {
+                match (layout::recorded(&pin(root)).unwrap(), Store::open(root)) {
                     (Some(Layout::Migrating), Err(e)) => {
                         assert!(format!("{e:#}").contains("cut short"), "{cut}: {e:#}");
                     }
@@ -1404,7 +1412,7 @@ mod tests {
     fn a_store_cut_short_names_how_to_finish_it() {
         let root = area("hint");
         drop(Store::new(root.clone()).unwrap());
-        layout::record(&root, Layout::Migrating).unwrap();
+        layout::record(&pin(&root), Layout::Migrating).unwrap();
         let err = message(Store::open(&root).map(|_| ()));
         assert!(err.contains("migrate-layout --root"), "{err}");
         std::fs::create_dir(root.join(crate::artifacts::dirs::DIR_LOCKS)).unwrap();
@@ -1564,7 +1572,10 @@ mod tests {
         std::fs::write(roots[1].join("blobs/sha256").join(&late), b"late").unwrap();
         let err = message(cut_after("recorded sharded", || run(&roots)));
         assert!(err.contains("injected"), "{err}");
-        assert_eq!(layout::recorded(&roots[0]).unwrap(), Some(Layout::Sharded));
+        assert_eq!(
+            layout::recorded(&pin(&roots[0])).unwrap(),
+            Some(Layout::Sharded)
+        );
         check(&roots[0], &held);
         let store = Store::open(&roots[1]).unwrap().unwrap();
         assert_eq!(
@@ -1580,9 +1591,12 @@ mod tests {
         let roots = [area("partner-a"), area("partner-b")];
         let held = roots.each_ref().map(|r| unsharded(r));
         assert!(message(cut_after("recorded sharded", || run(&roots))).contains("injected"));
-        assert_eq!(layout::recorded(&roots[0]).unwrap(), Some(Layout::Sharded));
         assert_eq!(
-            layout::recorded(&roots[1]).unwrap(),
+            layout::recorded(&pin(&roots[0])).unwrap(),
+            Some(Layout::Sharded)
+        );
+        assert_eq!(
+            layout::recorded(&pin(&roots[1])).unwrap(),
             Some(Layout::Migrating)
         );
         let late = crate::sha256_hex_raw(b"late");

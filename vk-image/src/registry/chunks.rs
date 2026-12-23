@@ -226,7 +226,15 @@ impl Drop for Lent {
 
 /// Read the chunk file at `path` into a pooled buffer.
 pub(super) fn read_file(pool: &Arc<ChunkPool>, path: &std::path::Path) -> std::io::Result<Lent> {
-    let file = std::fs::File::open(path)?;
+    read_opened(pool, std::fs::File::open(path)?, &path.display())
+}
+
+/// [`read_file`] of the file `file`, `path` naming it in errors.
+pub(super) fn read_opened(
+    pool: &Arc<ChunkPool>,
+    file: std::fs::File,
+    path: &dyn std::fmt::Display,
+) -> std::io::Result<Lent> {
     let mut buf = pool.lend(Class::Wire);
     let size = file.metadata()?.len();
     buf.reserve_exact(size.min(MAX_CHUNK_BLOB) as usize);
@@ -234,7 +242,7 @@ pub(super) fn read_file(pool: &Arc<ChunkPool>, path: &std::path::Path) -> std::i
     if buf.len() as u64 > MAX_CHUNK_BLOB {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{} is larger than any chunk", path.display()),
+            format!("{path} is larger than any chunk"),
         ));
     }
     pool.note_read();

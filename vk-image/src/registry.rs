@@ -4735,8 +4735,9 @@ mod local {
                 )
             };
             // The store can wrap either chunk type in a zstd frame.
-            let (path, stored_zstd) = store.find_blob(hex).with_context(missing)?;
-            let stored = chunks::read_file(&pool, &path).with_context(|| {
+            let (file, stored_zstd) = store.open_blob(hex)?.with_context(missing)?;
+            let stored = chunks::read_opened(&pool, file, &layer.digest);
+            let stored = stored.with_context(|| {
                 format!(
                     "reading cached chunk {} from {}",
                     layer.digest,
@@ -4778,13 +4779,17 @@ mod local {
     /// Which of `Store`'s two blob directories actually holds `hex` — `put_blob` picks
     /// adaptively per blob (whichever form is smaller), independent of the manifest layer's
     /// `media_type` (this codebase's local pushes always tag `CHUNK_MEDIA_TYPE_RAW`, so the
-    /// media type alone can't tell us which directory a chunk landed in).
+    /// media type alone can't tell us which directory a chunk landed in). A blob that cannot be
+    /// looked at is an error, not a missing one. The one found is dated for the store's gc, as
+    /// it is about to be read.
     fn local_blob_codec(store: &Store, root: &Path, hex: &str) -> Result<u8> {
-        match store.find_blob(hex) {
-            Some((_, true)) => Ok(VK_RO_IMG_CODEC_ZSTD),
-            Some((_, false)) => Ok(VK_RO_IMG_CODEC_RAW),
-            None => bail!("cached chunk sha256:{hex} missing from {}", root.display()),
-        }
+        let Some(zstd) = store.blob_codec(hex)? else {
+            bail!("cached chunk sha256:{hex} missing from {}", root.display());
+        };
+        Ok(match zstd {
+            true => VK_RO_IMG_CODEC_ZSTD,
+            false => VK_RO_IMG_CODEC_RAW,
+        })
     }
 
     /// Lazy counterpart of [`try_pull_ext4`]: write a `.vk_ro_img` manifest over the store's
@@ -4822,16 +4827,6 @@ mod local {
         for layer in &layers {
             let (offset, length) = chunk_bounds(layer, config.total_size)?;
             let hex = image::digest_hex(&layer.digest)?;
-            // Presence + GC-retention mtime touch (this chunk is about to be read, like any
-            // other cache hit) — `local_blob_codec` then determines which directory it lives
-            // in, which `has_blob` alone can't tell us.
-            if !store.has_blob(hex) {
-                bail!(
-                    "cached chunk {} missing from {}",
-                    layer.digest,
-                    root.display()
-                );
-            }
             chunks.push(LazyChunk {
                 offset,
                 length: u32::try_from(length).context("chunk length")?,
@@ -4903,21 +4898,23 @@ mod local {
         // former holes.
         let mut q = crate::qcow2::Qcow2::open(disk)?;
         let touched = touched_ranges(dirty, holes);
-        // The parent was found before: the store may since be another one, or have lost a
-        // chunk. A manifest that names it would never be restored, so the image is pushed whole
-        // then, or refused below if only what the diff needs of it can be read.
+        let mut layers: Vec<OciDescriptor> = Vec::with_capacity(parent_layers.len());
+        let mut covered: Vec<(u64, u64)> = Vec::with_capacity(parent_layers.len());
+        // The store put at this path since the parent was pushed may lack its chunks, and a
+        // manifest naming them could not be restored. The whole disk is chunked again then,
+        // which a snapshot of part of it refuses. Those found are dated as used.
         let mut parent_layers = parent_layers;
         for layer in parent_layers {
             let (offset, length) = chunk_placement(layer)?;
             if !chunk_regenerates(offset, length, &touched)
-                && !store.has_blob(image::digest_hex(&layer.digest)?)
+                && store
+                    .blob_codec(image::digest_hex(&layer.digest)?)?
+                    .is_none()
             {
                 parent_layers = &[];
                 break;
             }
         }
-        let mut layers: Vec<OciDescriptor> = Vec::with_capacity(parent_layers.len());
-        let mut covered: Vec<(u64, u64)> = Vec::with_capacity(parent_layers.len());
         for layer in parent_layers {
             let (offset, length) = chunk_placement(layer)?;
             covered.push((offset, length));
@@ -4948,10 +4945,10 @@ mod local {
         }
         let new_regions = if parent_layers.is_empty() {
             ensure_readable(readable, 0, q.virtual_size(), disk)?;
-            // What was freed may still read as the parent's bytes, not zeroed in the overlay.
-            let mut holes_sorted = holes.to_vec();
-            holes_sorted.sort_unstable();
-            subtract_extents(&q.chain_data_extents()?, &holes_sorted)
+            // Freed ranges stay holes here too: the chain still has their old bytes.
+            let mut holes = holes.to_vec();
+            holes.sort_unstable();
+            subtract_extents(&q.chain_data_extents()?, &holes)
         } else {
             covered.sort_unstable();
             let mut dirty_sorted = dirty.to_vec();
@@ -8199,6 +8196,64 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A restore from a local store, lazy or in full, dates each chunk as used, for the store's
+    /// gc, as does the push of a diff that keeps it; and a lazy one tells a chunk it cannot look
+    /// for from one that is not there.
+    #[test]
+    fn a_local_restore_dates_its_chunks_and_reports_a_failed_look() {
+        let dir = retry_tmpdir("local-look");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("store");
+        let rg = local_registry(&root);
+        let (ext4, view) = (dir.join("img.ext4"), dir.join("img.vk_ro_img"));
+        std::fs::write(&ext4, compressible(2 << 16, 5)).unwrap();
+        push_ext4(&rg, "img", "t", &ext4, "generic-disk").unwrap();
+        let (chunks, total) = fetch_chunks(&rg, "img", "t").unwrap().unwrap();
+        let digest = &chunks[0].digest;
+        let pull = || try_pull_ext4_lazy(&rg, "img", "t", &view, "img", None, None);
+
+        let blob = ["blobs/zstd", "blobs/sha256"]
+            .map(|form| stored_blob(&root, form, &digest[7..]))
+            .into_iter()
+            .find(|blob| blob.is_file())
+            .unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let overlay = dir.join("ovl.qcow2");
+        crate::qcow2::create_overlay(&overlay, &ext4).unwrap();
+        let full = || {
+            let out = dir.join("out.ext4");
+            try_pull_ext4(&rg, "img", "t", &out, "img")
+                .unwrap()
+                .unwrap();
+        };
+        let diff = || {
+            let kind = "generic-disk";
+            push_ext4_diff(&rg, "img", "diff", &overlay, kind, total, &[], &[], &chunks).unwrap();
+        };
+        let uses: [(&str, &dyn Fn()); 3] = [
+            ("lazy", &|| drop(pull().unwrap().unwrap())),
+            ("full", &full),
+            ("diff", &diff),
+        ];
+        for (what, used) in uses {
+            std::fs::File::open(&blob)
+                .and_then(|f| f.set_modified(old))
+                .unwrap();
+            used();
+            assert!(blob.metadata().unwrap().modified().unwrap() > old, "{what}");
+        }
+
+        let shard = blob.parent().unwrap();
+        std::fs::remove_dir_all(shard).unwrap();
+        let missing = format!("{:#}", pull().err().unwrap());
+        assert!(missing.contains("missing from"), "{missing}");
+        // No directory to look in.
+        std::fs::write(shard, b"").unwrap();
+        let failed = format!("{:#}", pull().err().unwrap());
+        assert!(failed.contains("looking at"), "{failed}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A full local restore decodes a chunk named by its zstd frame, which the store may have
     /// compressed again. A lazy restore leaves it to that one, and is refused without a lease.
     #[test]
@@ -8221,8 +8276,7 @@ mod tests {
             std::fs::write(blob, zstd_with_size(&frame).unwrap()).unwrap();
         } else {
             assert_eq!(store.put_blob(&frame).unwrap(), frame_digest);
-            let (_, compressed) = store.find_blob(&frame_digest[7..]).unwrap();
-            assert!(!compressed);
+            assert_eq!(store.blob_codec(&frame_digest[7..]).unwrap(), Some(false));
         }
         let config = serde_json::to_vec(&BundleConfig {
             total_size: raw.len() as u64,
@@ -9623,8 +9677,9 @@ mod tests {
         );
     }
 
-    /// A diff over a parent whose chunks the store no longer has is pushed whole, what was freed
-    /// since left out, or not at all from a snapshot of what the diff alone needs.
+    /// A diff over a parent whose chunks the store has no longer, another being at its path,
+    /// is pushed whole, what was freed since left out, or not at all from a snapshot of what the
+    /// diff alone needs.
     #[test]
     fn a_diff_over_chunks_the_store_lacks_is_pushed_whole_or_refused() {
         let root = crate::testtmp::Scratch::dir("vk-localreg-replaced");

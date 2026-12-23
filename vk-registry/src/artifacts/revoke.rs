@@ -83,7 +83,7 @@ impl Artifacts {
 
     fn revocations_tag(&self) -> Result<Option<String>> {
         let tag = self.store.tag_path(REPOSITORY, CURRENT);
-        match std::fs::read_to_string(&tag) {
+        match tag.read_to_string() {
             Ok(d) => Ok(Some(d.trim().to_string())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", tag.display())),
@@ -183,7 +183,7 @@ impl Artifacts {
         durable::replace(
             &self.store.tag_path(REPOSITORY, CURRENT),
             digest.as_bytes(),
-            &self.store.uploads_dir(),
+            &self.store.uploads()?,
         )?;
         eprintln!(
             "vk-registry: artifacts maintenance {by:?}: revoked sha256 {sha256}, generation {}, \
@@ -253,7 +253,7 @@ impl Artifacts {
             into.extend(self.file(object)?.1.into_iter().map(|c| c.digest));
         }
         // Completed and not published, or published only in what expired.
-        let completed = self.store.root.join("repos/completed");
+        let completed = self.store.root.shown().join("repos/completed");
         for gitlab in super::dirs::subdirs(&completed)? {
             for project in super::dirs::subdirs(&completed.join(&gitlab))? {
                 if self.handing_over() {
@@ -622,19 +622,14 @@ mod tests {
         let root = digest_hex(&big.last().unwrap().digest).unwrap().to_string();
         let completed = staging(&job(1)).completed_repository().unwrap();
         let marker = a.store.repo_blob_path(&completed, &root);
-        let markers = marker
-            .parent()
-            .unwrap()
-            .strip_prefix(&a.store.root)
-            .unwrap();
-        durable::mkdirs(&a.store.root, markers).unwrap();
+        durable::mkdirs(&a.store.root, marker.rel().parent().unwrap()).unwrap();
         durable::create(&marker).unwrap();
         let day = std::time::Duration::from_secs(86_400);
-        super::super::dirs::tests::age(&a.store.root.join("blobs"), 2 * day);
+        super::super::dirs::tests::age(&a.store.root.shown().join("blobs"), 2 * day);
 
         // Its part gone, as a gc between two surveys may leave it: it blocks nothing.
         let part = digest_hex(&big[1].digest).unwrap().to_string();
-        let (path, _) = a.store.find_blob(&part).unwrap();
+        let path = crate::path_of(a.store.find_blob(&part).unwrap().0);
         std::fs::rename(&path, path.with_extension("aside")).unwrap();
         a.revoke(&crate::sha256_hex_raw(b"one"), "ops")
             .unwrap()

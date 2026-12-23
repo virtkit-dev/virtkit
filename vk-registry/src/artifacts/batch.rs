@@ -2292,7 +2292,7 @@ pub(crate) mod tests {
             .store
             .find_blob(digest_hex(&chunks[1].digest).unwrap())
             .unwrap();
-        std::fs::remove_file(path).unwrap();
+        path.unlink().unwrap();
         let r = run(&a, &top("iso"), "", &mine, &grants, &[add("x", &g)]);
         assert_eq!(r, Err(Refused::Missing(vec![chunks[1].digest.clone()])));
         assert!(a.current(&top("iso")).unwrap().is_none());
@@ -2321,7 +2321,7 @@ pub(crate) mod tests {
             let hex = digest_hex(f.strip_prefix("file:").unwrap()).unwrap();
             std::fs::File::options()
                 .write(true)
-                .open(a.store.repo_blob_path(&completed, hex))
+                .open(crate::path_of(a.store.repo_blob_path(&completed, hex)))
                 .unwrap()
                 .set_modified(long_ago)
                 .unwrap();
@@ -3738,9 +3738,11 @@ pub(crate) mod tests {
         let hex = digest_hex(&c).unwrap();
         let three_days = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
         for path in [
-            a.store
-                .repo_blob_path(&staging(9).repository().unwrap(), hex),
-            a.store.find_blob(hex).unwrap().0,
+            crate::path_of(
+                a.store
+                    .repo_blob_path(&staging(9).repository().unwrap(), hex),
+            ),
+            crate::path_of(a.store.find_blob(hex).unwrap().0),
         ] {
             std::fs::File::options()
                 .write(true)
@@ -3787,9 +3789,10 @@ pub(crate) mod tests {
         let bytes = [3u8; 10];
         let d = format!("sha256:{}", crate::sha256_hex_raw(&bytes));
         a.put_chunk(&staging, &d, &bytes).unwrap().unwrap();
-        let marker = a
-            .store
-            .repo_blob_path(&staging.repository().unwrap(), digest_hex(&d).unwrap());
+        let marker = crate::path_of(
+            a.store
+                .repo_blob_path(&staging.repository().unwrap(), digest_hex(&d).unwrap()),
+        );
         let age = |secs: u64| {
             std::fs::File::options()
                 .write(true)
@@ -3918,7 +3921,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_err()
         );
-        super::super::stamp_gc(a.root());
+        super::super::stamp_gc(&a.store);
         assert!(
             a.hold(&staging(2), grow(1), none, now + 20)
                 .unwrap()
@@ -4060,7 +4063,7 @@ pub(crate) mod tests {
             .hold(&staging, grow(25), Usage::default(), now)
             .unwrap()
             .unwrap();
-        super::super::stamp_gc(a2.root());
+        super::super::stamp_gc(&a2.store);
         assert!(
             a2.hold(&staging, grow(1), Usage::default(), now)
                 .unwrap()

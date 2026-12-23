@@ -426,8 +426,9 @@ fn serve_range(store: &Store, hex: &str, range: &str, head: bool) -> Result<Resp
         ));
     };
     // As in `serve_blob`, measure and stream the same open file even if its path is replaced.
-    let mut file =
-        std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let mut file = path
+        .open()
+        .with_context(|| format!("opening {}", path.display()))?;
     let len = if is_zstd {
         crate::zstd_canonical_len(&mut file)
             .with_context(|| format!("measuring the stored blob {digest}"))?

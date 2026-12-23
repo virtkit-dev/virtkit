@@ -373,12 +373,12 @@ pub(crate) struct Link {
 /// Hold the hub link for as long as `serve` runs: wait for an enrollment if there is none,
 /// then apply what the hub last asked and keep a session with it.
 pub fn start(state: Arc<ServerState>, ctx: Facts) -> Result<()> {
-    restore_read_only(&dir(&state.store.root), &state, &ctx.settings);
-    restore_prefix_windows(&dir(&state.store.root), &state, &ctx);
-    restore_flat(&dir(&state.store.root), &state, &ctx)?;
-    restore_token_keys(&dir(&state.store.root), &state, &ctx);
+    restore_read_only(&dir(state.store.root.shown()), &state, &ctx.settings);
+    restore_prefix_windows(&dir(state.store.root.shown()), &state, &ctx);
+    restore_flat(&dir(state.store.root.shown()), &state, &ctx)?;
+    restore_token_keys(&dir(state.store.root.shown()), &state, &ctx);
     tokio::spawn(async move {
-        let root = state.store.root.clone();
+        let root = state.store.root.shown().to_path_buf();
         let mut waiting_said = false;
         let link = loop {
             // Looked up each time: the default store keeps an enrollment an older release left
@@ -1318,7 +1318,7 @@ impl Link {
             mode: self.ctx.mode.to_string(),
             webdav: false,
             upstreams: self.ctx.upstreams.clone(),
-            store: self.state.store.root.display().to_string(),
+            store: self.state.store.root.shown().display().to_string(),
             store_size_bytes: self.state.store.space().map_or(0, |s| s.0),
             config_hash: self.ctx.config_hash.clone(),
             allow: self.ctx.settings.allow.clone(),
@@ -1346,14 +1346,14 @@ impl Link {
             gc_prefixes_incomplete: self.ctx.gc_prefixes.len() > MAX_NAMES,
             hour_windows: true,
             host: Some(vk_peer::host::host()),
-            store_device: vk_peer::host::device(&self.state.store.root)
+            store_device: vk_peer::host::device(self.state.store.root.shown())
                 .map(|(major, minor)| format!("{major}:{minor}")),
             deletes: true,
         }
     }
 
     fn heartbeat(&self) -> Heartbeat {
-        let uploads = std::fs::read_dir(self.state.store.root.join("uploads"))
+        let uploads = std::fs::read_dir(self.state.store.root.shown().join("uploads"))
             .map(|d| {
                 d.flatten()
                     .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
@@ -1370,7 +1370,7 @@ impl Link {
             store_unreadable: free.is_none(),
             mem_available_mib: vk_peer::host::mem_available_mib(),
             usage: vk_peer::host::usage(
-                &vk_peer::host::device(&self.state.store.root)
+                &vk_peer::host::device(self.state.store.root.shown())
                     .into_iter()
                     .collect(),
             ),
@@ -2366,14 +2366,15 @@ mod tests {
         let reason = refusal(&link);
         assert!(!reason.contains("predates"), "{reason}");
         // Its artifact store sharded, it refuses it all the same.
-        let artifacts = link.state.store.root.with_extension("artifacts");
+        let artifacts = link.state.store.root.shown().with_extension("artifacts");
         drop(unsharded);
         let spec = crate::artifacts::ArtifactsSpec {
             root: artifacts.clone(),
             cap: 1 << 30,
             ..Default::default()
         };
-        let opened = crate::artifacts::Artifacts::open(&spec, &link.state.store.root).unwrap();
+        let opened =
+            crate::artifacts::Artifacts::open(&spec, link.state.store.root.shown()).unwrap();
         link.state.store.bind_artifacts(Arc::new(opened)).unwrap();
         let reason = refusal(&link);
         assert!(
@@ -3153,7 +3154,7 @@ mod tests {
             .store
             .bind_flat(ctx.flat.clone(), crate::flat::Use::Serve)
             .unwrap();
-        restore_flat(&dir(&state.store.root), state, ctx).unwrap();
+        restore_flat(&dir(state.store.root.shown()), state, ctx).unwrap();
     }
 
     fn facts(settings: HubSettings, gc_prefixes: Vec<GcPrefix>) -> Facts {

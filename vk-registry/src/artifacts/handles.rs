@@ -38,18 +38,20 @@ pub(super) type Row = serde_json::Value;
 /// digits of its path's sha256, in this process or another.
 const LOCK_STRIPE_DIGITS: usize = 2;
 
-/// Durable, irreversible states such as ticket redemptions, keyed by file and state.
+/// Durable, irreversible states such as ticket redemptions, keyed by file (as its store shows
+/// it) and state.
 /// This process synced each row after writing it or reading it under lock.
 /// Clearing the cache at its limit costs only extra syncs.
 static SETTLED: Mutex<Option<HashSet<(PathBuf, String)>>> = Mutex::new(None);
 const SETTLED_MAX: usize = 1 << 16;
 
-/// Sync the directory `dir`, if there is one: what was removed from it stays removed.
-fn sync_if_there(dir: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(_) => durable::sync_dir(dir),
+/// Sync the directory `dir` below `root`, if there is one: what was removed from it stays
+/// removed.
+fn sync_if_there(root: &vk_fs::Dir, dir: &Path) -> Result<()> {
+    match root.dir(dir) {
+        Ok(dir) => durable::sync_dir(&dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", dir.display())),
+        Err(e) => Err(e).with_context(|| format!("reading {}", root.at(dir))),
     }
 }
 
@@ -108,15 +110,15 @@ fn parse_rows(bytes: &[u8]) -> Result<Vec<Row>> {
 }
 
 impl Artifacts {
+    /// `owner`'s file of `kind`, relative to the store's root.
     pub(super) fn handles_file(&self, kind: &Kind, owner: &DirOwner) -> PathBuf {
-        (self.store.root.join(kind.dir))
+        Path::new(kind.dir)
             .join(&owner.gitlab)
             .join(owner.project_id.to_string())
             .join(format!("{}.json", owner.pipeline))
     }
 
-    fn lock_handles_file(&self, file: &Path) -> Result<[crate::LockGuard; 2]> {
-        let rel = file.strip_prefix(&self.store.root)?;
+    fn lock_handles_file(&self, rel: &Path) -> Result<[crate::LockGuard; 2]> {
         let hash = crate::sha256_hex_raw(rel.as_os_str().as_encoded_bytes());
         let own = format!("{DIR_LOCKS}/handles-{}", &hash[..LOCK_STRIPE_DIGITS]);
         let own = self.store.flock_at(&own, libc::LOCK_EX)?;
@@ -136,12 +138,11 @@ impl Artifacts {
     /// `owner`'s rows of `kind` as kept, expired ones included; none when it has no file.
     pub(super) fn read_handles(&self, kind: &Kind, owner: &DirOwner) -> Result<Vec<Row>> {
         let path = self.handles_file(kind, owner);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                parse_rows(&bytes).with_context(|| format!("the handles in {}", path.display()))
-            }
+        let at = self.store.root.at(&path);
+        match at.read() {
+            Ok(bytes) => parse_rows(&bytes).with_context(|| format!("the handles in {at}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            Err(e) => Err(e).with_context(|| format!("reading {at}")),
         }
     }
 
@@ -153,24 +154,24 @@ impl Artifacts {
 
     fn write_handles_file(&self, path: &Path, rows: &[Row]) -> Result<()> {
         let dir = path.parent().context("a handles file's directory")?;
+        let at = self.store.root.at(path);
         if rows.is_empty() {
-            return match std::fs::remove_file(path) {
+            return match at.unlink() {
                 Ok(()) => {
-                    durable::log::event(durable::log::Event::Removed(path.to_path_buf()))?;
-                    durable::sync_dir(dir)
+                    durable::log::event(durable::log::Event::Removed(
+                        self.store.root.shown().join(path),
+                    ))?;
+                    sync_if_there(&self.store.root, dir)
                 }
                 // Gone already, perhaps by a removal that failed before its sync.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => sync_if_there(dir),
-                Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    sync_if_there(&self.store.root, dir)
+                }
+                Err(e) => Err(e).with_context(|| format!("removing {at}")),
             };
         }
-        let rel = dir.strip_prefix(&self.store.root)?;
-        durable::mkdirs(&self.store.root, rel)?;
-        durable::replace(
-            path,
-            &serde_json::to_vec(rows)?,
-            &self.store.root.join("uploads"),
-        )
+        durable::mkdirs(&self.store.root, dir)?;
+        durable::replace(&at, &serde_json::to_vec(rows)?, &self.store.uploads()?)
     }
 
     /// Under [`Artifacts::lock_handles`], sync the current state before acknowledging it.
@@ -179,13 +180,16 @@ impl Artifacts {
     pub(super) fn settle_handles(&self, kind: &Kind, owner: &DirOwner, kept: bool) -> Result<()> {
         let path = self.handles_file(kind, owner);
         let dir = path.parent().context("a handles file's directory")?;
+        let at = self.store.root.at(&path);
         if kept {
-            return durable::sync_existing(&path);
+            return durable::sync_existing(&at);
         }
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => durable::sync_existing(&path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => sync_if_there(dir),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        match at.stat() {
+            Ok(_) => durable::sync_existing(&at),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                sync_if_there(&self.store.root, dir)
+            }
+            Err(e) => Err(e).with_context(|| format!("reading {at}")),
         }
     }
 
@@ -197,10 +201,10 @@ impl Artifacts {
         gitlab: &str,
         project_id: u64,
     ) -> Result<()> {
-        let dir = (self.store.root.join(kind.dir))
+        let dir = Path::new(kind.dir)
             .join(gitlab)
             .join(project_id.to_string());
-        sync_if_there(&dir)
+        sync_if_there(&self.store.root, &dir)
     }
 
     /// Whether this process knows `owner`'s row of `kind` durable in the state `state` names
@@ -208,7 +212,7 @@ impl Artifacts {
     pub(super) fn settled(&self, kind: &Kind, owner: &DirOwner, state: &str) -> bool {
         let set = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
         (set.as_ref())
-            .is_some_and(|s| s.contains(&(self.handles_file(kind, owner), state.to_string())))
+            .is_some_and(|s| s.contains(&(self.settled_key(kind, owner), state.to_string())))
     }
 
     /// Note that `owner`'s row of `kind` is durable in the state `state` names, one it never
@@ -220,7 +224,13 @@ impl Artifacts {
         if set.len() >= SETTLED_MAX {
             set.clear();
         }
-        set.insert((self.handles_file(kind, owner), state.to_string()));
+        set.insert((self.settled_key(kind, owner), state.to_string()));
+    }
+
+    /// `owner`'s file of `kind` in [`SETTLED`]: as its store shows it, to tell the stores of
+    /// one process apart.
+    fn settled_key(&self, kind: &Kind, owner: &DirOwner) -> PathBuf {
+        self.store.root.shown().join(self.handles_file(kind, owner))
     }
 
     /// Forget what this process knows durable, as one just started does.
@@ -236,17 +246,26 @@ impl Artifacts {
         gitlab: &str,
         project_id: u64,
     ) -> Result<Vec<u64>> {
-        let dir = (self.store.root.join(kind.dir))
+        let dir = Path::new(kind.dir)
             .join(gitlab)
             .join(project_id.to_string());
-        let entries = match std::fs::read_dir(&dir) {
+        let opened = match self.store.root.dir(&dir) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading {}", self.store.root.at(&dir)));
+            }
+        };
+        let entries = match opened.entries() {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading {}", self.store.root.at(&dir)));
+            }
         };
         let mut pipelines = Vec::new();
         for entry in entries {
-            let name = entry?.file_name();
+            let name = entry?.into_name();
             let pipeline = (name.to_str())
                 .and_then(|n| n.strip_suffix(".json"))
                 .and_then(|n| n.parse::<u64>().ok());
@@ -281,19 +300,18 @@ impl Artifacts {
     /// in it can be live still. How many rows went. A file that cannot be swept is left for
     /// the next gc, and the first such failure returned once the others are done.
     pub(super) fn sweep_handles(&self, kind: &Kind, now: u64) -> Result<usize> {
-        let root = self.store.root.join(kind.dir);
-        if !root.is_dir() {
+        if !self
+            .store
+            .root
+            .at(kind.dir)
+            .stat()
+            .is_ok_and(|m| m.is_dir())
+        {
             return Ok(0);
         }
-        let entries = |dir: &Path| -> Result<Vec<PathBuf>> {
-            std::fs::read_dir(dir)
-                .with_context(|| format!("reading {}", dir.display()))?
-                .map(|e| Ok(e?.path()))
-                .collect()
-        };
-        let dirs = |dir: &Path| -> Result<Vec<PathBuf>> {
-            Ok(entries(dir)?.into_iter().filter(|p| p.is_dir()).collect())
-        };
+        let root = PathBuf::from(kind.dir);
+        let entries = |dir: &Path| self.listed(dir, false);
+        let dirs = |dir: &Path| self.listed(dir, true);
         let (mut dropped, mut failed) = (0, None);
         for instance in dirs(&root)? {
             for project in dirs(&instance)? {
@@ -303,7 +321,7 @@ impl Artifacts {
                         Err(e) => {
                             eprintln!(
                                 "vk-registry: artifacts: leaving the handles in {}: {e:#}",
-                                file.display()
+                                self.store.root.at(&file)
                             );
                             failed.get_or_insert(e);
                         }
@@ -319,7 +337,8 @@ impl Artifacts {
 
     fn sweep_handles_file(&self, kind: &Kind, file: &Path, now: u64) -> Result<usize> {
         let _lock = self.lock_handles_file(file)?;
-        let read = match std::fs::read(file) {
+        let at = self.store.root.at(file);
+        let read = match at.read() {
             Ok(bytes) => parse_rows(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => Err(e.into()),
@@ -327,16 +346,15 @@ impl Artifacts {
         let rows = match read {
             Ok(rows) => rows,
             Err(e) => {
-                let written = super::files::mtime(&std::fs::metadata(file)?);
+                let written = super::files::mtime_at(&at.stat()?);
                 if written.saturating_add(kind.longest) >= now {
                     return Err(e.context("not readable"));
                 }
                 eprintln!(
-                    "vk-registry: artifacts: removing the unreadable handles in {}, all \
-                     expired: {e:#}",
-                    file.display()
+                    "vk-registry: artifacts: removing the unreadable handles in {at}, all \
+                     expired: {e:#}"
                 );
-                std::fs::remove_file(file)?;
+                at.unlink()?;
                 return Ok(0);
             }
         };
@@ -424,14 +442,14 @@ mod tests {
             a.write_handles(&KIND, &owner(), &rows).unwrap();
         }
         // The lock is one of a fixed set, whatever the pipeline.
-        let locks: Vec<String> = std::fs::read_dir(a.store.root.join(DIR_LOCKS))
+        let locks: Vec<String> = std::fs::read_dir(a.store.root.shown().join(DIR_LOCKS))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with("handles-"))
             .collect();
         assert_eq!(locks.len(), 1, "{locks:?}");
         assert_eq!(locks[0].len(), "handles-".len() + 2, "{locks:?}");
-        let file = a.handles_file(&KIND, &owner());
+        let file = a.root().join(a.handles_file(&KIND, &owner()));
         let kept = std::fs::read_to_string(&file).unwrap();
         assert!(!kept.contains(&handle) && kept.contains(&key));
         let found = |handle: &str, now| {

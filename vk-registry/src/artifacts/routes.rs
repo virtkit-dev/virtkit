@@ -1985,7 +1985,7 @@ impl ChunkReader {
         let gone = || std::io::Error::other(format!("the chunk {} is gone", next.digest));
         let hex = digest_hex(&next.digest).ok_or_else(gone)?;
         let (path, zstd) = self.artifacts.store.find_blob(hex).ok_or_else(gone)?;
-        let file = std::fs::File::open(&path)?;
+        let file = path.open()?;
         let mut reader: Box<dyn Read + Send + Sync> = if zstd {
             Box::new(crate::zctx::decoder(file)?)
         } else {
@@ -2205,7 +2205,7 @@ mod tests {
         commit(Vec::new());
         let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
         for c in &chunks {
-            let (path, _) = a.store.find_blob(digest_hex(&c.digest).unwrap()).unwrap();
+            let path = crate::path_of(a.store.find_blob(digest_hex(&c.digest).unwrap()).unwrap().0);
             std::fs::File::options()
                 .write(true)
                 .open(path)
@@ -2294,10 +2294,12 @@ mod tests {
         let bytes = b"0123456789ab";
         let chunks = chunked(&a, bytes);
         let blob = |i: usize| {
-            a.store
-                .find_blob(digest_hex(&chunks[i].digest).unwrap())
-                .unwrap()
-                .0
+            crate::path_of(
+                a.store
+                    .find_blob(digest_hex(&chunks[i].digest).unwrap())
+                    .unwrap()
+                    .0,
+            )
         };
         let read = || {
             let shared = a.store.lock_shared().unwrap();

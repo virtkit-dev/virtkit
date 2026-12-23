@@ -36,6 +36,21 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+
+use vk_fs::At;
+
+/// Where `at` is, as a path: tests arrange and inspect stores by path.
+/// The file at `path`, held in its directory, for a test to hand a store.
+#[cfg(test)]
+pub(crate) fn held_at(path: &Path) -> vk_fs::Held {
+    let dir = vk_fs::Dir::open(path.parent().unwrap()).unwrap();
+    Arc::new(dir).hold(path.file_name().unwrap())
+}
+
+#[cfg(test)]
+pub(crate) fn path_of(at: At<'_>) -> PathBuf {
+    at.base().shown().join(at.rel())
+}
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -329,37 +344,41 @@ fn has_compressed_magic(head: &[u8]) -> bool {
 }
 
 /// Check the file header with [`has_compressed_magic`], propagating I/O errors.
-fn already_compressed(path: &Path) -> Result<bool> {
+fn already_compressed(path: &vk_fs::Held) -> Result<bool> {
     use std::io::Read;
-    let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let f = path.open().with_context(|| format!("opening {path}"))?;
     // `read_to_end` on a `take`, not one `read`: a single read may return short even on a
     // longer file, and a truncated header would drop the six-byte xz magic.
     let mut head = Vec::with_capacity(6);
     f.take(6)
         .read_to_end(&mut head)
-        .with_context(|| format!("reading the header of {}", path.display()))?;
+        .with_context(|| format!("reading the header of {path}"))?;
     Ok(has_compressed_magic(&head))
 }
 
 /// zstd `tmp` into a sibling temp file, returning its path — or `None`, having removed it,
 /// when the frame did not come out smaller than the `raw_len` bytes it encodes. Streamed
 /// both ways: this runs on blobs that can be gigabytes.
-fn compress_beside(tmp: &Path, raw_len: u64, frames: StoredFrames) -> Result<Option<PathBuf>> {
+fn compress_beside(
+    tmp: &vk_fs::Held,
+    raw_len: u64,
+    frames: StoredFrames,
+) -> Result<Option<vk_fs::Held>> {
     // Appended, not `with_extension`, which would replace one: two staged blobs whose
     // names differ only past a dot must not race for the same output file. Kept as an
     // `OsString` — a staged name is a file name, not necessarily UTF-8, and a lossy
     // rewrite would point `out` at a different file than `tmp`.
-    let mut name = tmp
-        .file_name()
-        .context("the staged blob has no file name")?
-        .to_os_string();
-    name.push(".zst");
-    let out = tmp.with_file_name(name);
-    let src = std::fs::File::open(tmp).with_context(|| format!("opening {}", tmp.display()))?;
+    // Random past it, so that another process staging under the same name takes another file.
+    let mut name = tmp.name().to_os_string();
+    name.push(format!(".{}.zst", accounts::random_token(16)));
+    let out = tmp.dir().hold(&name);
+    let src = tmp.open().with_context(|| format!("opening {tmp}"))?;
     // Buffered: `io::copy` from a raw `File` would feed the encoder 8 KiB at a time for a
     // blob that can be gigabytes (`hash_zstd_frame` reads the other direction the same way).
     let mut src = std::io::BufReader::new(src);
-    let dst = std::fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?;
+    let dst = out
+        .create_new(0o666)
+        .with_context(|| format!("creating {out}"))?;
     // The pledged size is what puts the decompressed length in the frame header, which is
     // how a HEAD answers with the canonical Content-Length without decompressing (see
     // `zstd_canonical_len`) — the same reason `zstd_with_size` sets it.
@@ -378,7 +397,7 @@ fn compress_beside(tmp: &Path, raw_len: u64, frames: StoredFrames) -> Result<Opt
         Err(e) => {
             // A half-written frame is of no use to anyone; the error is what the caller
             // acts on, so a failure to unlink it is not worth masking that with.
-            let _ = std::fs::remove_file(&out);
+            let _ = out.unlink();
             return Err(e);
         }
     };
@@ -386,7 +405,7 @@ fn compress_beside(tmp: &Path, raw_len: u64, frames: StoredFrames) -> Result<Opt
         return Ok(Some(out));
     }
     // It did not pay. Same reasoning as above for the unlink.
-    let _ = std::fs::remove_file(&out);
+    let _ = out.unlink();
     Ok(None)
 }
 
@@ -429,7 +448,9 @@ pub enum StoredFrames {
 /// in-process build-cache backend (`registry::local`), so both write identical
 /// on-disk state. Cheap to clone-share via `Arc`.
 pub struct Store {
-    root: PathBuf,
+    /// The root, resolved once: the handle's locks and layout are this directory's,
+    /// whatever its path names later.
+    root: Arc<vk_fs::Dir>,
     /// Blobs and membership markers sit in shard directories ([`layout`]).
     sharded: bool,
     /// [`layout::LAYOUT_LOCK`] shared, from before the layout was read for as long as this
@@ -527,10 +548,10 @@ impl Drop for ConnectionCount<'_> {
 /// A digest-verified blob [`Store::stage_promotion`] has decided the storage form of, ready
 /// for [`Store::promote_staged`] to rename into place.
 pub(crate) struct StagedBlob {
-    /// The file to rename into the store.
-    install: PathBuf,
+    /// The file to rename into the store, held in the directory it was staged in.
+    install: vk_fs::Held,
     /// The other staged file the decision left behind, to remove.
-    discard: Option<PathBuf>,
+    discard: Option<vk_fs::Held>,
     /// Whether `install` is a zstd frame rather than the canonical bytes.
     zstd: bool,
 }
@@ -540,16 +561,16 @@ impl StagedBlob {
     /// between staging and promoting. `gc` would sweep `uploads/` eventually anyway, so an
     /// unlink that fails is not worth reporting over whatever made the caller give up.
     pub(crate) fn discard(self) {
-        let _ = std::fs::remove_file(&self.install);
+        let _ = self.install.unlink();
         if let Some(p) = &self.discard {
-            let _ = std::fs::remove_file(p);
+            let _ = p.unlink();
         }
     }
 
     /// Remove any compressed copy, preserving the original staged file.
     fn drop_copy(self) {
         if self.discard.is_some() {
-            let _ = std::fs::remove_file(&self.install);
+            let _ = self.install.unlink();
         }
     }
 }
@@ -561,12 +582,20 @@ impl Store {
     ///
     /// A new store is sharded; one made before shards stays unsharded ([`layout`]).
     pub fn new(root: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let dir = vk_fs::Dir::create_all(&root, 0o777)
+            .with_context(|| format!("creating {}", root.display()))?;
+        Store::new_in(dir)
+    }
+
+    /// [`Store::new`] on the directory `root`, already open: whoever checked it hands on the
+    /// directory it checked, whatever its path names by now.
+    pub fn new_in(root: impl Into<Arc<vk_fs::Dir>>) -> Result<Self> {
+        let root = root.into();
         let lock = layout::lock(&root, layout::Access::Shared)?;
         let sharded = layout::initialise(&root)?;
         for sub in ["blobs/sha256", "blobs/zstd", "uploads/owners", "repos"] {
-            let p = root.join(sub);
-            std::fs::create_dir_all(&p).with_context(|| format!("creating {}", p.display()))?;
+            root.dir_or_create(Path::new(sub), 0o777)
+                .with_context(|| format!("creating {}", root.at(sub)))?;
         }
         Ok(Store::at(root, sharded, lock))
     }
@@ -592,28 +621,43 @@ impl Store {
     /// carry. What the marker decides is whether this store's lockfile is dropped into a
     /// directory that is not one.
     pub fn open(root: &Path) -> Result<Option<Self>> {
-        let marker = root.join("blobs/sha256");
-        match std::fs::metadata(&marker) {
-            Ok(m) if m.is_dir() => {}
+        match vk_fs::Dir::open(root) {
+            Ok(dir) => Store::open_in(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("looking for a store at {}", root.display())),
+        }
+    }
+
+    /// [`Store::open`] on the directory `root`, already open, as [`Store::new_in`] is.
+    pub fn open_in(root: impl Into<Arc<vk_fs::Dir>>) -> Result<Option<Self>> {
+        let root = root.into();
+        let marker = root.at("blobs/sha256");
+        match marker.stat() {
+            Ok(st) if st.is_dir() => {}
+            Ok(st) if st.is_symlink() => {
+                bail!("{marker} is a symbolic link, which no directory of a store may be");
+            }
             // There but not a directory is not a store either.
             Ok(_) => return Ok(None),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("looking for a store at {}", marker.display()));
+                return Err(e).with_context(|| format!("looking for a store at {marker}"));
             }
         }
-        let lock = layout::lock(root, layout::Access::Shared)?;
-        let Some(found) = layout::settled(root)? else {
-            bail!("{}: the store went while it was opened", root.display());
+        let lock = layout::lock(&root, layout::Access::Shared)?;
+        let Some(found) = layout::settled(&root)? else {
+            bail!(
+                "{}: the store went while it was opened",
+                root.shown().display()
+            );
         };
-        let sharded = layout::opens_sharded(root, found)?;
-        Ok(Some(Store::at(root.to_path_buf(), sharded, lock)))
+        let sharded = layout::opens_sharded(root.shown(), found)?;
+        Ok(Some(Store::at(root, sharded, lock)))
     }
 
     /// A handle on the store at `root`, laid out as `sharded` says under `lock`, which
     /// [`Store::new`] and [`Store::open`] took before they read the layout.
-    fn at(root: PathBuf, sharded: bool, lock: vk_fs::LockFile) -> Self {
+    fn at(root: Arc<vk_fs::Dir>, sharded: bool, lock: vk_fs::LockFile) -> Self {
         Store {
             root,
             sharded,
@@ -645,18 +689,10 @@ impl Store {
 
     /// Total and available bytes on the store's filesystem, or `None` if unreadable.
     pub(crate) fn space(&self) -> Option<(u64, u64)> {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(self.root.as_os_str().as_bytes()).ok()?;
-        // SAFETY: `path` is NUL-terminated and outlives the call; `st` is a zeroed out-struct
-        // statvfs fills.
-        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
-            return None;
-        }
-        let frsize = st.f_frsize as u64;
+        let st = self.root.statvfs().ok()?;
         Some((
-            (st.f_blocks as u64).saturating_mul(frsize),
-            (st.f_bavail as u64).saturating_mul(frsize),
+            st.f_blocks.saturating_mul(st.f_frsize),
+            st.f_bavail.saturating_mul(st.f_frsize),
         ))
     }
 
@@ -683,7 +719,7 @@ impl Store {
 
     /// The path of the pool entry `key` names ([`Store::pooled_key`]), in `blobs/zstd` or
     /// `blobs/sha256`.
-    fn pooled_path(&self, zstd: bool, key: &Hex) -> PathBuf {
+    fn pooled_path(&self, zstd: bool, key: &Hex) -> At<'_> {
         match (zstd, key) {
             (true, Hex::Digest(_)) => self.zstd_blob_path(&key.to_string()),
             (false, Hex::Digest(_)) => self.blob_path(&key.to_string()),
@@ -712,7 +748,7 @@ impl Store {
                 layout::Found::Placed => each(e.hex, e.dirent),
                 // A symlink or a directory may stand for markers no listing reads.
                 layout::Found::Misplaced | layout::Found::Odd if strict => {
-                    Err(layout::stray(e, &self.root))
+                    Err(layout::stray(e, self.root.shown()))
                 }
                 _ => Ok(ControlFlow::Continue(())),
             },
@@ -731,7 +767,7 @@ impl Store {
         sub: &str,
         mut each: impl FnMut(&layout::Entry<'_>, bool) -> Result<()>,
     ) -> Result<()> {
-        let dir = self.root.join(sub);
+        let dir = self.root.shown().join(sub);
         layout::each_entry(&dir, layout::Pool::Blobs, self.sharded, true, |e| {
             match e.found {
                 // A name that is not UTF-8 is no file of this store, and has no key to sweep.
@@ -746,7 +782,7 @@ impl Store {
                     each(e, false)?;
                 }
                 layout::Found::Misplaced | layout::Found::Odd => {
-                    return Err(layout::stray(e, &self.root)
+                    return Err(layout::stray(e, self.root.shown())
                         .context("refusing to sweep on marks that would be incomplete"));
                 }
             }
@@ -755,57 +791,80 @@ impl Store {
     }
 
     /// Identity blob: the stored bytes ARE the canonical (digested) bytes.
-    fn blob_path(&self, hex: &str) -> PathBuf {
-        layout::Pool::Blobs.path(&self.root.join("blobs/sha256"), hex, self.sharded)
+    fn blob_path(&self, hex: &str) -> At<'_> {
+        layout::Pool::Blobs.path(self.root.join("blobs/sha256"), hex, self.sharded)
     }
     /// Where request bodies and relayed blobs are staged as they stream in (bounded memory
     /// — layers can be GBs) before [`Store::stage_promotion`] and [`Store::promote_staged`]
     /// install them. Under the store root, so that rename is atomic.
-    pub fn uploads_dir(&self) -> PathBuf {
+    pub fn uploads_dir(&self) -> At<'_> {
         self.root.join("uploads")
     }
     /// Transparently-compressed blob: the stored bytes are a zstd frame; the canonical
     /// (digested) bytes are its decompression (hex = sha256 of the decompressed form).
-    fn zstd_blob_path(&self, hex: &str) -> PathBuf {
-        layout::Pool::Blobs.path(&self.root.join("blobs/zstd"), hex, self.sharded)
+    fn zstd_blob_path(&self, hex: &str) -> At<'_> {
+        layout::Pool::Blobs.path(self.root.join("blobs/zstd"), hex, self.sharded)
     }
     /// Locate a blob by digest hex: `(path, stored_as_zstd)`. Checks the zstd store
     /// then the identity store.
-    pub fn find_blob(&self, hex: &str) -> Option<(PathBuf, bool)> {
+    pub fn find_blob(&self, hex: &str) -> Option<(At<'_>, bool)> {
         // The public readers (`get_blob`, `has_blob`) take a hex their caller may have read
         // out of a manifest: anything else is no blob, rather than a path to follow.
         if !is_blob_hex(hex) {
             return None;
         }
         let z = self.zstd_blob_path(hex);
-        if z.is_file() {
+        if z.is_file().unwrap_or(false) {
             return Some((z, true));
         }
         let p = self.blob_path(hex);
-        p.is_file().then_some((p, false))
+        p.is_file().unwrap_or(false).then_some((p, false))
     }
 
-    /// Whether a stored form of `hex` satisfies `pred`: either, as a write may have refreshed
-    /// one and not the other. Only a missing form is absent ([`Store::locate_blob`]).
-    fn any_form(&self, hex: &str, pred: impl Fn(&Path) -> bool) -> Result<bool> {
+    /// Whether a stored form of `hex` satisfies `pred`, given its inode: either, as a write
+    /// may have refreshed one and not the other. Only a missing form is absent
+    /// ([`Store::locate_blob`]).
+    fn any_form(&self, hex: &str, pred: impl Fn(&vk_fs::Stat) -> bool) -> Result<bool> {
         if !is_blob_hex(hex) {
             return Ok(false);
         }
         for path in [self.zstd_blob_path(hex), self.blob_path(hex)] {
-            match std::fs::metadata(&path) {
-                Ok(m) if m.is_file() && pred(&path) => return Ok(true),
+            match path.stat() {
+                Ok(m) if m.is_file() && pred(&m) => return Ok(true),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("looking at {}", path.display())),
+                Err(e) => return Err(e).with_context(|| format!("looking at {path}")),
             }
         }
         Ok(false)
     }
 
+    /// Whether `hex` is stored as a zstd frame; `None` if it is not stored. Fails, rather than
+    /// answer `None`, on a blob it cannot look at. A use of the blob, as [`Store::has_blob`] is.
+    pub fn blob_codec(&self, hex: &str) -> Result<Option<bool>> {
+        let found = self.locate_blob(hex)?;
+        Ok(found.inspect(|(held, _)| touch(held)).map(|(_, zstd)| zstd))
+    }
+
+    /// Blob `hex` as stored, opened, and whether it is a zstd frame; `None` if it is not
+    /// stored. For a reader of another crate: it is handed the file, not a name to open.
+    /// A use of the blob, as [`Store::has_blob`] is.
+    pub fn open_blob(&self, hex: &str) -> Result<Option<(std::fs::File, bool)>> {
+        let Some((held, zstd)) = self.locate_blob(hex)? else {
+            return Ok(None);
+        };
+        touch(&held);
+        match held.open() {
+            Ok(f) => Ok(Some((f, zstd))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("opening {held}")),
+        }
+    }
+
     /// [`Store::find_blob`] for a reader that must not take a blob it cannot look at for one
     /// that is not there: only a missing file is absent. A shard that cannot be searched is an
     /// error, which would otherwise hide every blob in it from a gc's marks.
-    fn locate_blob(&self, hex: &str) -> Result<Option<(PathBuf, bool)>> {
+    fn locate_blob(&self, hex: &str) -> Result<Option<(At<'_>, bool)>> {
         if !is_blob_hex(hex) {
             return Ok(None);
         }
@@ -813,25 +872,25 @@ impl Store {
             (self.zstd_blob_path(hex), true),
             (self.blob_path(hex), false),
         ] {
-            match std::fs::metadata(&path) {
+            match path.stat() {
                 Ok(m) if m.is_file() => return Ok(Some((path, zstd))),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("looking at {}", path.display())),
+                Err(e) => return Err(e).with_context(|| format!("looking at {path}")),
             }
         }
         Ok(None)
     }
-    fn upload_path(&self, id: &str) -> PathBuf {
+    fn upload_path(&self, id: &str) -> At<'_> {
         self.root.join("uploads").join(id)
     }
     /// Where an upload session's repository is recorded. A subdirectory, not a sidecar
     /// beside the session file: `dir_files` walks only the files directly inside a
     /// directory, so `gc` and `stats` keep counting one entry per upload rather than two.
-    fn upload_owner_path(&self, id: &str) -> PathBuf {
+    fn upload_owner_path(&self, id: &str) -> At<'_> {
         self.root.join("uploads").join("owners").join(id)
     }
-    fn tag_path(&self, name: &str, tag: &str) -> PathBuf {
+    fn tag_path(&self, name: &str, tag: &str) -> At<'_> {
         self.root.join("repos").join(name).join("tags").join(tag)
     }
     /// The length of blob `hex` as served, read from a stored zstd frame's header; `None` for
@@ -840,18 +899,16 @@ impl Store {
         let Some((path, zstd)) = self.locate_blob(hex)? else {
             return Ok(None);
         };
-        let mut f = match std::fs::File::open(&path) {
+        let mut f = match path.open() {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+            Err(e) => return Err(e).with_context(|| format!("opening {path}")),
         };
         if zstd {
             zstd_canonical_len(&mut f).map(Some)
         } else {
             Ok(Some(
-                f.metadata()
-                    .with_context(|| format!("stat {}", path.display()))?
-                    .len(),
+                f.metadata().with_context(|| format!("stat {path}"))?.len(),
             ))
         }
     }
@@ -860,35 +917,67 @@ impl Store {
     /// content-addressed pool shared by every repo, so holding a digest is not the same
     /// as being entitled to it: this is the record that says which repos a blob may be
     /// read through.
-    fn repo_blob_path(&self, name: &str, hex: &str) -> PathBuf {
+    fn repo_blob_path(&self, name: &str, hex: &str) -> At<'_> {
         let dir = self.root.join("repos").join(name).join("blobs");
-        layout::Pool::Markers.path(&dir, hex, self.sharded)
+        layout::Pool::Markers.path(dir, hex, self.sharded)
     }
 
     /// A private staging file under `uploads/` for a request body. A whole blob is
     /// installed by [`Store::stage_promotion`] and [`Store::promote_staged`]; a chunk is
     /// appended to its upload session. One a crash leaves behind is swept with the idle
     /// uploads by [`Store::gc`].
-    pub(crate) fn stage_file(&self) -> Result<(PathBuf, std::fs::File)> {
-        let dir = self.uploads_dir();
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let path = self.upload_path(&format!(
-            "{}-{}-{}",
+    pub(crate) fn stage_file(&self) -> Result<(vk_fs::Held, std::fs::File)> {
+        self.stage_as("", 0o600)
+    }
+
+    /// A staging file under `uploads/`, its name `prefix` and one no other file has: a pid says
+    /// nothing of a process in another pid namespace sharing the store.
+    pub(crate) fn stage_as(&self, prefix: &str, mode: u32) -> Result<(vk_fs::Held, std::fs::File)> {
+        let dir = self.uploads()?;
+        let path = dir.hold(std::ffi::OsStr::new(&format!(
+            "{prefix}{}-{}-{}",
             std::process::id(),
             self.next_upload.fetch_add(1, Ordering::Relaxed),
             accounts::random_token(16),
-        ));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(&path)
-            .with_context(|| format!("creating {}", path.display()))?;
+        )));
+        let file = path
+            .create_new(mode)
+            .with_context(|| format!("creating {path}"))?;
         Ok((path, file))
+    }
+
+    /// The directory `at` is in, made if missing (its mode left to the umask) with the
+    /// directories above it, and held with `at`'s name in it.
+    pub(crate) fn made_parent(&self, at: &At<'_>) -> Result<vk_fs::Held> {
+        let rel = at.rel();
+        let name = rel
+            .file_name()
+            .with_context(|| format!("{at} names no file"))?;
+        let dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(up) => self
+                .root
+                .dir_or_create(up, 0o777)
+                .with_context(|| format!("creating the directory of {at}"))?
+                .into_dir(),
+            None => self.root.try_clone()?,
+        };
+        Ok(Arc::new(dir).hold(name))
+    }
+
+    /// Write `data` at `at` through a staging file beside it, its directory made if missing.
+    fn atomic_write(&self, at: &At<'_>, data: &[u8]) -> Result<()> {
+        write_staged(&self.made_parent(at)?, data)
+    }
+
+    /// `uploads/`, made if missing (its mode left to the umask) and held.
+    pub(crate) fn uploads(&self) -> Result<Arc<vk_fs::Dir>> {
+        let at = self.uploads_dir();
+        Ok(self
+            .root
+            .dir_or_create(at.rel(), 0o777)
+            .with_context(|| format!("creating {at}"))?
+            .into_dir()
+            .into())
     }
 
     /// Whether `repos/<name>` is a directory: a repository, or a path component above one.
@@ -896,7 +985,11 @@ impl Store {
     /// its parents into being as directories.
     pub(crate) fn repo_dir_exists(&self, name: &str) -> bool {
         valid_name(name)
-            && std::fs::symlink_metadata(self.root.join("repos").join(name))
+            && self
+                .root
+                .join("repos")
+                .join(name)
+                .stat()
                 .is_ok_and(|m| m.is_dir())
     }
 
@@ -1009,7 +1102,7 @@ impl Store {
             Ok(s) => s,
             Err(e) => {
                 // Preserve the put error; gc sweeps any staging file left in uploads/.
-                let _ = std::fs::remove_file(&staging);
+                let _ = staging.unlink();
                 return Err(e);
             }
         };
@@ -1035,14 +1128,14 @@ impl Store {
     pub(crate) fn put_staged_file(
         &self,
         tags: &[(&str, &str)],
-        staging: &Path,
+        staging: &vk_fs::Held,
         sha256: &str,
         size: u64,
         title: Option<&str>,
         annotations: &BTreeMap<String, String>,
     ) -> Result<String> {
         let staged = StagedBlob {
-            install: staging.to_path_buf(),
+            install: staging.clone(),
             discard: None,
             zstd: false,
         };
@@ -1078,8 +1171,9 @@ impl Store {
         let Some((path, is_zstd)) = self.find_blob(&hex) else {
             bail!("{name}:{tag}: its blob sha256:{hex} is missing");
         };
-        let file =
-            std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let file = path
+            .open()
+            .with_context(|| format!("opening {}", path.display()))?;
         let reader: Box<dyn std::io::Read + Send> = if is_zstd {
             Box::new(zctx::decoder(file).context("decompressing a stored blob")?)
         } else {
@@ -1100,12 +1194,12 @@ impl Store {
             return None;
         }
         let path = self.tag_path(name, tag);
-        let modified = std::fs::symlink_metadata(&path).ok()?.modified().ok()?;
-        let digest = std::fs::read_to_string(&path).ok()?;
+        let modified = path.stat().ok()?.modified();
+        let digest = path.read_to_string().ok()?;
         Some((tag_hex(&digest)?.to_string(), modified))
     }
 
-    fn manifest_type_path(&self, name: &str, hex: &str) -> PathBuf {
+    fn manifest_type_path(&self, name: &str, hex: &str) -> At<'_> {
         self.root
             .join("repos")
             .join(name)
@@ -1140,7 +1234,7 @@ impl Store {
         // Serialize serving policy changes with publication across all stores in this process.
         static BINDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _binding = BINDING.lock().unwrap_or_else(|e| e.into_inner());
-        let areas = Arc::new(flat::Areas::new(&self.root, bindings, usage)?);
+        let areas = Arc::new(flat::Areas::new(self.root.shown(), bindings, usage)?);
         *self.flat.write().unwrap_or_else(|e| e.into_inner()) = areas;
         Ok(())
     }
@@ -1212,10 +1306,10 @@ impl Store {
                 let z =
                     zctx::compress_stored(raw, self.stored_frames).context("zstd-compressing")?;
                 if z.len() < raw.len() {
-                    return atomic_write(&self.zstd_blob_path(hex), &z);
+                    return self.atomic_write(&self.zstd_blob_path(hex), &z);
                 }
             }
-            atomic_write(&self.blob_path(hex), raw)?;
+            self.atomic_write(&self.blob_path(hex), raw)?;
         }
         Ok(())
     }
@@ -1223,10 +1317,8 @@ impl Store {
     /// Work out how a fully-written, digest-verified file will be stored, doing everything that
     /// needs no lock — [`Store::put_blob_at`]'s streaming counterpart, which never holds a
     /// whole blob in memory. [`Store::promote_staged`] installs the result.
-    pub(crate) fn stage_promotion(&self, hex: &str, tmp: &Path) -> Result<StagedBlob> {
-        let raw_len = std::fs::metadata(tmp)
-            .with_context(|| format!("stat {}", tmp.display()))?
-            .len();
+    pub(crate) fn stage_promotion(&self, hex: &str, tmp: &vk_fs::Held) -> Result<StagedBlob> {
+        let raw_len = tmp.stat().with_context(|| format!("stat {tmp}"))?.size;
         // Racy on purpose — `promote_staged` looks again under the lock. Losing the race
         // only costs a compression pass whose output is then dropped.
         if !self.has_blob(hex)
@@ -1235,12 +1327,12 @@ impl Store {
         {
             return Ok(StagedBlob {
                 install: z,
-                discard: Some(tmp.to_path_buf()),
+                discard: Some(tmp.clone()),
                 zstd: true,
             });
         }
         Ok(StagedBlob {
-            install: tmp.to_path_buf(),
+            install: tmp.clone(),
             discard: None,
             zstd: false,
         })
@@ -1259,11 +1351,11 @@ impl Store {
         // caller acts on the rename, not on the cleanup.
         let drop_discard = || {
             if let Some(p) = &discard {
-                let _ = std::fs::remove_file(p);
+                let _ = p.unlink();
             }
         };
         if self.has_blob(hex) {
-            let _ = std::fs::remove_file(&install);
+            let _ = install.unlink();
             drop_discard();
             return Ok(());
         }
@@ -1272,14 +1364,17 @@ impl Store {
         } else {
             self.blob_path(hex)
         };
-        let installed = std::fs::create_dir_all(dest.parent().unwrap_or_else(|| Path::new(".")))
+        // The shard made or found, and the rename into it, on one held directory.
+        let installed = self
+            .made_parent(&dest)
             .context("creating the blob directory")
-            .and_then(|()| {
-                std::fs::rename(&install, &dest)
+            .and_then(|dest| {
+                install
+                    .rename(&dest)
                     .with_context(|| format!("promoting the blob {hex}"))
             });
         if installed.is_err() {
-            let _ = std::fs::remove_file(&install);
+            let _ = install.unlink();
         }
         drop_discard();
         installed
@@ -1292,8 +1387,9 @@ impl Store {
         let Some((path, is_zstd)) = self.locate_blob(hex)? else {
             return Ok(None);
         };
-        let file =
-            std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let file = path
+            .open()
+            .with_context(|| format!("opening {}", path.display()))?;
         if !is_zstd
             && file
                 .metadata()
@@ -1322,7 +1418,9 @@ impl Store {
         let Some((path, is_zstd)) = self.locate_blob(hex)? else {
             return Ok(None);
         };
-        let stored = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let stored = path
+            .read()
+            .with_context(|| format!("reading {}", path.display()))?;
         if is_zstd {
             return Ok(Some(
                 zctx::decode_all(&stored).context("decompressing a stored blob")?,
@@ -1392,11 +1490,12 @@ impl Store {
         }
         let hex = &digest[7..];
         let dest = self.blob_path(hex);
-        if dest.exists() {
+        match dest.stat() {
             // a re-push is a dedup reference — the usage record the gc grace keys on
-            touch(&dest);
-        } else {
-            atomic_write(&dest, body)?;
+            Ok(st) if st.is_file() => touch(&dest),
+            Ok(_) => bail!("{dest} is not a file"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.atomic_write(&dest, body)?,
+            Err(e) => return Err(e).with_context(|| format!("looking at {dest}")),
         }
         // The sidecar just written *is* this manifest's membership record — its own bytes
         // are ours, so it becomes readable through this repository, and `repo_has_manifest`
@@ -1415,12 +1514,12 @@ impl Store {
         // but so a caller-supplied string is never what is persisted, and so a future reader
         // that skips the filter still cannot serve one.
         let _writes = self.flock_at(MANIFEST_WRITES_LOCK, libc::LOCK_EX)?;
-        atomic_write(
+        self.atomic_write(
             &self.manifest_type_path(name, hex),
             manifest_media_type(ctype).as_bytes(),
         )?;
         if !reference.starts_with("sha256:") {
-            atomic_write(&self.tag_path(name, reference), digest.as_bytes())?;
+            self.atomic_write(&self.tag_path(name, reference), digest.as_bytes())?;
         }
         Ok(digest)
     }
@@ -1440,7 +1539,7 @@ impl Store {
             reference.to_string()
         } else {
             let tag = self.tag_path(name, reference);
-            match std::fs::read_to_string(&tag) {
+            match tag.read_to_string() {
                 Ok(d) => {
                     touch(&tag);
                     d.trim().to_string()
@@ -1452,7 +1551,7 @@ impl Store {
         let Some(hex) = digest_hex(&digest) else {
             return Ok(None);
         };
-        let Ok(data) = std::fs::read(self.blob_path(hex)) else {
+        let Ok(data) = self.blob_path(hex).read() else {
             return Ok(None);
         };
         // Also filtered on read: a sidecar written before this rule existed still holds
@@ -1463,7 +1562,9 @@ impl Store {
         // here, and answering `DEFAULT_MANIFEST_TYPE` would hand a client an
         // image-manifest type for a manifest list. The bytes say what they are, so ask
         // them before falling back; the filter keeps that answer honest too.
-        let ctype = std::fs::read_to_string(self.manifest_type_path(name, hex))
+        let ctype = self
+            .manifest_type_path(name, hex)
+            .read_to_string()
             .ok()
             .map(|s| s.trim().to_string())
             .or_else(|| declared_media_type(&data))
@@ -1490,13 +1591,14 @@ impl Store {
                     return false;
                 }
                 let path = self.tag_path(name, tag);
-                let Ok(digest) = std::fs::read_to_string(&path) else {
+                let Ok(digest) = path.read_to_string() else {
                     return false;
                 };
                 // The same checks `get_manifest` makes: a digest, not a path, and a manifest is
                 // stored uncompressed, so read the identity blob rather than the zstd form
                 // `find_blob` also accepts.
-                let present = tag_hex(&digest).is_some_and(|hex| self.blob_path(hex).is_file());
+                let present = tag_hex(&digest)
+                    .is_some_and(|hex| self.blob_path(hex).is_file().unwrap_or(false));
                 if present {
                     touch(&path);
                 }
@@ -1526,22 +1628,20 @@ impl Store {
             bail!("cannot record blob {hex} in {name}: invalid name or digest");
         }
         let path = self.repo_blob_path(name, hex);
-        if path.is_file() {
+        if path.is_file().unwrap_or(false) {
             return Ok(());
         }
         // Created directly rather than through `atomic_write`: there is no content to
         // tear, and a `.tmp.*` left behind in this directory would never be swept — the
         // gc only recognises 64-hex names here.
-        let Some(dir) = path.parent() else {
-            // Unreachable: `repo_blob_path` always joins at least `repos/<name>/blobs`.
-            // Refuse rather than fall back to a relative path and create it in the cwd.
-            bail!("no parent for the membership marker {}", path.display());
-        };
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        match std::fs::File::create_new(&path) {
+        let path = self.made_parent(&path)?;
+        match path.create_new(0o666) {
             Ok(_) => Ok(()),
             // Another request recorded it first, which is the same outcome.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match path.is_file()? {
+                true => Ok(()),
+                false => bail!("{path} is not a file"),
+            },
             Err(e) => Err(e).with_context(|| format!("recording {}", path.display())),
         }
     }
@@ -1553,14 +1653,21 @@ impl Store {
     /// crate, only the tests use it, hence `#[doc(hidden)]`.
     #[doc(hidden)]
     pub fn repo_has_blob(&self, name: &str, hex: &str) -> bool {
-        valid_name(name) && is_blob_hex(hex) && self.repo_blob_path(name, hex).is_file()
+        valid_name(name)
+            && is_blob_hex(hex)
+            && self.repo_blob_path(name, hex).is_file().unwrap_or(false)
     }
 
     /// Whether `name` holds the manifest `hex`. The `manifests/<hex>` sidecar
     /// [`Store::put_manifest`] already writes per repository *is* this record — a
     /// manifest read by digest is repo-scoped by the same reasoning as a blob read.
     pub(crate) fn repo_has_manifest(&self, name: &str, hex: &str) -> bool {
-        valid_name(name) && is_blob_hex(hex) && self.manifest_type_path(name, hex).is_file()
+        valid_name(name)
+            && is_blob_hex(hex)
+            && self
+                .manifest_type_path(name, hex)
+                .is_file()
+                .unwrap_or(false)
     }
 
     /// Whether `hex` is held by any repository in `candidates`, stopping at the first.
@@ -1575,7 +1682,7 @@ impl Store {
     /// Every repository in `tree` with a membership directory (`manifests/` or `blobs/`), in
     /// walk order, each once.
     fn member_repo_names(&self, tree: &RepoTree) -> Vec<String> {
-        let repos = self.root.join("repos");
+        let repos = self.root.shown().join("repos");
         let mut seen = HashSet::new();
         let mut names = Vec::new();
         self.walk_repo_dirs(tree, MEMBER_SUBDIRS, &mut |d| {
@@ -1596,7 +1703,7 @@ impl Store {
         if !is_blob_hex(hex) {
             return false;
         }
-        let repos = self.root.join("repos");
+        let repos = self.root.shown().join("repos");
         let mut held = false;
         self.walk_repo_dirs(tree, MEMBER_SUBDIRS, &mut |d| {
             let Some(name) = repo_of(&repos, d).filter(|n| readable(n)) else {
@@ -1625,7 +1732,7 @@ impl Store {
         if !valid_name(name) {
             return Vec::new();
         }
-        let dir = self.root.join("repos").join(name).join("tags");
+        let dir = self.root.shown().join("repos").join(name).join("tags");
         let mut tags: Vec<String> = std::fs::read_dir(&dir)
             .ok()
             .into_iter()
@@ -1644,7 +1751,7 @@ impl Store {
     /// is a repository. A directory left in `repos/` by anything else is not one, and
     /// `/browse` renders these, so they do not get to be a row with a link.
     pub(crate) fn repo_names(&self) -> Vec<String> {
-        let repos = self.root.join("repos");
+        let repos = self.root.shown().join("repos");
         self.repo_dirs("tags")
             .0
             .iter()
@@ -1669,7 +1776,7 @@ impl Store {
             if seen.insert(h.to_string()) {
                 let size = self
                     .find_blob(h)
-                    .map(|(p, _)| std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0))
+                    .map(|(p, _)| p.metadata().map(|m| m.len()).unwrap_or(0))
                     .unwrap_or(0);
                 out.push((h.to_string(), size));
             }
@@ -1700,7 +1807,7 @@ impl Store {
         let per = tags
             .iter()
             .map(|tag| {
-                let digest = std::fs::read_to_string(self.tag_path(name, tag)).ok()?;
+                let digest = self.tag_path(name, tag).read_to_string().ok()?;
                 let hex = tag_hex(&digest)?;
                 let mut per_tag = 0u64;
                 for (h, size) in self.manifest_ondisk_blobs(hex)? {
@@ -1727,7 +1834,7 @@ impl Store {
         }
         let _lock = self.lock_shared()?;
         let path = self.tag_path(name, tag);
-        match std::fs::remove_file(&path) {
+        match path.unlink() {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e).with_context(|| format!("removing the tag {}", path.display())),
@@ -1747,7 +1854,7 @@ impl Store {
             bail!("{name:?} names no repository");
         }
         let _lock = self.lock_exclusive()?;
-        let root = vk_fs::open_dir(&self.root)?;
+        let root = vk_fs::open_dir(self.root.shown())?;
         let Some(repos) = subdir_in(root.as_fd(), "repos")? else {
             return Ok(false);
         };
@@ -1805,7 +1912,7 @@ impl Store {
                             bail!(
                                 "{name}/{sub}/{shard}/{n:?} is a marker in another digest's \
                                  shard; refusing to delete {name}: {}",
-                                layout::repair_hint(&self.root)
+                                layout::repair_hint(self.root.shown())
                             );
                         }
                         shards.push((shard.into(), sfd, files));
@@ -1815,7 +1922,7 @@ impl Store {
                         bail!(
                             "{name}/{sub}/{n:?} is a marker outside its shard; refusing to \
                              delete {name}: {}",
-                            layout::repair_hint(&self.root)
+                            layout::repair_hint(self.root.shown())
                         );
                     }
                     names.push(n);
@@ -1889,26 +1996,34 @@ impl Store {
         let _lock = self.lock_shared()?;
         let _writes = self.flock_at(MANIFEST_WRITES_LOCK, libc::LOCK_EX)?;
         let mut dropped = false;
-        let mut remove = |path: &Path| match std::fs::remove_file(path) {
+        let mut remove = |path: &At<'_>| match path.unlink() {
             Ok(()) => {
                 dropped = true;
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+            Err(e) => Err(e).with_context(|| format!("removing {path}")),
         };
-        for tag in self.list_tags(name) {
-            let path = self.tag_path(name, &tag);
-            if std::fs::read_to_string(&path).is_ok_and(|d| d.trim() == reference) {
-                remove(&path)?;
+        // Read and removed in the one directory they are listed in.
+        let tags = self.root.join("repos").join(name).join("tags");
+        match self.root.dir(tags.rel()) {
+            Ok(dir) => {
+                for tag in names_in(&dir) {
+                    let path = dir.at(&tag);
+                    if path.read_to_string().is_ok_and(|d| d.trim() == reference) {
+                        remove(&path)?;
+                    }
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("opening {tags}")),
         }
         remove(&self.manifest_type_path(name, hex))?;
         // Markers also record layers and configs pushed here; deleting them as manifests
         // would break images that use them. Cap the read because the caller chooses the
         // digest.
         let marker = self.repo_blob_path(name, hex);
-        if marker.is_file()
+        if marker.is_file().unwrap_or(false)
             && self
                 .read_blob_capped(hex, MAX_MANIFEST_BYTES)?
                 .and_then(|data| declared_media_type(&data))
@@ -1979,28 +2094,22 @@ impl Store {
         self.flock_at(".files.lock", libc::LOCK_EX)
     }
 
+    /// Lock the store's file `name` with `op`, opened as [`layout::open_lock`] opens it, and
+    /// kept only while its name still binds it ([`layout::still_named`]).
     fn flock_at(&self, name: &str, op: libc::c_int) -> Result<LockGuard> {
-        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
-        let path = self.root.join(name);
-        // Do not truncate or follow a symlink at the lock name. Leave the mode to the umask
-        // for stores shared by a group.
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
+        let at = self.root.at(name);
+        let f = layout::open_lock(&self.root, name, vk_fs::Open::new().write().create(0o666))
+            .with_context(|| format!("opening {at}"))?;
         // SAFETY: the fd is owned by `f`, which the guard keeps alive; flock returns
         // 0 or -1/errno and, without `LOCK_NB`, blocks until the lock is granted.
         if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("locking {}", path.display()));
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {at}"));
         }
+        let file = layout::still_named(&self.root, name, vk_fs::LockFile::new(f))?;
         Ok(LockGuard {
-            _file: vk_fs::LockFile::new(f),
-            root: self.root.clone(),
+            _file: file,
+            root: self.root.shown().to_path_buf(),
         })
     }
 
@@ -2020,10 +2129,11 @@ impl Store {
         static SEQ: AtomicU64 = AtomicU64::new(0);
 
         debug_assert_eq!(
-            held.root, self.root,
+            held.root.as_path(),
+            self.root.shown(),
             "a lease taken under another store's lock"
         );
-        let dir = self.root.join(LEASES_DIR);
+        let dir = self.root.shown().join(LEASES_DIR);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o1777)
@@ -2055,7 +2165,7 @@ impl Store {
         Ok(Lease {
             file: vk_fs::LockFile::new(file),
             path,
-            root: self.root.clone(),
+            root: self.root.shown().to_path_buf(),
         })
     }
 
@@ -2067,7 +2177,7 @@ impl Store {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
 
-        let dir = self.root.join(LEASES_DIR);
+        let dir = self.root.shown().join(LEASES_DIR);
         let mut leased = HashSet::new();
         let entries = match dir_entries_strict(&dir) {
             Err(e)
@@ -2234,11 +2344,23 @@ impl Store {
                 .and_then(|m| now.duration_since(m).ok())
                 .is_some_and(|age| age > window)
         };
+        let idle_at = |at: &At<'_>, window: Duration| {
+            at.stat()
+                .ok()
+                .and_then(|m| now.duration_since(m.modified()).ok())
+                .is_some_and(|age| age > window)
+        };
         let dry_run = policy.dry_run;
         let remove = |path: &Path| -> Result<()> {
             if !dry_run {
                 std::fs::remove_file(path)
                     .with_context(|| format!("removing {}", path.display()))?;
+            }
+            Ok(())
+        };
+        let remove_at = |at: &At<'_>| -> Result<()> {
+            if !dry_run {
+                at.unlink().with_context(|| format!("removing {at}"))?;
             }
             Ok(())
         };
@@ -2256,12 +2378,8 @@ impl Store {
             .iter()
             .map(|(seen, _)| (seen.path.clone(), (seen.bytes.clone(), seen.mtime)))
             .collect();
-        let drops_done = spells.run(
-            Phase::Drops,
-            &mut plan,
-            &idle,
-            drops,
-            |plan, _, (seen, capped)| {
+        let drops_done =
+            spells.run(Phase::Drops, &mut plan, drops, |plan, _, (seen, capped)| {
                 plan.dropping.remove(&seen.path);
                 if !seen.unchanged() {
                     // A read updates the tag's mtime alone. Force the next spell to
@@ -2282,8 +2400,7 @@ impl Store {
                     report.tags_dropped += 1;
                 }
                 Ok(())
-            },
-        )?;
+            })?;
         if drops_done == Done::Short {
             return Ok(spells.short(report));
         }
@@ -2298,12 +2415,11 @@ impl Store {
         let swept_all = spells.run(
             Phase::Sweep,
             &mut plan,
-            &idle,
             candidates,
             |plan, leased, (zstd, hex)| {
                 let name = hex.to_string();
                 let blob = self.pooled_path(zstd, &hex);
-                if plan.marked.contains(&hex) || !idle(&blob, policy.grace) {
+                if plan.marked.contains(&hex) || !idle_at(&blob, policy.grace) {
                     if dry_run {
                         survivors.insert(hex);
                     }
@@ -2318,7 +2434,7 @@ impl Store {
                     }
                 } else {
                     let bytes = disk_bytes(&blob);
-                    match remove(&blob) {
+                    match remove_at(&blob) {
                         Ok(()) => {
                             report.bytes_freed += bytes;
                             report.blobs_dropped += 1;
@@ -2327,7 +2443,7 @@ impl Store {
                             }
                         }
                         // Gone since the listing: another pass took it.
-                        Err(_) if !blob.exists() => {}
+                        Err(_) if !blob.exists().unwrap_or(false) => {}
                         Err(e) => return Err(e),
                     }
                 }
@@ -2392,18 +2508,18 @@ impl Store {
             }
         }
         last.extend(
-            dir_files(&self.root.join("uploads"))
+            dir_files(&self.root.shown().join("uploads"))
                 .into_iter()
                 .map(Last::Upload),
         );
         last.extend(
-            dir_files(&self.root.join("uploads").join("owners"))
+            dir_files(&self.root.shown().join("uploads").join("owners"))
                 .into_iter()
                 .map(Last::Owner),
         );
         // Remove children before parents so both can disappear in one pass.
         last.extend(self.repo_tree_dirs().into_iter().map(Last::Dir));
-        let last_done = spells.run(Phase::Last, &mut plan, &idle, last, |plan, _, item| {
+        let last_done = spells.run(Phase::Last, &mut plan, last, |plan, _, item| {
             match item {
                 Last::Sidecar(sidecar) => {
                     let Some((hex, rooted)) = plan.sidecars.get(&sidecar) else {
@@ -2437,7 +2553,7 @@ impl Store {
                     {
                         // One syscall, not `exists()` then `remove`: the same path resolved
                         // twice is a race, and a binding already gone is success here.
-                        remove_if_present(&self.upload_owner_path(id))?;
+                        remove_at_if_present(&self.upload_owner_path(id))?;
                     }
                     remove(&upload)?;
                     report.uploads_dropped += 1;
@@ -2452,7 +2568,7 @@ impl Store {
                     let orphaned = owner
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .is_none_or(|id| !self.upload_path(id).is_file());
+                        .is_none_or(|id| !self.upload_path(id).is_file().unwrap_or(false));
                     if orphaned && owner.is_file() && idle(&owner, policy.grace) {
                         remove(&owner)?;
                     }
@@ -2524,7 +2640,7 @@ impl Store {
             !idle(tag, window)
         };
         let windows = self.prefix_windows();
-        let repos = self.root.join("repos");
+        let repos = self.root.shown().join("repos");
 
         let mut plan = GcPlan::default();
         let mut kept_tags: Vec<KeptTag> = Vec::new();
@@ -2654,7 +2770,7 @@ impl Store {
                     // Another repository's manifest is none of this pass's to drop, however
                     // long it has gone untagged: a push by digest alone leaves just that.
                     || !scoped
-                    || self.any_form(hex, |blob| !idle(blob, grace))?;
+                    || self.any_form(hex, |blob| !idle_since(now, blob, grace))?;
                 if rooted {
                     roots.insert(hex.to_string());
                 }
@@ -2741,12 +2857,7 @@ impl Store {
     /// made. New tags, repointed tags and tags kept after a use all root their content.
     /// New or updated sidecars root manifests outside the pass's scope or still within the
     /// grace window. A dry run treats dropped tags as gone.
-    fn refresh_mark(
-        &self,
-        policy: &GcPolicy,
-        plan: &mut GcPlan,
-        idle: &dyn Fn(&Path, Duration) -> bool,
-    ) -> Result<()> {
+    fn refresh_mark(&self, policy: &GcPolicy, plan: &mut GcPlan) -> Result<()> {
         let (tags_dirs, man_dirs) = self.gc_dirs()?;
         let mut roots: HashSet<String> = plan.unread.clone();
         for tags_dir in tags_dirs {
@@ -2802,7 +2913,9 @@ impl Store {
                 if entry.1 {
                     continue;
                 }
-                let rooted = !scoped || self.any_form(&hex, |blob| !idle(blob, policy.grace))?;
+                let now = self.gc_now();
+                let rooted =
+                    !scoped || self.any_form(&hex, |blob| !idle_since(now, blob, policy.grace))?;
                 if rooted {
                     entry.1 = true;
                     roots.insert(hex);
@@ -2818,7 +2931,7 @@ impl Store {
         policy
             .repository
             .as_ref()
-            .is_none_or(|r| dir == self.root.join("repos").join(r).join(kind))
+            .is_none_or(|r| dir == self.root.shown().join("repos").join(r).join(kind))
     }
 
     /// The size phase of [`Store::gc_with`], after the age phase and before the mark: drop the
@@ -2881,7 +2994,7 @@ impl Store {
                 let Some(hex) = sidecar.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !scoped || self.any_form(hex, |blob| fresh(blob))? {
+                if !scoped || self.any_form(hex, |blob| !idle_since(now, blob, policy.grace))? {
                     fixed_roots.insert(hex.to_string());
                 }
             }
@@ -3069,7 +3182,7 @@ impl Store {
         ] {
             // A report: a listing cut short under-reports rather than failing it.
             let _ = layout::each_entry(
-                &self.root.join(sub),
+                &self.root.shown().join(sub),
                 layout::Pool::Blobs,
                 self.sharded,
                 true,
@@ -3082,7 +3195,7 @@ impl Store {
                 },
             );
         }
-        for up in dir_files(&self.root.join("uploads")) {
+        for up in dir_files(&self.root.shown().join("uploads")) {
             s.uploads += 1;
             s.upload_bytes += std::fs::metadata(&up).map(|m| m.len()).unwrap_or(0);
         }
@@ -3091,7 +3204,7 @@ impl Store {
         // subdirectories. `blobs/` counts — a pull-through cache serving tag pulls holds
         // membership records and nothing else (a relayed tag manifest is never persisted),
         // and reporting it as no repositories at all would hide every one of those inodes.
-        let base = self.root.join("repos");
+        let base = self.root.shown().join("repos");
         let mut repo_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         // `stats` reports; it deletes nothing, so an incomplete walk here only
         // under-reports and is not worth failing the command for.
@@ -3108,7 +3221,7 @@ impl Store {
             if seen.insert(hex.to_string())
                 && let Some((path, _)) = self.find_blob(hex)
             {
-                s.referenced_ondisk += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                s.referenced_ondisk += path.metadata().map(|m| m.len()).unwrap_or(0);
             }
         };
         for repo_dir in repo_dirs {
@@ -3241,7 +3354,7 @@ impl Store {
     /// name components and include their immediate children. Resolve every name from an open
     /// parent without following symlinks, and skip the contents of layout directories.
     fn repo_tree_dirs(&self) -> Vec<Vec<std::ffi::OsString>> {
-        let Ok(root) = vk_fs::open_dir_nofollow(&self.root.join("repos")) else {
+        let Ok(root) = vk_fs::open_dir_nofollow(&self.root.shown().join("repos")) else {
             return Vec::new();
         };
         let mut dirs = Vec::new();
@@ -3291,7 +3404,7 @@ impl Store {
         let Some((name, parents)) = comps.split_last() else {
             return Ok(());
         };
-        let Ok(root) = vk_fs::open_dir_nofollow(&self.root.join("repos")) else {
+        let Ok(root) = vk_fs::open_dir_nofollow(&self.root.shown().join("repos")) else {
             return Ok(());
         };
         let Ok(parent) = open_below(root.as_fd(), parents) else {
@@ -3309,7 +3422,7 @@ impl Store {
         kinds: &[&str],
         visit: &mut dyn FnMut(&Path) -> ControlFlow<()>,
     ) -> Option<PathBuf> {
-        let repos = self.root.join("repos");
+        let repos = self.root.shown().join("repos");
         let (start, start_depth) = match tree {
             RepoTree::All | RepoTree::OutsideFiles => (repos.clone(), 0usize),
             RepoTree::Files => (repos.join(vk_hub_proto::token::FILES_REPO), 1),
@@ -3841,7 +3954,6 @@ impl Spells<'_> {
         &mut self,
         phase: Phase,
         plan: &mut GcPlan,
-        idle: &dyn Fn(&Path, Duration) -> bool,
         items: Vec<T>,
         mut work: impl FnMut(&mut GcPlan, &HashSet<String>, T) -> Result<()>,
     ) -> Result<Done> {
@@ -3855,7 +3967,7 @@ impl Spells<'_> {
                 return Ok(Done::Short);
             };
             self.taken += 1;
-            self.store.refresh_mark(self.policy, plan, idle)?;
+            self.store.refresh_mark(self.policy, plan)?;
             let leased = self.store.leased_blobs(self.policy.dry_run)?;
             // Timed from here: what the refresh took does not shorten the batch.
             let started = Instant::now();
@@ -4515,16 +4627,22 @@ pub struct LockGuard {
 
 /// The space the file at `path` takes on disk, in bytes: its allocated blocks, the figure the
 /// gc frees and its size phase weighs. 0 when it cannot be read.
-fn disk_bytes(path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).map_or(0, |m| m.blocks().saturating_mul(512))
+/// Whether `m` was last modified past `window` before `now`. A time in the future reads as
+/// fresh: never delete on uncertain evidence.
+fn idle_since(now: SystemTime, m: &vk_fs::Stat, window: Duration) -> bool {
+    now.duration_since(m.modified())
+        .is_ok_and(|age| age > window)
+}
+
+fn disk_bytes(at: &At<'_>) -> u64 {
+    at.stat().map_or(0, |m| m.blocks.saturating_mul(512))
 }
 
 /// Bump a file's mtime to now — the usage record [`Store::gc`] reads (blob: last
 /// written or dedup-referenced; tag: last used). Best-effort: a failed touch only
 /// ages the entry early.
-fn touch(path: &Path) {
-    let _ = std::fs::File::open(path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+fn touch(path: &At<'_>) {
+    let _ = path.touch();
 }
 
 /// Connections waiting to be accepted, capped by `net.core.somaxconn`.
@@ -5158,7 +5276,7 @@ fn announce(listener: &TcpListener, state: &ServerState) {
         eprintln!(
             "{}",
             banner(
-                &state.store.root,
+                state.store.root.shown(),
                 state.upstreams.len(),
                 state.tls.is_some(),
                 addr
@@ -6056,7 +6174,10 @@ async fn route(req: Request<Incoming>, state: Arc<ServerState>) -> Result<Respon
                 // The body of an empty session is the whole blob: hash raw bytes on receipt
                 // so it needs no second hash pass. A final chunk is hashed with its session,
                 // and a zstd upload by the digest of its decoded bytes.
-                let whole = std::fs::metadata(store.upload_path(after)).is_ok_and(|m| m.len() == 0);
+                let whole = store
+                    .upload_path(after)
+                    .metadata()
+                    .is_ok_and(|m| m.is_empty());
                 let body = stage_body(&store, req.into_body(), whole && !put_is_zstd).await?;
                 let (name, id) = (name.to_string(), after.to_string());
                 // Publishing takes the store lock: see `LOCK_WAITERS`.
@@ -6265,9 +6386,9 @@ fn start_upload(store: &Store, name: &str) -> Result<Response<Body>> {
     // Remember which repository this session was authorized for: the caller is checked
     // against `name` at every step, so a session started in a repo the caller may write
     // must not be finishable into one it may not.
-    create_private(&store.upload_owner_path(&id), name.as_bytes())
+    create_private(store, &store.upload_owner_path(&id), name.as_bytes())
         .context("recording the upload's repository")?;
-    create_private(&store.upload_path(&id), b"").context("creating the upload file")?;
+    create_private(store, &store.upload_path(&id), b"").context("creating the upload file")?;
     accepted_upload(name, &id, 0)
 }
 
@@ -6280,14 +6401,25 @@ fn start_upload(store: &Store, name: &str) -> Result<Response<Body>> {
 /// every OCI client already does with a `BLOB_UPLOAD_UNKNOWN`. `start_upload` writes the
 /// binding before the session, so there is no window in which a live session has none.
 fn upload_is_for(store: &Store, id: &str, name: &str) -> bool {
-    std::fs::read(store.upload_owner_path(id)).is_ok_and(|recorded| recorded == name.as_bytes())
+    owner_is(&store.upload_owner_path(id), name)
+}
+
+fn owner_is(owner: &At<'_>, name: &str) -> bool {
+    owner
+        .read()
+        .is_ok_and(|recorded| recorded == name.as_bytes())
+}
+
+/// The repository binding of `session`, in the `uploads/` it is held in.
+fn owner_of(session: &vk_fs::Held) -> At<'_> {
+    session.dir().at("owners").join(session.name())
 }
 
 /// What [`lock_upload`] found of an upload session.
 enum UploadSession {
     /// The session's file, opened for appending and held under an exclusive `flock` until
     /// it is dropped.
-    Held(vk_fs::LockFile),
+    Held(vk_fs::LockFile, vk_fs::Held),
     /// Another request holds it: a PATCH appending, or a finalization verifying and
     /// promoting it.
     Busy,
@@ -6307,13 +6439,16 @@ enum UploadSession {
 /// held, the descriptor is still the session only if the inode at the session's path is the
 /// one it opened; a finished session's path is gone, or names another session.
 fn lock_upload(store: &Store, id: &str) -> Result<UploadSession> {
-    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
-    let path = store.upload_path(id);
-    let file = match std::fs::OpenOptions::new().append(true).open(&path) {
+    let path = match store.upload_path(id).pin_parent() {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UploadSession::Gone),
+        Err(e) => return Err(e).with_context(|| format!("opening the upload {id}")),
+    };
+    let file = match path.open_with(vk_fs::Open::new().append()) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UploadSession::Gone),
-        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("opening {path}")),
     };
     #[cfg(test)]
     upload_hooks::opened(id);
@@ -6324,17 +6459,14 @@ fn lock_upload(store: &Store, id: &str) -> Result<UploadSession> {
         if e.kind() == std::io::ErrorKind::WouldBlock {
             return Ok(UploadSession::Busy);
         }
-        return Err(e).with_context(|| format!("locking {}", path.display()));
+        return Err(e).with_context(|| format!("locking {path}"));
     }
     let file = vk_fs::LockFile::new(file);
-    let held = file.metadata().context("reading the locked upload")?;
-    let live = match std::fs::metadata(&path) {
-        Ok(m) => m.dev() == held.dev() && m.ino() == held.ino(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
+    let live = path
+        .binds(&*file)
+        .with_context(|| format!("reading {path}"))?;
     Ok(if live {
-        UploadSession::Held(file)
+        UploadSession::Held(file, path)
     } else {
         UploadSession::Gone
     })
@@ -6471,36 +6603,40 @@ fn append_to_upload(
 /// Append a staged body. If rollback fails, invalidate the session so a retry cannot
 /// duplicate bytes from a partial append.
 fn append_staged(
-    store: &Store,
-    id: &str,
+    upload: &vk_fs::Held,
     session: &mut vk_fs::LockFile,
     body: &StagedBody,
 ) -> Result<()> {
     let path = body.staging.path();
-    let mut src =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut src = path.open().with_context(|| format!("opening {path}"))?;
     append_to_upload(session, &mut src).map_err(|e| {
         if e.partial {
-            remove_upload(store, id);
+            remove_upload(upload, session);
         }
         e.error
     })
 }
 
-/// Remove upload session `id` and its repository binding.
-fn remove_upload(store: &Store, id: &str) {
-    let _ = std::fs::remove_file(store.upload_path(id));
-    let _ = std::fs::remove_file(store.upload_owner_path(id));
+/// Remove the upload session `upload`, locked as `session`, and its repository binding, where
+/// they were opened: a session promoted has left its binding alone, and one put at its name
+/// since keeps its own.
+fn remove_upload(upload: &vk_fs::Held, session: &vk_fs::LockFile) {
+    if upload.binds(&**session).unwrap_or(false) {
+        let _ = upload.unlink();
+    }
+    if !upload.exists().unwrap_or(true) {
+        let _ = owner_of(upload).unlink();
+    }
 }
 
-/// sha256 hex of the file at `path`, streamed.
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+/// sha256 hex of the file `path`, streamed.
+fn sha256_file(path: &vk_fs::Held) -> Result<String> {
+    let mut f = path.open().with_context(|| format!("opening {path}"))?;
     let mut hasher = Sha256::new();
     let mut chunk = chunks::CHUNKS.take();
     while chunk
         .fill(&mut f)
-        .with_context(|| format!("reading {}", path.display()))?
+        .with_context(|| format!("reading {path}"))?
         > 0
     {
         hasher.update(&chunk);
@@ -6575,12 +6711,12 @@ fn patch_upload(
     if let Some(refusal) = upload_unknown(store, name, id) {
         return Ok(refusal);
     }
-    let mut f = match lock_upload(store, id)? {
-        UploadSession::Held(f) => f,
+    let (mut f, upload) = match lock_upload(store, id)? {
+        UploadSession::Held(f, upload) => (f, upload),
         refused => return Ok(upload_refused(refused, id)),
     };
     if let Some(body) = &body {
-        append_staged(store, id, &mut f, body)?;
+        append_staged(&upload, &mut f, body)?;
     }
     let size = f.metadata()?.len();
     accepted_upload(name, id, size)
@@ -6617,12 +6753,11 @@ fn finish_upload(
     // between the hash and the rename, nor through a descriptor into the promoted blob.
     // A busy session is refused, not waited for, as a PATCH is (see `lock_upload`): a second
     // finalization of one session would otherwise park a thread for the whole of the first.
-    let mut session = match lock_upload(store, id)? {
-        UploadSession::Held(f) => f,
+    let (mut session, upload) = match lock_upload(store, id)? {
+        UploadSession::Held(f, upload) => (f, upload),
         refused => return Ok(upload_refused(refused, id)),
     };
     let hex = digest.trim_start_matches("sha256:").to_string();
-    let upload = store.upload_path(id);
 
     // In an empty session, the staged body is the whole blob. Use it directly and reuse
     // its digest if available. In a nonempty session, the body is the final chunk.
@@ -6638,20 +6773,20 @@ fn finish_upload(
         Some(staged) if before == 0 => {
             hashed_already = staged.sha256.clone();
             in_session = false;
-            staged.staging.path().to_path_buf()
+            staged.staging.path().clone()
         }
         Some(staged) => {
-            append_staged(store, id, &mut session, staged).context("appending the final chunk")?;
+            append_staged(&upload, &mut session, staged).context("appending the final chunk")?;
             appended = true;
-            upload
+            upload.clone()
         }
-        None => upload,
+        None => upload.clone(),
     };
     // Undo the final append before a retry can duplicate it. Invalidate the session
     // if rollback fails.
     let unappend = |session: &vk_fs::LockFile| {
         if appended && session.set_len(before).is_err() {
-            remove_upload(store, id);
+            remove_upload(&upload, session);
         }
     };
 
@@ -6662,7 +6797,11 @@ fn finish_upload(
     // is client-controlled and expands without bound, so materialising it is a one-request
     // memory exhaustion. A raw upload *is* its canonical form.
     let hashed = if body_is_zstd {
-        hash_zstd_frame(&whole).map(|frame| frame.map(|(hex, _)| hex))
+        whole
+            .open()
+            .with_context(|| format!("opening {whole}"))
+            .and_then(|f| hash_zstd_frame(f, &whole))
+            .map(|frame| frame.map(|(hex, _)| hex))
     } else if hashed_already.is_some() {
         Ok(hashed_already)
     } else {
@@ -6679,7 +6818,7 @@ fn finish_upload(
     // the client's request is wrong, not this server, so it is a 400 rather than a 500 —
     // and the session goes, so a retry cannot append onto a body already found bad.
     if hashed.as_deref() != Some(hex.as_str()) {
-        remove_upload(store, id);
+        remove_upload(&upload, &session);
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "DIGEST_INVALID",
@@ -6717,9 +6856,9 @@ fn finish_upload(
     };
     // Recheck the binding under the store lock. An intervening idle-session sweep
     // removes both the session and its binding.
-    if !upload_is_for(store, id, name) {
+    if !owner_is(&owner_of(&upload), name) {
         staged.discard();
-        remove_upload(store, id);
+        remove_upload(&upload, &session);
         return Ok(error_response(
             StatusCode::NOT_FOUND,
             "BLOB_UPLOAD_UNKNOWN",
@@ -6734,7 +6873,7 @@ fn finish_upload(
     // Promotion consumes its files even when it fails, so a session that held the blob is
     // gone either way. An empty one whose blob was the staged body outlives a failure.
     if published.is_ok() || in_session {
-        remove_upload(store, id);
+        remove_upload(&upload, &session);
     }
     published?;
 
@@ -6813,8 +6952,9 @@ pub(crate) fn serve_blob(
     // content over it, between two resolutions of one path. The fd also pins the inode for the
     // whole response — every writer here reaches a blob path by `rename`, never by truncating in
     // place, so an in-flight stream keeps serving what it opened even once `gc` has swept the name.
-    let mut file =
-        std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let mut file = path
+        .open()
+        .with_context(|| format!("opening {}", path.display()))?;
     let len = if decode {
         zstd_canonical_len(&mut file)
             .with_context(|| format!("measuring the stored blob {digest}"))?
@@ -7509,9 +7649,26 @@ fn open_below(
     Ok(dir)
 }
 
+/// The names in `dir` that are UTF-8, those that can be read.
+fn names_in(dir: &vk_fs::Dir) -> Vec<String> {
+    dir.entries()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.into_name().into_string().ok())
+        .collect()
+}
+
 /// Remove `path`, treating "it was not there" as success — one resolution, where an
 /// `exists()` test followed by a `remove` would be two and could lose the race between
 /// them.
+fn remove_at_if_present(at: &At<'_>) -> Result<()> {
+    match at.unlink() {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {at}")),
+    }
+}
+
 fn remove_if_present(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -7524,24 +7681,15 @@ fn remove_if_present(path: &Path) -> Result<()> {
 /// `write`, so a path that is already a file (or a symlink to one) is an error instead of
 /// something this server writes through, and the mode is set at creation rather than in a
 /// second call with a window in between.
-fn create_private(path: &Path, data: &[u8]) -> Result<()> {
+fn create_private(store: &Store, path: &At<'_>, data: &[u8]) -> Result<()> {
     use std::io::Write;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-        .with_context(|| format!("creating {}", path.display()))?
+    store
+        .made_parent(path)?
+        .create_new(0o600)
+        .with_context(|| format!("creating {path}"))?
         .write_all(data)
-        .with_context(|| format!("writing {}", path.display()))
+        .with_context(|| format!("writing {path}"))
 }
 
 /// Ceiling on the canonical (decompressed) size of a *pushed* blob. A zstd frame is a
@@ -7560,19 +7708,21 @@ const MAX_CANONICAL_BLOB: u64 = 64 << 30;
 /// [`zstd_canonical_len`]), so a frame whose header and body disagree, or a concatenation
 /// of frames whose first header speaks only for itself, would make `HEAD` and `GET`
 /// contradict each other about a blob this server had certified.
-fn hash_zstd_frame(path: &Path) -> Result<Option<(String, u64)>> {
+fn hash_zstd_frame(
+    mut f: std::fs::File,
+    path: &dyn std::fmt::Display,
+) -> Result<Option<(String, u64)>> {
     use std::io::Read;
 
-    let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut head = Vec::with_capacity(ZSTD_HEADER_MAX);
     f.by_ref()
         .take(ZSTD_HEADER_MAX as u64)
         .read_to_end(&mut head)
-        .with_context(|| format!("reading the zstd header of {}", path.display()))?;
+        .with_context(|| format!("reading the zstd header of {path}"))?;
     let Some(declared) = zstd_frame_len(&head).filter(|n| *n <= MAX_CANONICAL_BLOB) else {
         return Ok(None);
     };
-    std::io::Seek::rewind(&mut f).with_context(|| format!("rewinding {}", path.display()))?;
+    std::io::Seek::rewind(&mut f).with_context(|| format!("rewinding {path}"))?;
 
     // Multi-frame, like the `decode_all` the read path serves with, so `total` counts what
     // a reader would actually get.
@@ -7676,13 +7826,18 @@ fn tag_record_at(dir: std::os::fd::BorrowedFd<'_>, name: &std::ffi::OsStr) -> bo
 
 /// Write `data` to `path` atomically (temp sibling + rename), so a concurrent reader
 /// — or another server sharing this store — never observes a partial file.
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+fn write_staged(path: &vk_fs::Held, data: &[u8]) -> Result<()> {
+    use std::io::Write;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".tmp.{}.{seq}", std::process::id()));
-    std::fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    let tmp = path.dir().hold(std::ffi::OsStr::new(&format!(
+        ".tmp.{}.{seq}",
+        std::process::id()
+    )));
+    tmp.create_new(0o666)
+        .and_then(|mut f| f.write_all(data))
+        .with_context(|| format!("writing {tmp}"))?;
+    tmp.rename(path)
+        .with_context(|| format!("renaming into {path}"))?;
     Ok(())
 }
 
@@ -7968,20 +8123,20 @@ fn gc_to(
     writeln!(
         out,
         "{cmd}: gc {}: {}",
-        store.root.display(),
+        store.root.shown().display(),
         r.dropped(dry_run)
     )?;
     writeln!(
         out,
         "{cmd}: gc {}: held the store lock exclusive for {} ms at most",
-        store.root.display(),
+        store.root.shown().display(),
         r.longest_hold.as_millis()
     )?;
     if r.blobs_leased > 0 {
         writeln!(
             out,
             "{cmd}: gc {}: kept {} leased blob(s) ({:.1} MiB) that running builds read",
-            store.root.display(),
+            store.root.shown().display(),
             r.blobs_leased,
             r.bytes_leased as f64 / f64::from(1u32 << 20),
         )?;
@@ -7996,7 +8151,7 @@ fn gc_to(
         flat::Use::Collect
     };
     store.bind_flat(flat, usage)?;
-    let at = store.root.display();
+    let at = store.root.shown().display();
     if dry_run {
         for a in store.flat().usage() {
             let what = match a.usage {
@@ -8069,7 +8224,7 @@ fn status_to(
     let s = store.stats()?;
     let blobs = s.identity_blobs + s.zstd_blobs;
     let blob_bytes = s.identity_bytes + s.zstd_bytes;
-    writeln!(out, "{cmd}: {}", store.root.display())?;
+    writeln!(out, "{cmd}: {}", store.root.shown().display())?;
     writeln!(
         out,
         "  Stored blobs:       {} ({} files)",
@@ -9397,7 +9552,7 @@ mod tests {
         // A store that is there is opened as usual — the report is skipped for absence,
         // not for being empty.
         let store = Store::new(dir.clone()).unwrap();
-        assert!(Store::open(&store.root).unwrap().is_some());
+        assert!(Store::open(store.root.shown()).unwrap().is_some());
         status("vk-registry", dir.clone()).unwrap();
         gc("vk-registry", dir.clone(), zero, zero, true).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -9552,11 +9707,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let (path, is_zstd) = store.find_blob(hex).expect("blob stored");
         assert!(is_zstd, "a compressible blob should be stored zstd");
-        assert!(std::fs::metadata(&path).unwrap().len() < raw.len() as u64);
-        assert_eq!(
-            zstd::decode_all(&std::fs::read(&path).unwrap()[..]).unwrap(),
-            raw
-        );
+        assert!(path.metadata().unwrap().len() < raw.len() as u64);
+        assert_eq!(zstd::decode_all(&path.read().unwrap()[..]).unwrap(), raw);
 
         // incompressible blob -> stored verbatim (identity), no zstd dir entry.
         // a high-entropy splitmix64 stream — zstd cannot shrink it.
@@ -9584,7 +9736,7 @@ mod tests {
         .unwrap();
         let (rpath, ris_zstd) = store.find_blob(rhex).expect("blob stored");
         assert!(!ris_zstd, "an incompressible blob should stay identity");
-        assert_eq!(std::fs::read(&rpath).unwrap(), rnd);
+        assert_eq!(rpath.read().unwrap(), rnd);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9607,18 +9759,18 @@ mod tests {
         let raw = vec![9u8; 10_000];
         let digest = store.put_blob(&raw).unwrap();
         let hex = digest.trim_start_matches("sha256:");
-        let (blob, _) = store.find_blob(hex).unwrap();
+        let blob = crate::path_of(store.find_blob(hex).unwrap().0);
         backdate(&blob);
         assert!(store.has_blob(hex), "blob just stored");
         assert!(
-            std::fs::metadata(&blob).unwrap().modified().unwrap() > old,
+            blob.metadata().unwrap().modified().unwrap() > old,
             "a dedup hit must bump the blob mtime"
         );
 
         store
             .put_manifest("repo", "tag1", DEFAULT_MANIFEST_TYPE, b"{}")
             .unwrap();
-        let tag = store.tag_path("repo", "tag1");
+        let tag = crate::path_of(store.tag_path("repo", "tag1"));
         backdate(&tag);
         assert!(store.get_manifest("repo", "tag1").unwrap().is_some());
         assert!(
@@ -9722,16 +9874,21 @@ mod tests {
         for len in [0, 1000] {
             std::fs::write(&path, vec![0u8; len]).unwrap();
             assert!(
-                compress_beside(&path, 4096, StoredFrames::Local).is_err(),
+                compress_beside(&crate::held_at(&path), 4096, StoredFrames::Local).is_err(),
                 "{len} bytes"
             );
-            assert!(!dir.join("blob.zst").exists(), "{len} bytes");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{len} bytes");
         }
         std::fs::write(&path, vec![0u8; 4096]).unwrap();
-        assert_eq!(
-            compress_beside(&path, 4096, StoredFrames::Local).unwrap(),
-            Some(dir.join("blob.zst"))
-        );
+        // Beside it, under a name of its own each time: another process may stage the same.
+        let made = [(); 2].map(|()| {
+            let z = compress_beside(&crate::held_at(&path), 4096, StoredFrames::Local);
+            z.unwrap().unwrap().name().to_os_string()
+        });
+        assert_ne!(made[0], made[1]);
+        for name in made {
+            assert!(dir.join(name).is_file());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9747,7 +9904,7 @@ mod tests {
         let path = dir.join("frame");
         std::fs::write(&path, zstd_with_size(&raw).unwrap()).unwrap();
         assert_eq!(
-            hash_zstd_frame(&path).unwrap(),
+            hash_zstd_frame(std::fs::File::open(&path).unwrap(), &path.display()).unwrap(),
             Some((sha256_hex_raw(&raw), raw.len() as u64))
         );
 
@@ -9784,8 +9941,8 @@ mod tests {
         assert_eq!(res.status(), StatusCode::CREATED);
         let (path, is_zstd) = store.find_blob(&hex(&digest)).expect("stored");
         assert!(is_zstd);
-        assert_eq!(std::fs::read(&path).unwrap(), frame, "stored verbatim");
-        let mut f = std::fs::File::open(&path).unwrap();
+        assert_eq!(path.read().unwrap(), frame, "stored verbatim");
+        let mut f = path.open().unwrap();
         assert_eq!(zstd_canonical_len(&mut f).unwrap(), raw.len() as u64);
 
         // a frame that decompresses to something else is refused, and takes its session
@@ -9802,7 +9959,7 @@ mod tests {
         .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(
-            !store.upload_path("aa-1").exists(),
+            !crate::path_of(store.upload_path("aa-1")).exists(),
             "the session is dropped"
         );
 
@@ -9895,7 +10052,7 @@ mod tests {
         }
         assert!(store.get_manifest("img", "v1").unwrap().is_none());
         assert!(
-            !store.tag_path("img", "v1").exists(),
+            !crate::path_of(store.tag_path("img", "v1")).exists(),
             "a refused push leaves no tag"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -10016,7 +10173,7 @@ mod tests {
             ("absolute", format!("sha256:{}", outside.display())),
             ("bare-absolute", outside.display().to_string()),
         ] {
-            std::fs::write(store.tag_path("img", tag), &contents).unwrap();
+            std::fs::write(crate::path_of(store.tag_path("img", tag)), &contents).unwrap();
             assert!(
                 store.get_manifest("img", tag).unwrap().is_none(),
                 "{contents}"
@@ -10160,11 +10317,11 @@ mod tests {
                 patch_upload(&store, "img", id, first).unwrap().status(),
                 StatusCode::ACCEPTED
             );
-            let upload = store.upload_path(id);
+            let upload = crate::path_of(store.upload_path(id));
             let len = std::fs::metadata(&upload).unwrap().len();
 
             // Another request holds the session: both refused, nothing appended or stored.
-            let UploadSession::Held(holder) = lock_upload(&store, id).unwrap() else {
+            let UploadSession::Held(holder, _) = lock_upload(&store, id).unwrap() else {
                 panic!("a live session");
             };
             for res in [
@@ -10207,7 +10364,10 @@ mod tests {
             let hex = &digest[7..];
             assert_eq!(store.get_blob(hex).unwrap().unwrap(), raw);
             if zstd {
-                assert_eq!(std::fs::read(store.zstd_blob_path(hex)).unwrap(), body);
+                assert_eq!(
+                    std::fs::read(crate::path_of(store.zstd_blob_path(hex))).unwrap(),
+                    body
+                );
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -10252,7 +10412,7 @@ mod tests {
 
     /// List session files, staged bodies and compression output directly in `uploads/`.
     fn upload_files(store: &Store) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(store.uploads_dir())
+        let mut names: Vec<String> = std::fs::read_dir(crate::path_of(store.uploads_dir()))
             .unwrap()
             .map(|e| e.unwrap())
             .filter(|e| e.file_type().unwrap().is_file())
@@ -10278,7 +10438,7 @@ mod tests {
             assert!(is_zstd, "a compressible blob is stored compressed");
             assert_eq!(store.get_blob(&hex(&digest)).unwrap().unwrap(), raw);
             assert!(store.repo_has_blob("img", &hex(&digest)));
-            std::fs::read(path).unwrap()
+            path.read().unwrap()
         };
 
         // Three chunks and a tail with the finalization.
@@ -10298,7 +10458,7 @@ mod tests {
             "{:?}",
             upload_files(&store)
         );
-        assert!(!store.upload_owner_path("aa-1").exists());
+        assert!(!crate::path_of(store.upload_owner_path("aa-1")).exists());
         let chunked = stored(&store);
 
         // Repeat the push whole, then by PATCH with an empty PUT. Both reuse the stored blob.
@@ -10346,8 +10506,8 @@ mod tests {
         let local = Store::new(dir.join("local")).unwrap();
         let hex = hex(&served.put_blob(&raw).unwrap());
         local.put_blob(&raw).unwrap();
-        let small = std::fs::read(served.zstd_blob_path(&hex)).unwrap();
-        let light = std::fs::read(local.zstd_blob_path(&hex)).unwrap();
+        let small = std::fs::read(crate::path_of(served.zstd_blob_path(&hex))).unwrap();
+        let light = std::fs::read(crate::path_of(local.zstd_blob_path(&hex))).unwrap();
         assert_eq!(
             small,
             zctx::compress_stored(&raw, StoredFrames::Served).unwrap()
@@ -10388,7 +10548,7 @@ mod tests {
         let (path, is_zstd) = store.find_blob(&hex(&digest)).expect("stored");
         assert!(is_zstd);
         assert_eq!(
-            std::fs::read(path).unwrap(),
+            path.read().unwrap(),
             zctx::compress_stored(&raw, StoredFrames::Served).unwrap()
         );
         assert_eq!(store.get_blob(&hex(&digest)).unwrap().unwrap(), raw);
@@ -10418,7 +10578,7 @@ mod tests {
             upload_files(&store)
         );
         for id in ["aa-1", "aa-2"] {
-            assert!(!store.upload_owner_path(id).exists());
+            assert!(!crate::path_of(store.upload_owner_path(id)).exists());
         }
         assert!(!store.has_blob(&sha256_hex_raw(b"what was promised")));
     }
@@ -10450,7 +10610,7 @@ mod tests {
         assert!(format!("{err:#}").contains("the client hung up"), "{err:#}");
         assert_eq!(upload_files(&store), ["aa-1"], "the staged half is gone");
         assert_eq!(
-            std::fs::read(store.upload_path("aa-1")).unwrap(),
+            std::fs::read(crate::path_of(store.upload_path("aa-1"))).unwrap(),
             b"first chunk, "
         );
 
@@ -10481,7 +10641,7 @@ mod tests {
                 Ok(n)
             }
         }
-        let UploadSession::Held(mut session) = lock_upload(&store, "aa-1").unwrap() else {
+        let UploadSession::Held(mut session, _) = lock_upload(&store, "aa-1").unwrap() else {
             panic!("a live session");
         };
         let Err(AppendError {
@@ -10495,7 +10655,7 @@ mod tests {
         assert!(!partial, "the session is back to its length");
         drop(session);
         assert_eq!(
-            std::fs::read(store.upload_path("aa-1")).unwrap(),
+            std::fs::read(crate::path_of(store.upload_path("aa-1"))).unwrap(),
             b"first chunk, "
         );
 
@@ -10532,8 +10692,11 @@ mod tests {
             .unwrap()
             .trim_start_matches("sha256:")
             .to_string();
-        assert_eq!(std::fs::read(store.blob_path(&hex)).unwrap(), gz);
-        assert!(!store.zstd_blob_path(&hex).exists());
+        assert_eq!(
+            std::fs::read(crate::path_of(store.blob_path(&hex))).unwrap(),
+            gz
+        );
+        assert!(!crate::path_of(store.zstd_blob_path(&hex)).exists());
 
         let plain = vec![0u8; 4096];
         let hex = store
@@ -10541,8 +10704,8 @@ mod tests {
             .unwrap()
             .trim_start_matches("sha256:")
             .to_string();
-        assert!(store.zstd_blob_path(&hex).exists());
-        assert!(!store.blob_path(&hex).exists());
+        assert!(crate::path_of(store.zstd_blob_path(&hex)).exists());
+        assert!(!crate::path_of(store.blob_path(&hex)).exists());
         assert_eq!(store.get_blob(&hex).unwrap().unwrap(), plain);
     }
 
@@ -10569,8 +10732,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(res.status(), StatusCode::CREATED);
-            assert_eq!(std::fs::read(store.blob_path(&hex)).unwrap(), raw);
-            assert!(!store.zstd_blob_path(&hex).exists());
+            assert_eq!(
+                std::fs::read(crate::path_of(store.blob_path(&hex))).unwrap(),
+                raw
+            );
+            assert!(!crate::path_of(store.zstd_blob_path(&hex)).exists());
             assert!(
                 upload_files(&store).is_empty(),
                 "{:?}",
@@ -10608,7 +10774,10 @@ mod tests {
             let err = finish_upload(&store, "img", id, &query, last, zstd).unwrap_err();
             assert!(format!("{err:#}").contains(".lock"), "{err:#}");
             assert_eq!(upload_files(&store), ["aa-1", "aa-2", "aa-3"]);
-            assert_eq!(std::fs::read(store.upload_path(id)).unwrap(), first);
+            assert_eq!(
+                std::fs::read(crate::path_of(store.upload_path(id))).unwrap(),
+                first
+            );
             assert!(!store.has_blob(&hex));
             std::fs::remove_dir(&lock).unwrap();
         }
@@ -10635,7 +10804,7 @@ mod tests {
         let hex = sha256_hex_raw(&raw);
         let query = format!("digest=sha256:{hex}");
         // The compressed blob cannot be renamed onto a directory.
-        let blocker = store.zstd_blob_path(&hex);
+        let blocker = crate::path_of(store.zstd_blob_path(&hex));
         std::fs::create_dir_all(&blocker).unwrap();
 
         open_session(&store, "img", "aa-1");
@@ -10647,7 +10816,7 @@ mod tests {
             "{:?}",
             upload_files(&store)
         );
-        assert!(!store.upload_owner_path("aa-1").exists());
+        assert!(!crate::path_of(store.upload_owner_path("aa-1")).exists());
 
         open_session(&store, "img", "aa-2");
         let err = finish_upload(&store, "img", "aa-2", &query, &raw, false).unwrap_err();
@@ -10692,7 +10861,7 @@ mod tests {
                     .status()
             });
             wait.recv().unwrap();
-            std::fs::remove_file(store.upload_owner_path(id)).unwrap();
+            std::fs::remove_file(crate::path_of(store.upload_owner_path(id))).unwrap();
             go.send(()).unwrap();
             assert_eq!(racer.join().unwrap(), StatusCode::NOT_FOUND);
         });
@@ -10703,6 +10872,59 @@ mod tests {
             "{:?}",
             upload_files(&store)
         );
+    }
+
+    /// `uploads/` replaced while a request holds a session: the request looks for its binding
+    /// and cleans up where it opened the session, and a session of that id there now keeps its
+    /// own file and binding.
+    #[test]
+    fn an_upload_is_cleaned_up_where_it_was_opened() {
+        let dir = testtmp::root().join("displaced-upload");
+        let store = Store::new(dir.clone()).unwrap();
+        let (uploads, aside) = (dir.join("uploads"), dir.join("aside"));
+        let id = "aa-1";
+        open_session(&store, "img", id);
+        let UploadSession::Held(session, upload) = lock_upload(&store, id).unwrap() else {
+            panic!("the session is free");
+        };
+        std::fs::rename(&uploads, &aside).unwrap();
+        open_session(&store, "other", id);
+        assert!(owner_is(&owner_of(&upload), "img"));
+        remove_upload(&upload, &session);
+        assert!(!aside.join(id).exists());
+        assert!(!aside.join("owners").join(id).exists());
+        assert!(uploads.join(id).is_file());
+        assert!(upload_is_for(&store, id, "other"));
+        // Another session at the name itself is not this one's to remove either.
+        open_session(&store, "img", "aa-2");
+        let UploadSession::Held(session, upload) = lock_upload(&store, "aa-2").unwrap() else {
+            panic!("the session is free");
+        };
+        std::fs::rename(uploads.join("aa-2"), dir.join("first")).unwrap();
+        std::fs::write(uploads.join("aa-2"), b"second").unwrap();
+        remove_upload(&upload, &session);
+        assert_eq!(std::fs::read(uploads.join("aa-2")).unwrap(), b"second");
+        assert!(upload_is_for(&store, "aa-2", "img"));
+    }
+
+    /// Only a file stands for a manifest or a marker already stored: a push onto anything else
+    /// at the name fails, and does not say it stored what no reader finds.
+    #[test]
+    fn a_symlink_is_no_manifest_or_marker_stored_already() {
+        let dir = testtmp::root().join("dedup-symlink");
+        let store = Store::new(dir.clone()).unwrap();
+        let hex = sha256_hex_raw(b"{}");
+        let link = |at: PathBuf| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("nowhere", &at).unwrap();
+        };
+        link(crate::path_of(store.blob_path(&hex)));
+        let push = store.put_manifest("img", "latest", DEFAULT_MANIFEST_TYPE, b"{}");
+        assert!(format!("{:#}", push.unwrap_err()).contains("is not a file"));
+        assert!(store.list_tags("img").is_empty());
+        link(crate::path_of(store.repo_blob_path("img", &hex)));
+        let marked = store.record_blob("img", &hex);
+        assert!(format!("{:#}", marked.unwrap_err()).contains("is not a file"));
     }
 
     /// Concurrent raw and zstd pushes of the same blob all succeed. Verification and any
@@ -10742,12 +10964,12 @@ mod tests {
         });
         assert_eq!(store.get_blob(&hex(&digest)).unwrap().unwrap(), raw);
         // The winning upload determines which frame the store keeps.
-        let installed = std::fs::read(store.zstd_blob_path(&hex(&digest))).unwrap();
+        let installed = std::fs::read(crate::path_of(store.zstd_blob_path(&hex(&digest)))).unwrap();
         assert!(
             installed == frame
                 || installed == zctx::compress_stored(&raw, StoredFrames::Local).unwrap()
         );
-        assert!(!store.blob_path(&hex(&digest)).exists());
+        assert!(!crate::path_of(store.blob_path(&hex(&digest))).exists());
         assert!(
             upload_files(&store).is_empty(),
             "{:?}",
@@ -10759,8 +10981,8 @@ mod tests {
     /// first, then the session. Writing only the session file would leave it unfinishable,
     /// which is what `upload_is_for` failing closed means.
     fn open_session(store: &Store, name: &str, id: &str) {
-        create_private(&store.upload_owner_path(id), name.as_bytes()).unwrap();
-        create_private(&store.upload_path(id), b"").unwrap();
+        create_private(store, &store.upload_owner_path(id), name.as_bytes()).unwrap();
+        create_private(store, &store.upload_path(id), b"").unwrap();
     }
 
     /// `sha256:<hex>` → `<hex>`.
@@ -10881,11 +11103,11 @@ mod tests {
             path
         };
         let old = [
-            tmp(store.blob_path(&"0".repeat(64)), ".tmp.1.1"),
-            tmp(store.zstd_blob_path(&"0".repeat(64)), ".tmp.1.2"),
+            tmp(crate::path_of(store.blob_path(&"0".repeat(64))), ".tmp.1.1"),
+            tmp(crate::path_of(store.zstd_blob_path(&"0".repeat(64))), ".tmp.1.2"),
         ];
         backdate_all(&dir, SystemTime::now() - DAY * 2);
-        let fresh = tmp(store.blob_path(&"0".repeat(64)), ".tmp.1.3");
+        let fresh = tmp(crate::path_of(store.blob_path(&"0".repeat(64))), ".tmp.1.3");
 
         let report = store.gc(DAY * 30, DAY, false).unwrap();
         assert_eq!(report.blobs_dropped, 2);
@@ -10911,8 +11133,8 @@ mod tests {
         drop(held);
         backdate_all(&dir, SystemTime::now() - DAY * 100);
         // put_blob stored the zstd form, now idle; the raw form is fresh.
-        let zstd = store.zstd_blob_path(&chunk);
-        let raw = store.blob_path(&chunk);
+        let zstd = crate::path_of(store.zstd_blob_path(&chunk));
+        let raw = crate::path_of(store.blob_path(&chunk));
         std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
         std::fs::write(&raw, [9u8; 4096]).unwrap();
 
@@ -11125,8 +11347,8 @@ mod tests {
         let pinned = store
             .put_manifest("repo", &pin, DEFAULT_MANIFEST_TYPE, &body)
             .unwrap();
-        std::fs::write(store.upload_path("9-0"), b"stale").unwrap();
-        std::fs::write(store.upload_path("9-1"), b"live").unwrap();
+        std::fs::write(crate::path_of(store.upload_path("9-0")), b"stale").unwrap();
+        std::fs::write(crate::path_of(store.upload_path("9-1")), b"live").unwrap();
 
         // age everything, then refresh what should count as in-flight: the
         // unreferenced blob, the digest-pinned manifest, one upload session.
@@ -11148,8 +11370,8 @@ mod tests {
             store.has_blob(&hex(&chunk)),
             "the pin must root its old chunk"
         );
-        assert!(!store.upload_path("9-0").exists());
-        assert!(store.upload_path("9-1").exists());
+        assert!(!crate::path_of(store.upload_path("9-0")).exists());
+        assert!(crate::path_of(store.upload_path("9-1")).exists());
 
         // has_blob above re-bumped the mtimes — age everything out again and the
         // pin, its chunk, the in-flight blob and the last upload all sweep.
@@ -11201,7 +11423,10 @@ mod tests {
         let dry = store.gc(DAY * 30, DAY, true).unwrap();
         assert_eq!(dry.tags_dropped, 2);
         for tag in chunks.keys() {
-            assert!(store.tag_path("repo", tag).exists(), "{tag}");
+            assert!(
+                crate::path_of(store.tag_path("repo", tag)).exists(),
+                "{tag}"
+            );
         }
 
         let report = store.gc(DAY * 30, DAY, false).unwrap();
@@ -11214,7 +11439,11 @@ mod tests {
             ("later", true),
             ("idle", false),
         ] {
-            assert_eq!(store.tag_path("repo", tag).exists(), present, "{tag}");
+            assert_eq!(
+                crate::path_of(store.tag_path("repo", tag)).exists(),
+                present,
+                "{tag}"
+            );
             assert_eq!(
                 store.find_blob(&hex(&chunks[tag])).is_some(),
                 present,
@@ -11307,7 +11536,7 @@ mod tests {
         for (tag, (repo, _, days)) in &chunks {
             let used = now - DAY * *days - Duration::from_secs(3600);
             let used = if *days == 0 { now } else { used };
-            std::fs::File::open(store.tag_path(repo, tag))
+            std::fs::File::open(crate::path_of(store.tag_path(repo, tag)))
                 .unwrap()
                 .set_modified(used)
                 .unwrap();
@@ -11315,7 +11544,7 @@ mod tests {
         let present = |tag: &str| {
             let (repo, c, _) = &chunks[tag];
             (
-                store.tag_path(repo, tag).exists(),
+                crate::path_of(store.tag_path(repo, tag)).exists(),
                 store.find_blob(&hex(c)).is_some(),
             )
         };
@@ -11381,7 +11610,7 @@ mod tests {
         }
         backdate_all(&dir, now - DAY * 100);
         for (tag, _, days) in &chunks {
-            std::fs::File::open(store.tag_path("build-cache", tag))
+            std::fs::File::open(crate::path_of(store.tag_path("build-cache", tag)))
                 .unwrap()
                 .set_modified(now - DAY * *days)
                 .unwrap();
@@ -11405,7 +11634,11 @@ mod tests {
         assert!(report.bytes_freed >= 64 * 1024);
         for (tag, c, _) in &chunks {
             let kept = *tag != "a";
-            assert_eq!(store.tag_path("build-cache", tag).exists(), kept, "{tag}");
+            assert_eq!(
+                crate::path_of(store.tag_path("build-cache", tag)).exists(),
+                kept,
+                "{tag}"
+            );
             assert_eq!(store.find_blob(&hex(c)).is_some(), kept, "{tag}");
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -11604,7 +11837,7 @@ mod tests {
             // Used since the plan read it.
             touch(&store.tag_path("repo", "used"));
             // Pointed at the old, unmarked manifest, which a tag write alone does not touch.
-            let tag = store.tag_path("repo", "moving");
+            let tag = crate::path_of(store.tag_path("repo", "moving"));
             std::fs::write(&tag, &pin).unwrap();
             std::fs::File::open(&tag)
                 .unwrap()
@@ -11618,7 +11851,7 @@ mod tests {
             panic!("the lock was free");
         };
         assert!(
-            store.tag_path("repo", "used").exists(),
+            crate::path_of(store.tag_path("repo", "used")).exists(),
             "a tag used meanwhile stays"
         );
         assert!(store.find_blob(&hex(&used)).is_some());
@@ -11672,7 +11905,7 @@ mod tests {
         }
         /// Mark `repo:tag` used `ago` before `at`.
         fn used_before(&self, repo: &str, tag: &str, at: SystemTime, ago: Duration) {
-            std::fs::File::open(self.store.tag_path(repo, tag))
+            std::fs::File::open(crate::path_of(self.store.tag_path(repo, tag)))
                 .unwrap()
                 .set_modified(at - ago)
                 .unwrap();
@@ -11706,7 +11939,7 @@ mod tests {
         // A tag naming a manifest the store does not have yet.
         let body = manifest_body(&dangling, &[&dangling]);
         let missing = format!("sha256:{}", sha256_hex_raw(&body));
-        let tag = c.store.tag_path("repo", "dangling");
+        let tag = crate::path_of(c.store.tag_path("repo", "dangling"));
         std::fs::create_dir_all(tag.parent().unwrap()).unwrap();
         std::fs::write(&tag, &missing).unwrap();
         // Manifests no tag names, over chunks nothing marks.
@@ -11717,7 +11950,7 @@ mod tests {
         // An idle tag the pass drops, whose manifest the last spell finds pushed again.
         let redone_manifest = c.tag("repo", "redone", &[&redone]);
         // Its membership in another repository, which the pass would drop with the blob.
-        let marker = c.store.repo_blob_path("other", &hex(&redone_manifest));
+        let marker = crate::path_of(c.store.repo_blob_path("other", &hex(&redone_manifest)));
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, b"").unwrap();
         c.tag("repo", "moving", &[&gone]);
@@ -11732,7 +11965,7 @@ mod tests {
                 c.store.put_blob(&body).unwrap();
             }
             Phase::Sweep if lease.borrow().is_none() => {
-                let tag = c.store.tag_path("repo", "moving");
+                let tag = crate::path_of(c.store.tag_path("repo", "moving"));
                 std::fs::write(&tag, &repointed_manifest).unwrap();
                 c.store
                     .put_manifest(
@@ -11815,7 +12048,7 @@ mod tests {
             let idle_manifest = c.tag("other", "idle", &[&idle_layer]);
             c.age_all();
             // A dir written within the last second is read again anyway.
-            std::fs::File::open(c.store.tag_path("repo", "used").parent().unwrap())
+            std::fs::File::open(path_of(c.store.tag_path("repo", "used")).parent().unwrap())
                 .unwrap()
                 .set_modified(SystemTime::now() - DAY * 100)
                 .unwrap();
@@ -12016,7 +12249,7 @@ mod tests {
             .unwrap();
         c.tag("build-cache/x", "nested", &[&nested]);
         // `both` stored in both forms as well.
-        let zstd = c.store.zstd_blob_path(&hex(&both));
+        let zstd = crate::path_of(c.store.zstd_blob_path(&hex(&both)));
         std::fs::create_dir_all(zstd.parent().unwrap()).unwrap();
         std::fs::write(&zstd, vec![1u8; 1000]).unwrap();
         c.age_all();
@@ -12060,7 +12293,7 @@ mod tests {
             "old by age, both by size"
         );
         assert!(!c.has(&old) && !c.has(&both) && c.has(&mid));
-        assert!(!c.store.zstd_blob_path(&hex(&both)).exists());
+        assert!(!crate::path_of(c.store.zstd_blob_path(&hex(&both))).exists());
         assert!(r.bytes_freed >= 2 * 64 * 1024 + 1000, "{}", r.bytes_freed);
 
         // A cap with a free target already met still caps: `mid`, but not `young`, just inside
@@ -12097,7 +12330,7 @@ mod tests {
             ("binary", vec![0xff, 0xfe, 0x00]),
         ];
         for (tag, body) in &tags {
-            let path = store.tag_path("repo", tag);
+            let path = crate::path_of(store.tag_path("repo", tag));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, body).unwrap();
         }
@@ -12105,7 +12338,10 @@ mod tests {
         let report = store.gc(DAY * 30, DAY, false).unwrap();
         assert_eq!(report.tags_dropped, 3);
         for (tag, _) in &tags {
-            assert!(!store.tag_path("repo", tag).exists(), "{tag}");
+            assert!(
+                !crate::path_of(store.tag_path("repo", tag)).exists(),
+                "{tag}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12118,10 +12354,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::new(dir.clone()).unwrap();
         let bad = "cd".repeat(32);
-        let blob = store.zstd_blob_path(&bad);
+        let blob = crate::path_of(store.zstd_blob_path(&bad));
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"not a zstd frame").unwrap();
-        let tag = store.tag_path("repo", "bad");
+        let tag = crate::path_of(store.tag_path("repo", "bad"));
         std::fs::create_dir_all(tag.parent().unwrap()).unwrap();
         std::fs::write(&tag, format!("sha256:{bad}")).unwrap();
         backdate_all(&dir, SystemTime::now() - DAY * 100);
@@ -12229,7 +12465,7 @@ mod tests {
         let manifest = store
             .put_staged_file(&tags, &staged, &hex, 6, Some("m.iso"), &none)
             .unwrap();
-        assert!(!staged.exists());
+        assert!(!staged.exists().unwrap());
         for (name, tag) in tags {
             assert_eq!(store.get_manifest(name, tag).unwrap().unwrap().0, manifest);
             assert_eq!(store.open_file(name, tag).unwrap().unwrap().size, 6);
@@ -12242,7 +12478,7 @@ mod tests {
                 .put_staged_file(&[("files/iso", "a b")], &staged, &other, 5, None, &none)
                 .is_err()
         );
-        assert!(!staged.exists());
+        assert!(!staged.exists().unwrap());
         assert!(store.find_blob(&other).is_none());
 
         // A tag that cannot be written leaves the blob and the tags before it; putting the
@@ -12257,7 +12493,7 @@ mod tests {
                 .put_staged_file(&tags, &staged, &other, 5, None, &none)
                 .is_err()
         );
-        assert!(!staged.exists());
+        assert!(!staged.exists().unwrap());
         assert!(store.find_blob(&other).is_some());
         assert!(
             store
@@ -12274,7 +12510,7 @@ mod tests {
 
         // Both file put paths must clean up after a failed rename.
         let third = sha256_hex_raw(b"third");
-        std::fs::create_dir_all(store.blob_path(&third)).unwrap();
+        std::fs::create_dir_all(crate::path_of(store.blob_path(&third))).unwrap();
         let tags = [("files/sha256", third.as_str())];
         let staged = stage(b"third");
         assert!(
@@ -12288,7 +12524,7 @@ mod tests {
         // A failed rename must also remove the compressed copy.
         let zeros = vec![0u8; 4096];
         let fourth = sha256_hex_raw(&zeros);
-        std::fs::create_dir_all(store.zstd_blob_path(&fourth)).unwrap();
+        std::fs::create_dir_all(crate::path_of(store.zstd_blob_path(&fourth))).unwrap();
         std::fs::write(&source, &zeros).unwrap();
         let tags = [("files/sha256", fourth.as_str())];
         assert!(
@@ -12296,7 +12532,7 @@ mod tests {
                 .put_file(&tags, &source, &fourth, None, &none)
                 .is_err()
         );
-        let left: Vec<_> = std::fs::read_dir(store.uploads_dir())
+        let left: Vec<_> = std::fs::read_dir(crate::path_of(store.uploads_dir()))
             .unwrap()
             .map(|e| e.unwrap())
             .filter(|e| e.file_type().unwrap().is_file())
@@ -12324,7 +12560,7 @@ mod tests {
                 &manifest_body(&cfg, &[&chunk]),
             )
             .unwrap();
-        std::fs::write(store.upload_path("3-0"), b"stale").unwrap();
+        std::fs::write(crate::path_of(store.upload_path("3-0")), b"stale").unwrap();
         backdate_all(&dir, SystemTime::now() - DAY * 100);
 
         let dry = store.gc(DAY * 30, DAY, true).unwrap();
@@ -12334,9 +12570,9 @@ mod tests {
         assert_eq!(dry.uploads_dropped, 1);
         // still all present — probe via paths only (has_blob/get_manifest would
         // bump the mtimes the real pass below keys on).
-        assert!(store.tag_path("repo", "dead").exists());
+        assert!(crate::path_of(store.tag_path("repo", "dead")).exists());
         assert!(store.find_blob(&hex(&chunk)).is_some());
-        assert!(store.upload_path("3-0").exists());
+        assert!(crate::path_of(store.upload_path("3-0")).exists());
 
         let real = store.gc(DAY * 30, DAY, false).unwrap();
         assert_eq!(real.tags_dropped, dry.tags_dropped);
@@ -12344,9 +12580,9 @@ mod tests {
         assert_eq!(real.blobs_dropped, dry.blobs_dropped);
         assert_eq!(real.bytes_freed, dry.bytes_freed);
         assert_eq!(real.uploads_dropped, dry.uploads_dropped);
-        assert!(!store.tag_path("repo", "dead").exists());
+        assert!(!crate::path_of(store.tag_path("repo", "dead")).exists());
         assert!(store.find_blob(&hex(&chunk)).is_none());
-        assert!(!store.upload_path("3-0").exists());
+        assert!(!crate::path_of(store.upload_path("3-0")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
     }
@@ -13032,7 +13268,7 @@ mod tests {
         let at = SystemTime::now();
         *store.gc_clock.lock().unwrap() = Some(at);
         backdate_all(&dir, at - DAY);
-        std::fs::File::open(store.tag_path("team-a/app", "v1"))
+        std::fs::File::open(crate::path_of(store.tag_path("team-a/app", "v1")))
             .unwrap()
             .set_modified(at)
             .unwrap();
@@ -14025,7 +14261,7 @@ mod tests {
 
         let blob = hex(&store.put_blob(b"held").unwrap());
         store.record_blob("app", &blob).unwrap();
-        let marker = store.repo_blob_path("app", &blob);
+        let marker = crate::path_of(store.repo_blob_path("app", &blob));
         let out = dir.join("repos/app/blobs").join(&blob);
         std::fs::rename(&marker, &out).unwrap();
         let err = store.delete_repository("app", &mut 0).unwrap_err();
@@ -14051,11 +14287,11 @@ mod tests {
         let manifest = store
             .put_manifest("app", "t", DEFAULT_MANIFEST_TYPE, body.as_bytes())
             .unwrap();
-        let shard = store.find_blob(&hex(&manifest)).unwrap().0;
+        let shard = crate::path_of(store.find_blob(&hex(&manifest)).unwrap().0);
         let shard = shard.parent().unwrap();
         assert_ne!(
             Some(shard),
-            store.find_blob(&hex(&layer)).unwrap().0.parent()
+            crate::path_of(store.find_blob(&hex(&layer)).unwrap().0).parent()
         );
         backdate_all(&dir, SystemTime::now() - DAY * 400);
         let mode = |m: u32| std::fs::set_permissions(shard, std::fs::Permissions::from_mode(m));
@@ -14080,7 +14316,7 @@ mod tests {
             .put_manifest("app", &digest, DEFAULT_MANIFEST_TYPE, pinned.as_bytes())
             .unwrap();
         store.delete_tag("app", "t").unwrap();
-        let shard = store.find_blob(&hex(&digest)).unwrap().0;
+        let shard = crate::path_of(store.find_blob(&hex(&digest)).unwrap().0);
         let shard = shard.parent().unwrap().to_path_buf();
         let mode = |m: u32| std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(m));
         mode(0o600).unwrap();
@@ -14097,7 +14333,7 @@ mod tests {
         let lone = hex(&store.put_blob(b"lone").unwrap());
         store.record_blob("app", &lone).unwrap();
         backdate_all(&dir, SystemTime::now() - DAY * 400);
-        let shard = store.find_blob(&lone).unwrap().0;
+        let shard = crate::path_of(store.find_blob(&lone).unwrap().0);
         let shard = shard.parent().unwrap().to_path_buf();
         std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o600)).unwrap();
         let swept = store.gc(DAY * 1000, DAY, false);
@@ -14467,7 +14703,7 @@ mod tests {
         let probe = |name: &str, head: &[u8]| {
             let p = dir.join(name);
             std::fs::write(&p, head).unwrap();
-            already_compressed(&p).unwrap()
+            already_compressed(&crate::held_at(&p)).unwrap()
         };
         for (name, magic) in [
             ("gz", &[0x1f, 0x8b, 0x08, 0x00][..]),
@@ -14499,13 +14735,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vk-regserve-promote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::new(dir.clone()).unwrap();
-        std::fs::create_dir_all(store.uploads_dir()).unwrap();
+        std::fs::create_dir_all(crate::path_of(store.uploads_dir())).unwrap();
 
         let promote = |name: &str, raw: &[u8]| {
             let hex = sha256_hex_raw(raw);
-            let tmp = store.uploads_dir().join(name);
+            let tmp = crate::path_of(store.uploads_dir()).join(name);
             std::fs::write(&tmp, raw).unwrap();
-            let staged = store.stage_promotion(&hex, &tmp).unwrap();
+            let staged = store.stage_promotion(&hex, &crate::held_at(&tmp)).unwrap();
             store.promote_staged(&hex, staged).unwrap();
             assert!(
                 !tmp.exists(),
@@ -14524,16 +14760,23 @@ mod tests {
         let config = br#"{"architecture":"amd64","os":"linux","config":{"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],"Cmd":["/bin/sh"]},"rootfs":{"type":"layers","diff_ids":[]}}"#.repeat(8);
         let hex = promote("config", &config);
         assert!(
-            store.zstd_blob_path(&hex).is_file(),
+            crate::path_of(store.zstd_blob_path(&hex)).is_file(),
             "not stored compressed"
         );
-        assert!(std::fs::metadata(store.zstd_blob_path(&hex)).unwrap().len() < config.len() as u64);
+        assert!(
+            std::fs::metadata(crate::path_of(store.zstd_blob_path(&hex)))
+                .unwrap()
+                .len()
+                < config.len() as u64
+        );
         // The frame carries its decompressed size, which is what lets a HEAD answer with
         // the canonical Content-Length without decompressing. Nothing else would fail if a
         // later edit dropped `set_pledged_src_size`/`include_contentsize`.
         assert_eq!(
-            zstd_canonical_len(&mut std::fs::File::open(store.zstd_blob_path(&hex)).unwrap())
-                .unwrap(),
+            zstd_canonical_len(
+                &mut std::fs::File::open(crate::path_of(store.zstd_blob_path(&hex))).unwrap()
+            )
+            .unwrap(),
             config.len() as u64
         );
 
@@ -14545,7 +14788,8 @@ mod tests {
         };
         let hex = promote("layer.tgz", &gz);
         assert!(
-            store.blob_path(&hex).is_file() && !store.zstd_blob_path(&hex).is_file(),
+            crate::path_of(store.blob_path(&hex)).is_file()
+                && !crate::path_of(store.zstd_blob_path(&hex)).is_file(),
             "an already-compressed layer was re-compressed"
         );
 
@@ -14563,18 +14807,22 @@ mod tests {
         };
         let hex = promote("noise", &noise);
         assert!(
-            store.blob_path(&hex).is_file() && !store.zstd_blob_path(&hex).is_file(),
+            crate::path_of(store.blob_path(&hex)).is_file()
+                && !crate::path_of(store.zstd_blob_path(&hex)).is_file(),
             "a frame that did not shrink was kept"
         );
 
         // a digest already held: the staged file is dropped, nothing is rewritten
         let hex = sha256_hex_raw(&config);
-        let tmp = store.uploads_dir().join("again");
+        let tmp = crate::path_of(store.uploads_dir()).join("again");
         std::fs::write(&tmp, &config).unwrap();
-        let staged = store.stage_promotion(&hex, &tmp).unwrap();
+        let staged = store.stage_promotion(&hex, &crate::held_at(&tmp)).unwrap();
         store.promote_staged(&hex, staged).unwrap();
         assert!(!tmp.exists());
-        assert!(!store.blob_path(&hex).is_file(), "stored a second copy");
+        assert!(
+            !crate::path_of(store.blob_path(&hex)).is_file(),
+            "stored a second copy"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14659,9 +14907,11 @@ mod tests {
         // On disk, checked directly: a caller-supplied string is never what is persisted,
         // which the read filter below cannot tell us.
         assert_eq!(
-            std::fs::read_to_string(store.manifest_type_path("team-a/app", evil_hex))
-                .unwrap()
-                .trim(),
+            std::fs::read_to_string(crate::path_of(
+                store.manifest_type_path("team-a/app", evil_hex)
+            ))
+            .unwrap()
+            .trim(),
             DEFAULT_MANIFEST_TYPE
         );
         let (_, _, ctype) = store.get_manifest("team-a/app", "evil").unwrap().unwrap();
@@ -14670,7 +14920,11 @@ mod tests {
         // And on read, so a sidecar written before this rule — or by anything that skips
         // the write filter — is covered too.
         let hex = digest.trim_start_matches("sha256:");
-        std::fs::write(store.manifest_type_path("team-a/app", hex), "text/html").unwrap();
+        std::fs::write(
+            crate::path_of(store.manifest_type_path("team-a/app", hex)),
+            "text/html",
+        )
+        .unwrap();
         let (_, _, ctype) = store.get_manifest("team-a/app", "v1").unwrap().unwrap();
         assert_eq!(ctype, DEFAULT_MANIFEST_TYPE);
 
@@ -14900,7 +15154,7 @@ mod tests {
             .next()
             .unwrap()
             .to_string();
-        std::fs::remove_file(store.upload_owner_path(&id)).unwrap();
+        std::fs::remove_file(crate::path_of(store.upload_owner_path(&id))).unwrap();
         assert!(!upload_is_for(&store, &id, "team-a/app"));
         assert_eq!(
             patch_upload(&store, "team-a/app", &id, b"x")
@@ -14924,7 +15178,7 @@ mod tests {
         let res = start_upload(&store, "team-a/app").unwrap();
         let location = res.headers().get("Location").unwrap().to_str().unwrap();
         let id = location.rsplit('/').next().unwrap().to_string();
-        assert!(store.upload_owner_path(&id).is_file());
+        assert!(crate::path_of(store.upload_owner_path(&id)).is_file());
 
         let s = store.stats().unwrap();
         assert_eq!(s.uploads, 1, "one session in flight, not two");
@@ -14932,7 +15186,7 @@ mod tests {
         // and dropping the abandoned session takes its record with it, counted once
         let report = store.gc(Duration::ZERO, Duration::ZERO, false).unwrap();
         assert_eq!(report.uploads_dropped, 1);
-        assert!(!store.upload_owner_path(&id).exists());
+        assert!(!crate::path_of(store.upload_owner_path(&id)).exists());
         assert_eq!(store.stats().unwrap().uploads, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -15040,7 +15294,7 @@ mod tests {
             .put_manifest("repo", "v1", DEFAULT_MANIFEST_TYPE, b"{}")
             .unwrap();
 
-        let tag = store.tag_path("repo", "v1");
+        let tag = crate::path_of(store.tag_path("repo", "v1"));
         let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         std::fs::File::open(&tag)
             .unwrap()

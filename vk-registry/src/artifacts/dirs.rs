@@ -132,7 +132,7 @@ impl Artifacts {
     pub(crate) fn put_blob(
         &self,
         hex: &str,
-        path: &Path,
+        path: &vk_fs::At<'_>,
         bytes: &[u8],
         held: &mut Reservation<'_>,
     ) -> Result<()> {
@@ -146,19 +146,23 @@ impl Artifacts {
         }
         // Made at open, durably; one gone since, or never synced by this handle, is made
         // or synced now.
-        self.durable_dir(path.parent().context("a blob path with no directory")?)?;
+        self.durable_dir(
+            path.rel()
+                .parent()
+                .context("a blob path with no directory")?,
+        )?;
         if !durable::publish_new(path, bytes)? {
             // Another writer published it meanwhile; it is charged there.
             return durable::sync_existing(path);
         }
         // Charged once on disk, before anything else can fail: what it took counts whatever
         // becomes of the write. What it takes is the reservation's estimate if unreadable.
-        let allocated = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(path).map_or(need, |m| m.blocks().saturating_mul(512))
-        };
+        let allocated = path.stat().map_or(need, |m| m.blocks.saturating_mul(512));
         let charged = held.charge(allocated);
-        durable::sync_dir(path.parent().context("a blob path with no directory")?)?;
+        let (dir, _) = path
+            .parent()
+            .with_context(|| format!("opening the directory of {path}"))?;
+        durable::sync_dir(&dir)?;
         charged.map_err(Into::into)
     }
 
@@ -233,7 +237,7 @@ impl Artifacts {
 
     fn record_of(&self, repository: &str) -> Result<Option<(String, Record)>> {
         let tag = self.store.tag_path(repository, CURRENT);
-        let digest = match std::fs::read_to_string(&tag) {
+        let digest = match tag.read_to_string() {
             Ok(d) => d.trim().to_string(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("reading {}", tag.display())),
@@ -273,7 +277,7 @@ impl Artifacts {
 
     /// Publication directories found on disk. Check for a record under the directory lock.
     fn publication_dirs(&self) -> Result<Vec<Directory>> {
-        let publish = self.store.root.join("repos/publish");
+        let publish = self.store.root.shown().join("repos/publish");
         let mut dirs = Vec::new();
         for root in subdirs(&publish)? {
             for top in subdirs(&publish.join(&root))? {
@@ -293,7 +297,7 @@ impl Artifacts {
     /// Every space of project `project_id` of instance `gitlab` laid out on disk, expired or
     /// not; of every project of every instance with no `project`.
     pub(crate) fn spaces(&self, project: Option<(&str, u64)>) -> Result<Vec<Directory>> {
-        let base = self.store.root.join("repos/space");
+        let base = self.store.root.shown().join("repos/space");
         let projects: Vec<(String, u64)> = match project {
             Some((gitlab, id)) => vec![(gitlab.to_string(), id)],
             None => {
@@ -330,7 +334,7 @@ impl Artifacts {
     /// Every export of project `project_id` of instance `gitlab` laid out on disk, expired or
     /// not; of every project of every instance with no `project`.
     pub(crate) fn exports(&self, project: Option<(&str, u64)>) -> Result<Vec<Directory>> {
-        let base = self.store.root.join("repos/export");
+        let base = self.store.root.shown().join("repos/export");
         let projects: Vec<(String, u64)> = match project {
             Some((gitlab, id)) => vec![(gitlab.to_string(), id)],
             None => {
@@ -761,7 +765,7 @@ impl Txn<'_> {
         durable::replace(
             &store.tag_path(&self.repository, CURRENT),
             record.digest.as_bytes(),
-            &store.uploads_dir(),
+            &store.uploads()?,
         )?;
         Ok(true)
     }
@@ -993,7 +997,7 @@ impl Txn<'_> {
                 .context("a commit writes its record")?;
         };
         durable::mkdirs(&store.root, &tags)?;
-        durable::replace(&tag, record.digest.as_bytes(), &store.uploads_dir())?;
+        durable::replace(&tag, record.digest.as_bytes(), &store.uploads()?)?;
         Ok(record.digest)
     }
 }
@@ -1034,7 +1038,7 @@ impl Txn<'_> {
         durable::replace(
             &store.tag_path(&self.repository, CURRENT),
             record.digest.as_bytes(),
-            &store.uploads_dir(),
+            &store.uploads()?,
         )?;
         Ok(record.digest)
     }
@@ -1243,7 +1247,7 @@ impl<'a> Verifier<'a> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
     use super::super::ArtifactsSpec;
@@ -1495,7 +1499,7 @@ pub(crate) mod tests {
             .commit(&tree, Retention::Keep, None, true, now())
             .unwrap();
         let events = log::take();
-        let tag = a.store.tag_path("publish/release/iso", CURRENT);
+        let tag = crate::path_of(a.store.tag_path("publish/release/iso", CURRENT));
         let at = |e: &Event| events.iter().position(|x| x == e);
         let tag_synced = at(&Event::Synced(tag.clone())).expect("the tag is synced");
         let tag_renamed = at(&Event::Renamed(tag.clone())).expect("and renamed");
@@ -1505,7 +1509,7 @@ pub(crate) mod tests {
             events[tag_renamed + 1..],
             [
                 Event::SyncedDir(tags_dir.clone()),
-                Event::SyncedDir(a.store.uploads_dir())
+                Event::SyncedDir(crate::path_of(a.store.uploads_dir()))
             ]
         );
         // The directories made for the tag, each synced into its parent before the tag.
@@ -1533,6 +1537,7 @@ pub(crate) mod tests {
         assert!(reached.len() >= 10, "{reached:?}");
         for digest in &reached {
             let (path, _) = a.store.find_blob(digest_hex(digest).unwrap()).unwrap();
+            let path = crate::path_of(path);
             let synced = at(&Event::Synced(path.clone())).expect(digest);
             let renamed = at(&Event::Renamed(path.clone())).expect(digest);
             assert!(synced < renamed && renamed < tag_synced, "{digest}");
@@ -1613,7 +1618,7 @@ pub(crate) mod tests {
                 .unwrap(),
             record
         );
-        let tag = a.store.tag_path("publish/release/docs", CURRENT);
+        let tag = crate::path_of(a.store.tag_path("publish/release/docs", CURRENT));
         let events = log::take();
         assert!(events.contains(&Event::Synced(tag.clone())), "{events:?}");
         assert_eq!(
@@ -1644,7 +1649,7 @@ pub(crate) mod tests {
                 g.object.digest.clone()
             };
             let (path, _) = a.store.find_blob(digest_hex(&lost).unwrap()).unwrap();
-            std::fs::remove_file(path).unwrap();
+            path.unlink().unwrap();
             let txn = a.begin(&dir).unwrap();
             let tree = txn
                 .put_tree(&objects::tree(vec![f.clone(), g]).unwrap())
@@ -1696,7 +1701,7 @@ pub(crate) mod tests {
         let (landed, _) = a.current(&dir).unwrap().unwrap();
         log::start();
         assert_eq!(change(&a, &dir, b"a release").unwrap(), landed);
-        let tag = a.store.tag_path("publish/release/docs", CURRENT);
+        let tag = crate::path_of(a.store.tag_path("publish/release/docs", CURRENT));
         let events = log::take();
         assert!(events.contains(&Event::Synced(tag.clone())), "{events:?}");
         assert_eq!(
@@ -1947,7 +1952,8 @@ pub(crate) mod tests {
             .unwrap();
             stored(std::slice::from_ref(&record));
             durable::mkdirs(&a.store.root, &Path::new("repos").join(&repo).join("tags")).unwrap();
-            crate::atomic_write(&a.store.tag_path(&repo, CURRENT), record.digest.as_bytes())
+            a.store
+                .atomic_write(&a.store.tag_path(&repo, CURRENT), record.digest.as_bytes())
                 .unwrap();
         };
         let commit = |content: &[u8], stamp: Stamp| {
@@ -2311,7 +2317,7 @@ pub(crate) mod tests {
         drop(a);
         for (n, power_cut) in (1..=points).flat_map(|n| [(n, false), (n, true)]) {
             let (d, a, old) = fresh(n, power_cut);
-            let tag = a.store.tag_path(&dir.repository().unwrap(), CURRENT);
+            let tag = crate::path_of(a.store.tag_path(&dir.repository().unwrap(), CURRENT));
             log::start();
             log::crash_after(n);
             // Past the last step that must succeed, the change answers as it would have.
@@ -2372,7 +2378,7 @@ pub(crate) mod tests {
             left.sort();
             assert_eq!(left, Vec::<String>::new(), "{n} {power_cut}");
             assert_eq!(
-                crate::dir_files(&a.store.uploads_dir()),
+                crate::dir_files(&crate::path_of(a.store.uploads_dir())),
                 Vec::<PathBuf>::new()
             );
         }
@@ -2557,6 +2563,7 @@ pub(crate) mod tests {
             let tag = a
                 .store
                 .root
+                .shown()
                 .join("repos")
                 .join(super::super::revoke::REPOSITORY)
                 .join("tags/current");

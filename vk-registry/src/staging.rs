@@ -1,7 +1,6 @@
 //! Stream request bodies, optionally hashing them, into staging files under `uploads/`.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -23,22 +22,20 @@ pub(crate) enum DrainError {
 }
 
 /// A staging file under `uploads/`, unlinked when dropped unless disarmed — including when
-/// the handler's future is dropped with the connection mid-body.
-///
-/// Path-based staging requires trusted writers for the store directory and its ancestors
-/// (`DESIGN.md`); otherwise, `uploads/` could be replaced between writing and promotion.
+/// the handler's future is dropped with the connection mid-body. Held in the directory it
+/// was made in, so it is removed there whatever the store's path names by then.
 pub(crate) struct Staging {
-    path: PathBuf,
+    path: vk_fs::Held,
     armed: bool,
 }
 
 impl Staging {
-    /// Own the staging file at `path` ([`crate::Store::stage_file`]).
-    pub(crate) fn new(path: PathBuf) -> Self {
+    /// Own the staging file `path` ([`crate::Store::stage_file`]).
+    pub(crate) fn new(path: vk_fs::Held) -> Self {
         Staging { path, armed: true }
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &vk_fs::Held {
         &self.path
     }
 
@@ -53,7 +50,7 @@ impl Drop for Staging {
         if self.armed {
             // Promotion or discard may have removed it; other failures leave it for
             // gc's sweep of idle uploads.
-            let _ = std::fs::remove_file(&self.path);
+            let _ = self.path.unlink();
         }
     }
 }

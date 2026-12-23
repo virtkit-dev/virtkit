@@ -130,7 +130,28 @@ fn spawn_registry(state: Arc<ServerState>) -> SocketAddr {
 
 /// Roots `product` (anonymous, plain HTTP too), `anon` (anonymous), `secret` (a key) and
 /// `s3` (anonymous, plain HTTP too), served as `dist` says, `hosts` default unless given.
+/// The descriptor limit raised to its ceiling, once: the registries these tests start run
+/// until the process ends, each holding its store open, and side by side they outgrow the
+/// usual 1024.
+fn raise_fd_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `lim` is a valid rlimit for both calls.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+                lim.rlim_cur = lim.rlim_max;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+            }
+        }
+    });
+}
+
 fn serve(tag: &str, adjust: impl FnOnce(&mut DistSpec)) -> Served {
+    raise_fd_limit();
     let dir = tmp(tag);
     let new = |scope: Option<&[String]>| {
         vk_registry::artifacts::dist::keys::new_key("e2e", scope).unwrap()

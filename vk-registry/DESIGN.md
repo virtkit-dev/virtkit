@@ -84,6 +84,16 @@ lives; a user who may only read the store takes it on the file opened read-only.
 whose layout is changing does not open. The first opens of a new root record its layout
 under the store lock, so they agree on it.
 
+A store handle resolves its root once and works through that descriptor: its layout file,
+its lock files, its blobs, tags, markers and upload sessions, and the artifact store's
+records are opened relative to it, none through a symlink, so a root renamed or replaced
+under a handle leaves what the handle reads and writes in the directory it opened. A staged
+body is held in the `uploads/` it was made in and renamed from there into its shard. A
+directory below the root that is a symlink is refused. A lock is kept only if, once taken,
+its name still binds the file locked: a lock file replaced meanwhile is reported, not
+silently held apart from the store's other users. Directory listings (the catalog, tag
+lists, the gc), leases, the flat stores and `migrate-layout` still go by the root's path.
+
 `store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
 image or `[artifacts]` store is refused before either is opened, and again as opened, and
 releases 0.43.0 to 0.141.x refuse the key itself, so they cannot serve a sharded store they
@@ -2138,9 +2148,10 @@ logged once a minute at most, with the count of those not logged.
 - The `files/` area trusts its writers: a stored compiler-cache entry is linked into every
   project computing the same key, so write access belongs to trusted pipelines only (see
   "Plain files").
-- The store directory must be writable only by trusted local users. Requests can follow
-  symlinks in parent directories under `repos/files/`; checks reject only a symlink at the
-  final path component. Preventing this requires descriptor-relative path resolution.
+- The store directory must be writable only by trusted local users. A request reaches a
+  tag, blob or marker through the root's descriptor, refusing a symlink at any component;
+  directory listings (the catalog, tag lists, the gc), leases and the flat stores still go
+  by path.
 - Chunk boundaries are client-defined. Clients using different chunkers share the blob pool
   but may not deduplicate the same artifact effectively.
 - Expired sessions are removed when presented, not by a periodic sweep.

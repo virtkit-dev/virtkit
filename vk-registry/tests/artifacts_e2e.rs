@@ -1496,7 +1496,10 @@ async fn a_probe_restarts_a_chunk_s_grace() {
     for d in &digests {
         let hex = d.strip_prefix("sha256:").unwrap();
         age(
-            &artifacts.store().find_blob(hex).unwrap().0,
+            &{
+                let (at, _) = artifacts.store().find_blob(hex).unwrap();
+                at.base().shown().join(at.rel())
+            },
             Duration::from_secs(3 * 86_400),
         );
     }

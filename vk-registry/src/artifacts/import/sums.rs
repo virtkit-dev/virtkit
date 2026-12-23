@@ -733,7 +733,7 @@ mod tests {
         put(&fx.src, "first/v.iso.sha256sum", sums.as_bytes(), 1);
         go(&fx, &req(&fx, "first", "release:iso/"));
         let (path, _) = fx.a.store.find_blob(&sum(sums.as_bytes())).unwrap();
-        std::fs::remove_file(path).unwrap();
+        path.unlink().unwrap();
         put(&fx.src, "second/v.iso", b"v2", 1);
         let emit = |_: super::super::Event<'_>| {};
         let caller = super::super::Caller {
@@ -762,7 +762,7 @@ mod tests {
         let hook = || {
             let hex = sum(sums.as_bytes());
             let (path, _) = fx.a.store.find_blob(&hex).unwrap();
-            std::fs::remove_file(path).unwrap();
+            path.unlink().unwrap();
             assert!(fx.a.store.find_blob(&hex).is_none());
         };
         let ctl = super::super::ingest::Control {
