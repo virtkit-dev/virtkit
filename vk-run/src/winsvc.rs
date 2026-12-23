@@ -30,6 +30,7 @@ use std::process::Child;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use vk_ro_img::ChunkDirs;
 
 use crate::uefi::{Bundle, GUEST_AGENT_SOCKET};
 
@@ -209,9 +210,9 @@ fn boot_as(
         entries,
     } = if machine {
         crate::winbuild::warn_evaluation(&svc.ext4, &label);
-        kept_machine(dir, &bundle).with_context(|| label.clone())?
+        kept_machine(dir, &bundle, &svc.chunk_dirs).with_context(|| label.clone())?
     } else {
-        new_machine(dir, &bundle)?
+        new_machine(dir, &bundle, &svc.chunk_dirs)?
     };
     let mut spec = crate::uefi::guest_spec(
         firmware.as_ref(),
@@ -222,7 +223,7 @@ fn boot_as(
         &mem,
         restore,
     )?;
-    spec.chunk_dirs = svc.chunk_dirs.clone();
+    spec.chunk_dirs = entries.chunk_dirs.clone();
     crate::uefi::machine_spec(&mut spec, dir, &bundle.manifest, trim.as_deref());
     spec.usb = usb;
     spec.pass_fds = locks.iter().map(AsRawFd::as_raw_fd).collect();
@@ -266,12 +267,16 @@ fn boot_as(
 /// creating disks so [`crate::uefi::check_machine`] accepts them after a failed boot.
 /// On later starts, update the marker only after validating the bundle path
 /// against the disks.
-fn kept_machine(dir: &Path, bundle: &Bundle) -> Result<crate::uefi::MachineFiles> {
+fn kept_machine(
+    dir: &Path,
+    bundle: &Bundle,
+    dirs: &ChunkDirs,
+) -> Result<crate::uefi::MachineFiles> {
     crate::uefi::check_machine(dir, bundle)?;
     if !crate::uefi::has_machine_state(dir) {
         crate::uefi::keep_machine(dir, bundle)?;
     }
-    let files = crate::uefi::machine_files(dir, bundle, false)?;
+    let files = crate::uefi::machine_files(dir, bundle, false, dirs)?;
     crate::uefi::keep_machine(dir, bundle)?;
     Ok(files)
 }
@@ -279,7 +284,7 @@ fn kept_machine(dir: &Path, bundle: &Bundle) -> Result<crate::uefi::MachineFiles
 /// Start a new machine every start: remove the previous overlays, generation ID, UUID, UEFI
 /// variables and TPM state from `dir`, then recreate the overlays and variable store from
 /// `bundle`, unless `dir` keeps a machine ([`check_new_machine`]).
-fn new_machine(dir: &Path, bundle: &Bundle) -> Result<crate::uefi::MachineFiles> {
+fn new_machine(dir: &Path, bundle: &Bundle, dirs: &ChunkDirs) -> Result<crate::uefi::MachineFiles> {
     check_new_machine(dir)?;
     crate::uefi::remove_files(
         dir,
@@ -291,7 +296,7 @@ fn new_machine(dir: &Path, bundle: &Bundle) -> Result<crate::uefi::MachineFiles>
         ],
     )?;
     // A persistent bundle is refused: its disks are one machine's.
-    let mut files = crate::uefi::machine_files(dir, bundle, true)?;
+    let mut files = crate::uefi::machine_files(dir, bundle, true, dirs)?;
     files.locks.clear();
     Ok(files)
 }
@@ -827,19 +832,25 @@ mod tests {
             r#"{"firmware": "uefi", "disks": ["d"], "uefi_vars": "vars.fd"}"#,
         );
         let (dir, img) = (base.join("run"), Bundle::open(&base.join("img")).unwrap());
-        assert!(kept_machine(&dir, &img).is_err(), "no variables to copy");
+        assert!(
+            kept_machine(&dir, &img, &ChunkDirs::default()).is_err(),
+            "no variables to copy"
+        );
         assert!(dir.join("disk0.qcow2").exists());
         let vars = vec![0u8; crate::uefi::UEFI_VARS_LEN as usize];
         std::fs::write(base.join("img/vars.fd"), vars).unwrap();
-        kept_machine(&dir, &img).unwrap();
+        kept_machine(&dir, &img, &ChunkDirs::default()).unwrap();
 
         // Failed before it made any, it claims nothing of the new machine started next.
         let other = base.join("other");
         std::fs::create_dir(&other).unwrap();
         crate::uefi::keep_machine(&other, &img).unwrap();
-        new_machine(&other, &img).unwrap();
+        new_machine(&other, &img, &ChunkDirs::default()).unwrap();
         assert!(!other.join(crate::uefi::MACHINE).exists());
-        assert!(kept_machine(&other, &img).is_err(), "not a machine's disks");
+        assert!(
+            kept_machine(&other, &img, &ChunkDirs::default()).is_err(),
+            "not a machine's disks"
+        );
     }
 
     /// Only a persistent bundle's machine follows it to another path: another's disks are
@@ -857,8 +868,14 @@ mod tests {
                 &format!(r#"{{"firmware": "uefi", "disks": ["d"], "persistent": {persistent}}}"#),
             );
             let dir = base.join("run");
-            let start =
-                |img: &str| kept_machine(&dir, &Bundle::open(&base.join(img)).unwrap()).map(drop);
+            let start = |img: &str| {
+                kept_machine(
+                    &dir,
+                    &Bundle::open(&base.join(img)).unwrap(),
+                    &ChunkDirs::default(),
+                )
+                .map(drop)
+            };
             let copy = |from: &str, to: &str| {
                 std::fs::create_dir(base.join(to)).unwrap();
                 for file in [crate::uefi::MANIFEST, "d"] {
@@ -920,10 +937,10 @@ mod tests {
     fn a_kept_machine_is_not_replaced_by_a_new_one() {
         let base = bundle("kept", r#"{"firmware": "uefi", "disks": ["d"]}"#);
         let (img, dir) = (Bundle::open(&base.join("img")).unwrap(), base.join("run"));
-        crate::uefi::machine_files(&dir, &img, false).unwrap();
+        crate::uefi::machine_files(&dir, &img, false, &ChunkDirs::default()).unwrap();
         crate::uefi::keep_machine(&dir, &img).unwrap();
         std::fs::write(dir.join(crate::uefi::SYSTEM_UUID), "kept").unwrap();
-        let Err(err) = new_machine(&dir, &img) else {
+        let Err(err) = new_machine(&dir, &img, &ChunkDirs::default()) else {
             panic!("a new machine replaced the one kept");
         };
         assert!(format!("{err:#}").contains("x-virtkit.machine"), "{err:#}");
@@ -953,7 +970,7 @@ mod tests {
         ] {
             std::fs::write(dir.join(kept), "last start's").unwrap();
         }
-        let files = new_machine(&dir, &Bundle::open(&img).unwrap()).unwrap();
+        let files = new_machine(&dir, &Bundle::open(&img).unwrap(), &ChunkDirs::default()).unwrap();
         assert_eq!(files.disks.len(), 1);
         // The bundle has no store of its own: the boot makes one from the empty template.
         assert!(!dir.join(crate::uefi::UEFI_VARS).exists());

@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use vk_disk::qcow2::ChunkDirs;
 use vk_hub_proto::egress::{
     EgressDimension, EgressLayer, EgressPhase, EgressRefusal, EgressSource, RefusalReason,
 };
@@ -423,12 +424,16 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
     let image_ref = ctx.image_ref.as_deref().unwrap_or("local/default");
     // Each service, and whether it is a Windows one.
     let mut service_names: Vec<(String, bool)> = Vec::new();
+    // What the prepared Windows services read their pulled layers from, for the supervisor.
+    let mut chunk_dirs = ChunkDirs::default();
     if let Some(spec) = image_ref.strip_prefix("compose:") {
         for unit in compose_service_units(&load_compose_fleet(ctx, spec)?)? {
             validate_service_egress(ctx, &unit)?;
             let windows = windows_build(&unit)?;
             if let Some(build) = &windows {
-                warm_guards.extend(build_windows_unit(ctx, &unit, build)?.1.guards);
+                let (_, held) = build_windows_unit(ctx, &unit, build, &chunk_dirs)?;
+                warm_guards.extend(held.guards);
+                chunk_dirs = held.chunk_dirs;
             } else if matches!(unit.source, crate::compose::Source::Build { .. }) {
                 let (rootfs, _, guard) = build_compose_unit(ctx, &unit)
                     .with_context(|| format!("service {}", unit.name))?;
@@ -466,6 +471,7 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
     if let Some(src) = &ctx.cfg.source {
         sup_cmd.arg("--config").arg(src);
     }
+    hand_chunk_dirs(&mut sup_cmd, chunk_dirs)?;
     let mut sup = spawn_detached(sup_cmd, &ctx.supervisor_log())
         .context("spawning the job supervisor")
         .map_err(|e| name_full_fs(e, ctx.jobs_dir()))?;
@@ -1245,13 +1251,50 @@ fn windows_bundle_dir(ctx: &JobCtx, name: &str) -> PathBuf {
     ctx.job_dir.join(format!("win-{name}"))
 }
 
+/// Prepare's chunk directories, in the supervisor's environment ([`hand_chunk_dirs`]).
+const CHUNK_DIRS_ENV: &str = "VIRTKIT_CHUNK_DIRS";
+
+/// Have the supervisor `cmd` starts take `dirs` ([`handed_chunk_dirs`]): the caches the layers
+/// prepare pulled were checked in, whatever has their paths by the time it boots their machines.
+fn hand_chunk_dirs(cmd: &mut Command, dirs: ChunkDirs) -> Result<()> {
+    let fds = serde_json::to_string(&crate::vmm::chunk_fds(&dirs)?)?;
+    cmd.env(CHUNK_DIRS_ENV, fds);
+    crate::vmm::inherit_chunk_dirs(cmd, dirs);
+    Ok(())
+}
+
+/// What [`hand_chunk_dirs`] gave this process; nothing from a prepare that hands none over. To
+/// call first: until then, what this process starts inherits them too.
+fn handed_chunk_dirs() -> Result<ChunkDirs> {
+    let Some(fds) = std::env::var_os(CHUNK_DIRS_ENV) else {
+        return Ok(ChunkDirs::default());
+    };
+    let fds = serde_json::from_slice::<Vec<_>>(fds.as_bytes()).context(CHUNK_DIRS_ENV)?;
+    crate::vmm::take_chunk_dirs(&fds)
+}
+
+/// The entries of the Windows cache `root` that prepare's build of `disk` stands on, each view
+/// of them read from the directory `dirs` has for it. `None` when it stands on none.
+fn prepared_windows(
+    root: &Path,
+    disk: &Path,
+    dirs: &ChunkDirs,
+) -> Result<Option<crate::wincache::HeldEntries>> {
+    let refs = crate::wincache::Refs::with_dirs(dirs.clone());
+    refs.reference_chain(root, disk)?;
+    let held = refs.into_held();
+    Ok((!held.guards.is_empty()).then_some(held))
+}
+
 /// Build the Windows service `unit` into its bundle ([`windows_bundle_dir`]), unless prepare's
-/// warm pass did already. A step's network (`RUN --network=default`) follows the
-/// `[egress.build]` policy, as a Linux build step's does.
+/// warm pass did already. A layer it shares with a build before it is read from the directory
+/// `dirs` has for it; those held come back, added to by what it stands on. A step's network
+/// (`RUN --network=default`) follows the `[egress.build]` policy, as a Linux build step's does.
 fn build_windows_unit(
     ctx: &JobCtx,
     unit: &crate::compose::Unit,
     build: &WindowsBuild,
+    dirs: &ChunkDirs,
 ) -> Result<(PathBuf, crate::wincache::HeldEntries)> {
     let out = windows_bundle_dir(ctx, &unit.name);
     let disk = out.join("disk.qcow2");
@@ -1259,14 +1302,11 @@ fn build_windows_unit(
         && out.join(crate::winbuild::LAYER_RECORD).is_file()
     {
         let root = job_windows_root(&ctx.cache_dest().local)?;
-        let refs = crate::wincache::Refs::default();
-        refs.reference_chain(&root, &disk)?;
-        let held = refs.into_held();
-        // No references means the chain uses another cache than the job's now: its scope
-        // changed since prepare, or its token expired. Rebuild rather than leave it to the sweep.
-        if !held.guards.is_empty() {
+        if let Some(held) = prepared_windows(&root, &disk, dirs)? {
             return Ok((out, held));
         }
+        // The chain uses another cache than the job's now: its scope changed since prepare, or
+        // its token expired. Rebuild rather than leave it to the sweep.
         eprintln!(
             "virtkit: {}: the prepared Windows build stands on another cache now, building it again",
             unit.name
@@ -1323,19 +1363,20 @@ fn build_windows_unit(
         media_registry,
         approved_media: approved.then(|| cfg.executor.windows_media.clone()),
         scope: job_cache.local.key().map(str::to_string),
+        chunk_dirs: dirs.clone(),
         pull_layers: true,
         // A job's Dockerfile sizes its build guests no larger than its services.
         ceiling: Some(service_ceiling(cfg)?),
     };
     println!("virtkit: service {}: building its Windows image", unit.name);
     // A step's switch needs a runtime outside prepare's runtime.
-    let refs = std::thread::spawn(move || crate::winbuild::build(&opts))
+    let held = std::thread::spawn(move || crate::winbuild::build(&opts))
         .join()
         .map_err(|_| anyhow!("the Windows build panicked"))?
         .with_context(|| format!("service {}: building its Windows image", unit.name))?;
     // Bound what the host's Windows cache costs, holding this job's own chain.
     crate::wincache::gc_all(&crate::run::windows_cache()?, cfg.windows_cache_idle());
-    Ok((out, refs))
+    Ok((out, held))
 }
 
 /// The job's local Windows cache: scoped or unscoped.
@@ -1512,6 +1553,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             ctx.job_dir.display()
         );
     }
+    let chunk_dirs = handed_chunk_dirs()?;
     // The pidfile is written by this process (not prepare): it exists from the
     // first moment there is something to signal, whatever happens to prepare.
     std::fs::write(ctx.supervisor_pidfile(), std::process::id().to_string())
@@ -1851,7 +1893,14 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             // git-defined/`build:` service's the moment its build promotes it, an `image:`
             // service's and a kernel image's (`kernel: {from}`) from their resolve.
             let mut windows = HashMap::new();
-            let services = plan_services(ctx, gateway, prefix, &mut use_guards, &mut windows)?;
+            let services = plan_services(
+                ctx,
+                gateway,
+                prefix,
+                &mut use_guards,
+                &mut windows,
+                &chunk_dirs,
+            )?;
             // Replaces prepare's note whole: `plan_services` returns every service, the ones
             // prepare built included, and adds what only this process resolves (`image:`
             // services, `services:` refs, kernel images), so the next admission keeps them all.
@@ -2594,6 +2643,7 @@ fn plan_services(
     prefix: u8,
     guards: &mut Vec<crate::cachelock::Guard>,
     windows: &mut HashMap<String, crate::winsvc::Provisioning>,
+    chunk_dirs: &ChunkDirs,
 ) -> Result<Vec<crate::units::Provisioned>> {
     let units = job_service_units(ctx)?;
     let mut out = Vec::new();
@@ -2629,7 +2679,7 @@ fn plan_services(
             extra_ips,
         };
         if let Some(build) = windows_build {
-            let (bundle, held) = build_windows_unit(ctx, &unit, &build)?;
+            let (bundle, held) = build_windows_unit(ctx, &unit, &build, chunk_dirs)?;
             // Held for the job's life: its machine's overlays stand on these layers.
             guards.extend(held.guards);
             let manifest = crate::uefi::Bundle::open(&bundle)?.manifest;
@@ -5135,6 +5185,51 @@ mod tests {
         });
         assert!(tries > 1);
         assert!(mine.join("layers/theirs").exists());
+    }
+
+    /// The supervisor's Windows machines read a pulled layer from the cache prepare checked it
+    /// in, though another has its path since. The supervisor is this test, run again.
+    #[test]
+    fn a_supervisor_reads_the_chunk_directories_prepare_held() {
+        const TEST: &str = "vm::tests::a_supervisor_reads_the_chunk_directories_prepare_held";
+        const ROOT: &str = "VK_TEST_WINDOWS_ROOT";
+        let layer = |root: &Path| root.join("layers/k/disk.vk_ro_img");
+        let held_by = |root: &Path, dirs: &ChunkDirs| {
+            let held = prepared_windows(root, &root.join("job.qcow2"), dirs).unwrap();
+            held.expect("the job's disk stands on the layer").chunk_dirs
+        };
+        let reads = |root: &Path, dirs: &ChunkDirs, name: &str| {
+            let dir = dirs.get(&layer(root)).unwrap();
+            dir.same(&vk_fs::Dir::open(&root.join(name)).unwrap())
+                .unwrap()
+        };
+        if let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) {
+            let dirs = held_by(&root, &handed_chunk_dirs().unwrap());
+            assert!(reads(&root, &dirs, "away"));
+            assert!(handed_chunk_dirs().is_err(), "taken once");
+            // SAFETY: this test alone runs in the process.
+            unsafe { std::env::set_var(CHUNK_DIRS_ENV, std::ffi::OsStr::from_bytes(b"[\xff")) };
+            assert!(handed_chunk_dirs().is_err(), "not what a prepare writes");
+            return;
+        }
+
+        let tmp = vk_testtmp::Scratch::dir("prepare-chunk-dirs");
+        let (root, chunks) = (&*tmp, tmp.join("chunks"));
+        std::fs::create_dir(&chunks).unwrap();
+        let view = layer(root);
+        crate::registry::write_vk_ro_img(&view, 1 << 20, 0, &chunks, &[]).unwrap();
+        vk_disk::qcow2::create_overlay(&root.join("job.qcow2"), &view).unwrap();
+        let dirs = held_by(root, &ChunkDirs::default());
+        assert!(reads(root, &dirs, "chunks"));
+        std::fs::rename(&chunks, tmp.join("away")).unwrap();
+        std::fs::create_dir(&chunks).unwrap();
+
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", TEST]).env(ROOT, root);
+        hand_chunk_dirs(&mut cmd, dirs).unwrap();
+        let out = cmd.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
     }
 
     /// A job's cleanup removes what it built in its private scope, and only build-tier

@@ -546,8 +546,13 @@ impl Refs {
 
     /// References of their own over the same directories, with no entry referenced yet.
     pub fn with_dirs_of(other: &Refs) -> Refs {
+        Refs::with_dirs(other.chunk_dirs())
+    }
+
+    /// No entry referenced yet, and the views of `chunk_dirs` read from what it holds.
+    pub fn with_dirs(chunk_dirs: ChunkDirs) -> Refs {
         Refs {
-            chunk_dirs: other.chunk_dirs().into(),
+            chunk_dirs: chunk_dirs.into(),
             ..Refs::default()
         }
     }
@@ -585,11 +590,12 @@ impl Refs {
 }
 
 /// The entries of the host's Windows cache that `disks` stand on, referenced
-/// ([`Refs::reference_reached`]) for a VM over them: none for disks no build here made. A local
-/// scope's are its job's to hold.
-pub fn reference_disks(disks: &[PathBuf]) -> Result<HeldEntries> {
+/// ([`Refs::reference_reached`]) for a VM over them, and the directories it reads their chunks
+/// from: those of `dirs`, which its caller holds, else those the views name now. No entry for
+/// disks no build here made. A local scope's are its job's to hold.
+pub fn reference_disks(disks: &[PathBuf], dirs: &ChunkDirs) -> Result<HeldEntries> {
     let root = crate::run::located_windows_cache()?;
-    let refs = Refs::default();
+    let refs = Refs::with_dirs(dirs.clone());
     for disk in disks {
         refs.reference_reached(&root, disk, || {})?;
     }

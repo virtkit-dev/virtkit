@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use vk_ro_img::ChunkDirs;
 
 use crate::net::TapNet;
 use crate::run::RunArgs;
@@ -353,8 +354,9 @@ pub fn firmware() -> Result<crate::embed::Resolved> {
 }
 
 /// One overlay per bundle disk in `work`, reused when it is already there (a `--state-dir`
-/// run picks up the guest's disk where the last one left it) and over the same disk.
-pub fn overlays(disks: &[PathBuf], work: &Path) -> Result<Vec<Disk>> {
+/// run picks up the guest's disk where the last one left it) and over the same disk. A chunk
+/// view under one is read from the directory `dirs` holds for it.
+fn overlays(disks: &[PathBuf], work: &Path, dirs: &ChunkDirs) -> Result<Vec<Disk>> {
     remove_files(work, [PERSISTENT])?;
     disks
         .iter()
@@ -362,7 +364,7 @@ pub fn overlays(disks: &[PathBuf], work: &Path) -> Result<Vec<Disk>> {
         .map(|(i, base)| {
             let overlay = work.join(format!("disk{i}.qcow2"));
             if overlay.exists() {
-                check_overlay(&overlay, base)?;
+                check_overlay(&overlay, base, dirs)?;
             } else {
                 // Whole or not at all: a torn overlay would otherwise be reused for good.
                 let tmp = overlay.with_extension("qcow2.tmp");
@@ -377,8 +379,8 @@ pub fn overlays(disks: &[PathBuf], work: &Path) -> Result<Vec<Disk>> {
 }
 
 /// Refuse the overlay `overlay` unless it is over `base`.
-fn check_overlay(overlay: &Path, base: &Path) -> Result<()> {
-    let kept = crate::qcow2::Qcow2::open(overlay).with_context(|| {
+fn check_overlay(overlay: &Path, base: &Path, dirs: &ChunkDirs) -> Result<()> {
+    let kept = crate::qcow2::Qcow2::open_held(overlay, dirs).with_context(|| {
         format!(
             "opening {} (if its bundle has moved, put it back)",
             overlay.display()
@@ -400,16 +402,20 @@ fn check_overlay(overlay: &Path, base: &Path) -> Result<()> {
 /// A persistent bundle's disks, attached writable as they are, each locked for as long as the
 /// returned files stay open ([`lock_disk`]). An overlay a run kept in `work` before the bundle
 /// was persistent is merged into its disk first ([`merge_overlay`]), so the machine goes on from
-/// where it was.
-pub fn persistent_disks(disks: &[PathBuf], work: &Path) -> Result<(Vec<Disk>, Vec<File>)> {
+/// where it was. `dirs` as for [`overlays`].
+fn persistent_disks(
+    disks: &[PathBuf],
+    work: &Path,
+    dirs: &ChunkDirs,
+) -> Result<(Vec<Disk>, Vec<File>)> {
     let mut attached = Vec::new();
     let mut locks = Vec::new();
     for (i, base) in disks.iter().enumerate() {
         let mut lock = lock_disk(base)?;
         let overlay = work.join(format!("disk{i}.qcow2"));
         if overlay.exists() {
-            check_overlay(&overlay, base)?;
-            lock = merge_overlay(&overlay, base, work)?;
+            check_overlay(&overlay, base, dirs)?;
+            lock = merge_overlay(&overlay, base, work, dirs)?;
         }
         attached.push(Disk::for_image(base.clone(), false)?);
         locks.push(lock);
@@ -434,7 +440,7 @@ fn lock_disk(disk: &Path) -> Result<File> {
 /// `base`, synced, locked ([`lock_disk`]) and renamed over `base`: a crash leaves `base` or the
 /// merged disk, and the overlay, which merges again into either to the same result. Returns
 /// the merged disk, locked.
-fn merge_overlay(overlay: &Path, base: &Path, work: &Path) -> Result<File> {
+fn merge_overlay(overlay: &Path, base: &Path, work: &Path, dirs: &ChunkDirs) -> Result<File> {
     let name = base
         .file_name()
         .context("a disk file name")?
@@ -453,7 +459,7 @@ fn merge_overlay(overlay: &Path, base: &Path, work: &Path) -> Result<File> {
         if kind == crate::qcow2::ImageKind::Qcow2 {
             let size = crate::qcow2::virtual_size(overlay)?;
             let mut w = crate::qcow2::Qcow2Writer::create(&tmp, size, 0o600)?;
-            crate::qcow2::flatten_into(overlay, &mut w, &Default::default())?;
+            crate::qcow2::flatten_into(overlay, &mut w, dirs)?;
             w.finish()?;
         } else {
             crate::qcow2::snapshot(base, &tmp, None)
@@ -463,7 +469,7 @@ fn merge_overlay(overlay: &Path, base: &Path, work: &Path) -> Result<File> {
                 .write(true)
                 .open(&tmp)
                 .with_context(|| format!("opening {}", tmp.display()))?;
-            crate::qcow2::commit_to_raw(overlay, &raw, &Default::default())
+            crate::qcow2::commit_to_raw(overlay, &raw, dirs)
                 .with_context(|| format!("merging {}", overlay.display()))?;
         }
         let mode = std::fs::metadata(base)?.permissions();
@@ -554,17 +560,23 @@ pub struct MachineFiles {
     /// if the run dies.
     pub locks: Vec<File>,
     /// The entries of the host's Windows cache the disks stand on, for as long as the machine
-    /// runs.
+    /// runs, and the directories it reads their chunks from, at every boot.
     pub entries: crate::wincache::HeldEntries,
 }
 
 /// Prepare `bundle`'s disk overlays ([`overlays`]), or its own disks if it is persistent
 /// ([`persistent_disks`]), and variable store ([`seed_uefi_vars`]) in `work`. `fresh` discards
 /// old overlays, variables and TPM state before booting from the bundle with a new TPM or the
-/// snapshot's TPM state. Persistent bundles reject `fresh`.
-pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<MachineFiles> {
+/// snapshot's TPM state. Persistent bundles reject `fresh`. `dirs` as for
+/// [`crate::wincache::reference_disks`].
+pub fn machine_files(
+    work: &Path,
+    bundle: &Bundle,
+    fresh: bool,
+    dirs: &ChunkDirs,
+) -> Result<MachineFiles> {
     let bundle_disks = bundle.disks()?;
-    let entries = crate::wincache::reference_disks(&bundle_disks)?;
+    let entries = crate::wincache::reference_disks(&bundle_disks, dirs)?;
     if bundle.manifest.persistent {
         if fresh {
             bail!(
@@ -572,7 +584,7 @@ pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<Machin
                 bundle.dir.display()
             );
         }
-        let (disks, locks) = persistent_disks(&bundle_disks, work)?;
+        let (disks, locks) = persistent_disks(&bundle_disks, work, &entries.chunk_dirs)?;
         seed_uefi_vars(work, bundle)?;
         return Ok(MachineFiles {
             disks,
@@ -587,7 +599,7 @@ pub fn machine_files(work: &Path, bundle: &Bundle, fresh: bool) -> Result<Machin
             kept.chain([UEFI_VARS.to_string(), TPM_STATE.to_string()]),
         )?;
     }
-    let disks = overlays(&bundle_disks, work)?;
+    let disks = overlays(&bundle_disks, work, &entries.chunk_dirs)?;
     let locks = disks
         .iter()
         .map(|disk| {
@@ -1447,8 +1459,8 @@ pub async fn run(
         // Held until the VMM, which inherits them, is gone too.
         locks: disk_locks,
         // Held until the VM is gone, so no sweep takes what its disks stand on.
-        entries: _entries,
-    } = machine_files(work, &bundle, restore)?;
+        entries,
+    } = machine_files(work, &bundle, restore, &ChunkDirs::default())?;
     let name = bundle.name();
     let cpus = args.cpus.or(bundle.manifest.cpus).unwrap_or(2);
     let mem = args
@@ -1512,6 +1524,7 @@ pub async fn run(
     spec.numa = args.numa.clone();
     machine_spec(&mut spec, work, &bundle.manifest, trim.as_deref());
     spec.usb = usb;
+    spec.chunk_dirs = entries.chunk_dirs.clone();
     spec.pass_fds = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
     let vmm = crate::vmm::selected();
     let mut ch = match crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal) {
@@ -2110,6 +2123,12 @@ mod tests {
     /// sweep takes them, however idle, until they are dropped.
     #[test]
     fn a_machine_holds_the_cached_layers_it_stands_on() {
+        // A child another test forks meanwhile would hold them too.
+        if crate::testutil::rerun_alone(
+            "uefi::tests::a_machine_holds_the_cached_layers_it_stands_on",
+        ) {
+            return;
+        }
         let homes = crate::testutil::Homes::new("machine-layers");
         let layer = homes
             .dir()
@@ -2137,7 +2156,13 @@ mod tests {
                 true => std::os::unix::fs::symlink(&disk, &of_bundle).unwrap(),
                 false => crate::qcow2::create_overlay(&of_bundle, &disk).unwrap(),
             }
-            let files = machine_files(&tmp.path().join("run"), &bundle, false).unwrap();
+            let files = machine_files(
+                &tmp.path().join("run"),
+                &bundle,
+                false,
+                &ChunkDirs::default(),
+            )
+            .unwrap();
             let sweep = || {
                 crate::wincache::gc_all(
                     &crate::run::located_windows_cache().unwrap(),
@@ -2165,9 +2190,65 @@ mod tests {
         );
         std::fs::write(bundle.dir.join("data.vk_ro_img"), vec![0u8; 1 << 20]).unwrap();
         let work = tmp.path().join("run");
-        let files = machine_files(&work, &bundle, false).unwrap();
+        let files = machine_files(&work, &bundle, false, &ChunkDirs::default()).unwrap();
         assert_eq!(files.disks.len(), 2);
         assert!(files.entries.chunk_dirs.is_empty());
+    }
+
+    /// A machine over a pulled layer reads its chunks from the directory its caller held, or
+    /// else the one there when it was prepared, whatever has its path since: at each of its
+    /// boots, and when a kept overlay is merged into a persistent disk.
+    #[test]
+    fn a_machine_keeps_the_chunk_directories_it_was_prepared_with() {
+        let tmp = Scratch::new("machine-chunks");
+        let (cache, away) = (tmp.path().join("chunks"), tmp.path().join("away"));
+        let digest = [0xab; 32];
+        let fill = |byte: u8| {
+            std::fs::create_dir(&cache).unwrap();
+            let name = cache.join(vk_ro_img::hex(&digest));
+            std::fs::write(name, vec![byte; 64 << 10]).unwrap();
+        };
+        fill(b'o');
+        let view = tmp.path().join("disk.vk_ro_img");
+        let chunk = crate::registry::LazyChunk {
+            offset: 0,
+            length: 64 << 10,
+            codec: crate::registry::VK_RO_IMG_CODEC_RAW,
+            digest,
+        };
+        let layout = vk_disk::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT;
+        crate::registry::write_vk_ro_img(&view, 1 << 20, layout, &cache, &[chunk]).unwrap();
+        let bundle = |persistent: bool| {
+            let bundle = vars_bundle(
+                &tmp,
+                &format!(r#"{{"firmware": "uefi", "disks": ["d"], "persistent": {persistent}}}"#),
+            );
+            let _ = std::fs::remove_file(bundle.dir.join("d"));
+            crate::qcow2::create_overlay(&bundle.dir.join("d"), &view).unwrap();
+            bundle
+        };
+        let work = tmp.path().join("run");
+        let none = ChunkDirs::default();
+        let first = machine_files(&work, &bundle(false), false, &none).unwrap();
+        std::fs::rename(&cache, &away).unwrap();
+        fill(b'x');
+        let held = |files: &MachineFiles| {
+            let dir = files.entries.chunk_dirs.get(&view).unwrap();
+            assert!(dir.same(&vk_fs::Dir::open(&away).unwrap()).unwrap());
+        };
+        held(&first);
+        // The overlay kept from that run is merged into the bundle's disk.
+        let bundle = bundle(true);
+        let dirs = first.entries.chunk_dirs.clone();
+        drop(first);
+        let again = machine_files(&work, &bundle, false, &dirs).unwrap();
+        held(&again);
+        let mut merged = crate::qcow2::Qcow2::open(&bundle.dir.join("d")).unwrap();
+        assert_eq!(merged.backing_path(), None);
+        let mut read = vec![0; 1 << 20];
+        merged.read_at(0, &mut read).unwrap();
+        assert!(read[..64 << 10].iter().all(|b| *b == b'o'));
+        assert!(read[64 << 10..].iter().all(|b| *b == 0));
     }
 
     /// A machine of a bundle elsewhere starts with parts of the host's Windows cache behind links
@@ -2195,7 +2276,7 @@ mod tests {
         let start = |work| {
             let work = tmp.path().join(work);
             std::fs::create_dir(&work).unwrap();
-            machine_files(&work, &bundle, false)
+            machine_files(&work, &bundle, false, &ChunkDirs::default())
         };
         std::fs::remove_file(&of_bundle).unwrap();
         crate::qcow2::create_overlay(&of_bundle, &disk).unwrap();
@@ -2242,10 +2323,10 @@ mod tests {
         let work = tmp.path().join("run");
         std::fs::write(work.join(UEFI_VARS), store(b's')).unwrap();
         std::fs::write(work.join(TPM_STATE), "tpm").unwrap();
-        machine_files(&work, &bundle, false).unwrap();
+        machine_files(&work, &bundle, false, &ChunkDirs::default()).unwrap();
         assert_eq!(std::fs::read(work.join(UEFI_VARS)).unwrap(), store(b's'));
         assert!(work.join(TPM_STATE).exists());
-        machine_files(&work, &bundle, true).unwrap();
+        machine_files(&work, &bundle, true, &ChunkDirs::default()).unwrap();
         assert_eq!(std::fs::read(work.join(UEFI_VARS)).unwrap(), store(b'b'));
         // Nor with the run's TPM: a new one, or the snapshot's, which libkrun writes there.
         assert!(!work.join(TPM_STATE).exists());
@@ -2586,7 +2667,7 @@ mod tests {
         std::fs::write(&base, vec![0u8; 1 << 20]).unwrap();
         let work = tmp.path().join("work");
         std::fs::create_dir(&work).unwrap();
-        let disks = overlays(std::slice::from_ref(&base), &work).unwrap();
+        let disks = overlays(std::slice::from_ref(&base), &work, &ChunkDirs::default()).unwrap();
         assert_eq!(disks.len(), 1);
         assert_eq!(disks[0].path, work.join("disk0.qcow2"));
         assert!(!work.join("disk0.qcow2.tmp").exists());
@@ -2599,13 +2680,13 @@ mod tests {
             .unwrap()
             .write_all(marker)
             .unwrap();
-        overlays(std::slice::from_ref(&base), &work).unwrap();
+        overlays(std::slice::from_ref(&base), &work, &ChunkDirs::default()).unwrap();
         assert!(std::fs::read(&disks[0].path).unwrap().ends_with(marker));
 
         // Another bundle's disk is refused rather than booted from this one's overlay.
         let other = tmp.path().join("other.raw");
         std::fs::write(&other, vec![0u8; 1 << 20]).unwrap();
-        let Err(err) = overlays(std::slice::from_ref(&other), &work) else {
+        let Err(err) = overlays(std::slice::from_ref(&other), &work, &ChunkDirs::default()) else {
             panic!("an overlay over another disk was reused");
         };
         assert!(format!("{err:#}").contains("another bundle"), "{err:#}");
@@ -2671,7 +2752,8 @@ mod tests {
             r#"{"firmware": "uefi", "disks": ["d"], "persistent": true}"#,
         );
         let work = tmp.path().join("run");
-        let MachineFiles { disks, locks, .. } = machine_files(&work, &bundle, false).unwrap();
+        let MachineFiles { disks, locks, .. } =
+            machine_files(&work, &bundle, false, &ChunkDirs::default()).unwrap();
         assert_eq!(disks.len(), 1);
         assert_eq!(disks[0].path, bundle.dir.join("d"));
         assert!(disks[0].format == crate::vmm::DiskFormat::Raw);
@@ -2682,16 +2764,17 @@ mod tests {
         // No second run while the first holds its disks, from any run directory.
         let other = tmp.path().join("other");
         std::fs::create_dir(&other).unwrap();
-        let Err(err) = machine_files(&other, &bundle, false) else {
-            panic!("machine_files(&other, &bundle, false) went through");
+        let Err(err) = machine_files(&other, &bundle, false, &ChunkDirs::default()) else {
+            panic!("machine_files(&other, &bundle, false, &ChunkDirs::default()) went through");
         };
         assert!(format!("{err:#}").contains("in use"), "{err:#}");
         drop(locks);
-        let MachineFiles { locks, .. } = machine_files(&other, &bundle, false).unwrap();
+        let MachineFiles { locks, .. } =
+            machine_files(&other, &bundle, false, &ChunkDirs::default()).unwrap();
         drop(locks);
 
-        let Err(err) = machine_files(&work, &bundle, true) else {
-            panic!("machine_files(&work, &bundle, true) went through");
+        let Err(err) = machine_files(&work, &bundle, true, &ChunkDirs::default()) else {
+            panic!("machine_files(&work, &bundle, true, &ChunkDirs::default()) went through");
         };
         assert!(
             format!("{err:#}").contains("cannot start a new one"),
@@ -2705,16 +2788,17 @@ mod tests {
         )
         .unwrap();
         let bundle = Bundle::open(&bundle.dir).unwrap();
-        let MachineFiles { disks, locks, .. } = machine_files(&work, &bundle, false).unwrap();
+        let MachineFiles { disks, locks, .. } =
+            machine_files(&work, &bundle, false, &ChunkDirs::default()).unwrap();
         assert_eq!(disks[0].path, work.join("disk0.qcow2"));
         assert!(!work.join(PERSISTENT).exists());
         // Nor do two VMs write one overlay.
-        let Err(err) = machine_files(&work, &bundle, false) else {
+        let Err(err) = machine_files(&work, &bundle, false, &ChunkDirs::default()) else {
             panic!("an overlay in use was taken");
         };
         assert!(format!("{err:#}").contains("shutting down"), "{err:#}");
         drop(locks);
-        machine_files(&work, &bundle, false).unwrap();
+        machine_files(&work, &bundle, false, &ChunkDirs::default()).unwrap();
     }
 
     /// The bytes `f` reads as through its qcow2 chain, or as a raw file.
@@ -2746,13 +2830,13 @@ mod tests {
         w.write_at(65536, &[0xa5u8; 65536]).unwrap();
         w.finish().unwrap();
         let bases = [raw.clone(), qcow2.clone()];
-        let before: Vec<Vec<u8>> = overlays(&bases, &work)
+        let before: Vec<Vec<u8>> = overlays(&bases, &work, &ChunkDirs::default())
             .unwrap()
             .iter()
             .map(|d| disk_bytes(&d.path))
             .collect();
 
-        let (disks, locks) = persistent_disks(&bases, &work).unwrap();
+        let (disks, locks) = persistent_disks(&bases, &work, &ChunkDirs::default()).unwrap();
         assert_eq!(locks.len(), 2);
         assert_eq!(disks[0].path, raw);
         assert_eq!(disks[1].path, qcow2);
@@ -2773,8 +2857,8 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "{left:?}");
         // The merged disks are the ones locked.
-        let Err(err) = persistent_disks(&bases[..1], &work) else {
-            panic!("persistent_disks(&bases[..1], &work) went through");
+        let Err(err) = persistent_disks(&bases[..1], &work, &ChunkDirs::default()) else {
+            panic!("persistent_disks(&bases[..1], &work, &ChunkDirs::default()) went through");
         };
         assert!(format!("{err:#}").contains("in use"), "{err:#}");
     }

@@ -32,6 +32,7 @@ use crate::qga::Client;
 use crate::vmm::Disk;
 use crate::wincache::Lookup;
 use crate::winiso::flag;
+use vk_ro_img::ChunkDirs;
 
 /// The shell of a shell-form `RUN`, as Docker's on Windows.
 const DEFAULT_SHELL: [&str; 3] = ["cmd", "/S", "/C"];
@@ -172,6 +173,9 @@ pub struct Options {
     /// The local scope whose Windows cache holds this build's layers, bases and installs
     /// ([`scope_root`]); `None` for the unscoped cache. Media stay in the unscoped cache.
     pub scope: Option<String>,
+    /// The directories to read the pulled layers of its views from, held since an earlier build
+    /// that stands on them too.
+    pub chunk_dirs: ChunkDirs,
     /// Whether to take layers from the build cache. When false, the build still locks and
     /// pushes its own layers and fetches install media.
     pub pull_layers: bool,
@@ -521,7 +525,7 @@ fn build_with(opts: &Options) -> Result<crate::wincache::HeldEntries> {
         approved: opts.approved_media.as_deref(),
     };
     let started = Instant::now();
-    let refs = Refs::default();
+    let refs = Refs::with_dirs(opts.chunk_dirs.clone());
     let mut build = Build {
         opts,
         cache: &cache,
@@ -1738,7 +1742,7 @@ fn push_step(
     key: &str,
     dir: &Path,
     parent: &Layer,
-    dirs: &vk_ro_img::ChunkDirs,
+    dirs: &ChunkDirs,
 ) {
     // A layer Windows did not answer for has no evaluation; one that does not parse is pushed
     // without it too, and the host that pulls it asks Windows again (`evaluate_cached`).
@@ -1986,6 +1990,7 @@ mod tests {
             media_registry: Err(crate::winiso::NO_REGISTRY.to_string()),
             approved_media: None,
             scope: None,
+            chunk_dirs: ChunkDirs::default(),
             pull_layers: true,
             ceiling,
         };
@@ -2885,6 +2890,7 @@ mod tests {
             media_registry: Err(crate::winiso::NO_REGISTRY.to_string()),
             approved_media: None,
             scope: None,
+            chunk_dirs: ChunkDirs::default(),
             pull_layers: true,
             ceiling: None,
         };
@@ -2910,6 +2916,59 @@ mod tests {
         write_bundle(&built, 2, "4G", read, &out).unwrap();
         assert_eq!(bundle_evaluation(&out), evaluation);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two services over one pulled layer read it from the directory the first was built with,
+    /// though another has its path when the second is.
+    #[test]
+    fn a_later_build_keeps_the_chunk_directories_already_held() {
+        if crate::testutil::rerun_alone(
+            "winbuild::tests::a_later_build_keeps_the_chunk_directories_already_held",
+        ) {
+            return;
+        }
+        let homes = crate::testutil::Homes::new("later-build");
+        let root = homes.dir();
+        let cache = crate::run::windows_cache().unwrap();
+        let chunks = root.join("chunks");
+        std::fs::create_dir(&chunks).unwrap();
+        let mut parent = layer();
+        parent.key = "b".repeat(64);
+        let entry = cache.join("layers").join(&parent.key);
+        parent.disk = entry.join("disk.vk_ro_img");
+        crate::registry::write_vk_ro_img(&parent.disk, 1 << 20, 0, &chunks, &[]).unwrap();
+        std::fs::write(entry.join("complete"), "").unwrap();
+        write_bundle(&parent, 2, "4G", Default::default(), &root.join("base")).unwrap();
+        std::fs::write(root.join("Dockerfile"), "FROM ./base\n").unwrap();
+        let service = |out: &str, chunk_dirs| {
+            build(&Options {
+                dockerfile: root.join("Dockerfile"),
+                context: root.to_path_buf(),
+                target: None,
+                out: root.join(out),
+                cpus: 2,
+                mem: "4G".into(),
+                net: crate::build::BuildNet::All,
+                reinstall: false,
+                registry: None,
+                media_registry: Err(crate::winiso::NO_REGISTRY.to_string()),
+                approved_media: None,
+                scope: None,
+                chunk_dirs,
+                pull_layers: true,
+                ceiling: None,
+            })
+            .unwrap()
+        };
+        let first = service("a", ChunkDirs::default());
+        std::fs::rename(&chunks, root.join("away")).unwrap();
+        std::fs::create_dir(&chunks).unwrap();
+        let second = service("b", first.chunk_dirs.clone());
+        let away = vk_fs::Dir::open(&root.join("away")).unwrap();
+        for held in [&first, &second] {
+            let dir = held.chunk_dirs.get(&parent.disk).unwrap();
+            assert!(dir.same(&away).unwrap());
+        }
     }
 
     #[test]

@@ -6983,6 +6983,7 @@ async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
         registry,
         approved_media: None,
         scope: None,
+        chunk_dirs: Default::default(),
         pull_layers: true,
         ceiling: None,
     };
