@@ -1169,8 +1169,9 @@ a refused release leaves the lock held until its lease runs out.
 Each connection holds a file descriptor, beside the store files being read and written.
 `serve` raises its soft open-file limit to the hard limit (at most `fs.nr_open`) and warns
 when that is still below its connections, `max_connections` and the distribution
-listeners', plus 320: 256 for store files and sockets, 64 for the directories the artifact
-store keeps open. The unit `install-service` writes sets
+listeners', plus 832: 256 for store files and sockets, and for the artifact store 64
+directories and the 512 blob shards it keeps open. It stops keeping shards open past a
+quarter of the limit, and syncs a shard's entry again at each use instead. The unit `install-service` writes sets
 `LimitNOFILE=1048576`; a server started by hand gets the shell's limits.
 
 ## Pipeline artifacts

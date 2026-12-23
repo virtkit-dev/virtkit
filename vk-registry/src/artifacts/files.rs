@@ -444,39 +444,41 @@ impl Artifacts {
     /// or renewed it may not have synced it yet, or may have crashed before it did.
     pub(crate) fn mark(&self, repository: &str, hex: &str) -> Result<Option<u64>> {
         let path = self.store.repo_blob_path(repository, hex);
-        // Its directory, the shard of a sharded store included.
-        let markers = path.rel().parent().context("a marker with no directory")?;
         let now = vk_peer::now_secs();
-        let made = match self.marked(repository, hex, now) {
+        let marked = |at: &vk_fs::Held| {
+            let meta = at.metadata().ok()?;
+            Some(quota::recent(mtime_at(&meta), now))
+        };
+        // Its directory, the shard of a sharded store included, is one from here on.
+        let marker = durable::place(&path)?;
+        let made = match marked(&marker) {
             Some(true) => {
-                durable::mkdirs(&self.store.root, markers)?;
-                durable::sync_existing(&path)?;
+                durable::sync_existing(&marker)?;
                 false
             }
             Some(false) => {
                 let _renewing = self.renewing.lock().unwrap_or_else(|e| e.into_inner());
-                durable::mkdirs(&self.store.root, markers)?;
-                if self.marked(repository, hex, now) != Some(false) {
-                    durable::sync_existing(&path)?;
+                if marked(&marker) != Some(false) {
+                    durable::sync_existing(&marker)?;
                     return Ok(None);
                 }
                 let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
-                path.open_with(vk_fs::Open::new().write())
+                marker
+                    .open_with(vk_fs::Open::new().write())
                     .and_then(|f| f.set_modified(at))
-                    .with_context(|| format!("marking {path} again"))?;
-                durable::log::event(durable::log::Event::Touched(durable::shown(&path)))?;
-                durable::sync_existing(&path)?;
+                    .with_context(|| format!("marking {marker} again"))?;
+                durable::log::event(durable::log::Event::Touched(durable::shown(&marker)))?;
+                durable::sync_existing(&marker)?;
                 true
             }
-            None => {
-                durable::mkdirs(&self.store.root, markers)?;
-                durable::create(&path)?
-            }
+            None => durable::create(&marker)?,
         };
         if !made {
             return Ok(None);
         }
-        let meta = path.metadata().with_context(|| format!("reading {path}"))?;
+        let meta = marker
+            .metadata()
+            .with_context(|| format!("reading {marker}"))?;
         Ok(Some(mtime_at(&meta)))
     }
 

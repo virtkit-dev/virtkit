@@ -1035,14 +1035,8 @@ async fn run(cli: Cli) -> Result<()> {
             let (root, config) = selectors_with_env(root, config, |name| std::env::var_os(name));
             // Use serve's `[[flat]]` bindings and `[[gc.prefix]]` retention windows only
             // when the config supplies the root.
-            let vk_registry::config::GcStore {
-                root,
-                windows,
-                unapplied,
-                flat,
-                artifacts,
-            } = vk_registry::ServerConfig::gc_store_of(config.as_deref(), root)?;
-            if let (Some(config), 1..) = (&config, unapplied) {
+            let stores = vk_registry::ServerConfig::gc_store_of(config.as_deref(), root)?;
+            if let (Some(config), unapplied @ 1..) = (&config, stores.unapplied) {
                 eprintln!(
                     "vk-registry gc: note: the {unapplied} [[gc.prefix]] window(s) of {} are \
                      not applied: --root (or VK_REGISTRY_ROOT) names another store",
@@ -1050,32 +1044,8 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             let days = |d: u64| Duration::from_secs(d * 86_400);
-            // On stderr and before the sweep, the way `accounts` names its store: the
-            // result line names it too, but by then the blobs are gone, and the store can
-            // now come from a variable the operator did not type on this command.
-            eprintln!("vk-registry gc: on the store at {}", root.display());
-            vk_registry::gc_windows(
-                "vk-registry",
-                root,
-                days(retention_days),
-                days(grace_days),
-                dry_run,
-                windows,
-                flat,
-            )?;
-            let Some(artifacts) = artifacts else {
-                return Ok(());
-            };
-            eprintln!(
-                "vk-registry gc: on the artifact store at {}",
-                artifacts.display()
-            );
-            vk_registry::artifacts::gc_to(
-                &mut std::io::stdout().lock(),
-                "vk-registry",
-                &artifacts,
-                (days(retention_days), days(grace_days), dry_run),
-            )
+            let policy = (days(retention_days), days(grace_days), dry_run);
+            vk_registry::gc_stores("vk-registry", stores, policy)
         }
         // handled in `main`, before this dispatch
         Cmd::Update { .. } => unreachable!("update is handled in main"),

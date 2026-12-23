@@ -178,10 +178,8 @@ impl Artifacts {
         written.push(index);
         let mut held = self.past_cap();
         self.put_objects(&written, &mut held)?;
-        let tags = Path::new("repos").join(REPOSITORY).join("tags");
-        durable::mkdirs(&self.store.root, &tags)?;
         durable::replace(
-            &self.store.tag_path(REPOSITORY, CURRENT),
+            &durable::place(&self.store.tag_path(REPOSITORY, CURRENT))?,
             digest.as_bytes(),
             &self.store.uploads()?,
         )?;
@@ -253,13 +251,15 @@ impl Artifacts {
             into.extend(self.file(object)?.1.into_iter().map(|c| c.digest));
         }
         // Completed and not published, or published only in what expired.
-        let completed = self.store.root.shown().join("repos/completed");
+        let completed = self.store.root.at("repos/completed");
         for gitlab in super::dirs::subdirs(&completed)? {
-            for project in super::dirs::subdirs(&completed.join(&gitlab))? {
+            for project in super::dirs::subdirs(&completed.clone().join(&gitlab))? {
                 if self.handing_over() {
                     return Ok(None);
                 }
-                for pipeline in super::dirs::subdirs(&completed.join(&gitlab).join(&project))? {
+                for pipeline in
+                    super::dirs::subdirs(&completed.clone().join(&gitlab).join(&project))?
+                {
                     let markers = Path::new("repos/completed")
                         .join(&gitlab)
                         .join(&project)
@@ -622,8 +622,7 @@ mod tests {
         let root = digest_hex(&big.last().unwrap().digest).unwrap().to_string();
         let completed = staging(&job(1)).completed_repository().unwrap();
         let marker = a.store.repo_blob_path(&completed, &root);
-        durable::mkdirs(&a.store.root, marker.rel().parent().unwrap()).unwrap();
-        durable::create(&marker).unwrap();
+        durable::create(&durable::place(&marker).unwrap()).unwrap();
         let day = std::time::Duration::from_secs(86_400);
         super::super::dirs::tests::age(&a.store.root.shown().join("blobs"), 2 * day);
 

@@ -1863,7 +1863,7 @@ impl ServerConfig {
             store.bind_flat(self.flat, crate::flat::Use::Serve)?;
         }
         if let Some(spec) = &self.artifacts {
-            let artifacts = crate::artifacts::Artifacts::open(spec, store.root.shown())
+            let artifacts = crate::artifacts::Artifacts::open_beside(spec, &store.root)
                 .context("opening the [artifacts] store")?;
             if self.require_sharded && !artifacts.is_sharded() {
                 return Err(unsharded(artifacts.root()));

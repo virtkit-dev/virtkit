@@ -150,10 +150,13 @@ pub struct Artifacts {
     /// Slots shared by capability and `/public/` downloads on the registry listener
     /// ([`dist::REGISTRY_BODY_SLOTS`]).
     registry_body_slots: std::sync::Arc<dist::BodySlots>,
-    /// The blob directories, shards or pools, whose entries this handle synced, by identity:
-    /// a blob published into one needs no directory synced on its way ([`Artifacts::durable_dir`]).
-    durable_dirs: Mutex<std::collections::HashSet<(u64, u64)>>,
+    /// The blob directories, shards or pools, whose entries this handle synced, by path below
+    /// the store's root and held open: a blob published into one needs no directory synced on
+    /// its way ([`Artifacts::durable_dir`]).
+    durable_dirs: Mutex<DurableDirs>,
 }
+
+type DurableDirs = std::collections::HashMap<PathBuf, durable::HeldShard>;
 
 /// What a probe's answer tells an agent this registry does, beside what it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,18 +245,51 @@ fn fits(u: &Usage, cap: u64, bytes: u64) -> bool {
 impl Artifacts {
     /// Open or create the artifact store. Its root must be disjoint from the image store's.
     pub fn open(spec: &ArtifactsSpec, image_root: &Path) -> Result<Self> {
+        let image = match vk_fs::Dir::open(image_root) {
+            Ok(dir) => Some(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("opening {}", image_root.display())),
+        };
+        Self::open_apart(spec, image_root, image.as_ref())
+    }
+
+    /// [`Artifacts::open`] beside the image store open on `image`.
+    pub(crate) fn open_beside(spec: &ArtifactsSpec, image: &vk_fs::Dir) -> Result<Self> {
+        Self::open_apart(spec, image.shown(), Some(image))
+    }
+
+    fn open_apart(
+        spec: &ArtifactsSpec,
+        image_root: &Path,
+        image: Option<&vk_fs::Dir>,
+    ) -> Result<Self> {
+        // By path first, before anything is made where it should not be.
         check_roots(image_root, &spec.root)?;
-        let store = Store::new(spec.root.clone())?.with_stored_frames(StoredFrames::Served);
-        // Again, now that the root exists to be resolved.
-        check_roots(image_root, &spec.root)?;
-        durable::sync_chain(store.root.shown())?;
-        let mut durable_dirs = std::collections::HashSet::new();
+        let store = Store::new(spec.root.clone())?;
+        // Again on what was opened, which is what is served and collected.
+        match image {
+            Some(image) => check_dirs(image, &store.root)?,
+            None => check_roots(image_root, &spec.root)?,
+        }
+        Self::over(spec, store)
+    }
+
+    /// The artifact store `spec` configures, on `store`, open on its root.
+    fn over(spec: &ArtifactsSpec, store: Store) -> Result<Self> {
+        let store = store.with_stored_frames(StoredFrames::Served);
+        durable::sync_chain(&store.root)?;
+        let sync = |name: &str| {
+            let at = store.root.join(name);
+            let held = at.pin_parent().with_context(|| format!("opening {at}"))?;
+            durable::sync_existing(&held)
+        };
+        let mut durable_dirs = DurableDirs::new();
         if store.is_sharded() {
-            durable::sync_existing(&store.root.join(crate::layout::LAYOUT_FILE))?;
+            sync(crate::layout::LAYOUT_FILE)?;
             durable_dirs = make_shards(&store.root)?;
         }
         for dir in ["blobs/sha256", "blobs/zstd", "repos", "uploads"] {
-            durable::sync_existing(&store.root.join(dir))?;
+            sync(dir)?;
         }
         durable::mkdirs(&store.root, Path::new(dirs::DIR_LOCKS))?;
         let mut roots = std::collections::BTreeMap::new();
@@ -354,49 +390,101 @@ impl Artifacts {
 
     /// Make the blob directory `dir` (relative to the store root) durable if this handle has
     /// not synced its entry: made at open, or by a writer since, which may not have synced it
-    /// yet when another finds it there.
-    pub(crate) fn durable_dir(&self, dir: &Path) -> Result<()> {
-        let known = |dir: &Path| {
-            self.store
-                .root
-                .at(dir)
-                .stat()
-                .ok()
-                .filter(vk_fs::Stat::is_dir)
-                .map(|m| (m.dev, m.ino))
+    /// yet when another finds it there. The directory, held.
+    pub(crate) fn durable_dir(&self, dir: &Path) -> Result<std::sync::Arc<vk_fs::Dir>> {
+        let held = |found: &vk_fs::Stat| {
+            let dirs = self.durable_dirs.lock().unwrap_or_else(|e| e.into_inner());
+            dirs.get(dir).is_some_and(|held| held.is(found))
         };
-        let durable = |i| {
+        if let Ok(found) = self.store.root.dir(dir)
+            && found.stat().is_ok_and(|st| held(&st))
+        {
+            return Ok(std::sync::Arc::new(found));
+        }
+        let made = durable::mkdirs(&self.store.root, dir)?;
+        if let Some(held) = durable::HeldShard::of(&made) {
             self.durable_dirs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(&i)
-        };
-        if known(dir).is_some_and(durable) {
-            return Ok(());
+                .insert(dir.to_path_buf(), held);
         }
-        durable::mkdirs(&self.store.root, dir)?;
-        if let Some(i) = known(dir) {
-            self.durable_dirs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(i);
-        }
-        Ok(())
+        Ok(std::sync::Arc::new(made))
     }
 
-    /// What the directory `dir`, relative to the store's root, holds: its directories only
-    /// when `dirs_only`. Each relative to the store's root too.
-    pub(super) fn listed(&self, dir: &Path, dirs_only: bool) -> Result<Vec<PathBuf>> {
-        let listing = || format!("reading {}", self.store.root.at(dir));
-        let opened = self.store.root.dir(dir).with_context(listing)?;
-        let mut names = Vec::new();
-        for e in opened.entries().with_context(listing)? {
-            let e = e.with_context(listing)?;
-            if !dirs_only || e.kind() == vk_fs::Kind::Dir {
-                names.push(dir.join(e.name()));
+    /// Run `sweep` on every file of the projects below `dir`, laid out as
+    /// `<instance>/<project>/`, given its path relative to the store's root and its name in its
+    /// project's directory, held: what a sweep reads, rewrites and removes is in that one. How
+    /// many of the `what` they keep went. A file that cannot be swept, or a directory that
+    /// cannot be read or is a symlink, is left for the next gc, and the first such failure
+    /// returned once the others are done.
+    fn sweep_projects(
+        &self,
+        dir: &str,
+        what: &str,
+        sweep: impl Fn(&Path, &vk_fs::Held) -> Result<usize>,
+    ) -> Result<usize> {
+        let root = match self.store.root.dir(Path::new(dir)) {
+            Ok(root) => root,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => {
+                return Err(e).with_context(|| format!("opening {}", self.store.root.at(dir)));
+            }
+        };
+        let child = |of: &vk_fs::Dir, name: &std::ffi::OsStr| {
+            of.dir(Path::new(name))
+                .with_context(|| format!("opening {}", of.at(name)))
+        };
+        let (mut dropped, mut failed) = (0, None);
+        let mut leave = |at: &dyn std::fmt::Display, e: anyhow::Error| {
+            eprintln!("vk-registry: artifacts: leaving the {what} in {at}: {e:#}");
+            failed.get_or_insert(e);
+        };
+        // Names, each opened in its turn: there may be more projects than descriptors.
+        let children = |of: &vk_fs::Dir, leave: &mut dyn FnMut(&dyn std::fmt::Display, _)| {
+            dirs::child_dirs_past(of, &mut |e| leave(&of.shown().display(), e))
+        };
+        for instance in children(&root, &mut leave) {
+            let in_instance = match child(&root, &instance) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    leave(&root.at(&instance), e);
+                    continue;
+                }
+            };
+            for project in children(&in_instance, &mut leave) {
+                let held = match child(&in_instance, &project) {
+                    Ok(dir) => std::sync::Arc::new(dir),
+                    Err(e) => {
+                        leave(&in_instance.at(&project), e);
+                        continue;
+                    }
+                };
+                let shown = held.shown().display();
+                let names = held.entries().and_then(|entries| {
+                    let names = entries.map(|e| e.map(vk_fs::DirEntry::into_name));
+                    names.collect::<std::io::Result<Vec<_>>>()
+                });
+                let names = match names.with_context(|| format!("listing {shown}")) {
+                    Ok(names) => names,
+                    Err(e) => {
+                        leave(&shown, e);
+                        continue;
+                    }
+                };
+                for name in names {
+                    let at = held.hold(&name);
+                    let rel = Path::new(dir).join(&instance).join(&project).join(&name);
+                    match sweep(&rel, &at) {
+                        Ok(n) => dropped += n,
+                        Err(e) => leave(&at, e),
+                    }
+                }
             }
         }
-        Ok(names)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(dropped),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -630,23 +718,22 @@ impl Artifacts {
 
 /// Every shard of both pools of the sharded store at `root`, made if missing and its entry
 /// synced: a blob published into one then needs no directory made or synced on its way.
-/// Returns their identities.
-fn make_shards(root: &vk_fs::Dir) -> Result<std::collections::HashSet<(u64, u64)>> {
-    let mut made = std::collections::HashSet::new();
+/// Returns them, held.
+fn make_shards(root: &vk_fs::Dir) -> Result<DurableDirs> {
+    let mut made = DurableDirs::new();
     for sub in ["blobs/sha256", "blobs/zstd"] {
+        let sub = Path::new(sub);
         let pool = root
-            .dir(Path::new(sub))
-            .with_context(|| format!("opening {}", root.shown().join(sub).display()))?;
+            .dir(sub)
+            .with_context(|| format!("opening {}", root.at(sub)))?;
         for b in 0..=u8::MAX {
             let name = format!("{b:02x}");
             let shard = pool
                 .dir_or_create(Path::new(&name), 0o777)
-                .with_context(|| format!("creating {}", pool.shown().join(&name).display()))?;
-            let m = shard
-                .dir()
-                .stat()
-                .with_context(|| format!("reading {}", shard.dir().shown().display()))?;
-            made.insert((m.dev, m.ino));
+                .with_context(|| format!("creating {}", pool.at(&name)))?;
+            if let Some(held) = durable::HeldShard::of(shard.dir()) {
+                made.insert(sub.join(&name), held);
+            }
         }
         durable::sync_dir(&pool)?;
     }
@@ -706,6 +793,36 @@ pub(crate) fn check_roots(image_root: &Path, artifacts_root: &Path) -> Result<()
              holds the other: give it a directory of its own",
             artifacts_root.display(),
             image_root.display()
+        );
+    }
+    Ok(())
+}
+
+/// [`check_roots`] of two stores open on `image` and `artifacts`: neither is the other, nor in
+/// it, whatever their paths lead to by now.
+pub(crate) fn check_dirs(image: &vk_fs::Dir, artifacts: &vk_fs::Dir) -> Result<()> {
+    // Whether `dir` is `outer` or in it.
+    let within = |dir: &vk_fs::Dir, outer: &vk_fs::Dir| -> std::io::Result<bool> {
+        let mut at = dir.try_clone()?;
+        loop {
+            if at.same(outer)? {
+                return Ok(true);
+            }
+            match at.above()? {
+                Some(up) => at = up,
+                None => return Ok(false),
+            }
+        }
+    };
+    let overlap = within(image, artifacts)
+        .and_then(|inside| Ok(inside || within(artifacts, image)?))
+        .context("looking at the directories the stores are in")?;
+    if overlap {
+        bail!(
+            "[artifacts] root {} overlaps the image store at {}: they are one directory, or one \
+             holds the other: give it a directory of its own",
+            artifacts.shown().display(),
+            image.shown().display()
         );
     }
     Ok(())
@@ -785,14 +902,26 @@ pub(crate) fn check_apart_from(a: &Path, b: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `vk-registry gc` on the artifact store at `root`, writing its summary to `out`.
-pub fn gc_to(
+#[cfg(test)]
+fn gc_to(
     out: &mut impl std::io::Write,
     cmd: &str,
     root: &Path,
+    policy: (Duration, Duration, bool),
+) -> Result<()> {
+    gc_store(out, cmd, root, Store::open(root)?, policy)
+}
+
+/// `vk-registry gc` on the artifact store `store`, open on `root` if there is one there,
+/// writing its summary to `out`.
+pub(crate) fn gc_store(
+    out: &mut impl std::io::Write,
+    cmd: &str,
+    root: &Path,
+    store: Option<Store>,
     (retention, grace, dry_run): (Duration, Duration, bool),
 ) -> Result<()> {
-    let Some(store) = Store::open(root)? else {
+    let Some(store) = store else {
         writeln!(
             out,
             "{cmd}: gc {}: no artifact store here, nothing to collect",
@@ -879,6 +1008,337 @@ mod tests {
             a.reserve((1 << 20) + 1, false).err(),
             Some(WriteRefused::Full)
         );
+    }
+
+    /// Two stores open on one directory, or on one in the other, are told apart from what they
+    /// are open on: their paths may lead elsewhere since.
+    #[test]
+    fn overlapping_stores_are_refused_by_what_they_are_open_on() {
+        let dir = tmp("apart-open");
+        let image = dir.join("image");
+        std::fs::create_dir_all(image.join("in/side")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let open = |p: &Path| vk_fs::Dir::open(p).unwrap();
+        let (held, inside) = (open(&image), open(&image.join("in/side")));
+        let elsewhere = open(&dir.join("elsewhere"));
+        std::fs::rename(&image, dir.join("moved")).unwrap();
+        for (a, b) in [(&held, &inside), (&inside, &held), (&held, &held)] {
+            let e = check_dirs(a, b).unwrap_err();
+            assert!(format!("{e:#}").contains("overlaps"), "{e:#}");
+        }
+        check_dirs(&held, &elsewhere).unwrap();
+        check_dirs(&inside, &elsewhere).unwrap();
+        // Moved into the other since both were opened.
+        std::fs::rename(dir.join("elsewhere"), dir.join("moved/in/elsewhere")).unwrap();
+        assert!(check_dirs(&held, &elsewhere).is_err());
+    }
+
+    /// A shard removed and made again, by an operator or another process, is not the one whose
+    /// entry was synced, though it is at its path: it is synced again.
+    #[test]
+    fn a_shard_made_again_is_synced_again() {
+        let dir = tmp("shard-again");
+        Store::new(dir.join("image")).unwrap();
+        let spec = ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 1 << 20,
+            ..Default::default()
+        };
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        let shard = Path::new("blobs/sha256/ab");
+        let synced = || {
+            durable::log::start();
+            a.durable_dir(shard).unwrap();
+            durable::log::take().contains(&durable::log::Event::SyncedDir(
+                a.root().join("blobs/sha256"),
+            ))
+        };
+        assert!(!synced(), "made and synced when the store was opened");
+        // Tests hold identities, not directories: this one holds it as the store would.
+        let held = std::fs::File::open(a.root().join(shard)).unwrap();
+        std::fs::remove_dir(a.root().join(shard)).unwrap();
+        std::fs::create_dir(a.root().join(shard)).unwrap();
+        assert!(synced());
+        assert!(!synced());
+        drop(held);
+    }
+
+    /// An artifact store in a directory of its own, and the hooks of its root.
+    fn hooked(name: &str) -> (PathBuf, ArtifactsSpec, vk_fs::Hooks, Artifacts) {
+        let dir = tmp(name);
+        let spec = batch::tests::spec_at(&dir);
+        let hooks = vk_fs::Hooks::new();
+        let root = vk_fs::Dir::create_all(&spec.root, 0o777).unwrap();
+        let root = std::sync::Arc::new(root.with_hooks(hooks.clone()));
+        let a = Artifacts::over(&spec, Store::new_in(root).unwrap()).unwrap();
+        (dir, spec, hooks, a)
+    }
+
+    /// A blob whose shard is replaced once it is published is charged what it took, not what
+    /// is at its name by then.
+    #[test]
+    fn a_blob_is_charged_in_the_shard_it_was_published_in() {
+        let (dir, _, hooks, a) = hooked("shard-swapped");
+        let bytes = b"published";
+        let hex = crate::sha256_hex_raw(bytes);
+        let at = a.store.blob_path(&hex);
+        let path = crate::path_of(at.clone());
+        let (shard, aside) = (path.parent().unwrap().to_path_buf(), dir.join("aside"));
+        a.recount().unwrap();
+        let before = a.used();
+        {
+            let _shared = a.store.lock_shared().unwrap();
+            let mut held = a.reserve(a.allocation(bytes.len() as u64), false).unwrap();
+            let (from, to, name) = (shard.clone(), aside.clone(), path.clone());
+            hooks.on(vk_fs::dir::hook::PARENT, move || {
+                if name.exists() && !to.exists() {
+                    std::fs::rename(&from, &to)?;
+                    std::fs::create_dir(&from)?;
+                    std::fs::write(&name, vec![1u8; 1 << 20])?;
+                }
+                Ok(())
+            });
+            a.put_blob(&hex, &at, bytes, &mut held).unwrap();
+            hooks.clear(vk_fs::dir::hook::PARENT);
+        }
+        let real = aside.join(path.file_name().unwrap());
+        assert_eq!(std::fs::read(&real).unwrap(), bytes);
+        let blocks = std::os::unix::fs::MetadataExt::blocks(&std::fs::metadata(&real).unwrap());
+        assert_eq!(a.used() - before, blocks * 512);
+    }
+
+    /// A project's directory replaced as a sweep has listed it: what expired in the one listed
+    /// goes, and the rows of the one put in its place stay as they are.
+    #[test]
+    fn a_sweep_reads_and_removes_in_one_directory() {
+        for kind in ["capabilities", "delegations"] {
+            let (dir, spec, hooks, a) = hooked(&format!("swept-{kind}"));
+            let project = spec.root.join(kind).join("ab".repeat(16)).join("42");
+            let aside = dir.join("aside");
+            std::fs::create_dir_all(&project).unwrap();
+            // Nothing a release reads, written long ago as the sweeps see it.
+            std::fs::write(project.join("7.json"), b"expired").unwrap();
+            let live = project.join("7.json");
+            let (from, to, decoy) = (project.clone(), aside.clone(), live.clone());
+            hooks.once(crate::layout::hook::LOCKED, move || {
+                std::fs::rename(&from, &to)?;
+                std::fs::create_dir(&from)?;
+                std::fs::write(&decoy, b"[]")
+            });
+            let later = vk_peer::now_secs() * 2;
+            match kind {
+                "capabilities" => a.sweep_capabilities(later).unwrap(),
+                _ => a.sweep_delegations(later).unwrap(),
+            };
+            assert!(!aside.join("7.json").exists(), "{kind}");
+            assert_eq!(std::fs::read(&live).unwrap(), b"[]", "{kind}");
+        }
+    }
+
+    /// A sweep refused a directory of one project, or a whole instance's, sweeps the others
+    /// before it fails.
+    #[test]
+    fn a_sweep_goes_past_a_symlink_among_its_directories() {
+        for kind in ["capabilities", "delegations"] {
+            let (dir, spec, _, a) = hooked(&format!("swept-past-{kind}"));
+            let kept = spec.root.join(kind);
+            let instance = |n: u8| kept.join(format!("{n:02x}").repeat(16));
+            let mut expired = Vec::new();
+            // Around the symlinks, in whatever order they are listed.
+            for project in [
+                instance(1).join("1"),
+                instance(1).join("3"),
+                instance(3).join("1"),
+            ] {
+                std::fs::create_dir_all(&project).unwrap();
+                expired.push(project.join("7.json"));
+                std::fs::write(expired.last().unwrap(), b"expired").unwrap();
+            }
+            for link in [instance(1).join("2"), instance(2)] {
+                std::os::unix::fs::symlink(&dir, link).unwrap();
+            }
+            let later = vk_peer::now_secs() * 2;
+            let e = match kind {
+                "capabilities" => a.sweep_capabilities(later),
+                _ => a.sweep_delegations(later),
+            };
+            assert!(format!("{:#}", e.unwrap_err()).contains("is a symlink"));
+            for file in expired {
+                assert!(!file.exists(), "{}", file.display());
+            }
+        }
+    }
+
+    /// A sweep keeps no project open past its turn: it gets through more of them than the
+    /// process may have descriptors.
+    #[test]
+    fn a_sweep_takes_more_projects_than_descriptors() {
+        // Alone: the limit is the process's.
+        if vk_testchild::rerun_alone(
+            "artifacts::tests::a_sweep_takes_more_projects_than_descriptors",
+        ) {
+            return;
+        }
+        let (_dir, spec, _, a) = hooked("swept-many");
+        let instance = spec.root.join("delegations").join("ab".repeat(16));
+        let expired: Vec<_> = (0..100)
+            .map(|n| instance.join(n.to_string()).join("7.json"))
+            .collect();
+        for file in &expired {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"expired").unwrap();
+        }
+        let lim = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 1024,
+        };
+        // SAFETY: setrlimit only reads the struct passed.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0);
+        a.sweep_delegations(vk_peer::now_secs() * 2).unwrap();
+        for file in &expired {
+            assert!(!file.exists(), "{}", file.display());
+        }
+    }
+
+    /// A symlink where a survey or a sweep looks for a directory fails it: passed over, what
+    /// the store kept there would be missed.
+    #[test]
+    fn a_symlink_among_the_directories_surveyed_is_refused() {
+        let (dir, spec, _, a) = hooked("survey-symlink");
+        let gitlab = "ab".repeat(16);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        for (at, survey) in [
+            ("repos/completed", 0),
+            ("repos/staging", 1),
+            ("capabilities", 2),
+            ("delegations", 3),
+        ] {
+            let project = spec.root.join(at).join(&gitlab).join("42");
+            // A pipeline's directory of the first two, a project's of the others.
+            let link = if survey < 2 {
+                project.join("7")
+            } else {
+                project
+            };
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let e = match survey {
+                0 => a.revoke(&"0".repeat(64), "test").map(|_| ()),
+                1 => a.read_project(&(gitlab.clone(), 42), 1).map(|_| ()),
+                2 => a.sweep_capabilities(1).map(|_| ()),
+                _ => a.sweep_delegations(1).map(|_| ()),
+            };
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(
+                e.contains(&format!("{} is a symlink", link.display())),
+                "{at}: {e}"
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+        // A sweep's own directory: a symlink is no absent one either.
+        let own = spec.root.join("delegations");
+        std::fs::remove_dir_all(&own).unwrap();
+        std::os::unix::fs::symlink(&outside, &own).unwrap();
+        assert!(a.sweep_delegations(1).is_err());
+    }
+
+    /// The directory of the locks is not followed through a symlink, and a lock taken in one
+    /// replaced meanwhile is refused: the store's other users lock in the one there now.
+    #[test]
+    fn a_lock_is_of_the_directory_of_locks_there_is() {
+        let (dir, spec, hooks, a) = hooked("dirlocks-swapped");
+        let lock = format!("{}/x", dirs::DIR_LOCKS);
+        let (locks, aside) = (spec.root.join(dirs::DIR_LOCKS), dir.join("aside"));
+        drop(a.store.flock_at(&lock, libc::LOCK_EX).unwrap());
+        let (from, to) = (locks.clone(), aside.clone());
+        hooks.once(crate::layout::hook::LOCKED, move || {
+            std::fs::rename(&from, &to)?;
+            std::fs::create_dir(&from)?;
+            std::fs::write(from.join("x"), b"")
+        });
+        let e = a.store.flock_at(&lock, libc::LOCK_EX).err().unwrap();
+        assert!(format!("{e:#}").contains("was replaced"), "{e:#}");
+        std::fs::remove_dir_all(&locks).unwrap();
+        std::os::unix::fs::symlink(&aside, &locks).unwrap();
+        assert!(a.store.flock_at(&lock, libc::LOCK_EX).is_err());
+        assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1);
+    }
+
+    /// The store's root replaced at any point of an upload and the publication of it: all of
+    /// both is in the directory opened, whole, and what was put at its path is left alone.
+    #[test]
+    fn a_store_replaced_while_it_is_written_is_written_whole() {
+        use batch::tests::{GITLAB, add, content, grant, job, run, sha, spec_at, top, upload};
+        let write = |a: &Artifacts| {
+            let ci = job(1, "main", true);
+            assert_eq!(ci.gitlab, GITLAB);
+            let file = upload(a, &ci, b"published bytes");
+            let grants = [grant("release:iso/")];
+            run(a, &top("iso"), "", &ci, &grants, &[add("a/file", &file)]).unwrap();
+        };
+        let over = |dir: &Path, hooks: &vk_fs::Hooks| {
+            let _ = std::fs::remove_dir_all(dir);
+            let spec = spec_at(dir);
+            let root = vk_fs::Dir::create_all(&spec.root, 0o777).unwrap();
+            let store = Store::new_in(std::sync::Arc::new(root.with_hooks(hooks.clone()))).unwrap();
+            (Artifacts::over(&spec, store).unwrap(), spec)
+        };
+        let component = vk_fs::dir::hook::COMPONENT;
+        let dir = tmp("replaced");
+        // How many directories a write enters.
+        let steps = {
+            let hooks = vk_fs::Hooks::new();
+            let (a, _) = over(&dir, &hooks);
+            let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = seen.clone();
+            hooks.on(component, move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            });
+            write(&a);
+            seen.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert!(steps > 10, "{steps}");
+        for at in (0..steps).step_by(steps.div_ceil(24)) {
+            let hooks = vk_fs::Hooks::new();
+            let (a, spec) = over(&dir, &hooks);
+            let moved = dir.join("moved");
+            let (from, to, mut left) = (spec.root.clone(), moved.clone(), at);
+            hooks.on(component, move || {
+                if left == 0 {
+                    std::fs::rename(&from, &to)?;
+                    std::fs::create_dir_all(from.join("repos/publish"))?;
+                    std::fs::write(from.join("repos/publish/decoy"), b"decoy")?;
+                }
+                left = left.wrapping_sub(1);
+                Ok(())
+            });
+            write(&a);
+            hooks.clear(component);
+            drop(a);
+            assert_eq!(
+                crate::pooled_files(&spec.root),
+                Vec::<PathBuf>::new(),
+                "replaced at {at}"
+            );
+            assert_eq!(
+                std::fs::read(spec.root.join("repos/publish/decoy")).unwrap(),
+                b"decoy"
+            );
+            let tops = std::fs::read_dir(spec.root.join("repos/publish")).unwrap();
+            assert_eq!(tops.count(), 1, "replaced at {at}");
+            let again = ArtifactsSpec {
+                root: moved,
+                ..spec
+            };
+            let a = Artifacts::open(&again, &dir.join("image")).unwrap();
+            assert_eq!(
+                content(&a, &top("iso"), "a/file"),
+                sha(b"published bytes"),
+                "replaced at {at}"
+            );
+        }
     }
 
     /// Reservations held together never pass the cap; what is charged is what a blob takes on

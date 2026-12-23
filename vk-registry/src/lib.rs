@@ -5190,7 +5190,8 @@ impl RefusalLog {
 fn raise_nofile_limit(connections: usize) {
     // Store files, the listener, upstream and admin sockets, the directories the artifact store
     // keeps open, beside the connections.
-    const HEADROOM: u64 = 256 + artifacts::durable::SYNCED_DIRS_MAX as u64;
+    const HEADROOM: u64 =
+        256 + (artifacts::durable::SYNCED_DIRS_MAX + artifacts::durable::SHARDS_HELD) as u64;
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -8187,41 +8188,81 @@ pub fn gc(
     grace: Duration,
     dry_run: bool,
 ) -> Result<()> {
-    gc_windows(cmd, root, retention, grace, dry_run, Vec::new(), Vec::new())
-}
-
-/// [`gc`] with per-prefix retention windows (`[[gc.prefix]]`). For existing `[[flat]]`
-/// stores, dry runs report usage and live runs attempt eviction.
-pub fn gc_windows(
-    cmd: &str,
-    root: PathBuf,
-    retention: Duration,
-    grace: Duration,
-    dry_run: bool,
-    windows: Vec<PrefixWindow>,
-    flat: Vec<flat::FlatBinding>,
-) -> Result<()> {
     gc_to(
         &mut std::io::stdout().lock(),
         cmd,
         root,
         (retention, grace, dry_run),
-        windows,
-        flat,
+        Vec::new(),
+        Vec::new(),
     )
 }
 
-/// [`gc_windows`] writing its summary to `out` rather than stdout, so a test can read it
-/// back.
+/// `vk-registry gc`: [`gc`] of the image store of `stores`, with its per-prefix retention
+/// windows (`[[gc.prefix]]`), then of its artifact store. For existing `[[flat]]` stores, dry
+/// runs report usage and live runs attempt eviction.
+pub fn gc_stores(
+    cmd: &str,
+    stores: config::GcStore,
+    policy: (Duration, Duration, bool),
+) -> Result<()> {
+    gc_stores_to(&mut std::io::stdout().lock(), cmd, stores, policy)
+}
+
+fn gc_stores_to(
+    out: &mut impl std::io::Write,
+    cmd: &str,
+    stores: config::GcStore,
+    policy: (Duration, Duration, bool),
+) -> Result<()> {
+    let root = stores.root;
+    // Both opened before either is swept: a sweep of one never meets the other, whatever their
+    // paths lead to by now.
+    let store = Store::open(&root)?;
+    let artifacts = match &stores.artifacts {
+        Some(at) => Some((at, Store::open(at)?)),
+        None => None,
+    };
+    if let (Some(image), Some((_, Some(artifacts)))) = (&store, &artifacts) {
+        artifacts::check_dirs(&image.root, &artifacts.root)?;
+    }
+    // On stderr and before the sweep, the way `accounts` names its store: the result line
+    // names it too, but by then the blobs are gone, and the store can come from a variable the
+    // operator did not type on this command.
+    eprintln!("{cmd} gc: on the store at {}", root.display());
+    gc_store(out, cmd, &root, store, policy, stores.windows, stores.flat)?;
+    if let Some((root, store)) = artifacts {
+        eprintln!("{cmd} gc: on the artifact store at {}", root.display());
+        artifacts::gc_store(out, cmd, root, store, policy)?;
+    }
+    Ok(())
+}
+
+/// [`gc_store`] of the store at `root`, writing its summary to `out` rather than stdout, so a
+/// test can read it back.
 fn gc_to(
     out: &mut impl std::io::Write,
     cmd: &str,
     root: PathBuf,
+    policy: (Duration, Duration, bool),
+    windows: Vec<PrefixWindow>,
+    flat: Vec<flat::FlatBinding>,
+) -> Result<()> {
+    let store = Store::open(&root)?;
+    gc_store(out, cmd, &root, store, policy, windows, flat)
+}
+
+/// Collect `store`, open on `root`, if there is one there.
+fn gc_store(
+    out: &mut impl std::io::Write,
+    cmd: &str,
+    root: &Path,
+    store: Option<Store>,
     (retention, grace, dry_run): (Duration, Duration, bool),
     windows: Vec<PrefixWindow>,
     flat: Vec<flat::FlatBinding>,
 ) -> Result<()> {
-    let Some(store) = Store::open(&root)? else {
+    let Some(store) = store else {
         writeln!(
             out,
             "{cmd}: gc {}: no store here, nothing to collect",
@@ -11103,6 +11144,39 @@ mod tests {
         link(crate::path_of(store.repo_blob_path("img", &hex)));
         let marked = store.record_blob("img", &hex);
         assert!(format!("{:#}", marked.unwrap_err()).contains("is not a file"));
+    }
+
+    /// An artifact root that leads to the image store by the time `gc` opens it: neither is
+    /// swept.
+    #[test]
+    fn gc_opens_both_stores_before_it_sweeps_either() {
+        let base = testtmp::root().join("gc-both");
+        let (image, artifacts) = (base.join("image"), base.join("artifacts"));
+        let store = Store::new(image.clone()).unwrap();
+        let blob = hex(&store.put_blob(b"unreferenced").unwrap());
+        backdate_all(&image, SystemTime::now() - 60 * DAY);
+        let gc = || {
+            let stores = config::GcStore {
+                root: image.clone(),
+                windows: Vec::new(),
+                unapplied: 0,
+                flat: Vec::new(),
+                artifacts: Some(artifacts.clone()),
+            };
+            gc_stores_to(
+                &mut Vec::new(),
+                "vk-registry",
+                stores,
+                (30 * DAY, DAY, false),
+            )
+        };
+        std::os::unix::fs::symlink(&image, &artifacts).unwrap();
+        let e = gc().unwrap_err();
+        assert!(format!("{e:#}").contains("overlaps"), "{e:#}");
+        assert!(crate::path_of(store.find_blob(&blob).unwrap().0).is_file());
+        std::fs::remove_file(&artifacts).unwrap();
+        gc().unwrap();
+        assert!(store.find_blob(&blob).is_none());
     }
 
     /// Concurrent raw and zstd pushes of the same blob all succeed. Verification and any

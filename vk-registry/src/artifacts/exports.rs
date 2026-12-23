@@ -234,7 +234,7 @@ impl Artifacts {
 
     /// The live exports of pipeline `owner`.
     pub fn exports_of(&self, owner: &DirOwner) -> Result<Vec<Export>> {
-        let sealed = (self.store.root.shown().join("repos/export"))
+        let sealed = (self.store.root.at("repos/export"))
             .join(&owner.gitlab)
             .join(owner.project_id.to_string())
             .join(owner.pipeline.to_string());

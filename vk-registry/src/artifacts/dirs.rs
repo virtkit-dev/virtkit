@@ -3,11 +3,10 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use super::objects::{
     self, BuiltTree, Chunk, DirOwner, Entry, FileBody, FileInfo, INDEX, Kind, MANIFEST, MAX_OBJECT,
@@ -138,7 +137,7 @@ impl Artifacts {
     ) -> Result<()> {
         if let Some((existing, _)) = self.store.find_blob(hex) {
             crate::touch(&existing);
-            return durable::sync_existing(&existing.at()?);
+            return durable::sync_existing(&existing);
         }
         let need = self.allocation(bytes.len() as u64);
         if held.bytes < need {
@@ -146,23 +145,19 @@ impl Artifacts {
         }
         // Made at open, durably; one gone since, or never synced by this handle, is made
         // or synced now.
-        self.durable_dir(
-            path.rel()
-                .parent()
-                .context("a blob path with no directory")?,
-        )?;
-        if !durable::publish_new(path, bytes)? {
+        let (Some(dir), Some(name)) = (path.rel().parent(), path.rel().file_name()) else {
+            bail!("a blob path with no directory");
+        };
+        let blob = self.durable_dir(dir)?.hold(name);
+        if !durable::publish_new(&blob, bytes)? {
             // Another writer published it meanwhile; it is charged there.
-            return durable::sync_existing(path);
+            return durable::sync_existing(&blob);
         }
         // Charged once on disk, before anything else can fail: what it took counts whatever
         // becomes of the write. What it takes is the reservation's estimate if unreadable.
-        let allocated = path.stat().map_or(need, |m| m.blocks.saturating_mul(512));
+        let allocated = blob.stat().map_or(need, |m| m.blocks.saturating_mul(512));
         let charged = held.charge(allocated);
-        let (dir, _) = path
-            .parent()
-            .with_context(|| format!("opening the directory of {path}"))?;
-        durable::sync_dir(&dir)?;
+        durable::sync_dir(blob.dir())?;
         charged.map_err(Into::into)
     }
 
@@ -222,11 +217,7 @@ impl Artifacts {
     /// Sync `repository`'s `current` tag and its parent directories. A retry can find
     /// the new tag after a failure between rename and sync.
     pub(crate) fn sync_tag(&self, repository: &str) -> Result<()> {
-        durable::mkdirs(
-            &self.store.root,
-            &Path::new("repos").join(repository).join("tags"),
-        )?;
-        durable::sync_existing(&self.store.tag_path(repository, CURRENT))
+        durable::sync_existing(&durable::place(&self.store.tag_path(repository, CURRENT))?)
     }
 
     /// `dir`'s record and its digest, `None` if it has none or it expired: an expired
@@ -277,10 +268,10 @@ impl Artifacts {
 
     /// Publication directories found on disk. Check for a record under the directory lock.
     fn publication_dirs(&self) -> Result<Vec<Directory>> {
-        let publish = self.store.root.shown().join("repos/publish");
+        let publish = self.store.root.at("repos/publish");
         let mut dirs = Vec::new();
         for root in subdirs(&publish)? {
-            for top in subdirs(&publish.join(&root))? {
+            for top in subdirs(&publish.clone().join(&root))? {
                 let dir = Directory::Publish {
                     root: root.clone(),
                     top,
@@ -297,13 +288,13 @@ impl Artifacts {
     /// Every space of project `project_id` of instance `gitlab` laid out on disk, expired or
     /// not; of every project of every instance with no `project`.
     pub(crate) fn spaces(&self, project: Option<(&str, u64)>) -> Result<Vec<Directory>> {
-        let base = self.store.root.shown().join("repos/space");
+        let base = self.store.root.at("repos/space");
         let projects: Vec<(String, u64)> = match project {
             Some((gitlab, id)) => vec![(gitlab.to_string(), id)],
             None => {
                 let mut all = Vec::new();
                 for gitlab in subdirs(&base)? {
-                    for id in subdirs(&base.join(&gitlab))? {
+                    for id in subdirs(&base.clone().join(&gitlab))? {
                         if let Ok(id) = id.parse() {
                             all.push((gitlab.clone(), id));
                         }
@@ -314,7 +305,7 @@ impl Artifacts {
         };
         let mut dirs = Vec::new();
         for (gitlab, project_id) in projects {
-            for pipeline in subdirs(&base.join(&gitlab).join(project_id.to_string()))? {
+            for pipeline in subdirs(&base.clone().join(&gitlab).join(project_id.to_string()))? {
                 let Ok(pipeline) = pipeline.parse() else {
                     continue;
                 };
@@ -334,13 +325,13 @@ impl Artifacts {
     /// Every export of project `project_id` of instance `gitlab` laid out on disk, expired or
     /// not; of every project of every instance with no `project`.
     pub(crate) fn exports(&self, project: Option<(&str, u64)>) -> Result<Vec<Directory>> {
-        let base = self.store.root.shown().join("repos/export");
+        let base = self.store.root.at("repos/export");
         let projects: Vec<(String, u64)> = match project {
             Some((gitlab, id)) => vec![(gitlab.to_string(), id)],
             None => {
                 let mut all = Vec::new();
                 for gitlab in subdirs(&base)? {
-                    for id in subdirs(&base.join(&gitlab))? {
+                    for id in subdirs(&base.clone().join(&gitlab))? {
                         if let Ok(id) = id.parse() {
                             all.push((gitlab.clone(), id));
                         }
@@ -351,12 +342,12 @@ impl Artifacts {
         };
         let mut dirs = Vec::new();
         for (gitlab, project_id) in projects {
-            let project = base.join(&gitlab).join(project_id.to_string());
+            let project = base.clone().join(&gitlab).join(project_id.to_string());
             for pipeline in subdirs(&project)? {
                 let Ok(n) = pipeline.parse() else {
                     continue;
                 };
-                for id in subdirs(&project.join(&pipeline))? {
+                for id in subdirs(&project.clone().join(&pipeline))? {
                     let dir = Directory::Export {
                         gitlab: gitlab.clone(),
                         project_id,
@@ -632,24 +623,50 @@ impl Artifacts {
     }
 }
 
-/// The names of the directories in `p`, sorted; none for a missing `p`.
-pub(crate) fn subdirs(p: &Path) -> Result<Vec<String>> {
-    let entries = match std::fs::read_dir(p) {
-        Ok(e) => e,
+/// The names of the directories in `p` ([`child_dirs`]), sorted; none for a missing `p`.
+pub(crate) fn subdirs(p: &vk_fs::At<'_>) -> Result<Vec<String>> {
+    let listing = || format!("listing {p}");
+    let dir = match p.base().dir(p.rel()) {
+        Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("listing {}", p.display())),
+        Err(e) => return Err(e).with_context(listing),
     };
-    let mut names = Vec::new();
-    for e in entries {
-        let e = e.with_context(|| format!("listing {}", p.display()))?;
-        if e.file_type()?.is_dir()
-            && let Ok(n) = e.file_name().into_string()
-        {
-            names.push(n);
-        }
-    }
+    let names = child_dirs(&dir)?.into_iter();
+    let mut names: Vec<String> = names.filter_map(|n| n.into_string().ok()).collect();
     names.sort();
     Ok(names)
+}
+
+/// The names of the directories in `dir`. A symlink is an error: what it leads to is no part of
+/// the store, and passing over it would leave out what the store kept there.
+pub(super) fn child_dirs(dir: &vk_fs::Dir) -> Result<Vec<std::ffi::OsString>> {
+    let mut failed = None;
+    let names = child_dirs_past(dir, &mut |e| {
+        failed.get_or_insert(e);
+    });
+    failed.map_or(Ok(names), Err)
+}
+
+/// [`child_dirs`], but for a symlink or an entry that cannot be read, which `failed` is given
+/// the error of.
+pub(super) fn child_dirs_past(
+    dir: &vk_fs::Dir,
+    failed: &mut dyn FnMut(anyhow::Error),
+) -> Vec<std::ffi::OsString> {
+    let listing = || format!("listing {}", dir.shown().display());
+    let mut names = Vec::new();
+    let entries = dir.entries().with_context(listing).map_err(&mut *failed);
+    for e in entries.into_iter().flatten() {
+        match e.with_context(listing) {
+            Ok(e) if e.kind() == vk_fs::Kind::Dir => names.push(e.into_name()),
+            Ok(e) if e.kind() == vk_fs::Kind::Symlink => {
+                failed(anyhow!("{} is a symlink", dir.at(e.name()).display()));
+            }
+            Ok(_) => {}
+            Err(e) => failed(e),
+        }
+    }
+    names
 }
 
 /// `path`'s names: none for the root (`""` or `/`); a trailing `/` is allowed.
@@ -758,12 +775,8 @@ impl Txn<'_> {
         a.put_objects(&shards, &mut held)?;
         a.put_objects(std::slice::from_ref(&record), &mut held)?;
         let store = &a.store;
-        durable::mkdirs(
-            &store.root,
-            &Path::new("repos").join(&self.repository).join("tags"),
-        )?;
         durable::replace(
-            &store.tag_path(&self.repository, CURRENT),
+            &durable::place(&store.tag_path(&self.repository, CURRENT))?,
             record.digest.as_bytes(),
             &store.uploads()?,
         )?;
@@ -907,8 +920,6 @@ impl Txn<'_> {
         let root = tree.root.clone();
         let a = self.artifacts;
         let store = &a.store;
-        let tags = Path::new("repos").join(&self.repository).join("tags");
-        let tag = store.tag_path(&self.repository, CURRENT);
         if let Some((digest, old)) = &current
             && old.current == root
             && old.retention == retention
@@ -996,8 +1007,11 @@ impl Txn<'_> {
                 .last()
                 .context("a commit writes its record")?;
         };
-        durable::mkdirs(&store.root, &tags)?;
-        durable::replace(&tag, record.digest.as_bytes(), &store.uploads()?)?;
+        durable::replace(
+            &durable::place(&store.tag_path(&self.repository, CURRENT))?,
+            record.digest.as_bytes(),
+            &store.uploads()?,
+        )?;
         Ok(record.digest)
     }
 }
@@ -1031,12 +1045,8 @@ impl Txn<'_> {
         self.put(std::slice::from_ref(&record))?;
         self.flush()?;
         let store = &self.artifacts.store;
-        durable::mkdirs(
-            &store.root,
-            &Path::new("repos").join(&self.repository).join("tags"),
-        )?;
         durable::replace(
-            &store.tag_path(&self.repository, CURRENT),
+            &durable::place(&store.tag_path(&self.repository, CURRENT))?,
             record.digest.as_bytes(),
             &store.uploads()?,
         )?;
@@ -1285,6 +1295,38 @@ pub(crate) mod tests {
             job_id: 1000,
             job_name: "build".into(),
         }
+    }
+
+    /// The directories listed are those of the store opened, whatever is put at its path, and
+    /// a symlink among them is refused rather than listed through.
+    #[test]
+    fn a_listing_stays_in_the_store_opened() {
+        let a = open("listing-replaced");
+        let root = a.root().to_path_buf();
+        let moved = root.with_file_name("moved");
+        let project = "ab".repeat(16) + "/7";
+        let dirs = ["publish/release/iso".into(), format!("space/{project}/100")];
+        for dir in &dirs {
+            std::fs::create_dir_all(root.join("repos").join(dir)).unwrap();
+        }
+        std::fs::rename(&root, &moved).unwrap();
+        for dir in ["publish/release/decoy".into(), format!("space/{project}/9")] {
+            std::fs::create_dir_all(root.join("repos").join(dir)).unwrap();
+        }
+        let space = Directory::Space {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            pipeline: 100,
+        };
+        assert_eq!(a.publication_dirs().unwrap(), [publish("iso")]);
+        assert_eq!(a.spaces(None).unwrap(), [space]);
+        for sub in ["publish", "space"] {
+            std::fs::remove_dir_all(moved.join("repos").join(sub)).unwrap();
+            let decoy = root.join("repos").join(sub);
+            std::os::unix::fs::symlink(decoy, moved.join("repos").join(sub)).unwrap();
+        }
+        assert!(a.publication_dirs().is_err());
+        assert!(a.spaces(None).is_err());
     }
 
     pub(crate) fn publish(top: &str) -> Directory {

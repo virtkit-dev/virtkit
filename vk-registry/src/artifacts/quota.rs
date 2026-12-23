@@ -111,7 +111,7 @@ enum Admit {
 
 /// What a pipeline holds, as counted.
 #[derive(Default)]
-struct Pipeline {
+pub(super) struct Pipeline {
     /// Its space's current tree, while the space lives (until `space_until`).
     space: Usage,
     space_until: u64,
@@ -420,7 +420,11 @@ impl Artifacts {
     /// export's, and the
     /// chunks each staged and the files each completed that still count ([`recent`]), by the
     /// hour their marker was made or last renewed in.
-    fn read_project(&self, project: &(String, u64), now: u64) -> Result<BTreeMap<u64, Pipeline>> {
+    pub(super) fn read_project(
+        &self,
+        project: &(String, u64),
+        now: u64,
+    ) -> Result<BTreeMap<u64, Pipeline>> {
         let mut pipelines: BTreeMap<u64, Pipeline> = BTreeMap::new();
         for dir in self.spaces(Some((&project.0, project.1)))? {
             let Directory::Space { pipeline, .. } = dir else {
@@ -451,8 +455,7 @@ impl Artifacts {
             let base = self
                 .store
                 .root
-                .shown()
-                .join("repos")
+                .at("repos")
                 .join(kind)
                 .join(&project.0)
                 .join(project.1.to_string());

@@ -646,22 +646,25 @@ pub fn tops_of(
     caps: &Caps,
     budget: &Budget,
 ) -> Result<Result<Vec<String>, Refused>> {
-    let dir = a.root().join("repos/publish").join(root);
-    let read = match std::fs::read_dir(&dir) {
-        Ok(r) => r,
+    let dir = match a
+        .store()
+        .root
+        .dir(&std::path::Path::new("repos/publish").join(root))
+    {
+        Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(Vec::new())),
         Err(e) => return Err(e.into()),
     };
     let (mut names, mut text) = (Vec::new(), 0usize);
-    for e in read {
+    for e in dir.entries()? {
         if budget.spent() {
             return Ok(Err(Refused::OutOfTime));
         }
         let e = e?;
-        if !e.file_type()?.is_dir() {
+        if e.kind() != vk_fs::Kind::Dir {
             continue;
         }
-        let Ok(name) = e.file_name().into_string() else {
+        let Ok(name) = e.into_name().into_string() else {
             continue;
         };
         text += name.len();

@@ -402,24 +402,37 @@ impl Artifacts {
     /// the file whatever was read before.
     fn delegations_to_change(&self, parent: &DirOwner) -> Result<Vec<Row>> {
         let path = self.delegations_file(parent);
-        (self.delegations.0.lock().unwrap_or_else(|e| e.into_inner())).remove(&path);
+        self.uncache_delegations(&path);
         Ok(self.read_delegations(parent)?.to_vec())
+    }
+
+    /// Forget the rows read of the delegations file `file`: it is about to change.
+    fn uncache_delegations(&self, file: &Path) {
+        (self.delegations.0.lock().unwrap_or_else(|e| e.into_inner())).remove(file);
     }
 
     /// Keep `rows` as `parent`'s delegations, durably; no file for none.
     fn write_delegations(&self, parent: &DirOwner, rows: &[Row]) -> Result<()> {
         let path = self.delegations_file(parent);
-        // Whatever the write leaves is read afresh.
-        (self.delegations.0.lock().unwrap_or_else(|e| e.into_inner())).remove(&path);
         let at = self.store.root.at(&path);
+        if !rows.is_empty() {
+            return self.write_delegations_file(&path, &durable::place(&at)?, rows);
+        }
+        match at.pin_parent() {
+            Ok(held) => self.write_delegations_file(&path, &held, rows),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("opening {at}")),
+        }
+    }
+
+    /// Keep `rows` in the delegations file `file`, `at` in its directory, which is there; no
+    /// file for none.
+    fn write_delegations_file(&self, file: &Path, at: &vk_fs::Held, rows: &[Row]) -> Result<()> {
+        // Whatever the write leaves is read afresh.
+        self.uncache_delegations(file);
         if rows.is_empty() {
-            let (dir, _) = match at.parent() {
-                Ok(p) => p,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e).with_context(|| format!("opening {at}")),
-            };
             return match at.unlink() {
-                Ok(()) => durable::sync_dir(&dir),
+                Ok(()) => durable::sync_dir(at.dir()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(e).with_context(|| format!("removing {at}")),
             };
@@ -431,15 +444,12 @@ impl Artifacts {
                 Row::Foreign { raw, .. } => Ok(raw.clone()),
             })
             .collect::<Result<_>>()?;
-        let dir = path.parent().context("a delegations file's directory")?;
-        durable::mkdirs(&self.store.root, dir)?;
-        durable::replace(&at, &serde_json::to_vec(&raw)?, &self.store.uploads()?)
+        durable::replace(at, &serde_json::to_vec(&raw)?, &self.store.uploads()?)
     }
 
-    /// Remove the delegations file `file`, whatever it holds.
-    fn forget_delegations(&self, file: &Path) -> Result<()> {
-        (self.delegations.0.lock().unwrap_or_else(|e| e.into_inner())).remove(file);
-        let at = self.store.root.at(file);
+    /// Remove the delegations file `file`, `at` in its directory, whatever it holds.
+    fn forget_delegations(&self, file: &Path, at: &vk_fs::Held) -> Result<()> {
+        self.uncache_delegations(file);
         match at.unlink() {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -727,7 +737,9 @@ impl Artifacts {
             // Revoking all of them needs none read: a file that does not read goes whole.
             (Err(e), None) => {
                 eprintln!("vk-registry: artifacts: revoking unread delegations: {e:#}");
-                self.forget_delegations(&file)?;
+                let at = self.store.root.at(&file);
+                let at = (at.pin_parent()).with_context(|| format!("opening {at}"))?;
+                self.forget_delegations(&file, &at)?;
                 return Ok(Ok(0));
             }
             (Err(e), Some(_)) => return Err(e),
@@ -752,42 +764,16 @@ impl Artifacts {
     /// directories stay, one per project that ever delegated: a change of a file then never
     /// finds its directory gone.
     pub(super) fn sweep_delegations(&self, now: u64) -> Result<usize> {
-        if !self.store.root.at(DIR).stat().is_ok_and(|m| m.is_dir()) {
-            return Ok(0);
-        }
-        let root = PathBuf::from(DIR);
-        let entries = |dir: &Path| self.listed(dir, false);
-        let dirs = |dir: &Path| self.listed(dir, true);
-        let mut dropped = 0;
-        let mut failed = None;
-        for instance in dirs(&root)? {
-            for project in dirs(&instance)? {
-                for file in entries(&project)? {
-                    match self.sweep_file(&file, now) {
-                        Ok(n) => dropped += n,
-                        Err(e) => {
-                            eprintln!(
-                                "vk-registry: artifacts: leaving the delegations in {}: {e:#}",
-                                self.store.root.at(&file)
-                            );
-                            failed.get_or_insert(e);
-                        }
-                    }
-                }
-            }
-        }
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(dropped),
-        }
+        self.sweep_projects(DIR, "delegations", |file, at| {
+            self.sweep_file(file, at, now)
+        })
     }
 
-    /// Drop the delegations in `file` expired at `now`, under its lock; and the file itself
+    /// Drop the delegations in `file`, `at` in its directory, expired at `now`, under its lock; and the file itself
     /// if unreadable and older than both [`MAX_EXPORT_TTL`] and [`SPACE_TTL`], so every
     /// delegation has expired. Return the number of delegations dropped.
-    fn sweep_file(&self, file: &Path, now: u64) -> Result<usize> {
+    fn sweep_file(&self, file: &Path, at: &vk_fs::Held, now: u64) -> Result<usize> {
         let _lock = self.lock_delegations(file)?;
-        let at = self.store.root.at(file);
         let read = match at.read() {
             Ok(bytes) => parse_rows(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -805,7 +791,7 @@ impl Artifacts {
                      expired: {e:#}",
                     at
                 );
-                self.forget_delegations(file)?;
+                self.forget_delegations(file, at)?;
                 return Ok(0);
             }
         };
@@ -823,10 +809,10 @@ impl Artifacts {
         }
         match parent {
             Some(parent) if self.delegations_file(&parent) == file => {
-                self.write_delegations(&parent, &live)?;
+                self.write_delegations_file(file, at, &live)?;
             }
             // Foreign rows alone name no pipeline here: the file goes when all have expired.
-            _ if live.is_empty() => self.forget_delegations(file)?,
+            _ if live.is_empty() => self.forget_delegations(file, at)?,
             _ => return Ok(0),
         }
         Ok(rows.len() - live.len())

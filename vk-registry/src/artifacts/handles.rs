@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -38,12 +38,42 @@ pub(super) type Row = serde_json::Value;
 /// digits of its path's sha256, in this process or another.
 const LOCK_STRIPE_DIGITS: usize = 2;
 
-/// Durable, irreversible states such as ticket redemptions, keyed by file (as its store shows
-/// it) and state.
-/// This process synced each row after writing it or reading it under lock.
-/// Clearing the cache at its limit costs only extra syncs.
-static SETTLED: Mutex<Option<HashSet<(PathBuf, String)>>> = Mutex::new(None);
+/// Durable, irreversible states such as ticket redemptions, by store. This process synced each
+/// row after writing it or reading it under lock.
+static SETTLED: Mutex<Vec<Settled>> = Mutex::new(Vec::new());
+
+/// The states settled in one store, by file and state: forgotten past [`SETTLED_MAX`], and once
+/// the handle that noted the first is gone, which costs only extra syncs.
+struct Settled {
+    /// The directory the store is open on: every handle on it shares the entry, whatever path
+    /// it was opened by, and one on another directory put at that path does not.
+    root: Weak<vk_fs::Dir>,
+    states: HashSet<(PathBuf, String)>,
+}
+
 const SETTLED_MAX: usize = 1 << 16;
+
+/// Run `f` on the states settled in the store open on `root`.
+fn settled_in<T>(
+    root: &Arc<vk_fs::Dir>,
+    f: impl FnOnce(&mut HashSet<(PathBuf, String)>) -> T,
+) -> T {
+    let mut stores = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+    stores.retain(|s| s.root.strong_count() > 0);
+    let found = stores.iter().position(|s| {
+        s.root
+            .upgrade()
+            .is_some_and(|r| Arc::ptr_eq(&r, root) || r.same(root).unwrap_or(false))
+    });
+    let i = found.unwrap_or_else(|| {
+        stores.push(Settled {
+            root: Arc::downgrade(root),
+            states: HashSet::new(),
+        });
+        stores.len() - 1
+    });
+    f(&mut stores[i].states)
+}
 
 /// Sync the directory `dir` below `root`, if there is one: what was removed from it stays
 /// removed.
@@ -149,29 +179,32 @@ impl Artifacts {
     /// Keep `rows` as `owner`'s of `kind`, durably; no file for none. Under
     /// [`Artifacts::lock_handles`].
     pub(super) fn write_handles(&self, kind: &Kind, owner: &DirOwner, rows: &[Row]) -> Result<()> {
-        self.write_handles_file(&self.handles_file(kind, owner), rows)
+        let path = self.handles_file(kind, owner);
+        let at = self.store.root.at(&path);
+        if !rows.is_empty() {
+            return self.write_handles_file(&durable::place(&at)?, rows);
+        }
+        match at.pin_parent() {
+            Ok(held) => self.write_handles_file(&held, rows),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("opening {at}")),
+        }
     }
 
-    fn write_handles_file(&self, path: &Path, rows: &[Row]) -> Result<()> {
-        let dir = path.parent().context("a handles file's directory")?;
-        let at = self.store.root.at(path);
+    /// Keep `rows` in the file `at`, in its directory, which is there; no file for none.
+    fn write_handles_file(&self, at: &vk_fs::Held, rows: &[Row]) -> Result<()> {
         if rows.is_empty() {
-            return match at.unlink() {
+            match at.unlink() {
                 Ok(()) => {
-                    durable::log::event(durable::log::Event::Removed(
-                        self.store.root.shown().join(path),
-                    ))?;
-                    sync_if_there(&self.store.root, dir)
+                    durable::log::event(durable::log::Event::Removed(durable::shown(at)))?;
                 }
                 // Gone already, perhaps by a removal that failed before its sync.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    sync_if_there(&self.store.root, dir)
-                }
-                Err(e) => Err(e).with_context(|| format!("removing {at}")),
-            };
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {at}")),
+            }
+            return durable::sync_dir(at.dir());
         }
-        durable::mkdirs(&self.store.root, dir)?;
-        durable::replace(&at, &serde_json::to_vec(rows)?, &self.store.uploads()?)
+        durable::replace(at, &serde_json::to_vec(rows)?, &self.store.uploads()?)
     }
 
     /// Under [`Artifacts::lock_handles`], sync the current state before acknowledging it.
@@ -179,18 +212,16 @@ impl Artifacts {
     /// failure. If `kept` is true, the caller read a row, so a missing file is an error.
     pub(super) fn settle_handles(&self, kind: &Kind, owner: &DirOwner, kept: bool) -> Result<()> {
         let path = self.handles_file(kind, owner);
-        let dir = path.parent().context("a handles file's directory")?;
         let at = self.store.root.at(&path);
-        if kept {
-            return durable::sync_existing(&at);
+        let held = match at.pin_parent() {
+            Ok(held) => held,
+            Err(e) if !kept && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("opening {at}")),
+        };
+        if kept || held.exists().with_context(|| format!("reading {at}"))? {
+            return durable::sync_existing(&held);
         }
-        match at.stat() {
-            Ok(_) => durable::sync_existing(&at),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                sync_if_there(&self.store.root, dir)
-            }
-            Err(e) => Err(e).with_context(|| format!("reading {at}")),
-        }
+        durable::sync_dir(held.dir())
     }
 
     /// Make durable that project `project_id` of instance `gitlab` holds the files of `kind`
@@ -210,33 +241,27 @@ impl Artifacts {
     /// Whether this process knows `owner`'s row of `kind` durable in the state `state` names
     /// ([`Artifacts::note_settled`]).
     pub(super) fn settled(&self, kind: &Kind, owner: &DirOwner, state: &str) -> bool {
-        let set = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
-        (set.as_ref())
-            .is_some_and(|s| s.contains(&(self.settled_key(kind, owner), state.to_string())))
+        let row = (self.handles_file(kind, owner), state.to_string());
+        settled_in(&self.store.root, |states| states.contains(&row))
     }
 
     /// Note that `owner`'s row of `kind` is durable in the state `state` names, one it never
     /// leaves: written and synced, or read under its lock and synced
     /// ([`Artifacts::settle_handles`]).
     pub(super) fn note_settled(&self, kind: &Kind, owner: &DirOwner, state: &str) {
-        let mut set = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
-        let set = set.get_or_insert_with(HashSet::new);
-        if set.len() >= SETTLED_MAX {
-            set.clear();
-        }
-        set.insert((self.settled_key(kind, owner), state.to_string()));
-    }
-
-    /// `owner`'s file of `kind` in [`SETTLED`]: as its store shows it, to tell the stores of
-    /// one process apart.
-    fn settled_key(&self, kind: &Kind, owner: &DirOwner) -> PathBuf {
-        self.store.root.shown().join(self.handles_file(kind, owner))
+        let row = (self.handles_file(kind, owner), state.to_string());
+        settled_in(&self.store.root, |states| {
+            if states.len() >= SETTLED_MAX {
+                states.clear();
+            }
+            states.insert(row);
+        });
     }
 
     /// Forget what this process knows durable, as one just started does.
     #[cfg(test)]
     pub(super) fn forget_settled() {
-        *SETTLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        SETTLED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// The pipelines of project `project_id` of instance `gitlab` that have a file of `kind`.
@@ -300,44 +325,19 @@ impl Artifacts {
     /// in it can be live still. How many rows went. A file that cannot be swept is left for
     /// the next gc, and the first such failure returned once the others are done.
     pub(super) fn sweep_handles(&self, kind: &Kind, now: u64) -> Result<usize> {
-        if !self
-            .store
-            .root
-            .at(kind.dir)
-            .stat()
-            .is_ok_and(|m| m.is_dir())
-        {
-            return Ok(0);
-        }
-        let root = PathBuf::from(kind.dir);
-        let entries = |dir: &Path| self.listed(dir, false);
-        let dirs = |dir: &Path| self.listed(dir, true);
-        let (mut dropped, mut failed) = (0, None);
-        for instance in dirs(&root)? {
-            for project in dirs(&instance)? {
-                for file in entries(&project)? {
-                    match self.sweep_handles_file(kind, &file, now) {
-                        Ok(n) => dropped += n,
-                        Err(e) => {
-                            eprintln!(
-                                "vk-registry: artifacts: leaving the handles in {}: {e:#}",
-                                self.store.root.at(&file)
-                            );
-                            failed.get_or_insert(e);
-                        }
-                    }
-                }
-            }
-        }
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(dropped),
-        }
+        self.sweep_projects(kind.dir, "handles", |file, at| {
+            self.sweep_handles_file(kind, file, at, now)
+        })
     }
 
-    fn sweep_handles_file(&self, kind: &Kind, file: &Path, now: u64) -> Result<usize> {
+    fn sweep_handles_file(
+        &self,
+        kind: &Kind,
+        file: &Path,
+        at: &vk_fs::Held,
+        now: u64,
+    ) -> Result<usize> {
         let _lock = self.lock_handles_file(file)?;
-        let at = self.store.root.at(file);
         let read = match at.read() {
             Ok(bytes) => parse_rows(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -363,7 +363,7 @@ impl Artifacts {
             .cloned()
             .collect();
         if live.len() < rows.len() {
-            self.write_handles_file(file, &live)?;
+            self.write_handles_file(at, &live)?;
         }
         Ok(rows.len() - live.len())
     }
@@ -378,6 +378,28 @@ mod tests {
         prefix: "vkc_",
         longest: 3600,
     };
+
+    /// What is known durable is known of a directory: by every handle on it, and by none on
+    /// another put at its path.
+    #[test]
+    fn a_settled_state_is_of_the_directory_it_was_settled_in() {
+        // Alone: other tests forget what the process knows.
+        if vk_testchild::rerun_alone(
+            "artifacts::handles::tests::a_settled_state_is_of_the_directory_it_was_settled_in",
+        ) {
+            return;
+        }
+        let a = super::super::dirs::tests::open("handles-settled");
+        let base = a.root().parent().unwrap().to_path_buf();
+        a.note_settled(&KIND, &owner(), "x");
+        let again = super::super::dirs::tests::open_at(&base);
+        assert!(again.settled(&KIND, &owner(), "x"));
+        std::fs::rename(a.root(), base.join("moved")).unwrap();
+        let other = super::super::dirs::tests::open_at(&base);
+        assert_eq!(other.root(), a.root());
+        assert!(!other.settled(&KIND, &owner(), "x"));
+        assert!(a.settled(&KIND, &owner(), "x"));
+    }
 
     fn owner() -> DirOwner {
         DirOwner {
