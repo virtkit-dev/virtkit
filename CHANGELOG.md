@@ -10,7 +10,8 @@ All notable changes to virtkit will be documented in this file.
   disk and caches the result. Specify the kernel and initrd with `--kernel=` and `--initrd=`,
   and supply arguments and files with `--append=`, `--initrd-dir=` and `--seed=`. The installed
   system boots its own kernel through BIOS or UEFI (`# vk: firmware=`).
-  vk supplies vk-agent for the build and `vk exec`, so the system needs no agent of its own.
+  Each `RUN` or `COPY` adds a cached layer. vk supplies vk-agent for the build and `vk exec`,
+  so the system needs no agent of its own.
 - **`FROM iso:` and `FROM winiso:` accept HTTP(S) URLs** in place of media paths. vk checks
   the digest, caches the download and prefers a copy from the build cache registry.
 

@@ -1394,6 +1394,8 @@ It requires systemd and a kernel with vsock. No preinstalled guest agent or netw
 FROM iso:debian.iso@sha256:<digest> \
     --kernel=/install.amd/vmlinuz --initrd=/install.amd/initrd.gz \
     --append="auto=true priority=critical" --initrd-dir=d-i
+COPY setup.sh /usr/local/sbin/
+RUN /usr/local/sbin/setup.sh
 ```
 
 ```sh
@@ -1438,8 +1440,9 @@ Server stages.
 - The installer has no network. Use an ISO that holds every package it installs, not a netinst.
   After 10 minutes without console or disk progress, vk fails the build and shows the last
   console lines.
-- Changes to the ISO digest, kernel or initrd paths, kernel arguments, injected files or
-  seed label change the install key. Changing firmware alone reuses the install.
+- Prefer `RUN` to installer hooks to cache changes separately. Changes to the ISO digest,
+  kernel or initrd paths, kernel arguments, injected files or seed label change the install
+  key. Changing firmware alone reuses the install.
 - vk boots without the installer and waits for systemd before shutting down. It warns
   about failed units and lists pending units after 2 minutes without progress, for example
   while waiting for input or a network. Either way, vk can still cache the base.
@@ -1451,7 +1454,15 @@ Server stages.
   installer can prepare a UEFI disk without booting under UEFI itself. Set `disk=<size>`
   (default 40G) larger than the ISO so installers that choose the largest disk pick the
   target. Both `disk` and `mem` affect the install cache key.
-- As with Windows, vk shares the installed base through the build cache registry.
+- Each `RUN` or `COPY` produces a cached qcow2 layer. On a cache miss, vk boots an overlay,
+  runs the step as root and shuts down. Steps can start before the system finishes booting.
+  `RUN` has no network unless you specify `--network=default`.
+- `ENV` applies to later `RUN` steps without changing the installed environment. vk honours
+  `WORKDIR` and `SHELL` and records `CMD` in the bundle. It rejects `USER`, `ARG`, `ADD`,
+  `ENTRYPOINT` and `COPY --from`.
+- `COPY` preserves only the executable bit and skips empty directories. End the destination
+  with `/` to copy a file into an existing directory.
+- As with Windows, vk shares the installed base and layers through the build cache registry.
   `vk build --reinstall` repeats the installation. Only `vk build` and `vk run` support
   these stages or bundles. Compose services, CI jobs, `vk cp` and `vk snapshot` are unsupported.
 

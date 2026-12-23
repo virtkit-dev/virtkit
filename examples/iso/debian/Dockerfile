@@ -13,3 +13,4 @@
 FROM iso:debian.iso@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
     --kernel=/install.amd/vmlinuz --initrd=/install.amd/initrd.gz --initrd-dir=d-i \
     --append="DEBIAN_FRONTEND=text auto=true priority=critical"
+RUN apt-get --version

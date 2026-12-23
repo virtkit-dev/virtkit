@@ -9,3 +9,4 @@
 FROM iso:almalinux.iso@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
     --kernel=/images/pxeboot/vmlinuz --initrd=/images/pxeboot/initrd.img \
     --append="inst.stage2=hd:/dev/vdb" --seed=seed --seed-label=OEMDRV
+RUN rpm -q systemd

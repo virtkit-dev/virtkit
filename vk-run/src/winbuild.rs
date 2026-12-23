@@ -893,11 +893,9 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
     if layer.pending.is_none() {
         b.refs.reference_chain(cache, &layer.disk)?;
     }
-    if layer.linux {
-        b.built.insert(index, layer.clone());
-        return Ok(layer);
+    if !layer.linux {
+        machine_directives(stage, &mut layer)?;
     }
-    machine_directives(stage, &mut layer)?;
     let steps = Steps {
         cpus,
         mem: &mem,
@@ -908,6 +906,11 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
         refs: b.refs,
         evaluation: false,
     };
+    if layer.linux {
+        linux::apply(&mut layer, stage, &label, &opts.context, &steps)?;
+        b.built.insert(index, layer.clone());
+        return Ok(layer);
+    }
     // A generalized image carries no clock of its own: each machine starts a new grace.
     let generalized = stage.directive("generalize") == Some("on");
     let last = (target && !generalized).then(|| last_step(&stage.body));
@@ -1613,6 +1616,20 @@ fn step(
     network: bool,
     act: impl FnOnce(&mut Client, &Layer, &mut crate::uefi::Guest) -> Result<()>,
 ) -> Result<()> {
+    cached_step(layer, material, steps, |layer, work, disk| {
+        make_step(layer, work, disk, steps, network, act)
+    })
+}
+
+/// Look up `material` on top of `layer`. On a miss, `make` boots an overlay on the parent disk
+/// in the supplied run directory, applies the change and shuts down. It returns the Windows
+/// licensing result when requested.
+fn cached_step(
+    layer: &mut Layer,
+    material: &str,
+    steps: &Steps,
+    make: impl FnOnce(&Layer, &Path, &Path) -> Result<Option<crate::wineval::Evaluation>>,
+) -> Result<()> {
     let key = step_key(layer, material);
     let dir = steps.cache.join("layers").join(&key);
     // Referenced before it is looked at, so a sweep cannot take it between the two.
@@ -1656,7 +1673,7 @@ fn step(
         let disk = scratch.path().join(crate::wincache::BUILT_DISK);
         crate::qcow2::create_new_overlay(&disk, &layer.disk)?;
         let started = Instant::now();
-        let evaluation = match make_step(layer, &work, &disk, steps, network, act) {
+        let evaluation = match make(layer, &work, &disk) {
             Ok(evaluation) => evaluation,
             Err(e) => {
                 // The step's logs stay for whoever reads the error; its disk is no use to them.
@@ -1708,7 +1725,7 @@ fn step(
     layer.generalized = false;
     // Made by a build that did not ask Windows, or could not. Its pull is no best effort: a
     // layer that cannot be pulled fails the build as a [`PullFailed`].
-    if (cached || layer.pending.is_some()) && steps.evaluation && !evaluated {
+    if !layer.linux && (cached || layer.pending.is_some()) && steps.evaluation && !evaluated {
         ensure(layer, steps.cache, steps.registry, steps.refs)?;
         if let Err(e) = evaluate_cached(layer, &dir, steps) {
             crate::wineval::warn_unread(&e);
@@ -1865,6 +1882,50 @@ fn push_step(
     }
 }
 
+/// Start the step's switch in `work` and return the guest NICs.
+/// Skip both when `network` is false.
+fn spawn_step_switch(
+    work: &Path,
+    steps: &Steps,
+    network: bool,
+) -> Result<(SwitchGuard, Vec<crate::vmm::Nic>)> {
+    if !network {
+        return Ok((SwitchGuard(None), Vec::new()));
+    }
+    let vsock = work.join("vsock.sock");
+    let (allow_ip, allow_name, restrict) = steps.net.switch_policy();
+    let spawn = crate::run::spawn_vm_switch(
+        &vsock,
+        work,
+        crate::run::NET_VSOCK_PORT,
+        allow_ip,
+        allow_name,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        None,
+        None,
+        restrict,
+        steps.net.cap(),
+        None,
+        None,
+        crate::prio::Prio::Normal,
+    );
+    let (child, attach) = match tokio::runtime::Handle::try_current() {
+        Ok(rt) => rt.block_on(spawn),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("starting a runtime to spawn the step's switch")?
+            .block_on(spawn),
+    }?;
+    Ok((SwitchGuard(Some(child)), attach.nics))
+}
+
 /// [`step`]'s guest: boot `disk` with `work` as its run directory and, given `network`, on a
 /// switch of its own as `vk run --net` has; make the variables `ENV` set and the directory
 /// `WORKDIR` named since the last step, apply `act`, and power off. Returns what Windows said
@@ -1884,43 +1945,7 @@ fn make_step(
         );
     }
     // Declared before the guest, so it outlives it.
-    let mut switch = SwitchGuard(None);
-    let mut nics = Vec::new();
-    if network {
-        let vsock = work.join("vsock.sock");
-        let (allow_ip, allow_name, restrict) = steps.net.switch_policy();
-        let spawn = crate::run::spawn_vm_switch(
-            &vsock,
-            work,
-            crate::run::NET_VSOCK_PORT,
-            allow_ip,
-            allow_name,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            restrict,
-            steps.net.cap(),
-            None,
-            None,
-            crate::prio::Prio::Normal,
-        );
-        let (child, attach) = match tokio::runtime::Handle::try_current() {
-            Ok(rt) => rt.block_on(spawn),
-            Err(_) => tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("starting a runtime to spawn the step's switch")?
-                .block_on(spawn),
-        }?;
-        switch.0 = Some(child);
-        nics = attach.nics;
-    }
+    let (_switch, nics) = spawn_step_switch(work, steps, network)?;
     if layer.secure_boot {
         crate::uefi::seed_secure_boot(work)?;
     }
