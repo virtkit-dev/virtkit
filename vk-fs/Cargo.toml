@@ -10,3 +10,11 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true
+
+[features]
+# Hooks a test sets on a `Dir` (and on what other crates build on one) to act between two
+# of its syscalls.
+test-util = []
+
+[dev-dependencies]
+vk-testtmp = { path = "../vk-testtmp" }

@@ -25,6 +25,10 @@
 //! that anchor their own `*at()` operations. [`reopen_dir`] and [`dir_names`] read or lock
 //! that directory; [`create_dir_in`] and [`create_file_in`] create entries only at unused names.
 //!
+//! [`Dir`] carries the third rule through a whole store or cache: a directory pinned by its
+//! descriptor, every name below it reached one `O_NOFOLLOW` component at a time, with
+//! `std::fs`-shaped operations on those names ([`At`], [`Held`]).
+//!
 //! [`entry_in`] exposes the fourth to callers walking a path, links included: it says whether
 //! an entry could have been put there, or swapped since, by another user.
 //!
@@ -36,8 +40,14 @@
 //! the very directory its caller opened, a link always as itself, nothing past a mount and
 //! nothing another user owns.
 
+pub mod dir;
 mod lockfile;
 
+#[cfg(any(test, feature = "test-util"))]
+pub use dir::Hooks;
+pub use dir::{
+    At, Chain, Dir, DirEntry, Entries, Held, Kind, Link, Named, Open, Stat, is_refused_link,
+};
 pub use lockfile::LockFile;
 
 use anyhow::{Context, anyhow, bail};
@@ -97,6 +107,32 @@ pub fn bind_private_any_length(path: &Path) -> Result<UnixListener, anyhow::Erro
     bind_private_from(path, staging_names(), PathLen::AnyLength)
 }
 
+/// [`bind_private`] at a name in a directory already open: the socket is made there, whatever
+/// the directory's path names by then. The path it was opened by is what clients connect to,
+/// so it must fit as [`bind_private`]'s does.
+pub fn bind_private_at(at: &Held) -> Result<UnixListener, anyhow::Error> {
+    let path = at.dir().shown().join(at.name());
+    bind_private_in(
+        at.dir().as_fd(),
+        at.name(),
+        &path,
+        staging_names(),
+        PathLen::MustFit,
+    )
+}
+
+/// Connect to the socket at `at`, in its directory and by the socket itself: however long its
+/// name is, any that could be bound can be reached. Anything but a socket is refused.
+pub fn connect_at(at: &Held) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let name = CString::new(at.name().as_bytes())?;
+    let file = std::fs::File::from(open_path_raw(at.dir().as_fd(), &name, 0)?);
+    if !file.metadata()?.file_type().is_socket() {
+        return Err(std::io::Error::other(format!("{at} is not a socket")));
+    }
+    std::os::unix::net::UnixStream::connect(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 /// Which socket paths [`bind_private_from`] accepts.
 #[derive(Clone, Copy)]
 enum PathLen {
@@ -139,12 +175,28 @@ fn staging_names() -> impl FnMut() -> Result<String, anyhow::Error> {
 /// the paths clients can reach.
 fn bind_private_from(
     path: &Path,
-    mut next_name: impl FnMut() -> Result<String, anyhow::Error>,
+    next_name: impl FnMut() -> Result<String, anyhow::Error>,
     len: PathLen,
 ) -> Result<UnixListener, anyhow::Error> {
     let Some(final_name) = path.file_name() else {
         bail!("{path:?} is not a path a socket can be bound at");
     };
+    check_socket_path(path, final_name, len)?;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    // The one name this resolves. A symlink here is the caller's own arrangement — `/run`
+    // for `/var/run` — so it is followed; everything after is relative to what it led to,
+    // and no later step can be sent somewhere else by a change to any of these components.
+    let parent_fd = open_dir(parent)?;
+    bind_private_in(parent_fd.as_fd(), final_name, path, next_name, len)
+}
+
+/// Whether clients can reach the socket `final_name` at `path`, as `len` says they do.
+fn check_socket_path(path: &Path, final_name: &OsStr, len: PathLen) -> Result<(), anyhow::Error> {
     // `bind` sees the short `/proc/self/fd` path; `renameat` sees a descriptor and filename.
     // Neither validates the client's address. Before publishing, check that the full path
     // fits for direct clients, or the filename fits after a directory descriptor otherwise.
@@ -168,18 +220,21 @@ fn bind_private_from(
             }
         }
     }
-    let final_name = cstr(final_name)?;
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    // The one name this resolves. A symlink here is the caller's own arrangement — `/run`
-    // for `/var/run` — so it is followed; everything after is relative to what it led to,
-    // and no later step can be sent somewhere else by a change to any of these components.
-    let parent_fd = open_dir(parent)?;
-    let cleanable = dir_admits_only_us(parent_fd.as_fd());
+    Ok(())
+}
+
+/// Bind the socket `final_name` in the open directory `parent_fd`; `path` is where clients
+/// find it.
+fn bind_private_in(
+    parent_fd: BorrowedFd<'_>,
+    final_name: &OsStr,
+    path: &Path,
+    mut next_name: impl FnMut() -> Result<String, anyhow::Error>,
+    len: PathLen,
+) -> Result<UnixListener, anyhow::Error> {
+    check_socket_path(path, final_name, len)?;
+    let final_name = one_name(final_name)?;
+    let cleanable = dir_admits_only_us(parent_fd);
     for _ in 0..STAGING_ATTEMPTS {
         let name = cstr(OsStr::new(&next_name()?))?;
         // SAFETY: both pointers are NUL-terminated and outlive the call.
@@ -191,9 +246,9 @@ fn bind_private_from(
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 continue;
             }
-            return Err(anyhow!(e).context(format!("creating a staging directory in {parent:?}")));
+            return Err(anyhow!(e).context(format!("creating a staging directory beside {path:?}")));
         }
-        return publish_into(parent_fd.as_fd(), &name, &final_name, path, cleanable);
+        return publish_into(parent_fd, &name, &final_name, path, cleanable);
     }
     bail!("found no free staging name beside {path:?} in {STAGING_ATTEMPTS} tries")
 }
@@ -424,7 +479,13 @@ pub fn open_dir_nofollow(dir: &Path) -> Result<OwnedFd, anyhow::Error> {
 }
 
 fn open_dir_flags(dir: &Path, extra: libc::c_int) -> Result<OwnedFd, anyhow::Error> {
-    let c_dir = cstr(dir.as_os_str())?;
+    open_path_dir(dir, extra).map_err(|e| anyhow!(e).context(format!("opening {dir:?}")))
+}
+
+/// [`open_dir`] with `extra` flags, as the `io::Error` the call returned.
+fn open_path_dir(dir: &Path, extra: libc::c_int) -> std::io::Result<OwnedFd> {
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     // SAFETY: the pointer is NUL-terminated and outlives the call; the descriptor it returns
     // is handed straight to `OwnedFd`, which closes it.
     let fd = unsafe {
@@ -434,7 +495,7 @@ fn open_dir_flags(dir: &Path, extra: libc::c_int) -> Result<OwnedFd, anyhow::Err
         )
     };
     if fd < 0 {
-        return Err(anyhow!(std::io::Error::last_os_error()).context(format!("opening {dir:?}")));
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `fd` is a fresh descriptor this call owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -973,7 +1034,9 @@ fn write_atomic_at(
                             Err(std::io::Error::last_os_error())
                         }
                     }
-                    Publish::NoReplace => rename_noreplace(parent_fd.as_fd(), &name, final_name),
+                    Publish::NoReplace => {
+                        rename_noreplace(parent_fd.as_fd(), &name, parent_fd.as_fd(), final_name)
+                    }
                 }
                 .map_err(|e| anyhow!(e).context(format!("publishing {path:?}")))
             });
@@ -999,18 +1062,24 @@ fn write_atomic_at(
     bail!("found no free staging name beside {path:?} in {STAGING_ATTEMPTS} tries")
 }
 
-/// Rename `from` to `to` in `dir` unless something is at `to`, failing with
-/// [`std::io::ErrorKind::AlreadyExists`] if it is. Where the filesystem has no
-/// `RENAME_NOREPLACE` (NFS, some FUSE), [`link_noreplace`] does the same.
-fn rename_noreplace(dir: BorrowedFd<'_>, from: &CString, to: &CString) -> std::io::Result<()> {
-    // SAFETY: the descriptor is live and both names are NUL-terminated. The raw syscall: not
-    // every libc wraps `renameat2`.
+/// Rename `from` in `from_dir` to `to` in `to_dir` unless something is at `to`, failing
+/// with [`std::io::ErrorKind::AlreadyExists`] if it is. Where the filesystem has no
+/// `RENAME_NOREPLACE` (NFS, some FUSE), [`link_noreplace`] does the same for a file, and
+/// nearly so for a directory.
+fn rename_noreplace(
+    from_dir: BorrowedFd<'_>,
+    from: &CString,
+    to_dir: BorrowedFd<'_>,
+    to: &CString,
+) -> std::io::Result<()> {
+    // SAFETY: the descriptors are live and both names are NUL-terminated. The raw syscall:
+    // not every libc wraps `renameat2`.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            dir.as_raw_fd(),
+            from_dir.as_raw_fd(),
             from.as_ptr(),
-            dir.as_raw_fd(),
+            to_dir.as_raw_fd(),
             to.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -1020,7 +1089,9 @@ fn rename_noreplace(dir: BorrowedFd<'_>, from: &CString, to: &CString) -> std::i
     }
     let e = std::io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => link_noreplace(dir, from, to),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+            link_noreplace(from_dir, from, to_dir, to)
+        }
         _ => Err(e),
     }
 }
@@ -1028,22 +1099,53 @@ fn rename_noreplace(dir: BorrowedFd<'_>, from: &CString, to: &CString) -> std::i
 /// [`rename_noreplace`] by `linkat`, which never replaces, then unlinking `from`. Not atomic
 /// as a rename is: if the unlink fails, `to` is published but `from` stays behind as a second
 /// name for it, which is left rather than reported, since `to` is what the caller asked for.
-fn link_noreplace(dir: BorrowedFd<'_>, from: &CString, to: &CString) -> std::io::Result<()> {
-    // SAFETY: the descriptor is live and both names are NUL-terminated.
+///
+/// A directory cannot be linked: it is renamed if nothing is at `to`, and one made there in
+/// between is replaced only if it is an empty directory.
+fn link_noreplace(
+    from_dir: BorrowedFd<'_>,
+    from: &CString,
+    to_dir: BorrowedFd<'_>,
+    to: &CString,
+) -> std::io::Result<()> {
+    // SAFETY: the descriptors are live and both names are NUL-terminated.
     let rc = unsafe {
         libc::linkat(
-            dir.as_raw_fd(),
+            from_dir.as_raw_fd(),
             from.as_ptr(),
-            dir.as_raw_fd(),
+            to_dir.as_raw_fd(),
             to.as_ptr(),
             0,
         )
     };
     if rc != 0 {
-        return Err(std::io::Error::last_os_error());
+        let e = std::io::Error::last_os_error();
+        let refused = e.raw_os_error() == Some(libc::EPERM);
+        if !refused || dir::lstat_in(from_dir, from)?.kind() != Kind::Dir {
+            return Err(e);
+        }
+        return match dir::lstat_in(to_dir, to) {
+            Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // SAFETY: as above.
+                let rc = unsafe {
+                    libc::renameat(
+                        from_dir.as_raw_fd(),
+                        from.as_ptr(),
+                        to_dir.as_raw_fd(),
+                        to.as_ptr(),
+                    )
+                };
+                match rc {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            }
+            Err(e) => Err(e),
+        };
     }
     // SAFETY: as above.
-    let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), from.as_ptr(), 0) };
+    let _ = unsafe { libc::unlinkat(from_dir.as_raw_fd(), from.as_ptr(), 0) };
     Ok(())
 }
 
@@ -1171,12 +1273,21 @@ fn openat_dir(parent: BorrowedFd<'_>, name: &CString) -> Result<OwnedFd, anyhow:
 }
 
 fn openat_dir_raw(parent: BorrowedFd<'_>, name: &CString) -> std::io::Result<OwnedFd> {
+    open_path_raw(parent, name, libc::O_DIRECTORY)
+}
+
+/// Name what is at `name` in `parent`, a symlink itself, by a descriptor that opens nothing.
+fn open_path_raw(
+    parent: BorrowedFd<'_>,
+    name: &CString,
+    flags: libc::c_int,
+) -> std::io::Result<OwnedFd> {
     // SAFETY: the descriptor is live and the name is NUL-terminated and outlives the call.
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
             name.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW | flags,
         )
     };
     if fd < 0 {
@@ -1976,8 +2087,9 @@ fn list_dir(dir: &OwnedFd) -> std::io::Result<Vec<std::ffi::OsString>> {
             break (e.raw_os_error() != Some(0)).then_some(e);
         }
         // SAFETY: a non-null entry's `d_name` is NUL-terminated and valid until the next
-        // `readdir` on the stream.
-        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        // `readdir` on the stream. No reference is made to it: its declared length may reach
+        // past the record.
+        let name = unsafe { std::ffi::CStr::from_ptr((&raw const (*entry).d_name).cast()) };
         let name = name.to_bytes();
         if name != b"." && name != b".." {
             names.push(std::ffi::OsString::from_vec(name.to_vec()));
@@ -2806,11 +2918,11 @@ mod tests {
         let dir_fd = open_dir(&dir).unwrap();
         let (stage, key) = (CString::new("stage").unwrap(), CString::new("key").unwrap());
         std::fs::write(dir.join("stage"), b"first").unwrap();
-        link_noreplace(dir_fd.as_fd(), &stage, &key).unwrap();
+        link_noreplace(dir_fd.as_fd(), &stage, dir_fd.as_fd(), &key).unwrap();
         assert_eq!(std::fs::read(dir.join("key")).unwrap(), b"first");
         assert!(!dir.join("stage").exists());
         std::fs::write(dir.join("stage"), b"second").unwrap();
-        let err = link_noreplace(dir_fd.as_fd(), &stage, &key).unwrap_err();
+        let err = link_noreplace(dir_fd.as_fd(), &stage, dir_fd.as_fd(), &key).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
         assert_eq!(std::fs::read(dir.join("key")).unwrap(), b"first");
         assert_eq!(std::fs::read(dir.join("stage")).unwrap(), b"second");
@@ -3396,5 +3508,27 @@ mod tests {
         assert!(other_mount(None, Some(7)));
         assert!(other_mount(Some(7), None));
         assert!(other_mount(None, None));
+    }
+
+    /// Without `RENAME_NOREPLACE` a directory is renamed all the same, and never onto another.
+    #[test]
+    fn a_directory_is_renamed_where_no_exclusive_rename_is() {
+        let base = std::env::temp_dir().join(format!("vk-fs-norepl-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::create_dir(base.join("empty")).unwrap();
+        std::fs::write(base.join("a/f"), b"kept").unwrap();
+        let dir = std::fs::File::open(&base).unwrap();
+        let rename = |to: &str| {
+            let to = CString::new(to).unwrap();
+            link_noreplace(dir.as_fd(), &c"a".to_owned(), dir.as_fd(), &to)
+        };
+        let e = rename("empty").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(base.join("a/f").exists());
+        rename("b").unwrap();
+        assert_eq!(std::fs::read(base.join("b/f")).unwrap(), b"kept");
+        assert!(!base.join("a").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
