@@ -47,7 +47,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.141.2"
+version = "0.142.0"
 edition = "2024"
 authors = [
     "Vincent Vanackere <vincent.vanackere@gmail.com>",

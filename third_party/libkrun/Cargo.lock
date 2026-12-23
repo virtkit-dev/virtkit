@@ -2004,7 +2004,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vk-fs"
-version = "0.141.2"
+version = "0.142.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -2012,14 +2012,14 @@ dependencies = [
 
 [[package]]
 name = "vk-ro-img"
-version = "0.141.2"
+version = "0.142.0"
 dependencies = [
  "vk-fs",
 ]
 
 [[package]]
 name = "vk-tpm"
-version = "0.141.2"
+version = "0.142.0"
 dependencies = [
  "aes",
  "cfb-mode",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "vk-uefi-vars"
-version = "0.141.2"
+version = "0.142.0"
 dependencies = [
  "crypto-bigint",
  "rsa",
