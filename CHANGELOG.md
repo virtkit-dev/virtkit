@@ -19,6 +19,9 @@ All notable changes to virtkit will be documented in this file.
 - **A registry or `vk` local store never moves to another directory** put at its path while
   it is open, and refuses a store directory below its root that is a symbolic link, one an
   `accounts_db` or `admin_socket` kept in the store goes through included.
+- **`vk-registry serve` exits with an error when a store's path is replaced or removed**
+  under it, for its supervisor to start it again on what is there now. An upload or other
+  write to that store under way then is answered 503, to be retried.
 - **`vk-registry migrate-layout` shards an existing store**, offline and for good, after
   every `vk-registry` and `vk` using it is upgraded and stopped; `--repair` puts back what
   a sharded store holds outside its shards. `serve` names it for an unsharded store. It

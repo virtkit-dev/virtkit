@@ -411,6 +411,18 @@ impl LockManager {
         self.handed_over.load(Ordering::SeqCst)
     }
 
+    /// Grant, renew and release nothing more, as once the table is handed over, though no
+    /// release takes it: the registry is ending, and the one started next grants afresh.
+    pub fn freeze(&self) {
+        {
+            // Under both, as [`LockManager::hand_over`] sets it.
+            let _held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let _failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+            self.handed_over.store(true, Ordering::SeqCst);
+        }
+        self.freed.notify_waiters();
+    }
+
     /// Freeze and snapshot the table for the release taking over. Stop granting, renewing
     /// and releasing leases; answer waiting acquisitions as handed over so their clients
     /// retry against the release.

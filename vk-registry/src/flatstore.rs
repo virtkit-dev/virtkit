@@ -80,6 +80,36 @@ const EVICT_BACKOFF: Duration = Duration::from_secs(30);
 /// A clock, in seconds since the epoch.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Whether a store may be changed in the background ([`Options::may_change`]): always, unless
+/// a server says so of the stores it opens, all of whose clones answer alike.
+#[derive(Clone, Default)]
+pub struct MayChange(Arc<Asked>);
+
+#[derive(Default)]
+struct Asked {
+    waits: std::sync::atomic::AtomicBool,
+    ask: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl MayChange {
+    /// Not until [`MayChange::ask`].
+    pub fn wait(&self) {
+        self.0.waits.store(true, Ordering::SeqCst);
+    }
+
+    /// When `may` says so, from now on. Set once.
+    pub fn ask(&self, may: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.0.ask.set(Box::new(may));
+    }
+
+    fn allows(&self) -> bool {
+        match self.0.ask.get() {
+            Some(may) => may(),
+            None => !self.0.waits.load(Ordering::SeqCst),
+        }
+    }
+}
+
 /// How a [`FlatStore`] behaves.
 #[derive(Clone)]
 pub struct Options {
@@ -100,6 +130,8 @@ pub struct Options {
     /// Sync each upload's bytes before publication to protect them against power loss.
     /// Off by default so caches that reject corrupt entries can skip an `fdatasync` per put.
     pub durable: bool,
+    /// Asked before each background eviction.
+    pub may_change: MayChange,
 }
 
 impl Default for Options {
@@ -111,6 +143,7 @@ impl Default for Options {
             evict_interval: Duration::from_secs(1),
             clock: None,
             durable: false,
+            may_change: MayChange::default(),
         }
     }
 }
@@ -1059,6 +1092,9 @@ impl Drop for FlatStore {
 /// evictor, or leave the role without one. How long to wait for the next.
 fn check(inner: &Inner) -> Duration {
     let tick = inner.opts.evict_interval;
+    if !inner.opts.may_change.allows() {
+        return tick;
+    }
     let p = inner.policy();
     match p.cap {
         // Only the elected instance loads all shards for background eviction.
@@ -1710,6 +1746,46 @@ mod tests {
         drop(store);
         assert_eq!(files(&root), vec!["objects/decoy".to_string()]);
         assert!(files(&moved.join("runs")).is_empty());
+    }
+
+    /// A store told to wait may not be changed until its server says when.
+    #[test]
+    fn a_store_told_to_wait_may_not_be_changed_until_asked() {
+        let may = MayChange::default();
+        assert!(may.allows());
+        let held = may.clone();
+        may.wait();
+        assert!(!held.allows());
+        may.ask(|| true);
+        assert!(held.allows());
+    }
+
+    /// A store told it may not be changed evicts nothing in the background, however far past
+    /// its cap.
+    #[test]
+    fn no_background_eviction_runs_unless_it_may() {
+        let (asked, asks) = std::sync::mpsc::channel();
+        let may_change = MayChange::default();
+        let asked = std::sync::Mutex::new(asked);
+        may_change.ask(move || {
+            let _ = asked.lock().unwrap().send(());
+            false
+        });
+        let root = area("may-not");
+        let options = Options {
+            cap: Some(1),
+            evict_interval: Duration::from_millis(1),
+            may_change,
+            ..Options::default()
+        };
+        let store = FlatStore::open(&root, options).unwrap();
+        put(&store, "k", b"past the cap");
+        // The second ask since comes after the pass the first would have run.
+        while asks.try_recv().is_ok() {}
+        asks.recv().unwrap();
+        asks.recv().unwrap();
+        assert_eq!(read(&store, "k").as_deref(), Some(&b"past the cap"[..]));
+        assert!(!root.join("evict.lock").exists());
     }
 
     /// A shard replaced by a symlink is not gone through, whatever it leads to.

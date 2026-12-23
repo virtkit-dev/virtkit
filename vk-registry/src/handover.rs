@@ -29,16 +29,23 @@
 //!   connection is refused; those still open are cut.
 //!
 //! A release from before this hand-over is executed as before, handed nothing.
+//!
+//! A registry whose store is displaced, its path naming another directory than the one served
+//! or none, ends with a failure for its supervisor to start it on the one there now
+//! ([`Handover::displaced`]); not one handing over, whose release looks for itself once it
+//! serves.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use vk_fs::Named;
 use vk_peer::handoff::{Gate, Inherited, Passing};
 use vk_peer::handoff_dirs;
 use vk_peer::update::Binary;
@@ -107,6 +114,174 @@ pub struct Handover {
     pub gate: Gate,
     pub passing: Passing,
     pub dirs: handoff_dirs::Passing,
+    /// Set once `serve` serves: another program serving a store, or a release not told to
+    /// serve yet, does not end for a store displaced.
+    ends: AtomicBool,
+    phase: Mutex<Phase>,
+    /// Woken once the phase is [`Phase::Leaving`].
+    left: tokio::sync::Notify,
+}
+
+/// What the registry does with the stores it is open on.
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Serving,
+    /// They are a release's to serve, or about to be: a store displaced is for that one to
+    /// find, and this process ends as the hand-over has it end.
+    HandingOver,
+    /// It ends, for this reason: the path of one names another directory, or none.
+    Leaving(String),
+}
+
+impl Handover {
+    fn phase(&self) -> std::sync::MutexGuard<'_, Phase> {
+        self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Serve: accept, and end from now on when a store served is displaced
+    /// ([`Handover::displaced`]).
+    pub(crate) fn serve(&self) {
+        let phase = self.phase();
+        self.ends.store(true, Ordering::SeqCst);
+        if matches!(*phase, Phase::Serving) {
+            self.gate.open();
+        }
+    }
+
+    /// Why the registry is ending, if it is: a store it serves is not the one its path names
+    /// any more. The first to find so closes the gate, and [`Handover::left`] returns. A path
+    /// that cannot be looked at says nothing, and nor does a process handing over. Asked
+    /// through [`ServerState::displaced`].
+    pub(crate) fn displaced(&self) -> Option<String> {
+        if !self.ends.load(Ordering::SeqCst) {
+            return None;
+        }
+        match &*self.phase() {
+            Phase::Serving => {}
+            Phase::HandingOver => return None,
+            Phase::Leaving(why) => return Some(why.clone()),
+        }
+        let why = self.look()?;
+        let mut phase = self.phase();
+        match &*phase {
+            Phase::Serving => {
+                *phase = Phase::Leaving(why.clone());
+                self.gate.close();
+                self.left.notify_one();
+                Some(why)
+            }
+            // A hand-over began meanwhile.
+            Phase::HandingOver => None,
+            Phase::Leaving(why) => Some(why.clone()),
+        }
+    }
+
+    /// Whether `dir`, which `serve` writes to and `path` is to name, is displaced now, looked at
+    /// in a process handing over too, which does not end for it: the release serves the same
+    /// directories, and will.
+    fn lost(&self, dir: &vk_fs::Dir, path: &Path) -> bool {
+        self.ends.load(Ordering::SeqCst) && displaced(dir, path).is_some()
+    }
+
+    /// Look at the paths of the directories served: why one is displaced, if one is.
+    fn look(&self) -> Option<String> {
+        self.dirs.dirs().find_map(|dir| displaced(dir, dir.shown()))
+    }
+
+    /// Once a store is found displaced, and the requests open then had [`GRACE`] to end on the
+    /// directories they began on: why, for `serve` to end with.
+    pub(crate) async fn left(&self) -> String {
+        self.left.notified().await;
+        if !self.gate.drained(GRACE).await {
+            eprintln!(
+                "vk-registry: {} connections still open after {GRACE:?} are cut",
+                self.gate.live()
+            );
+        }
+        match &*self.phase() {
+            Phase::Leaving(why) => why.clone(),
+            // Leaving is final.
+            Phase::Serving | Phase::HandingOver => String::new(),
+        }
+    }
+
+    /// Begin handing over, or go on: refused once the registry is ending.
+    pub(crate) fn begin(&self) -> Result<()> {
+        let mut phase = self.phase();
+        if let Phase::Leaving(why) = &*phase {
+            bail!("the registry is ending: {why}");
+        }
+        *phase = Phase::HandingOver;
+        Ok(())
+    }
+
+    /// Serve again: the hand-over did not happen.
+    pub(crate) fn resume(&self) {
+        *self.phase() = Phase::Serving;
+        self.gate.open();
+    }
+}
+
+/// Why `dir` is displaced, if it is: `path`, which is to name it, names another directory, or
+/// none.
+fn displaced(dir: &vk_fs::Dir, path: &Path) -> Option<String> {
+    match dir.names(path) {
+        Named::Here | Named::Unknown(_) => None,
+        Named::Elsewhere => Some(format!(
+            "{} is not the directory served any more, but another",
+            path.display()
+        )),
+        Named::Gone => Some(format!(
+            "{} is not the directory served any more: there is none",
+            path.display()
+        )),
+    }
+}
+
+/// What a request changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Changed {
+    Image,
+    Artifacts,
+    /// The accounts db, in a store or outside both.
+    Accounts,
+}
+
+impl ServerState {
+    /// Why the registry is ending, if it is ([`Handover::displaced`]), and then its locks are
+    /// frozen: the registry started next grants them. Looked at before each change of a store,
+    /// whatever asks it, and by each request.
+    pub(crate) fn displaced(&self) -> Option<String> {
+        let why = self.handover.displaced()?;
+        self.locks.freeze();
+        Some(why)
+    }
+
+    /// [`ServerState::displaced`] as an error.
+    pub(crate) fn in_place(&self) -> Result<()> {
+        self.displaced().map_or(Ok(()), |why| Err(anyhow!(why)))
+    }
+
+    /// Whether a change just made to `what` went to a directory displaced meanwhile, which no
+    /// registry serves: it is not to be answered as done. One made elsewhere is, though the
+    /// registry ends for another store. A process handing over looks too, though it does not
+    /// end for it.
+    pub(crate) fn change_lost(&self, what: Changed) -> bool {
+        // Whatever was changed, a registry with a store displaced ends.
+        let _ = self.displaced();
+        let shown = |root: &Arc<vk_fs::Dir>| self.handover.lost(root, root.shown());
+        match (what, &self.auth) {
+            (Changed::Image, _) => shown(&self.store.root),
+            (Changed::Artifacts, _) => {
+                (self.store.artifacts()).is_some_and(|a| shown(&a.store().root))
+            }
+            (Changed::Accounts, Authenticator::Accounts { db, .. }) => {
+                (db.place()).is_some_and(|(dir, path)| self.handover.lost(dir, path))
+            }
+            (Changed::Accounts, Authenticator::Shared(_)) => false,
+        }
+    }
 }
 
 /// What one process hands the next. No `Debug`, for the owner tokens and PKCE verifiers.
@@ -451,6 +626,7 @@ pub fn hand_over(state: &ServerState) -> Result<Handed> {
 
 /// [`hand_over`], giving the artifact writes under way `drain` to end.
 fn hand_over_within(state: &ServerState, drain: Duration) -> Result<Handed> {
+    state.handover.begin()?;
     state.handover.gate.close();
     // Drain artifact writes before the release accepts retries. Otherwise both processes
     // could reserve against the same free space.
@@ -458,7 +634,7 @@ fn hand_over_within(state: &ServerState, drain: Duration) -> Result<Handed> {
         && !a.stop_writes(drain)
     {
         a.resume_writes();
-        state.handover.gate.open();
+        state.handover.resume();
         bail!(
             "artifact writes under way did not end within {}s",
             drain.as_secs()
@@ -471,7 +647,7 @@ fn hand_over_within(state: &ServerState, drain: Duration) -> Result<Handed> {
         Ok(locks) => locks,
         Err(e) => {
             resume_artifact_writes(state);
-            state.handover.gate.open();
+            state.handover.resume();
             return Err(e);
         }
     };
@@ -491,7 +667,7 @@ fn hand_over_within(state: &ServerState, drain: Duration) -> Result<Handed> {
             restore_logins(state, logins, at.elapsed());
             state.locks.take_back();
             resume_artifact_writes(state);
-            state.handover.gate.open();
+            state.handover.resume();
             return Err(e.context("closing the accounts db for the release"));
         }
     }
@@ -541,7 +717,7 @@ fn take_back(state: &ServerState, logins: Vec<Login>, at: std::time::Instant) {
     restore_logins(state, logins, at.elapsed());
     state.locks.take_back();
     resume_artifact_writes(state);
-    state.handover.gate.open();
+    state.handover.resume();
 }
 
 /// Take artifact writes again, after a hand-over that did not happen.
@@ -610,8 +786,9 @@ pub fn exec_plain(binary: &Binary, deadline: u64) -> anyhow::Error {
 }
 
 /// Before an [`exec`]: stop accepting and give the requests open [`GRACE`] to end, while this
-/// process still holds what they need.
-pub async fn drain(state: &ServerState) {
+/// process still holds what they need. Refused if the registry is ending.
+pub async fn drain(state: &ServerState) -> Result<()> {
+    state.handover.begin()?;
     state.handover.gate.close();
     if !state.handover.gate.drained(GRACE).await {
         eprintln!(
@@ -619,6 +796,7 @@ pub async fn drain(state: &ServerState) {
             state.handover.gate.live()
         );
     }
+    Ok(())
 }
 
 /// Execute `binary` in place of the registry with its sockets, what it `handed` and, when
@@ -1159,5 +1337,112 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["7", "8", "9"]
         );
+    }
+
+    /// A store's path replaced ends a registry that serves, and only that: not one handing
+    /// over, nor one that never served, and a registry ending starts no hand-over.
+    #[test]
+    fn a_displaced_store_ends_a_registry_unless_it_hands_over() {
+        let dir = crate::testtmp::root().join("handover-displaced");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, moved) = (dir.join("store"), dir.join("moved"));
+        let store = crate::Store::new(root.clone()).unwrap();
+        let mut handover = Handover::default();
+        handover
+            .dirs
+            .add(IMAGE_DIR, Arc::clone(&store.root))
+            .unwrap();
+        let state = ServerState {
+            store: Arc::new(store),
+            upstreams: vec![],
+            locks: lock::LockManager::new(),
+            auth: Authenticator::Shared(crate::auth::Auth::None),
+            tls: None,
+            s3: false,
+            tokens: Default::default(),
+            handover,
+        };
+        let h = &state.handover;
+        h.gate.close();
+        h.serve();
+        assert!(h.gate.is_open());
+        assert_eq!(h.displaced(), None);
+        assert!(!state.change_lost(Changed::Image));
+
+        // Looked at while handing over: nothing to end for, whatever the path names, but what
+        // is written there is lost.
+        h.begin().unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(h.displaced(), None);
+        assert!(state.change_lost(Changed::Image));
+        let handed = hand_over(&state).unwrap();
+        assert_eq!(h.displaced(), None);
+        // Not taken over: found, once it serves again.
+        take_back(&state, handed.logins, handed.at);
+        assert!(h.gate.is_open());
+        assert!(!state.locks.is_handed_over());
+        let why = state.displaced().unwrap();
+        assert!(state.locks.is_handed_over(), "its locks are frozen");
+        assert!(why.starts_with(&root.display().to_string()), "{why}");
+        assert!(!h.gate.is_open());
+        h.serve();
+        assert!(!h.gate.is_open(), "ending is final");
+        assert!(h.begin().is_err());
+        let Err(e) = hand_over(&state) else {
+            panic!("a registry ending handed over")
+        };
+        assert!(format!("{e:#}").contains("is ending"), "{e:#}");
+        assert!(!h.gate.is_open());
+        // For good, though the directory is back.
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&moved, &root).unwrap();
+        assert_eq!(h.displaced(), Some(why));
+        assert!(
+            !state.change_lost(Changed::Image),
+            "written to what is there"
+        );
+    }
+
+    /// A change is lost with the directory it went to alone: an accounts db outside a store
+    /// displaced keeps what was written, and one inside does not.
+    #[test]
+    fn a_change_is_lost_with_its_own_directory_alone() {
+        let base = crate::testtmp::root().join("handover-lost");
+        let _ = std::fs::remove_dir_all(&base);
+        let open = |at: &str| {
+            std::fs::create_dir_all(base.join(at)).unwrap();
+            Arc::new(vk_fs::Dir::open(&base.join(at)).unwrap())
+        };
+        let (image, artifacts) = (open("image"), open("artifacts"));
+        let db = |at: &str| crate::accounts::Db::open(&base.join(at)).unwrap();
+        let (inside, outside) = (db("image/accounts/a.db"), db("accounts/a.db"));
+        let mut h = Handover::default();
+        h.dirs.add(IMAGE_DIR, Arc::clone(&image)).unwrap();
+        h.dirs.add(ARTIFACTS_DIR, Arc::clone(&artifacts)).unwrap();
+        h.serve();
+        std::fs::rename(base.join("image"), base.join("moved")).unwrap();
+        assert!(h.displaced().is_some());
+        let lost = |db: &crate::accounts::Db| {
+            let (dir, path) = db.place().unwrap();
+            h.lost(dir, path)
+        };
+        assert!(h.lost(&image, image.shown()) && lost(&inside));
+        assert!(!h.lost(&artifacts, artifacts.shown()) && !lost(&outside));
+    }
+
+    #[test]
+    fn only_a_registry_serving_ends_for_a_store_gone() {
+        let dir = crate::testtmp::root().join("handover-gone");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = Handover::default();
+        h.dirs
+            .add(IMAGE_DIR, Arc::new(vk_fs::Dir::open(&dir).unwrap()))
+            .unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(h.displaced(), None);
+        h.serve();
+        assert!(h.displaced().unwrap().contains("there is none"));
     }
 }

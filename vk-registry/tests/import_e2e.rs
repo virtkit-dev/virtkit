@@ -932,3 +932,30 @@ async fn old_urls_are_answered() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 404);
 }
+
+/// An import is judged by the store it writes to: under way as a store is displaced, it is
+/// answered as done but when that is the artifact store.
+#[test]
+fn an_import_is_lost_with_the_artifact_store_alone() {
+    for (name, code) in [("store", 0), ("artifacts", 1)] {
+        let mut r = Registry::new(&format!("displaced-{name}"));
+        put(&r.import.join("one"), "a.bin", &noise(1 << 20, 4), 1);
+        r.start();
+        r.hold();
+        let source = r.import.join("one");
+        let client = r
+            .command(&["--source", source.to_str().unwrap(), "--to", "release:one/"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        r.wait_held();
+        let at = r.dir.join(name);
+        std::fs::rename(&at, r.dir.join("moved")).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        r.release();
+        let out = client.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{name}: {err}");
+    }
+}

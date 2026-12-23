@@ -110,6 +110,22 @@ pub(crate) enum Call {
     },
 }
 
+impl Call {
+    /// Whether it changes the accounts.
+    fn changes(&self) -> bool {
+        match self {
+            Call::ListUsers
+            | Call::FindUsersByEmail { .. }
+            | Call::ListApiKeys { .. }
+            | Call::ListAllApiKeys => false,
+            Call::SetAdmin { .. }
+            | Call::RevokeApiKey { .. }
+            | Call::RevokeSessions { .. }
+            | Call::CreateApiKey { .. } => true,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     v: u32,
@@ -376,11 +392,16 @@ impl std::fmt::Display for Peer {
 /// construction.
 ///
 /// Accepts through `gate`, which the registry closes when it hands over to a release: the
-/// request under way on a connection is answered, and none is accepted after.
+/// request under way on a connection is answered, and none is accepted after. `displaced` says
+/// why the server is ending, if it is, and no request is carried out then. `lost` says, once a
+/// change is made, whether it went to a db no server started next opens: it is answered as an
+/// error.
 pub async fn serve_admin(
     listener: std::os::unix::net::UnixListener,
     db: Arc<Db>,
     gate: vk_peer::handoff::Gate,
+    displaced: impl Fn() -> Option<String> + Clone + Send + 'static,
+    lost: impl Fn() -> bool + Clone + Send + 'static,
 ) {
     let listener = match UnixListener::from_std(listener) {
         Ok(l) => l,
@@ -432,9 +453,10 @@ pub async fn serve_admin(
             continue;
         }
         let db = db.clone();
+        let (displaced, lost) = (displaced.clone(), lost.clone());
         tokio::spawn(async move {
             let _live = live;
-            if let Err(e) = serve_one(stream, db, peer).await {
+            if let Err(e) = serve_one(stream, db, peer, displaced, lost).await {
                 eprintln!("vk-registry: admin socket: {e:#}");
             }
         });
@@ -444,7 +466,13 @@ pub async fn serve_admin(
 /// One request/reply exchange. The reply is a `Reply::Err` for anything the *operation*
 /// failed at — the client prints it as the direct path would — and this returns `Err`
 /// only for a failure of the exchange itself, which there is nobody left to tell.
-async fn serve_one(mut stream: UnixStream, db: Arc<Db>, peer: Peer) -> Result<()> {
+async fn serve_one(
+    mut stream: UnixStream,
+    db: Arc<Db>,
+    peer: Peer,
+    displaced: impl Fn() -> Option<String> + Send + 'static,
+    lost: impl Fn() -> bool + Send + 'static,
+) -> Result<()> {
     let mut body = Vec::new();
     tokio::time::timeout(IO_TIMEOUT, async {
         (&mut stream)
@@ -465,7 +493,11 @@ async fn serve_one(mut stream: UnixStream, db: Arc<Db>, peer: Peer) -> Result<()
     }
     // redb is synchronous, and this runtime also serves the HTTP listener: a listing of
     // every key must not hold a worker while it reads.
-    let reply = tokio::task::spawn_blocking(move || match dispatch(&body, &db, peer) {
+    let run = move || match displaced() {
+        Some(why) => Err(anyhow!("the server is ending: {why}")),
+        None => dispatch(&body, &db, peer, lost),
+    };
+    let reply = tokio::task::spawn_blocking(move || match run() {
         Ok(value) => serde_json::to_vec(&Reply::Ok(value)),
         Err(e) => serde_json::to_vec(&Reply::<()>::Err(format!("{e:#}"))),
     })
@@ -492,8 +524,14 @@ fn cap(bytes: usize) -> u64 {
 ///
 /// Every call that *changes* something leaves a line naming the peer: this channel has no
 /// request log, no session and no HTTP access log behind it, so without one an admin grant
-/// or a minted key would be invisible on the server that performed it.
-fn dispatch(body: &[u8], db: &Db, peer: Peer) -> Result<serde_json::Value> {
+/// or a minted key would be invisible on the server that performed it. A change `lost` once
+/// made is an error.
+fn dispatch(
+    body: &[u8],
+    db: &Db,
+    peer: Peer,
+    lost: impl Fn() -> bool,
+) -> Result<serde_json::Value> {
     let probe: VersionProbe = serde_json::from_slice(body)
         .context("this does not look like a vk-registry admin request")?;
     if probe.v != PROTOCOL_VERSION {
@@ -507,7 +545,21 @@ fn dispatch(body: &[u8], db: &Db, peer: Peer) -> Result<serde_json::Value> {
         "the running vk-registry does not understand this operation — it is an older \
          build than the CLI that sent it; restart the server, or run the CLI with it stopped",
     )?;
-    match envelope.call {
+    let changes = envelope.call.changes();
+    let done = carry_out(envelope.call, db, peer)?;
+    if changes && lost() {
+        bail!(
+            "the change went to an accounts db the server serves no more: the directory it is \
+             in was moved or replaced meanwhile. Look at the accounts, and make the change \
+             again if it is not there, once the server has started again"
+        );
+    }
+    Ok(done)
+}
+
+/// Run `call`, yielding the JSON it answers with.
+fn carry_out(call: Call, db: &Db, peer: Peer) -> Result<serde_json::Value> {
+    match call {
         Call::ListUsers => json(&wire_users(db.list_users()?)),
         Call::FindUsersByEmail { email } => json(&wire_users(db.find_users_by_email(&email)?)),
         Call::SetAdmin { user_id, is_admin } => {
@@ -800,7 +852,13 @@ mod tests {
                     .enable_all()
                     .build()
                     .unwrap();
-                rt.block_on(serve_admin(listener, db, Default::default()));
+                rt.block_on(serve_admin(
+                    listener,
+                    db,
+                    Default::default(),
+                    || None,
+                    || false,
+                ));
             });
             Server { dir, socket }
         }
@@ -819,6 +877,59 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// A server ending for a store displaced carries out nothing more.
+    #[tokio::test]
+    async fn a_server_ending_changes_no_account() {
+        let db = Arc::new(Db::open_memory().unwrap());
+        let (mut client, served) = UnixStream::pair().unwrap();
+        let peer = Peer { uid: 0, pid: None };
+        let call = serde_json::json!({"v": PROTOCOL_VERSION, "op": "list_users"});
+        client.write_all(call.to_string().as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        serve_one(served, db, peer, || Some("moved".into()), || false)
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.contains("the server is ending: moved"), "{reply}");
+    }
+
+    /// A change made as the db's directory was displaced is not answered as done; a listing
+    /// is.
+    #[tokio::test]
+    async fn a_change_lost_is_not_answered_as_done() {
+        let db = Arc::new(Db::open_memory().unwrap());
+        for (call, done) in [
+            (
+                Call::CreateApiKey {
+                    owner_user_id: None,
+                    name: "ci".into(),
+                    scopes: Vec::new(),
+                    expires_at: None,
+                },
+                false,
+            ),
+            (Call::ListAllApiKeys, true),
+        ] {
+            let (mut client, served) = UnixStream::pair().unwrap();
+            let peer = Peer { uid: 0, pid: None };
+            let v = PROTOCOL_VERSION;
+            let call = serde_json::to_vec(&Envelope { v, call }).unwrap();
+            client.write_all(&call).await.unwrap();
+            client.shutdown().await.unwrap();
+            serve_one(served, db.clone(), peer, || None, || true)
+                .await
+                .unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            match serde_json::from_slice::<Reply<serde_json::Value>>(&reply).unwrap() {
+                Reply::Ok(_) => assert!(done),
+                Reply::Err(why) => assert!(!done && why.contains("serves no more"), "{why}"),
+            }
+        }
+        assert_eq!(db.list_all_api_keys().unwrap().len(), 1);
     }
 
     #[test]

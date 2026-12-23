@@ -52,6 +52,11 @@ impl Passing {
         Ok(())
     }
 
+    /// The directories, in the order added.
+    pub fn dirs(&self) -> impl Iterator<Item = &Arc<Dir>> {
+        self.dirs.iter().map(|(_, d)| d)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.dirs.is_empty()
     }

@@ -115,6 +115,23 @@ start a release that would look for its trial elsewhere, its config naming anoth
 store by then, and an update whose enrollment was replaced meanwhile fails, leaving the new
 one alone. The hint naming the `migrate-layout` command to run goes by path.
 
+`serve` ends, with an error naming the path, once the path of either store names another
+directory than the one it serves, or none, for its supervisor to start it again on what is
+there. It looks at each request, and before an import, an accounts change from the admin
+socket, a hub's command, a gc and a background eviction, not on a timer; a path that cannot
+be looked at is no reason to end. What found it changes nothing: a write, a sign-in, a
+`POST /vk/manifests/exists`, a read an upstream may fill or one that presents a handoff
+ticket is answered 503 with `Retry-After: 1`, another read from the directory served, and no
+lock is granted, renewed or released any more. The requests open then have five seconds to
+finish there. A write, or a read with a ticket, is looked at again once done, and answered
+the same 503 if the store or accounts db it went to was displaced meanwhile: best effort, as
+the path may be replaced just after. One that went elsewhere, as an API key minted in a db
+outside the store displaced, is answered as done; one made through the admin socket is
+looked at the same way, and answered as an error. A registry handing over to a
+release does not end for it, which the release does once it serves, but answers such a write
+503 too. No flat area evicts in the background, and no socket is answered, before `serve`
+serves.
+
 `store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
 image or `[artifacts]` store is refused before either is opened, and again as opened, and
 releases 0.43.0 to 0.141.x refuse the key itself, so they cannot serve a sharded store they

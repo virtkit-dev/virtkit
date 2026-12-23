@@ -1747,7 +1747,13 @@ fn spawn_admin_socket(state: &Arc<ServerState>, dir: &std::path::Path) -> std::p
         &vk_registry::config::default_accounts_db(&dir.join("store")),
     );
     let listener = admin::bind(&socket).unwrap();
-    tokio::spawn(admin::serve_admin(listener, db, Default::default()));
+    tokio::spawn(admin::serve_admin(
+        listener,
+        db,
+        Default::default(),
+        || None,
+        || false,
+    ));
     socket
 }
 

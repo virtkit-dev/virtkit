@@ -42,6 +42,7 @@ use vk_peer::identity::Identity;
 
 use crate::cachehome::ServerDir;
 use crate::config::{GcPrefix, HubSettings};
+use crate::handover::Changed;
 use crate::{PrefixWindow, ServerState};
 pub use state::Persisted;
 pub use update::{Start, StoreRoot, on_start};
@@ -915,6 +916,7 @@ impl Link {
 
     /// Apply desired state the hub sent, if newer than what was applied.
     fn apply_desired(&self, mut desired: DesiredState) -> Result<()> {
+        self.state.in_place()?;
         let previous = self.persisted().applied.clone();
         let newer = previous
             .as_ref()
@@ -1043,6 +1045,8 @@ impl Link {
     /// or one `[hub] allow` does not list, a gc below the config's floors, and start the
     /// others. The ack to send now.
     fn command(self: &Arc<Self>, command: Command) -> Result<CommandAck> {
+        // Not journaled: the hub sends it again to the registry started next.
+        self.state.in_place()?;
         if let Some(outcome) = self.persisted().outcome(&command.id) {
             return Ok(CommandAck {
                 id: command.id,
@@ -1138,7 +1142,7 @@ impl Link {
 
     /// Record the outcome and what went, also when it failed part way, then refresh usage.
     async fn delete(&self, id: String, op: Operation) {
-        let store = self.state.store.clone();
+        let state = self.state.clone();
         let Some(kind) = op.delete_kind() else {
             return;
         };
@@ -1152,7 +1156,14 @@ impl Link {
         };
         let (done, removed) = tokio::task::spawn_blocking(move || {
             let mut removed = Removed::default();
-            let done = delete(&store, &op, &mut removed);
+            let done = (state.in_place())
+                .and_then(|()| delete(&state.store, &op, &mut removed))
+                // Again once done: what went from a store displaced meanwhile is still in the
+                // one the registry started next serves.
+                .and_then(|()| match state.change_lost(Changed::Image) {
+                    true => bail!("the store was replaced or removed at its path meanwhile"),
+                    false => Ok(()),
+                });
             (done, removed)
         })
         .await
@@ -1217,7 +1228,7 @@ impl Link {
         dry_run: bool,
     ) -> GcRun {
         let _running = self.gc_running.lock().await;
-        let store = self.state.store.clone();
+        let state = self.state.clone();
         let at = vk_peer::now_secs();
         eprintln!(
             "vk-registry: hub: gc{} (retention {retention_days} days, grace {grace_days})",
@@ -1225,6 +1236,8 @@ impl Link {
         );
         let started = Instant::now();
         let report = tokio::task::spawn_blocking(move || {
+            state.in_place()?;
+            let store = &state.store;
             let (retention, grace) = (
                 Duration::from_secs(retention_days.saturating_mul(86_400)),
                 Duration::from_secs(grace_days.saturating_mul(86_400)),
@@ -1241,7 +1254,7 @@ impl Link {
             let flat = if dry_run {
                 (0, Vec::new())
             } else {
-                evict_flat(&store)
+                evict_flat(store)
             };
             report.map(|r| (r, flat))
         })
@@ -1312,7 +1325,13 @@ impl Link {
             return;
         }
         let link = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || link.bind_flat()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            // Nothing is made in a store displaced: the registry is ending.
+            if link.state.displaced().is_none() {
+                link.bind_flat();
+            }
+        })
+        .await;
     }
 
     /// Count the store again, as `vk-registry status` does.
@@ -2638,6 +2657,90 @@ mod tests {
         // Taken back: it serves on.
         assert!(state.handover.gate.is_open());
         let _ = std::fs::remove_dir_all(&artifacts);
+    }
+
+    /// Once a store served is displaced, nothing the hub asks changes it, and no command is
+    /// journaled: the registry started next is sent it again.
+    #[tokio::test]
+    async fn nothing_the_hub_asks_changes_a_displaced_store() {
+        let root = enrolled("displaced");
+        let store = crate::Store::new(root.clone()).unwrap();
+        std::fs::create_dir_all(root.join("repos/team/app")).unwrap();
+        let mut state = Arc::into_inner(state_over(store)).unwrap();
+        let dirs = &mut state.handover.dirs;
+        dirs.add("image", Arc::clone(&state.store.root)).unwrap();
+        state.handover.serve();
+        let state = Arc::new(state);
+        let settings = HubSettings {
+            allow: vec![ALLOW_GC.into(), vk_hub_proto::registry::ALLOW_DELETE.into()],
+            ..HubSettings::default()
+        };
+        let link = open(&home(&root), &state, &facts(settings, Vec::new()));
+        let link = Arc::new(link.unwrap().unwrap());
+        let moved = root.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+
+        let command = Command {
+            id: "d".into(),
+            expires_at: u64::MAX,
+            op: Operation::DeleteRepository {
+                name: "team/app".into(),
+            },
+        };
+        let op = command.op.clone();
+        assert!(link.command(command).is_err());
+        assert!(link.persisted().outcome("d").is_none());
+        assert!(link.apply_desired(DesiredState::default()).is_err());
+        let run = link.gc(None, 0, 0, false).await;
+        assert!(run.error.unwrap().contains("not the directory served"));
+        link.delete("d".into(), op).await;
+        assert!(moved.join("repos/team/app").is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        for dir in [&root, &moved] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A delete that ends in a store displaced meanwhile is reported failed: the store there
+    /// now still has what it removed.
+    #[tokio::test]
+    async fn a_delete_in_a_store_displaced_meanwhile_is_failed() {
+        let root = enrolled("delete-displaced");
+        let hooks = vk_fs::Hooks::new();
+        let pin = Dir::open(&root).unwrap().with_hooks(hooks.clone());
+        let store = crate::Store::new_in(Arc::new(pin)).unwrap();
+        (store.put_manifest("team/app", "v1", crate::DEFAULT_MANIFEST_TYPE, b"{}")).unwrap();
+        let mut state = Arc::into_inner(state_over(store)).unwrap();
+        let dirs = &mut state.handover.dirs;
+        dirs.add("image", Arc::clone(&state.store.root)).unwrap();
+        state.handover.serve();
+        let state = Arc::new(state);
+        let ctx = facts(HubSettings::default(), Vec::new());
+        let link = open(&state_dir(&state.store.root), &state, &ctx);
+        let link = Arc::new(link.unwrap().unwrap());
+        let op = Operation::DeleteRepository {
+            name: "team/app".into(),
+        };
+        link.update(|p| p.journal("d", op.clone(), u64::MAX, Outcome::Accepted, 0))
+            .unwrap();
+        let moved = root.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        let (from, to) = (root.clone(), moved.clone());
+        // Within the delete, after its first look.
+        hooks.once(vk_fs::dir::hook::COMPONENT, move || {
+            std::fs::rename(&from, &to)?;
+            std::fs::create_dir(&from)
+        });
+        link.delete("d".into(), op).await;
+        assert!(!moved.join("repos/team/app/tags/v1").exists());
+        let p = link.persisted();
+        let Some(Outcome::Failed { message }) = p.outcome("d") else {
+            panic!("{:?}", p.outcome("d"));
+        };
+        assert!(message.contains("replaced or removed"), "{message}");
+        assert!(message.contains("after deleting 1 tag"), "{message}");
     }
 
     #[tokio::test]

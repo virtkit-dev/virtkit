@@ -518,7 +518,9 @@ answered 503 with `Retry-After: 1` and `Connection: close`, which the release an
 next connection. Artifact uploads get the same response. The registry waits up to 30 seconds
 for active artifact writes to finish, then aborts the update if any remain. The directories
 its stores are open on pass too, so a release that takes them serves the same stores,
-whatever their paths name by the time it starts. What happens next depends on how `serve`
+whatever their paths name by the time it starts, and then ends as any registry does whose
+store's path names another directory: with an error, for its supervisor to start it there.
+What happens next depends on how `serve`
 runs.
 
 - **Under systemd** (`$NOTIFY_SOCKET` set: `install-service`'s units have `NotifyAccess=main`),

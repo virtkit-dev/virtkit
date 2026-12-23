@@ -364,13 +364,16 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
         Shape::Plain => {
             still_taken()?;
             eprintln!("vk-registry: hub: executing vk-registry {version} on trial");
-            handover::exec_plain(&binary, deadline)
+            state.handover.begin()?;
+            let e = handover::exec_plain(&binary, deadline);
+            state.handover.resume();
+            e
         }
         Shape::Exec | Shape::Overlap => {
             // Executed, the release takes over once the requests open had their grace, which
             // this process serves meanwhile; started beside it, the release serves them.
             if shape == Shape::Exec {
-                handover::drain(state).await;
+                handover::drain(state).await?;
             }
             let handing = state.clone();
             let handed =

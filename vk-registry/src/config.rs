@@ -1840,6 +1840,16 @@ impl ServerConfig {
     /// first login, so a provider that is briefly unreachable cannot stop a server whose
     /// `/v2/` clients never touch OIDC from starting at all.
     pub fn into_state(self) -> Result<ServerState> {
+        self.build_state(false)
+    }
+
+    /// [`ServerConfig::into_state`] for a server not serving yet, whose flat stores evict
+    /// nothing in the background until [`Store::background_evictions_ask`].
+    pub(crate) fn into_waiting_state(self) -> Result<ServerState> {
+        self.build_state(true)
+    }
+
+    fn build_state(self, waits: bool) -> Result<ServerState> {
         let auth = self.build_auth()?;
         self.check_no_cleartext_creds()?;
         // Everything the config can be wrong about is settled before anything is created:
@@ -1871,6 +1881,9 @@ impl ServerConfig {
             None => Store::new(self.root)?,
         };
         let store = Arc::new(store.with_stored_frames(self.stored_frames));
+        if waits {
+            store.background_evictions_wait();
+        }
         // Again as opened: a store made unsharded meanwhile is refused all the same.
         let unsharded = |root: &Path| {
             anyhow::anyhow!("{} is an unsharded store", root.display())
@@ -1909,7 +1922,7 @@ impl ServerConfig {
             Some(cfg) => crate::Authenticator::Accounts {
                 db: Arc::new(match &self.accounts_db {
                     Some(path) => match store.configured(path, true) {
-                        Ok(Some(at)) => accounts::Db::open_at(at)?,
+                        Ok(Some(at)) => accounts::Db::open_at(at)?.configured_as(path),
                         Ok(None) => accounts::Db::open(path)?,
                         Err(e) => {
                             return Err(e).with_context(|| {
@@ -2674,6 +2687,33 @@ mod tests {
 
         // and none of the refusals created the store
         assert!(!root.exists(), "a config that cannot start creates nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An accounts db is where the config names it: a change is not lost when only another path
+    /// of the store it is in leads elsewhere.
+    #[test]
+    fn a_change_of_an_accounts_db_is_looked_for_where_it_is_configured() {
+        let (dir, secret) = accounts_fixture("adbat");
+        for (named, lost) in [("a", false), ("active", true)] {
+            let dir = dir.join(format!("by-{named}"));
+            let (store, active) = (dir.join("a"), dir.join("active"));
+            std::fs::create_dir_all(&store).unwrap();
+            std::os::unix::fs::symlink(&store, &active).unwrap();
+            let mut cfg = accounts_cfg("127.0.0.1:5000", active.clone());
+            cfg.oidc = Some(oidc_spec(&secret));
+            cfg.accounts_db = Some(dir.join(named).join("accounts/accounts.db"));
+            let state = cfg.into_state().unwrap();
+            state.handover.serve();
+            assert!(!state.change_lost(crate::handover::Changed::Accounts));
+            std::fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&dir, &active).unwrap();
+            assert_eq!(
+                state.change_lost(crate::handover::Changed::Accounts),
+                lost,
+                "{named}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

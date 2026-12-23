@@ -225,11 +225,15 @@ impl std::fmt::Display for Peer {
 }
 
 /// Serve the import socket until the process ends, accepting through `gate`, which the
-/// registry closes when it hands over.
+/// registry closes when it hands over; `displaced` says why it is ending, if it is, and no
+/// import starts then; `lost` whether what an import just wrote went to a directory displaced
+/// meanwhile.
 pub(crate) async fn serve(
     listener: std::os::unix::net::UnixListener,
     importer: Arc<Importer>,
     gate: vk_peer::handoff::Gate,
+    displaced: impl Fn() -> Option<String> + Clone + Send + 'static,
+    lost: impl Fn() -> bool + Clone + Send + 'static,
 ) {
     let listener = match tokio::net::UnixListener::from_std(listener) {
         Ok(l) => l,
@@ -274,9 +278,10 @@ pub(crate) async fn serve(
             continue;
         }
         let importer = importer.clone();
+        let (displaced, lost) = (displaced.clone(), lost.clone());
         tokio::spawn(async move {
             let _live = live;
-            if let Err(e) = serve_one(stream, importer, peer, own_uid).await {
+            if let Err(e) = serve_one(stream, importer, peer, own_uid, displaced, lost).await {
                 eprintln!("vk-registry: import socket: {e:#}");
             }
         });
@@ -316,6 +321,8 @@ async fn serve_one(
     importer: Arc<Importer>,
     peer: Peer,
     own_uid: u32,
+    displaced: impl Fn() -> Option<String>,
+    lost: impl Fn() -> bool,
 ) -> Result<()> {
     let (rd, mut wr) = stream.into_split();
     let mut rd = BufReader::new(rd);
@@ -385,6 +392,11 @@ async fn serve_one(
     };
     if !importer.ready.load(Ordering::SeqCst) {
         wr.write_all(&answer(end("starting", json!({})))).await?;
+        return Ok(());
+    }
+    if let Some(why) = displaced() {
+        wr.write_all(&refuse(format!("the registry is ending: {why}")))
+            .await?;
         return Ok(());
     }
     if own_uid == 0 {
@@ -488,6 +500,12 @@ async fn serve_one(
         }
     }
     let ended = match done_rx.await {
+        // A plan changes nothing.
+        Ok(Ok(_)) if !plan && lost() => end(
+            "failed",
+            json!({ "reason": "the registry is ending: the artifact store was displaced \
+                               during the import" }),
+        ),
         Ok(Ok(v)) => v,
         Ok(Err(e)) => end("failed", json!({ "reason": format!("{e:#}") })),
         Err(_) => end(
@@ -801,7 +819,8 @@ mod tests {
                 uid: own,
                 pid: None,
             };
-            let served = tokio::spawn(serve_one(server, Arc::clone(&importer), peer, own));
+            let importer = Arc::clone(&importer);
+            let served = tokio::spawn(serve_one(server, importer, peer, own, || None, || false));
             let (rd, mut wr) = client.into_split();
             wr.write_all(b"{\"v\":1,\"op\":\"import\"}\n")
                 .await

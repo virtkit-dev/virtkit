@@ -856,7 +856,13 @@ async fn run(cli: Cli) -> Result<()> {
                     resolve_root(root)?,
                 ),
             };
-            vk_registry::serve_config(cfg).await
+            let Err(e) = vk_registry::serve_config(cfg).await else {
+                return Ok(());
+            };
+            // At once: leaving the runtime waits for whatever still runs on its threads, a
+            // collection or a transfer cut included.
+            eprintln!("vk-registry: {e:#}");
+            std::process::exit(1);
         }
         Cmd::InstallService {
             addr,
@@ -1984,6 +1990,8 @@ mod tests {
                 listener,
                 db,
                 Default::default(),
+                || None,
+                || false,
             ));
         });
 

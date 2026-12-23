@@ -742,6 +742,91 @@ mod tests {
         );
     }
 
+    /// A request that redeemed a ticket in a store displaced before it ended is answered 503,
+    /// though it is refused: the store served next does not know the ticket redeemed.
+    #[tokio::test]
+    async fn a_redemption_in_a_store_displaced_is_not_acknowledged() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for displaced in [false, true] {
+            let a = open(&format!("handoff-displaced-{displaced}"));
+            let (ticket, _) = ticket(&a, 100);
+            let (ci, part) = target(300);
+            let root = a.root().to_path_buf();
+            let base = root.parent().unwrap().to_path_buf();
+            let redeemed = {
+                let tickets = tickets_file(&a, &source(100).0);
+                move || {
+                    std::fs::read_to_string(&tickets)
+                        .unwrap()
+                        .contains("build-iso")
+                }
+            };
+            let mut handover = crate::handover::Handover::default();
+            let served = std::sync::Arc::clone(&a.store().root);
+            (handover.dirs.add(crate::handover::ARTIFACTS_DIR, served)).unwrap();
+            handover.serve();
+            let store = crate::Store::new(base.join("image")).unwrap();
+            store.bind_artifacts(std::sync::Arc::new(a)).unwrap();
+            let state = std::sync::Arc::new(crate::ServerState {
+                store: std::sync::Arc::new(store),
+                upstreams: vec![],
+                locks: crate::lock::LockManager::new(),
+                auth: crate::Authenticator::Shared(crate::auth::Auth::None),
+                tls: None,
+                s3: false,
+                tokens: Default::default(),
+                handover,
+            });
+            let signer = vk_peer::token::Signer::generate(&base.join("signer")).unwrap();
+            let aud = "0".repeat(32);
+            (state.tokens).open(&aud, vec![signer.public().clone()], &[]);
+            let now = vk_peer::now_secs();
+            let token = (signer.sign(vk_hub_proto::token::Claims {
+                handoff: Some(part),
+                kid: String::new(),
+                aud,
+                sub: "job:j1".into(),
+                jti: vk_peer::token::new_jti().unwrap(),
+                pipeline: None,
+                iat: now - 1,
+                exp: now + 600,
+                grants: vec![],
+                ci: Some(ci),
+                dirs: vec![],
+            }))
+            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(crate::serve_on(listener, state));
+
+            // A batch, redeemed for before its body arrives.
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = format!(
+                "POST /artifacts/dir/release:iso/main HTTP/1.1\r\nHost: x\r\n\
+                 Connection: close\r\nAuthorization: Bearer {token}\r\n{HEADER}: {ticket}\r\n\
+                 Content-Length: 1\r\n\r\n"
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            let redeeming = async {
+                while !redeemed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            (tokio::time::timeout(std::time::Duration::from_secs(60), redeeming).await)
+                .expect("the ticket is not redeemed");
+            if displaced {
+                std::fs::rename(&root, base.join("moved")).unwrap();
+                std::fs::create_dir(&root).unwrap();
+            }
+            // Not JSON: refused.
+            s.write_all(b"x").await.unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).await.unwrap();
+            let status = if displaced { "503" } else { "400" };
+            assert_eq!(answer.split(' ').nth(1), Some(status), "{answer}");
+        }
+    }
+
     /// The first pipeline to redeem a ticket keeps it: its jobs, retried or not, redeem it
     /// again, in any directory, and no other pipeline does, whatever it would write.
     #[test]

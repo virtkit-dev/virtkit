@@ -224,11 +224,34 @@ fn is_store_write(method: &Method, path: &str) -> bool {
         "GET" | "HEAD" | "OPTIONS" => false,
         _ if path.starts_with("/lock/") || path == EXISTS_PATH => false,
         _ if path == artifacts::routes::PROBE_PATH => false,
-        _ if matches!(path, "/login" | "/auth/callback" | "/logout") => false,
-        _ if path == "/settings/keys" || path.starts_with("/settings/keys/") => false,
-        _ if path == "/settings/captions" => false,
-        _ => true,
+        _ => changed(path) != handover::Changed::Accounts,
     }
+}
+
+/// What a request on `path` that changes something changes.
+fn changed(path: &str) -> handover::Changed {
+    use handover::Changed;
+    match path {
+        "/login" | "/auth/callback" | "/logout" | "/settings/keys" | "/settings/captions" => {
+            Changed::Accounts
+        }
+        _ if path.starts_with("/settings/keys/") => Changed::Accounts,
+        _ if path.starts_with(artifacts::routes::PREFIX) => Changed::Artifacts,
+        _ => Changed::Image,
+    }
+}
+
+/// Whether `method` on `path` may change the store or the accounts db beside it: what a
+/// registry ending because its store is displaced refuses, for the client to ask the one started
+/// next. With upstreams, a read of an image may, as it fetches what is missing; the batched
+/// exists probe does, as it renews the tags found. The lock service refuses for itself.
+fn may_change(method: &Method, path: &str, relays: bool) -> bool {
+    if path.starts_with("/lock/") {
+        return false;
+    }
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        || matches!(path, "/login" | "/auth/callback" | "/logout")
+        || relays && path.starts_with("/v2/")
 }
 
 /// Default content type for a manifest whose Content-Type sidecar is missing.
@@ -499,6 +522,9 @@ pub struct Store {
     repo_dir_reads: AtomicU64,
     /// The prefixes bound to flat stores ([`Store::bind_flat`]).
     flat: std::sync::RwLock<Arc<flat::Areas>>,
+    /// What the flat stores ask before a background eviction
+    /// ([`Store::background_evictions_ask`]).
+    may_evict: flatstore::MayChange,
     /// The artifact store served beside this one ([`Store::bind_artifacts`]).
     artifacts: std::sync::OnceLock<Arc<artifacts::Artifacts>>,
     /// The time gc passes read ages against, when a test fixed it ([`Store::gc_now`]).
@@ -692,6 +718,7 @@ impl Store {
             unclaimed_puts: std::sync::Mutex::new(0),
             repo_dir_reads: AtomicU64::new(0),
             flat: std::sync::RwLock::new(Arc::new(flat::Areas::none())),
+            may_evict: flatstore::MayChange::default(),
             artifacts: std::sync::OnceLock::new(),
             #[cfg(test)]
             gc_clock: std::sync::Mutex::new(None),
@@ -1272,9 +1299,27 @@ impl Store {
         // Serialize serving policy changes with publication across all stores in this process.
         static BINDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _binding = BINDING.lock().unwrap_or_else(|e| e.into_inner());
-        let areas = Arc::new(flat::Areas::new(&self.root, bindings, usage)?);
+        let areas = Arc::new(flat::Areas::new(
+            &self.root,
+            bindings,
+            usage,
+            &self.may_evict,
+        )?);
         *self.flat.write().unwrap_or_else(|e| e.into_inner()) = areas;
         Ok(())
+    }
+
+    /// Have the flat stores ask `may` before each background eviction, those bound later
+    /// included. Set once.
+    pub(crate) fn background_evictions_ask(&self, may: impl Fn() -> bool + Send + Sync + 'static) {
+        // Set by the server alone, as it starts to serve.
+        self.may_evict.ask(may);
+    }
+
+    /// Have the flat stores evict nothing in the background until
+    /// [`Store::background_evictions_ask`].
+    pub(crate) fn background_evictions_wait(&self) {
+        self.may_evict.wait();
     }
 
     /// Bind the artifact store once for artifact routes and hub gc. Calling
@@ -4742,7 +4787,9 @@ pub async fn serve(addr: SocketAddr, root: PathBuf) -> Result<()> {
 }
 
 /// Run the registry from a full [`ServerConfig`] (relay upstreams, listen address,
-/// store root).
+/// store root). Ends with an error naming the path once that of a store served names another
+/// directory, or none: whoever started it starts it again on the one there. The requests open
+/// then have [`handover::GRACE`]; what blocks past it ends with the process.
 pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
     // Before this process opens anything of its own. What a registry handing over to this
     // release serves is served on, whatever its path names by now.
@@ -4888,7 +4935,7 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
     };
     let dist_connections = dist.as_ref().map_or(0, |d| d.max_connections);
     raise_nofile_limit(limits.connections + dist_connections * dist_listeners.len());
-    let mut state = cfg.into_state()?;
+    let mut state = cfg.into_waiting_state()?;
     state.tls = tls;
     if let Some(carried) = taken.carried.take() {
         carried.restore(&mut state);
@@ -4908,10 +4955,9 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
     if let Some(a) = state.store.artifacts() {
         dirs.add(handover::ARTIFACTS_DIR, a.store().root.clone())?;
     }
-    // A release started beside the registry it updates accepts nothing until told to serve.
-    if taken.overlapping() {
-        state.handover.gate.close();
-    }
+    // Nothing is accepted, on the admin and import sockets either, until the registry serves:
+    // a release started beside the one it updates, once told to.
+    state.handover.gate.close();
     let state = Arc::new(state);
     // Accounts mode only, and the db the socket administers is the one this server holds —
     // `Authenticator` is what says whether there is one at all.
@@ -4975,6 +5021,14 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
                     listener,
                     db.clone(),
                     state.handover.gate.clone(),
+                    displaced_check(&state),
+                    {
+                        let state = Arc::downgrade(&state);
+                        move || {
+                            (state.upgrade())
+                                .is_some_and(|s| s.change_lost(handover::Changed::Accounts))
+                        }
+                    },
                 ));
             }
             Err(e) => eprintln!(
@@ -4989,7 +5043,12 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
     if let Err(e) = tokio::task::spawn_blocking(move || taken.prepared()).await? {
         bail!("{e:#}; the registry this release was to update serves on");
     }
-    state.handover.gate.open();
+    // From here on: the stores were not this process's to change until then.
+    state.handover.serve();
+    state.store.background_evictions_ask({
+        let displaced = displaced_check(&state);
+        move || displaced().is_none()
+    });
     // After any wait for a hand-over: the registry handing over keeps its own until then.
     if let Some(keys) = state.store.artifacts().and_then(|a| a.dist()?.keys()) {
         keys.spawn_reloader()?;
@@ -5010,14 +5069,22 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
         announce_dist(&listener, &state, tls.is_some());
         loops.spawn(serve_dist_on(listener, state.clone(), tls));
     }
-    let main = serve_limited(listener, state, limits);
-    if loops.is_empty() {
-        return main.await;
-    }
+    let main = serve_limited(listener, state.clone(), limits);
     tokio::select! {
         r = main => r,
         Some(r) = loops.join_next() => r.context("the distribution listener stopped")?,
+        why = state.handover.left() => bail!(
+            "{why}; ending, to be started again on what the path names now"
+        ),
     }
+}
+
+/// [`ServerState::displaced`] of `state`, for what serves without holding it.
+fn displaced_check(
+    state: &Arc<ServerState>,
+) -> impl Fn() -> Option<String> + Clone + Send + Sync + 'static {
+    let state = Arc::downgrade(state);
+    move || state.upgrade()?.displaced()
 }
 
 /// Serve the import socket when `[artifacts] import_from` is set: taken over from the
@@ -5089,6 +5156,14 @@ fn serve_imports(
                 listener,
                 importer.clone(),
                 state.handover.gate.clone(),
+                displaced_check(state),
+                {
+                    let state = Arc::downgrade(state);
+                    move || {
+                        (state.upgrade())
+                            .is_some_and(|s| s.change_lost(handover::Changed::Artifacts))
+                    }
+                },
             ));
             (Some(importer), None)
         }
@@ -5860,6 +5935,7 @@ async fn handle(
     state: Arc<ServerState>,
     served: Arc<Served>,
 ) -> Result<Response<Body>, Infallible> {
+    let displaced = state.displaced();
     if served.surface == Surface::Dist {
         let mount = artifacts::dist::Mount::Listener {
             secure: served.secure(),
@@ -5868,18 +5944,36 @@ async fn handle(
     }
     // Kept for the log line; `route` consumes the request.
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    // A handoff ticket is redeemed before the request it comes with, even a read.
+    let redeems = path.starts_with(artifacts::routes::PREFIX)
+        && (req.headers()).contains_key(artifacts::handoffs::HEADER);
     let has_body = !hyper::body::Body::is_end_stream(req.body());
     let tls = state.tls.is_some();
     let s3 = state.s3 && s3::is_s3_path(&path);
-    let routed = if s3 {
+    let refused = displaced
+        .filter(|_| redeems || may_change(&method, &path, !state.upstreams.is_empty()))
+        .map(|_| restarting());
+    let routed = if let Some(refused) = refused {
+        Ok(refused)
+    } else if s3 {
         match s3::admit(req, vk_peer::now_secs()) {
-            Ok(req) => route(req, state).await,
+            Ok(req) => route(req, state.clone()).await,
             // Drain a refused body only after signature verification, up to the object cap.
             Err(r) if r.signed && has_body => objects::drain_then(r.req, r.resp, &path).await,
             Err(r) => Ok(r.resp),
         }
     } else {
-        route(req, state).await
+        route(req, state.clone()).await
+    };
+    // Again once done: a change that went to a directory the registry started next does not
+    // serve is not acknowledged. A ticket is redeemed whatever its request came to.
+    let done = (routed.as_ref())
+        .is_ok_and(|resp| resp.status().is_success() || resp.status().is_redirection());
+    let changed_any = redeems || (done && may_change(&method, &path, false));
+    let routed = if changed_any && state.change_lost(changed(&path)) {
+        Ok(restarting())
+    } else {
+        routed
     };
     let resp = routed.unwrap_or_else(|e| {
         if accounts::is_handed_over_error(&e) {
@@ -5913,6 +6007,16 @@ pub(crate) fn updating() -> Response<Body> {
         StatusCode::SERVICE_UNAVAILABLE,
         "UNAVAILABLE",
         "this registry is updating; retry",
+    ))
+}
+
+/// The answer to a change asked of a registry whose store is displaced: the one started next
+/// takes it.
+fn restarting() -> Response<Body> {
+    ask_again(error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "UNAVAILABLE",
+        "this registry is restarting; retry",
     ))
 }
 

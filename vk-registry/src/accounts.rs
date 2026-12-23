@@ -25,7 +25,7 @@
 //! request reads or writes. `/lock/*` stops at authentication — lock names are not
 //! necessarily repo names, so there is nothing to scope-check there yet.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -235,6 +235,8 @@ pub struct Db {
     /// Its file, in the directory it was opened in, for [`Db::take_back`]; `None` for an
     /// in-memory database.
     at: Option<vk_fs::Held>,
+    /// The path that names that directory, when it is not the one it was opened through.
+    named: Option<PathBuf>,
 }
 
 /// The accounts db was handed to the release updating this registry: the request is for the
@@ -415,9 +417,14 @@ impl Db {
         Self::init(db, Some(at))
     }
 
+    /// The directory the database's file is in; `None` for an in-memory one.
+    fn dir(&self) -> Option<&std::sync::Arc<vk_fs::Dir>> {
+        self.at.as_ref().map(vk_fs::Held::dir)
+    }
+
     /// The name `name` beside the database's file; `None` for an in-memory one.
     pub(crate) fn beside(&self, name: &str) -> Option<vk_fs::Held> {
-        Some(self.at.as_ref()?.dir().hold(name.as_ref()))
+        Some(self.dir()?.hold(name.as_ref()))
     }
 
     /// In-memory store, for tests. `pub(crate)` since `browse`'s pages read a caption out
@@ -448,7 +455,25 @@ impl Db {
         Ok(Db {
             db: std::sync::RwLock::new(Some(db)),
             at,
+            named: None,
         })
+    }
+
+    /// This database, whose file is configured as `path`: opened through a store's directory,
+    /// it stays where `path` names it, whatever becomes of the store's own path.
+    pub(crate) fn configured_as(mut self, path: &Path) -> Self {
+        self.named = path.parent().map(|dir| match dir.as_os_str().is_empty() {
+            true => PathBuf::from("."),
+            false => dir.to_path_buf(),
+        });
+        self
+    }
+
+    /// The directory the database's file is in, and the path that is to name it; `None` for an
+    /// in-memory one.
+    pub(crate) fn place(&self) -> Option<(&vk_fs::Dir, &Path)> {
+        let dir = self.dir()?;
+        Some((dir, self.named.as_deref().unwrap_or(dir.shown())))
     }
 
     /// Create the user on first login, else update its claims and touch `last_login_at`.
