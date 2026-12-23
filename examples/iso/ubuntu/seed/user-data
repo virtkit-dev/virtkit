@@ -1,0 +1,25 @@
+#cloud-config
+autoinstall:
+  version: 1
+  source: { id: ubuntu-server-minimal }
+  identity:
+    hostname: box
+    username: ubuntu
+    # No password: only vk logs in, as root through its agent.
+    password: "!"
+  storage:
+    layout: { name: direct }
+  apt:
+    fallback: offline-install
+  updates: security
+  shutdown: poweroff
+  late-commands:
+    # vk gives the guest its address itself: waiting for networkd's takes two minutes per boot.
+    - ln -s /dev/null /target/etc/systemd/system/systemd-networkd-wait-online.service
+    - mkdir -p /tmp/seed
+    - mount -o ro LABEL=CIDATA /tmp/seed
+    - sh /tmp/seed/vk/finish /target
+  error-commands:
+    - mkdir -p /tmp/seed
+    - mount -o ro LABEL=CIDATA /tmp/seed || true
+    - sh /tmp/seed/vk/fail "the installer stopped on an error"

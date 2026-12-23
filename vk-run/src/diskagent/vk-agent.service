@@ -1,0 +1,29 @@
+# Runs the vk-agent of the vk that boots this system, from the disk vk attaches to it. Without
+# that disk it does not start, nor on a physical machine, where anyone could plug one in.
+
+[Unit]
+Description=virtkit guest agent
+ConditionVirtualization=vm
+ConditionPathExists=/dev/disk/by-label/VKAGENT
+# Nobody else starts it again.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=-/sbin/modprobe -q vmw_vsock_virtio_transport
+ExecStartPre=/bin/mkdir -p /run/vk-agent
+# SELinux lets no service run a file labelled as a CD's, nor change domain on a nosuid mount.
+ExecStartPre=/bin/sh -c 'if mountpoint -q /run/vk-agent; then exit 0; fi; \
+	options=ro,nodev; if [ -e /sys/fs/selinux/enforce ]; then \
+	options=$$options,context=system_u:object_r:bin_t:s0; fi; \
+	exec mount -t iso9660 -o "$$options" /dev/disk/by-label/VKAGENT /run/vk-agent'
+ExecStart=/run/vk-agent/start
+Restart=on-failure
+RestartSec=1
+# A command of vk's that the kernel ends for want of memory does not take the agent with it.
+OOMPolicy=continue
+Environment=HOME=/root
+
+[Install]
+# The disk starts it when it appears. An initramfs with systemd has seen the disk before, which
+# then does not appear to the system itself: multi-user.target starts it.
+WantedBy=dev-disk-by\x2dlabel-VKAGENT.device multi-user.target

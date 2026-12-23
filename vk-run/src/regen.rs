@@ -54,6 +54,7 @@ const TOP_FILES: &[&str] = &[
     "host-exec-serve.log",
     "service-exec.log",
     TAP_SPEC,
+    crate::diskagent::DISK,
     // the guest environment, written by vk releases before 0.100
     "env.capture",
 ];

@@ -9,6 +9,7 @@ pub mod ext4_read;
 pub mod gpt;
 pub mod initramfs;
 pub mod iso9660;
+pub mod isoread;
 pub mod qcow2;
 pub mod vk_ro_img;
 pub mod vmdk;

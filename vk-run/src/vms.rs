@@ -98,8 +98,8 @@ pub struct VmEntry {
     /// `build:` service's image into the freshness check.
     #[serde(default)]
     pub services: Vec<ServiceEntry>,
-    /// The qemu-ga socket of an agent-less guest (a UEFI bundle: Windows), which `vk exec` and
-    /// `vk cp` use instead of `exec_addr`; `None` for a guest running vk-agent.
+    /// A bundle's qemu-ga socket. `vk cp` and `vk exec` use it for guests without a vk-agent
+    /// exec address. Guests booted from images have no qemu-ga socket here.
     #[serde(default, with = "crate::names::opt_os_string")]
     pub guest_agent: Option<PathBuf>,
     /// Control socket for `vk pause`, `vk resume` and `vk snapshot` ([`crate::vmmctl`]).
@@ -111,9 +111,9 @@ pub struct VmEntry {
 }
 
 impl VmEntry {
-    /// Only Windows bundle VMs (UEFI or BIOS) record a qemu-ga socket
-    /// ([`VmEntry::guest_agent`]). Snapshots cannot preserve a Linux guest's
-    /// shared directories or vk-agent's vsock connections.
+    /// Only bundle VMs (UEFI or BIOS) record a qemu-ga socket ([`VmEntry::guest_agent`]), even
+    /// one that runs vk-agent. Snapshots cannot preserve an image guest's shared directories or
+    /// vk-agent's vsock connections.
     pub fn is_bundle(&self) -> bool {
         self.guest_agent.is_some()
     }

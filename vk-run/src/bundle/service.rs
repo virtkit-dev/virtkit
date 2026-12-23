@@ -167,6 +167,13 @@ fn boot_as(
     use std::os::fd::AsRawFd;
     let label = format!("service {}", svc.name);
     let bundle = Bundle::open(&svc.ext4)?;
+    if bundle.manifest.agent == crate::uefi::Agent::VkAgent {
+        bail!(
+            "{label}: {} runs Linux with vk-agent: vk boots such a bundle with `vk run` only, not \
+             as a compose service yet",
+            svc.ext4.display()
+        );
+    }
     // Every start, restarts included: the tap may have gone or been taken since the last.
     if let Some(tap) = &svc.tap {
         crate::net::probe_tap(&tap.tap).with_context(|| format!("service {}", svc.name))?;
@@ -326,6 +333,14 @@ impl Provisioning {
         gateway: Ipv4Addr,
     ) -> Result<Provisioning> {
         let record = crate::bundle::build::provisioning(&svc.ext4)?;
+        if record.linux {
+            bail!(
+                "service {}: {} runs Linux: vk boots such a bundle with `vk run` only, not as a \
+                 compose service yet",
+                svc.name,
+                svc.ext4.display()
+            );
+        }
         crate::bundle::build::windows::warn_evaluation(&svc.ext4, &format!("service {}", svc.name));
         let restored = matches!(
             unit.source,

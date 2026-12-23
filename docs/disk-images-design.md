@@ -1,6 +1,12 @@
 # Disk images: installed guests and captured services
 
-Status: proposal. Nothing below is implemented.
+**Partially implemented.** §2 describes the proposal. Today `FROM iso:` (`iso.rs`) boots
+the installer directly from the unmodified ISO. The stage must name `--kernel` and
+`--initrd` and supply the distribution's answers and hooks ([examples](../examples/iso)).
+The hooks call `finish`, which installs the launcher and reports success on the console.
+The installed system starts vk-agent as in §1 (`diskagent.rs`) for `vk run` and `vk exec`.
+Stage instructions such as `RUN` and `COPY`, `vk cp`, compose services and the capture
+described in §3 remain unimplemented.
 
 Two CI needs, one mechanism:
 
@@ -18,9 +24,10 @@ lifetime (one pipeline, or every pipeline until gc).
 ## What exists
 
 - **Bundles.** `vk run <bundle>` boots a whole disk through the embedded UEFI firmware, or
-  libkrun's paravirtual BIOS, and the disk's own boot loader (`uefi.rs`). After the boot, everything assumes Windows:
-  readiness is a registry query, `exec` and provisioning go through qemu-ga as SYSTEM, a tap
-  address is set with Windows commands. The VM spec has no vsock port.
+  libkrun's paravirtual BIOS, and the disk's own boot loader (`uefi.rs`). After the boot, a
+  bundle whose `vm.json` names vk-agent, as `FROM iso:` writes, answers `exec` over vsock (§1).
+  For the others everything assumes Windows: readiness is a registry query, `exec` and
+  provisioning go through qemu-ga as SYSTEM, a tap address is set with Windows commands.
 - **Installs from an ISO, as a Dockerfile.** `FROM winiso:` installs Windows from its ISO
   under vk (`winiso.rs`): an install medium built in a helper VM, Setup on virtio disks, a
   settle boot. Each `RUN`/`COPY` is a qcow2 layer over the previous one, cached by its parent
@@ -70,11 +77,11 @@ A Linux disk guest runs vk-agent, as OCI guests do; qemu-ga stays the Windows ag
 - The launcher records the agent version it ran in the guest's journal, so a run is
   traceable to its toolchain.
 
-### 2. `FROM debiso:` — Debian-installer images as a Dockerfile
+### 2. `FROM iso:` — Debian-installer images as a Dockerfile
 
 ```dockerfile
 # vk: cpus=4 mem=4G disk=40G
-FROM debiso:bastion-10.0.6.iso@sha256:<digest> --boot-args="wabsetup/devel=1" AS installed
+FROM iso:appliance-1.0.iso@sha256:<digest> --append="auto=true priority=critical" AS installed
 RUN /usr/local/sbin/ci-setup.sh
 COPY ci-config.json /etc/appliance/
 CMD /usr/local/sbin/ci-provision.sh
@@ -92,7 +99,7 @@ The stage follows `winiso:`; only the medium and the install differ.
    - a `finish-install.d` hook that installs the vk-agent launcher (§1) into `/target`,
      and writes an install-success marker there;
    - optionally, a preseed fragment pinning the target disk. An installer that picks the
-     largest disk (as the Bastion's `partman.sh` does) needs the target disk to be the
+     largest disk (as some appliances' partitioning scripts do) needs the target disk to be the
      largest; vk makes the target at least one GiB larger than the medium, and says so when
      `disk=` is too small.
 
@@ -120,7 +127,7 @@ push is the same key's content again, which is harmless.
 Licences and secrets stay out of cached layers: the `CMD` provisioning or the consuming job
 injects them at run time.
 
-A `debiso:` or `winiso:` image shared across projects is built as a signed recipe by a
+An `iso:` or `winiso:` image shared across projects is built as a signed recipe by a
 builder node, and trusted through its provenance ([the trust model](trust-model.md)).
 
 ### 3. Service capture, scoped to a pipeline
@@ -189,7 +196,7 @@ Each phase ships on its own.
 | 1 | vk-agent in disk guests: agent disk, launcher, `"agent"` in `vm.json`, vsock in the UEFI spec, readiness/exec/stop through the agent | `vk run`, `vk exec` and a compose service work on a bundle from phase 0, with reboots |
 | 2 | Capture and publication: stopped-disk capture, diff push with the boot descriptor, atomic tag move | `vk` captures a stopped run into a bundle that boots the same |
 | 3 | Pipeline scope: `vk-agent service commit`, `pipeline/` resolution and refusal of `ci-pipeline/`, the registry's window on `ci-pipeline`, the expiry message; under the hub, the job's token (registry hub step 4c) | two jobs of one pipeline share a capture; a job of another project cannot reach it, with or without the hub, nor, under the hub, one of another pipeline |
-| 4 | `FROM debiso:`: medium, install, success checks, layers through vk-agent, cache keys | the phase 0 image builds from a Dockerfile, cached across hosts |
+| 4 | `FROM iso:`: medium, install, success checks, layers through vk-agent, cache keys | the phase 0 image builds from a Dockerfile, cached across hosts |
 | 5 | Measure: capture size and push time after a chatty initialization; boot time of a capture | numbers recorded here; memory snapshots of disk guests only if boot time warrants them |
 
 ## Alternatives considered
@@ -216,5 +223,5 @@ Each phase ships on its own.
 - The oldest release to support, and so the oldest installer kernel and initrd (phase 0).
 - Whether the capture's boot descriptor needs the base image's digest only, or the
   materialized disk's identity as well, when the base image is rebuilt with equal content.
-- Retention of `debiso:` layers on CI hosts: the Windows layers' idle sweep
+- Retention of `iso:` layers on CI hosts: the Windows layers' idle sweep
   (`windows_cache_idle_secs`) or the build cache's gc.

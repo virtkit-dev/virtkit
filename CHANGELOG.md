@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk build` can install Linux from an ISO.** Use `FROM iso:` to automate the
+  installation and reuse the cached system. It boots its own kernel through BIOS
+  or UEFI and supports `vk exec` without a preinstalled guest agent.
+
 ### Fixed
 
 - **`vk-agent build --as` explains why it rejects the three reserved image names**

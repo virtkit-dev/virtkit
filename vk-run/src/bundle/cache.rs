@@ -1007,7 +1007,12 @@ impl Scratch {
 
     /// Make the directory `name` in it, for a tool or a VM to fill. Its path.
     pub fn make_dir(&self, name: &str) -> Result<PathBuf> {
-        let made = self.dir.dir_or_create(name.as_ref(), 0o777);
+        self.make_dir_with(name, 0o777)
+    }
+
+    /// [`Self::make_dir`], with `mode` (left to the umask).
+    pub fn make_dir_with(&self, name: &str, mode: u32) -> Result<PathBuf> {
+        let made = self.dir.dir_or_create(name.as_ref(), mode);
         let made = made.with_context(|| format!("creating {}", self.dir.at(name)))?;
         Ok(made.dir().shown().to_path_buf())
     }

@@ -366,6 +366,7 @@ pub fn expand_instruction(instr: &Instruction, vars: &Vars, escape: char) -> Res
                 checksum: a.checksum.as_deref().map(e),
                 ..a.clone()
             }),
+            extra_flags: c.extra_flags.clone(),
         }),
         Instruction::Env(kvs) => Instruction::Env(pairs(kvs)?),
         Instruction::Workdir(d) => Instruction::Workdir(w(d)?),
@@ -637,6 +638,7 @@ mod tests {
             chmod: None,
             link: true,
             add: None,
+            extra_flags: Vec::new(),
         });
         match expand_instruction(&copy, &v, '\\').unwrap() {
             Instruction::Copy(c) => {

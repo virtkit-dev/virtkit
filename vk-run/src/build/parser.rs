@@ -60,10 +60,10 @@ pub struct From {
     /// a RUN can partition disks, mkfs.btrfs, etc. The base must already carry a kernel.
     pub image_kernel: bool,
     /// Unmodelled `(name, value)` flags: before the image, as Docker
-    /// writes them, or between the image and `AS`, where a long `FROM winiso:` puts its
-    /// `--edition`/`--drivers` on continuation lines. A Windows build reads them; a Linux
-    /// build refuses them. Not in the Linux cache key: a flag the Linux build starts
-    /// honouring moves to a field of its own, keyed by `canonical()`.
+    /// writes them, or between the image and `AS`, where a long `FROM winiso:` or `iso:` puts
+    /// its flags on continuation lines. A build of a bundle reads them; an image build refuses
+    /// them. Not in the image build's cache key: a flag it starts honouring moves to a field of
+    /// its own, keyed by `canonical()`.
     pub extra_flags: Vec<(String, String)>,
     /// How big a guest this stage's RUN steps want, from a `# vk:` line above its `FROM`.
     /// Sizing only: it never reaches a cache key, so the same stage built at 2G and at 8G
@@ -84,8 +84,8 @@ pub struct GuestHint {
     pub mem: Option<String>,
     /// Guest vCPUs.
     pub cpus: Option<u32>,
-    /// A Windows stage's directives (`disk`, `firmware`, `tpm`, `hyperv`, `generalize`,
-    /// `activate`, `warm`, `qga`) as written. The Windows build rejects unsupported directives.
+    /// The directives of a Windows or `iso:` stage ([`WINDOWS_HINTS`]) as written. Each build
+    /// rejects those it does not support.
     pub windows: Vec<(String, String)>,
     /// The egress this stage's RUN steps declare they need (`allow-ip=`, `allow-name=`);
     /// `None` where the stage declares none.
@@ -104,7 +104,8 @@ pub struct StageEgress {
     pub names: Vec<String>,
 }
 
-/// The `# vk:` keys only a Windows stage reads.
+/// The `# vk:` keys only a Windows stage reads, except `disk` and `firmware`, which an `iso:`
+/// stage reads too.
 const WINDOWS_HINTS: [&str; 8] = [
     "disk",
     "firmware",
@@ -149,6 +150,8 @@ pub struct Copy {
     pub link: bool,
     /// Set for `ADD`, which can download URLs and unpack archives.
     pub add: Option<Add>,
+    /// Names of flags without a dedicated field.
+    pub extra_flags: Vec<String>,
 }
 
 /// `ADD` flags and staging state beyond those shared with `COPY`.
@@ -301,7 +304,7 @@ fn parse_guest_hints(lines: &[String]) -> Result<GuestHint> {
                 }
                 _ => bail!(
                     "`# {HINT_PREFIX}`: unknown key {key:?} (want mem, cpus, {ALLOW_IP}, \
-                     {ALLOW_NAME}, or for Windows {})",
+                     {ALLOW_NAME}, or for a bundle {})",
                     WINDOWS_HINTS.join(", ")
                 ),
             }
@@ -428,7 +431,9 @@ fn parse_from(rest: &str) -> Result<From> {
     let mut extra_flags = Vec::new();
     for (k, v) in flags {
         match k.as_str() {
-            // Docker rejects a repeated flag; a valid --kernel always sets image_kernel.
+            // For `iso:`, `--kernel` names a path in the ISO, checked with the stage's source.
+            "kernel" if image.starts_with(crate::iso::SCHEME) => extra_flags.push((k, v)),
+            // Docker rejects a repeated flag. Any other valid --kernel sets image_kernel.
             "platform" if platform.is_some() => bail!("FROM: --platform given twice"),
             "kernel" if image_kernel => bail!("FROM: --kernel given twice"),
             "platform" => platform = Some(v),
@@ -484,13 +489,14 @@ fn parse_copy_as(rest: &str, keyword: &str, escape: char) -> Result<Copy> {
     let mut chown = None;
     let mut chmod = None;
     let mut link = false;
+    let mut extra_flags = Vec::new();
     for (k, v) in flags {
         match k.as_str() {
             "from" => from = Some(v),
             "chown" => chown = Some(v),
             "chmod" => chmod = Some(v),
             "link" => link = true,
-            _ => {}
+            _ => extra_flags.push(k),
         }
     }
     // exec (JSON-array) form: COPY ["src", ..., "dest"]
@@ -515,6 +521,7 @@ fn parse_copy_as(rest: &str, keyword: &str, escape: char) -> Result<Copy> {
         chmod,
         link,
         add: None,
+        extra_flags,
     })
 }
 

@@ -41,6 +41,9 @@ pub fn snapshot_vm(
     if_paused: &str,
 ) -> Result<()> {
     let work = control.parent().context("the VM's run directory")?;
+    if crate::diskagent::addr_if_any(work).is_some() {
+        bail!("the VM runs Linux with vk-agent: it cannot be snapshotted yet");
+    }
     let disks: Vec<PathBuf> = (0..)
         .map(|i| work.join(format!("disk{i}.qcow2")))
         .take_while(|p| p.exists())

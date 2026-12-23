@@ -1213,6 +1213,16 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
         let Ok(text) = std::fs::read_to_string(dockerfile) else {
             continue;
         };
+        if crate::bundle::build::installs_linux(&text)
+            .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?
+        {
+            bail!(
+                "service {}: {}: only `vk build` builds a `FROM iso:` stage, not a CI job's \
+                 service yet",
+                unit.name,
+                dockerfile.display()
+            );
+        }
         // By its text alone: a job may not build on a bundle (see `check_confined`), so the
         // filesystem is not probed for one.
         if crate::bundle::build::installs_windows(&text)

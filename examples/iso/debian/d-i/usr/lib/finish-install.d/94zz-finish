@@ -1,0 +1,15 @@
+#!/bin/sh
+# Checks the system the Debian installer has just installed, then hands it to vk. The last hook
+# that still sees /target; the installer powers off or restarts whatever it finds.
+
+# Written by 06zz-late-command; missing when nothing was preseeded.
+late=$(cat /tmp/late-command 2>/dev/null)
+if [ -n "$late" ] && [ "$late" != 0 ]; then
+	/vk/fail "preseed/late_command: $late"
+	exit 1
+fi
+if ! audit=$(chroot /target dpkg --audit 2>&1) || [ -n "$audit" ]; then
+	/vk/fail "dpkg --audit: $audit"
+	exit 1
+fi
+/vk/finish /target

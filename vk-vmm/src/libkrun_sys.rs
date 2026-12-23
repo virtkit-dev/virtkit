@@ -439,7 +439,8 @@ fn boot(
     let handle = vmm.handle().map_err(krun("VM handle"))?;
     let controlled = Controlled {
         handle: handle.clone(),
-        snapshots: spec.guest_agent.is_some(),
+        // vk-agent's vsock connections would not survive one.
+        snapshots: spec.guest_agent.is_some() && spec.vsock_ports.is_empty(),
     };
     crate::vmmctl::serve(&spec.control, controlled)?;
     // `hyperv` stands for "a Windows guest" here; no other spec sets it.

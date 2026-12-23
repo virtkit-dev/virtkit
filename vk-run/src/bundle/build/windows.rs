@@ -1047,6 +1047,7 @@ mod tests {
                 chmod: None,
                 link: false,
                 add: None,
+                extra_flags: Vec::new(),
             };
             let (targets, material) = copy_plan(&copy, &ctx, workdir).unwrap();
             let targets: Vec<String> = targets.into_iter().map(|(t, _)| t).collect();

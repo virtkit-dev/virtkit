@@ -38,7 +38,7 @@ A3's `JobStart` field.
 | B1 | vk-agent in disk guests: the agent disk, the launcher, `"agent"` in `vm.json` | — |
 | B2 | capture and publication of a stopped disk | B1 |
 | B3 | pipeline scope for captures, without a hub first | B2, A1; A5 for the hub |
-| B4 | `FROM debiso:` | B1; helper images pinned, to become recipes in C4 |
+| B4 | `FROM iso:` | B1; helper images pinned, to become recipes in C4 |
 | B5 | measurements | B2 to B4 |
 
 ## Track C: trust model

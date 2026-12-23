@@ -1,0 +1,10 @@
+#!/bin/sh
+# Up to Debian 12, the installer mounts the first medium it can on /media when it loads the
+# /preseed.cfg of its own initrd, such as the EFI partition of a hybrid ISO. It then cannot mount
+# the ISO itself, whose disk is in use. Debian 13 leaves nothing there.
+#
+# This directory's hooks run after preseed/early_command. If that command needs the ISO's disk, or
+# mounts something on /media to keep, move this file to d-i/lib/debian-installer-startup.d/, for
+# Debian 12 and older only (see the Dockerfile).
+
+umount /media 2>/dev/null || true

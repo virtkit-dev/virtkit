@@ -1,11 +1,12 @@
-//! `vk build` of a Windows Dockerfile. A stage starts from `FROM winiso:` ([`crate::winiso`]), an
-//! earlier stage or a bundle an earlier build wrote, and each `RUN` or `COPY` is a layer — a
-//! qcow2 overlay over the one before, cached by its parent and the instruction — made by booting
-//! the guest on it, acting through its agent and powering it off cleanly ([`windows`]). The result
-//! is a bundle `vk run` boots, which records its layer so another Dockerfile can build `FROM` it
-//! against the same build cache: the record names the layer, and only the cache that made it
-//! holds its disk.
+//! `vk build` of a Dockerfile that installs a system. A stage starts from `FROM winiso:`
+//! ([`crate::winiso`]), `FROM iso:` ([`crate::iso`]), an earlier stage or a bundle an earlier build
+//! wrote, and each `RUN` or `COPY` is a layer — a qcow2 overlay over the one before, cached by its
+//! parent and the instruction — made by booting the guest on it, acting through its agent and
+//! powering it off cleanly ([`windows`], [`linux`]). The result is a bundle `vk run` boots, which
+//! records its layer so another Dockerfile can build `FROM` it against the same build cache: the
+//! record names the layer, and only the cache that made it holds its disk.
 
+mod linux;
 pub mod windows;
 
 use std::collections::HashMap;
@@ -24,7 +25,9 @@ use crate::bundle::install::Installer;
 use crate::qga::Client;
 use vk_ro_img::ChunkDirs;
 
-/// The disk a `FROM winiso:` stage installs onto.
+pub use linux::kept_mode;
+
+/// The disk a `FROM winiso:` or `FROM iso:` stage installs onto.
 const DEFAULT_DISK: u64 = 40 << 30;
 
 /// How long a booting guest has for its qemu-ga to answer: generous, as a loaded host's
@@ -38,23 +41,34 @@ pub const LAYER_RECORD: &str = "layer.json";
 /// The version of the [`LAYER_RECORD`] format this build writes and reads.
 const LAYER_RECORD_VERSION: u64 = 1;
 
-/// Whether `text` is a Dockerfile for Windows: one of its stages installs from `winiso:`,
-/// names the Windows platform, or starts from a bundle a Windows build wrote (relative to
-/// `context`).
-pub fn is_windows(text: &str, context: &Path) -> Result<bool> {
+/// Does [`build`] produce a bundle for `text`? A stage must install from `winiso:` or
+/// `iso:`, target Windows or start from a bundle in `context`.
+pub fn builds_bundle(text: &str, context: &Path) -> Result<bool> {
     Ok(parser::parse(text)?.instructions.iter().any(|i| match i {
-        Instruction::From(f) => names_windows(f) || layer_record(&context.join(&f.image)).is_some(),
+        Instruction::From(f) => {
+            names_windows(f)
+                || f.image.starts_with(crate::iso::SCHEME)
+                || layer_record(&context.join(&f.image)).is_some()
+        }
         _ => false,
     }))
 }
 
 /// Whether a stage of the Dockerfile `text` installs Windows or targets a Windows platform,
-/// by its text alone: [`is_windows`] without looking for a bundle on disk.
+/// by its text alone: [`builds_bundle`] for Windows without looking for a bundle on disk.
 pub fn installs_windows(text: &str) -> Result<bool> {
     Ok(parser::parse(text)?.instructions.iter().any(|i| match i {
         Instruction::From(f) => names_windows(f),
         _ => false,
     }))
+}
+
+/// Whether a stage of the Dockerfile `text` installs from an `iso:` image.
+pub fn installs_linux(text: &str) -> Result<bool> {
+    Ok(parser::parse(text)?
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Instruction::From(f) if f.image.starts_with(crate::iso::SCHEME))))
 }
 
 fn names_windows(f: &parser::From) -> bool {
@@ -73,14 +87,14 @@ pub fn default_size() -> (u32, String) {
     )
 }
 
-/// Refuse a Dockerfile one of whose `FROM`s names a path outside `context` — a `winiso:`
-/// medium (`--drivers=` too) given absolute, through `..`, or through a symlink leading out —
-/// or a bundle to build on anywhere. For a Dockerfile a CI job wrote, whose `FROM` must not
-/// probe the host's files, nor build on a bundle: its layer record names a layer by key alone,
-/// which would hand the job any layer of the host's cache or the registry, another project's
-/// included. A path naming nothing there is left alone: an image reference, or a medium
-/// fetched by its digest. The build resolves these paths again; the checkout is the job's own
-/// and does not change while it prepares, so what is checked here is what is built.
+/// Reject absolute paths, `..` and symlinks out of `context` in `FROM` paths, including `iso:`,
+/// `winiso:` and driver ISOs. Reject bundles even inside `context`. A `FROM` in a Dockerfile
+/// supplied by a CI job must not probe the host's files, nor build on a bundle: its layer record
+/// names a layer by key alone, which would hand the job any layer of the host's cache or the
+/// registry, another project's included. A path naming nothing there is left alone: an image
+/// reference, or a medium fetched by its digest. The build resolves these paths again; the
+/// checkout is the job's own and does not change while it prepares, so what is checked here is
+/// what is built.
 pub fn check_confined(text: &str, context: &Path) -> Result<()> {
     let root = context
         .canonicalize()
@@ -99,6 +113,9 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
             for spec in std::iter::once(iso).chain(drivers) {
                 paths.push(spec.rsplit_once("@sha256:").map_or(spec, |(path, _)| path));
             }
+        } else if let Some(iso) = from.image.strip_prefix(crate::iso::SCHEME) {
+            // All builds confine `--initrd-dir=` and `--seed=` to the build context.
+            paths.push(iso.rsplit_once("@sha256:").map_or(iso, |(path, _)| path));
         } else {
             paths.push(from.image.as_str());
         }
@@ -139,7 +156,7 @@ pub struct Options {
     /// `RUN --network=default`: `None` refuses it, `All` allows everything, and `Allow`
     /// enforces the allowlist through the step's switch, as for Linux steps.
     pub net: crate::build::BuildNet,
-    /// `--reinstall`: install each `winiso:` stage again, under new cache keys.
+    /// `--reinstall`: install each `winiso:` or `iso:` stage again, under new cache keys.
     pub reinstall: bool,
     /// The build cache registry the hosts share layers through ([`crate::bundle::cache`]); `None`
     /// keeps them on this host.
@@ -173,6 +190,7 @@ struct Layer {
     #[serde(skip)]
     disk: PathBuf,
     key: String,
+    /// Administrator password. Empty for Linux, where vk sets no password.
     #[serde(skip)]
     password: String,
     shell: Vec<String>,
@@ -205,6 +223,10 @@ struct Layer {
     /// these layers bugcheck at boot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     nt5: bool,
+    /// The image runs Linux, installed from an `iso:` image ([`linux`]). Derived stages
+    /// inherit this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    linux: bool,
     /// Variables set by `ENV` since the last step, still to be made machine-wide.
     #[serde(skip)]
     unsaved_env: Vec<(String, String)>,
@@ -328,6 +350,81 @@ impl Stage {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     }
+
+    /// Resolve installation media against `context`. Derived stages return `None`.
+    fn install(&self, context: &Path) -> Result<Option<Install>> {
+        let (image, flags) = (&self.from.image, &self.from.extra_flags);
+        if let Some(source) = crate::winiso::Source::of_stage(image, flags, context)? {
+            return Ok(Some(Install::Windows(source)));
+        }
+        let firmware = self.directive("firmware");
+        let source = crate::iso::Source::of_stage(image, flags, firmware, context)?;
+        Ok(source.map(Install::Linux))
+    }
+}
+
+/// What a stage's `FROM` installs.
+enum Install {
+    Windows(crate::winiso::Source),
+    Linux(crate::iso::Source),
+}
+
+impl Install {
+    fn installer(&self) -> &dyn Installer {
+        match self {
+            Install::Windows(source) => source,
+            Install::Linux(source) => source,
+        }
+    }
+
+    /// Turn the installed base into the stage's first layer.
+    fn layer(&self, base: crate::bundle::install::Base) -> Layer {
+        let (bios, nt5, linux) = match self {
+            Install::Windows(source) => (source.bios(), source.nt5(), false),
+            Install::Linux(source) => (source.bios, false, true),
+        };
+        let shell: &[&str] = if linux {
+            &linux::DEFAULT_SHELL
+        } else {
+            &windows::DEFAULT_SHELL
+        };
+        Layer {
+            disk: base.disk,
+            key: base.key,
+            password: base.password,
+            pending: base.pending.map(|digest| Pending { digest, base: true }),
+            shell: shell.iter().map(|s| s.to_string()).collect(),
+            env: Vec::new(),
+            workdir: None,
+            provision: None,
+            secure_boot: false,
+            tpm: false,
+            bios,
+            nt5,
+            linux,
+            unsaved_env: Vec::new(),
+            unmade_workdir: false,
+            generalized: false,
+        }
+    }
+}
+
+/// Stage `index` runs Linux if it installs from `iso:` or inherits Linux from an earlier
+/// stage or a bundle in `context`.
+fn runs_linux(stages: &[Stage], index: usize, context: &Path) -> bool {
+    let image = &stages[index].from.image;
+    if let Some(parent) = named_stage(stages, index, image) {
+        return runs_linux(stages, parent, context);
+    }
+    image.starts_with(crate::iso::SCHEME)
+        || layer_record(&context.join(image)).is_some_and(|record| record["linux"] == true)
+}
+
+/// Find the stage named `name` before `index`.
+fn named_stage(stages: &[Stage], index: usize, name: &str) -> Option<usize> {
+    stages[..index]
+        .iter()
+        .position(|s| s.from.as_name.as_deref() == Some(name))
 }
 
 fn stages(df: parser::Dockerfile) -> Result<Vec<Stage>> {
@@ -358,7 +455,7 @@ fn stages(df: parser::Dockerfile) -> Result<Vec<Stage>> {
 fn literal(instruction: Instruction, escape: char, declared: bool) -> Result<Instruction> {
     let word = |what: &str, text: &str| {
         let Some(word) = interp::literal_word(text, escape)? else {
-            bail!("{what} {text}: variable substitution is not supported in a Windows build");
+            bail!("{what} {text}: variable substitution is not supported in such a build");
         };
         if !declared && interp::drops_escape(text, escape)? {
             bail!(
@@ -521,7 +618,7 @@ fn build_with(opts: &Options) -> Result<crate::bundle::cache::HeldEntries> {
     ensure(&mut layer, &cache, opts.registry.as_ref(), &refs)?;
     if opts.reinstall && build.reinstalled.is_empty() {
         eprintln!(
-            "virtkit: warning: --reinstall: the target builds on no `FROM winiso:` stage; \
+            "virtkit: warning: --reinstall: the target builds on no `FROM winiso:` or `iso:` stage; \
              nothing was installed again"
         );
     }
@@ -596,31 +693,30 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
     let stage = &stages[index];
     let label = stage.label(index);
     if matches!(opts.net, crate::build::BuildNet::Declared { .. }) {
-        bail!("--build-net declared does not apply to a Windows build yet");
+        bail!("--build-net declared does not apply to such a build yet");
     }
-    windows::check_stage(
-        stage,
-        &opts.context,
-        matches!(opts.net, crate::build::BuildNet::None),
-    )
+    let no_network = matches!(opts.net, crate::build::BuildNet::None);
+    if runs_linux(stages, index, &opts.context) {
+        linux::check_stage(stage, &opts.context, no_network)
+    } else {
+        windows::check_stage(stage, &opts.context, no_network)
+    }
     .with_context(|| format!("stage {label}"))?;
     let (cpus, mem) = guest_size(stage, opts)?;
     let bundle = opts.context.join(&stage.from.image);
-    let mut layer = if let Some(source) =
-        crate::winiso::Source::of_stage(&stage.from.image, &stage.from.extra_flags, &opts.context)?
-    {
+    let mut layer = if let Some(install) = stage.install(&opts.context)? {
         let disk = match stage.directive("disk") {
             Some(size) => disk_size(size)?,
             None => DEFAULT_DISK,
         };
         // Once per install: a second stage on the same one builds on the new install.
-        let key = source.install_key(disk, &mem);
+        let key = install.installer().install_key(disk, &mem);
         let reinstall = opts.reinstall && !b.reinstalled.contains(&key);
         if reinstall {
             b.reinstalled.push(key);
         }
         let base = crate::bundle::install::base(
-            &source,
+            install.installer(),
             disk,
             cpus,
             &mem,
@@ -631,30 +727,8 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
             opts.pull_layers,
             b.refs,
         )?;
-        Layer {
-            disk: base.disk,
-            key: base.key,
-            password: base.password,
-            pending: base.pending.map(|digest| Pending { digest, base: true }),
-            shell: windows::DEFAULT_SHELL
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            env: Vec::new(),
-            workdir: None,
-            provision: None,
-            secure_boot: false,
-            tpm: false,
-            bios: source.bios(),
-            nt5: source.nt5(),
-            unsaved_env: Vec::new(),
-            unmade_workdir: false,
-            generalized: false,
-        }
-    } else if let Some(parent) = stages[..index]
-        .iter()
-        .position(|s| s.from.as_name.as_deref() == Some(stage.from.image.as_str()))
-    {
+        install.layer(base)
+    } else if let Some(parent) = named_stage(stages, index, &stage.from.image) {
         build_stage(b, stages, parent, false)?
     } else if layer_record(&bundle).is_some() {
         windows::warn_evaluation(&bundle, &format!("FROM {}", stage.from.image));
@@ -667,13 +741,17 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
         .with_context(|| format!("FROM {}", stage.from.image))?
     } else {
         bail!(
-            "FROM {}: a Windows stage starts from winiso:, an earlier stage or a bundle a \
-             Windows build wrote",
+            "FROM {}: this stage starts from winiso:, iso:, an earlier stage or a bundle such \
+             a build wrote",
             stage.from.image
         );
     };
     if layer.pending.is_none() {
         b.refs.reference_chain(cache, &layer.disk)?;
+    }
+    if layer.linux {
+        b.built.insert(index, layer.clone());
+        return Ok(layer);
     }
     let steps = Steps {
         cpus,
@@ -731,6 +809,9 @@ fn bundle_layer(
             &layer.key[..12]
         );
     };
+    if layer.linux {
+        return Ok(layer);
+    }
     let password = dir.join("admin-password");
     layer.password = std::fs::read_to_string(&password)
         .with_context(|| format!("reading {}", password.display()))?
@@ -776,7 +857,7 @@ fn read_layer(dir: &Path) -> Result<Layer> {
     if let Some((k, v)) = layer
         .env
         .iter()
-        .find(|(k, v)| !crate::winexec::valid_var(k, v))
+        .find(|(k, v)| !layer.linux && !crate::winexec::valid_var(k, v))
     {
         bail!(
             "{}: ENV {k}={v:?}: a Windows guest's variables cannot hold quotes or newlines",
@@ -792,6 +873,8 @@ fn read_layer(dir: &Path) -> Result<Layer> {
 pub struct Provisioning {
     pub provision: Option<String>,
     pub workdir: Option<String>,
+    /// The image runs Linux.
+    pub linux: bool,
 }
 
 /// The provisioning the bundle at `dir` records; none for a bundle without a layer record (one
@@ -807,6 +890,7 @@ pub fn provisioning(dir: &Path) -> Result<Provisioning> {
     Ok(Provisioning {
         provision: layer.provision,
         workdir: layer.workdir,
+        linux: layer.linux,
     })
 }
 
@@ -908,7 +992,7 @@ fn walk(context: &Path, root: &Path, files: &mut Vec<(String, PathBuf)>) -> Resu
             } else if kind.is_symlink() {
                 let real = inside(context, &path)?;
                 if real.is_dir() {
-                    bail!("{rel}: a symlink to a directory, which a Windows build does not follow");
+                    bail!("{rel}: a symlink to a directory, which such a build does not follow");
                 }
                 files.push((rel, real));
             } else {
@@ -1218,12 +1302,15 @@ fn bundle_manifest(layer: &Layer, cpus: u32, mem: &str) -> serde_json::Value {
     if layer.nt5 {
         manifest["nt5"] = true.into();
     }
+    if layer.linux {
+        manifest["agent"] = serde_json::json!(crate::uefi::Agent::VkAgent);
+    }
     manifest
 }
 
 /// Write the bundle `vk run` boots into `out`: `vm.json` (`cpus` and `mem`), an overlay over
-/// the built layer, the Administrator password and, last, its record ([`LAYER_RECORD`]), with
-/// the layer's `evaluation`.
+/// the built layer, the Administrator password (Windows) and, last, its record
+/// ([`LAYER_RECORD`]), with the layer's `evaluation`.
 fn write_bundle(
     layer: &Layer,
     cpus: u32,
@@ -1244,12 +1331,14 @@ fn write_bundle(
     )?;
     let password = out.join("admin-password");
     let _ = std::fs::remove_file(&password);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&password)?;
-    writeln!(file, "{}", layer.password)?;
+    if !layer.linux {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&password)?;
+        writeln!(file, "{}", layer.password)?;
+    }
     let mut value = serde_json::to_value(layer)?;
     value["version"] = LAYER_RECORD_VERSION.into();
     if let serde_json::Value::Object(fields) = serde_json::to_value(evaluation)? {
@@ -1377,6 +1466,7 @@ mod tests {
                 chmod: None,
                 link: false,
                 add: None,
+                extra_flags: Vec::new(),
             })
         };
         let taken = [
@@ -1432,6 +1522,7 @@ mod tests {
             tpm: false,
             bios: false,
             nt5: false,
+            linux: false,
             unsaved_env: Vec::new(),
             unmade_workdir: false,
             generalized: false,
@@ -1440,14 +1531,16 @@ mod tests {
     }
 
     #[test]
-    fn a_dockerfile_is_windows_when_a_stage_installs_or_targets_windows() {
+    fn a_dockerfile_builds_a_bundle_when_a_stage_installs_or_targets_windows() {
         let ctx = scratch("is-windows");
-        let windows = |text: &str| is_windows(text, &ctx);
+        let windows = |text: &str| builds_bundle(text, &ctx);
         assert!(
             windows("FROM winiso:ws.iso@sha256:aa --drivers=v.iso@sha256:bb AS base\nRUN x\n")
                 .unwrap()
         );
         assert!(windows("FROM --platform=windows/amd64 base\n").unwrap());
+        assert!(windows("FROM iso:a.iso@sha256:aa\n").unwrap());
+        assert!(!installs_windows("FROM iso:a.iso@sha256:aa\n").unwrap());
         assert!(!windows("FROM alpine:3.20\nRUN apk add curl\n").unwrap());
         assert!(windows("FROM\n").is_err());
         std::fs::create_dir_all(ctx.join("base-out")).unwrap();
@@ -1587,6 +1680,31 @@ mod tests {
         );
     }
 
+    /// Linux bundles specify vk-agent and omit `admin-password`. Windows defaults to qemu-ga.
+    #[test]
+    fn a_linux_bundle_names_vk_agent_and_has_no_password() {
+        let root = scratch("linux-bundle");
+        let linux = Layer {
+            key: "c".repeat(64),
+            disk: root.join("disk.qcow2"),
+            bios: true,
+            linux: true,
+            ..layer()
+        };
+        std::fs::write(&linux.disk, vec![0; 1 << 20]).unwrap();
+        let out = root.join("out");
+        write_bundle(&linux, 2, "4G", Default::default(), &out).unwrap();
+        let manifest = std::fs::read(out.join("vm.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(manifest["agent"], "vk-agent");
+        assert!(!out.join("admin-password").exists());
+        assert!(read_layer(&out).unwrap().linux && provisioning(&out).unwrap().linux);
+        let manifest: crate::uefi::Manifest = serde_json::from_value(manifest).unwrap();
+        assert_eq!(manifest.agent, crate::uefi::Agent::VkAgent);
+        assert!(bundle_manifest(&layer(), 2, "4G").get("agent").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A fresh directory for one test.
     pub(super) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vk-winbuild-{name}-{}", std::process::id()));
@@ -1596,20 +1714,22 @@ mod tests {
     }
 
     /// A `FROM` reaching outside the context — absolute, through `..`, or through a symlink
-    /// out — is refused, for a bundle and for a `winiso:` medium or any drivers ISO alike, and so
-    /// is a bundle inside it; image references and other paths inside pass.
+    /// out — is refused, for a bundle, an `iso:` or `winiso:` medium or any drivers ISO alike,
+    /// and so is a bundle inside it; image references and other paths inside pass.
     #[test]
     fn a_from_outside_the_context_is_refused() {
         let root = scratch("confined");
         let context = root.join("ctx");
         std::fs::create_dir_all(context.join("out")).unwrap();
         std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("elsewhere/a.iso"), "").unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), context.join("link")).unwrap();
         let pin = format!("@sha256:{}", "a".repeat(64));
         for ok in [
             "FROM debian:13\n".to_string(),
             "FROM out\n".to_string(),
             format!("FROM winiso:ws.iso{pin} --drivers=v.iso{pin}\n"),
+            format!("FROM iso:sub/a.iso{pin} --kernel=/k --initrd=/i\n"),
         ] {
             check_confined(&ok, &context).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
         }
@@ -1623,6 +1743,9 @@ mod tests {
                 "FROM winiso:ws.iso{pin} --drivers=v.iso{pin} --serial-rng-drivers=../o.iso{pin}\n"
             ),
             format!("FROM debian:13\nFROM winiso:a/../../x.iso{pin} --drivers=v.iso{pin}\n"),
+            format!("FROM iso:/abs/a.iso{pin} --kernel=/k --initrd=/i\n"),
+            format!("FROM iso:../a.iso{pin} --kernel=/k --initrd=/i\n"),
+            format!("FROM iso:link/a.iso{pin} --kernel=/k --initrd=/i\n"),
         ] {
             assert!(check_confined(&refused, &context).is_err(), "{refused}");
         }
