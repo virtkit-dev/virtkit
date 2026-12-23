@@ -5,7 +5,8 @@ the installer directly from the unmodified ISO. The stage must name `--kernel` a
 `--initrd` and supply the distribution's answers and hooks ([examples](../examples/iso)).
 The hooks call `finish`, which installs the launcher and reports success on the console.
 The installed system starts vk-agent as in §1 (`diskagent.rs`) for `vk run`, `vk exec`
-and compose services. CI jobs, `vk cp` and the capture described in §3 remain unimplemented.
+and compose services, including those built in CI. `vk cp` and the capture described in §3
+remain unimplemented.
 
 Two CI needs, one mechanism:
 
@@ -222,5 +223,3 @@ Each phase ships on its own.
 - The oldest release to support, and so the oldest installer kernel and initrd (phase 0).
 - Whether the capture's boot descriptor needs the base image's digest only, or the
   materialized disk's identity as well, when the base image is rebuilt with equal content.
-- Retention of `iso:` layers on CI hosts: the Windows layers' idle sweep
-  (`windows_cache_idle_secs`) or the build cache's gc.

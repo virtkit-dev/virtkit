@@ -16,6 +16,7 @@ All notable changes to virtkit will be documented in this file.
   DHCP.** Without a tap, vk also adds a default route and a name server if missing.
 - **Compose services can run `FROM iso:` bundles.** Any provisioning command must
   succeed as root before the service is ready.
+- **CI jobs can build Linux compose services from an ISO** with `FROM iso:`.
 
 ### Fixed
 
@@ -31,6 +32,8 @@ All notable changes to virtkit will be documented in this file.
   signal kills the command. Guests need this release's agent.
 - **A Windows build, or a bundle VM or compose service that powers itself off, now fails**
   if the host cannot save the last disk writes, for example when its disk is full.
+- **CI jobs now fail early when Windows services request settings they previously ignored**,
+  such as `x-virtkit.reclaim` or `x-virtkit.nested`. Remove those settings.
 - Updated the packet parser behind VM networking for two flaws in functions vk does not call
   (RUSTSEC-2026-0720, RUSTSEC-2026-0721).
 

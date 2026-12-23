@@ -147,7 +147,7 @@ Proposed: local configuration controlling which operations the hub may run.
   whose CA it sends as content, and whose `ca_file`, `username`, `password_file` and
   `token_file` it never names, nor a store on the host. One key grants access, an exception
   until the fleet root can sign it: `[executor]` `windows_media`, the digests of the install
-  media a placed job's Windows build may read from the node's media registry or media cache
+  media a placed job's build from an ISO may read from the node's media registry or media cache
   with the node's credential. A node that keeps that decision sets the key itself, `[]` for
   none.
   The concurrency ceiling stays desired state of its own. Any other key is refused. The hub

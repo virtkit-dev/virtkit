@@ -301,8 +301,8 @@ lend job tokens or run no proxy; see the
 
 A node announces `job_build_cache` unless its guests' registry proxy lends its own credential.
 A job the hub places on such a node builds its `dockerfile:` and `compose:` images, its
-`vk-agent build` images and its Windows services with the cache its start names, never in
-`[build] cache_registry`:
+`vk-agent build` images and its services installed from an ISO with the cache its start names,
+never in `[build] cache_registry`:
 
 - Under its `ci-build` prefix on the node's `[registry]`, with the job's token: layers at
   `<prefix>/build-cache`, their build-once locks and failure memos under the same names. The
@@ -314,10 +314,10 @@ A job the hub places on such a node builds its `dockerfile:` and `compose:` imag
 
 Local build-tier entries and Windows caches (`<cache>/windows/scopes/<scope>`) are isolated
 by prefix. Jobs sharing a prefix share these caches, which are swept when idle. With the
-build cache off, they belong to the job alone and are removed when it ends. A Windows build
-of such a job fetches install media missing from its build context only when
-`[executor] windows_media` lists their sha256, in the node's config or as a
-[hub setting](fleet-design.md#hub-settings) (`vk-hub settings set executor.windows_media
+build cache off, they belong to the job alone and are removed when it ends. With or without
+that cache, `FROM winiso:` and `FROM iso:` builds can use media outside the build context,
+including URL downloads, only if `[executor] windows_media` lists their sha256 in the node's
+config or as a [hub setting](fleet-design.md#hub-settings) (`vk-hub settings set executor.windows_media
 <sha256>,<sha256>`) where the config leaves it unset; `vk-hub media add` uploads a medium to
 the registry and approves it there ([install media](fleet-prototype.md#install-media)). Media
 come through a remote `[build] cache_registry` when configured, else from the root file store
@@ -1090,8 +1090,8 @@ touched for a minute or two — by age, through the kernel's multi-gen LRU, so w
 still re-reading stays and what it read once goes. A size (`"512M"`, `"2G"`) or a share of the
 guest's RAM (`"5%"`) keeps that much cache as a fixed floor instead, and `"off"` leaves the
 guest alone. Compose services follow the job VM's setting unless they declare their own
-`x-virtkit.reclaim`. A Windows service follows only `"off"`: to give unused memory back, it or
-its bundle's `vm.json` has to ask, as the README describes.
+`x-virtkit.reclaim`. A service [installed from an ISO](#installed-systems-windows-linux-from-an-iso)
+never trims: vk rejects any `x-virtkit.reclaim` other than `"off"` there.
 
 It rides on the balloon, so `[executor.vm] balloon = false` stops the **job VM** trimming: without
 free-page reporting the trimmed pages never reach the host, and the job would lose its cache
@@ -1193,9 +1193,9 @@ every job on the host fail admission.
 
 By default the budget counts what a job **declares** (`MICROVM_MEM`, or `[executor.vm] mem`), which
 is nearly always far more than it uses — so a runner gated this way runs fewer jobs than it
-could. A job's services count too, each at its `x-virtkit.mem`, else a Windows Dockerfile's
-`# vk: mem=`, else the default, held under the same ceilings; a job and services that together
-exceed the whole budget are refused. The fleet hub counts a placed job at its runner's
+could. Services count toward the same budget and obey the same ceilings. Each uses
+`x-virtkit.mem`, then the target stage's `# vk: mem=` for ISO builds, then the default.
+The runner refuses jobs that exceed the budget with their services. The fleet hub counts the runner's
 envelope alone. An envelope that leaves out services lets the hub place a job that then
 waits on the node for them ([Placed jobs on the node](fleet-prototype.md#placed-jobs-on-the-node)).
 Under `from_history` the job's history already holds its
@@ -1471,9 +1471,10 @@ It shares the oldest-first queue and `wait_timeout_secs` with memory and disk ad
 needs neither. With a memory budget too, `vk tune` asks the runner for no more jobs of
 `[executor.vm] cpus` than the vCPUs left have room for, though never fewer than one. A
 `MICROVM_CPUS` above the whole budget is clamped to it, as a `MICROVM_MEM` is to the memory budget; an `[executor.vm] cpus` above it,
-unless `max_cpus` holds it under, fails every job that sets no `MICROVM_CPUS`. Services count as they do for memory, each at its `x-virtkit.cpus` or a Windows
-Dockerfile's `# vk: cpus=` held under the same ceilings, else the default; a job and services
-that together exceed the whole budget are refused, and as for memory a fleet hub's envelope
+unless `max_cpus` holds it under, fails every job that sets no `MICROVM_CPUS`. Services use
+`x-virtkit.cpus`, then the target stage's `# vk: cpus=` for ISO builds, then the default.
+The same ceilings apply except to a container's default vCPU count. The runner refuses jobs
+that exceed the budget with their services. As for memory, a fleet hub's envelope
 leaves them out. A job prepared by an older `vk` counts none.
 Unset there is no vCPU gate — except on a [fleet node](fleet-design.md#defaults-on-an-enrolled-node),
 where it is 2.
@@ -1769,8 +1770,8 @@ cannot rebuild are refused, dry-run or not. A rule the hub has in dry-run blocks
 either phase: what it would block is reported to the hub under its name, and listed in the
 trace for the run phase. Only the per-job switch enforces the hub's rules, so a node whose
 `[net] mode` is `tap` or `pool` takes no job they restrict, and fails one whose run phase they
-restrict. A Windows image does not build under rules that restrict the build phase, since its
-build steps cannot be held to them, and a dry-run rule says nothing of them.
+restrict. ISO builds cannot enforce the hub's build rules. Restrictive rules block these
+builds, and dry-run rules cannot report what their steps would reach.
 
 The trace names the rules and each phase's lists, layer by layer:
 
@@ -1979,10 +1980,11 @@ A service reaches the job VM back as `build`, the alias GitLab's docker executor
 job container on a per-build network, or by `[executor.vm] hostname`; a service aliased
 either name keeps that name.
 
-### Windows services
+### Installed systems (Windows, Linux from an ISO)
 
-A `compose:` job's service whose `build:` Dockerfile installs Windows (`FROM winiso:`, see
-[Windows guests](windows.md)) runs beside the job VM, which stays Linux:
+A `compose:` job can run Windows and Linux services alongside the job VM, which boots an
+image. Use `build:` with a Dockerfile that installs [Windows](windows.md) with `FROM winiso:`
+or [Linux](../README.md#linux-systems-installed-from-their-iso) with `FROM iso:`.
 
 ```yaml
 # ci/lab.compose.yaml
@@ -2002,36 +2004,47 @@ ad-tests:
     - ./tests/ad.sh dc            # the DC by its service name
 ```
 
-- Prepare builds it with `vk build`'s Windows path into the job dir. Its layers come from the
-  host's Windows cache or, with `[build] cache_registry` on a registry server, from the hosts
-  that built them ([sharing builds](windows.md#sharing-builds-between-hosts)); the ISOs a
-  `winiso:` stage pins come from that registry too (`vk registry put`), so they need not
-  be in the repository. A first install takes 20 minutes or more, once for the fleet.
+- Prepare builds each service in the job directory as `vk build` does. The host's Windows
+  cache holds both Windows and Linux layers. A [shared build cache](windows.md#sharing-builds-between-hosts)
+  lets other hosts reuse the first Windows install, which can take 20 minutes or more.
+  For local jobs, set `[build] cache_registry` to a registry server to share layers. Upload
+  pinned ISOs with `vk registry put` to keep them out of the repository.
+- On a node [caching by scope](#build-caches-of-placed-jobs), a hub-placed job may use an ISO
+  from outside the build context only if `[executor] windows_media` lists its sha256. This
+  covers Linux ISOs, cached copies and URL downloads.
 - The supervisor boots it on the job's LAN under its service name and runs its provisioning
-  (`CMD`, compose `environment`); prepare waits for that, up to 30 minutes, before the script
+  with the compose `environment`. Prepare waits for that, up to 30 minutes, before the script
   starts, and fails the job as soon as the supervisor is gone.
+  - Linux runs compose `command:`, else the image's `CMD`, as root. vk rejects `entrypoint:`
+    and `user:`.
+  - Windows runs the image's `CMD` as SYSTEM. It ignores compose `command:`, `entrypoint:` and
+    `user:`.
 - All of it happens inside prepare: raise gitlab-runner's `prepare_exec_timeout` (custom
   executor settings) to cover a first install plus provisioning.
 - Its size is the compose `x-virtkit` one, else its Dockerfile's `# vk:` line, else the
   runner's `[build]` guest size, held under the runner's `vm.max_cpus`/`vm.max_mem` and
-  `mem_budget` like any service; its build guests are held under them too, and less than
-  the 2G Windows needs, asked for or left by a ceiling, fails the build up front. Its memory
+  `mem_budget`. The same ceilings apply to build guests. Windows needs at least 2G for
+  both the build and the service, even after applying the ceilings. The service's memory
   counts in the job's [admission](#keeping-the-host-inside-its-memory), as every service's
   does; its build guests and its disk growth do not yet.
 - A step's network (`RUN --network=default`) follows `[egress.build]`'s allowlist as a Linux
-  step's does; its audit does not cover a Windows step. Under an allowlist Windows reports no
-  Internet, so BITS or winget may refuse to run unless the allowlist lets its connectivity
+  step's does. The audit skips steps in ISO builds. Windows reports no Internet under an
+  allowlist, so BITS or winget may refuse to run unless the allowlist lets its connectivity
   check through.
 - Its layers, installs and media are reclaimed once no build or job used them for
   `[executor] windows_cache_idle_secs` (7 days by default, at least 1 second, also a
-  [hub setting](fleet-design.md#hub-settings); reclaiming an install means installing Windows
-  again).
-- `winiso:`, `--drivers` and `--serial-rng-drivers` accept HTTP(S) URLs or paths inside
-  the build context. vk rejects absolute paths, `..` and symlinks leading outside. Stages
-  can build only on a `winiso:` medium or an earlier stage. A bundle names its layer by
-  key alone, which would give the job access to any layer in the host's cache or the registry.
+  [hub setting](fleet-design.md#hub-settings)). Reclaiming an install can force a reinstall
+  if no shared copy remains.
+- `winiso:`, `iso:`, `--drivers` and `--serial-rng-drivers` accept HTTP(S) URLs or paths
+  inside the build context. vk rejects absolute paths, `..` and symlinks leading outside.
+  The service stage must start from `winiso:`, `iso:` or an earlier stage based on one of
+  them. A bundle names its layer by key alone, so accepting one would give the job access
+  to any layer in the host's cache or the registry.
 - One Dockerfile per service, no build args and no additional contexts, one NIC; a bundle
-  `image:` path is refused, and the job VM cannot be Windows.
+  `image:` path is refused. Only services can boot systems installed from an ISO.
+- Under `x-virtkit`, vk rejects `init_argv`, `prepare`, `login_env`, `tap`, nondefault `init`
+  and `kernel`, and nonempty `kernel_args` and `usb`. It also rejects `root: ro`,
+  `persist_root: true`, `nested: true`, and `dax` or `reclaim` other than `off`.
 
 ### Per-service networking
 

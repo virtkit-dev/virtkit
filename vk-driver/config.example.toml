@@ -288,16 +288,16 @@
 #                        # job's writes in RAM instead of on the state disk
 # checkout_cache_idle_secs = 1800  # unused clones are reclaimed before a checkout and by
 #                        # `vk gc`; unset inherits image_cache_idle_secs
-# windows_cache_idle_secs = 604800  # an entry of the Windows build cache (layer, install,
+# windows_cache_idle_secs = 604800  # an entry of the Windows and iso: build cache (layer, install,
 #                        # medium, fetched ISO) no build or job used this long is reclaimed
-#                        # after the next successful Windows build for a CI job. Fleet nodes
+#                        # after the next successful build from an ISO for a CI job. Fleet nodes
 #                        # also sweep at startup and every 10 minutes. Retained layers keep
 #                        # their backing entries. Defaults to 7 days. 0 is refused because a
 #                        # sweep could reclaim the install under a layer being published
-# windows_media = []     # approved sha256 digests for install media (ISOs, drivers) outside
-#                        # a placed job's Windows build context, fetched from the registry
-#                        # or found in the media cache; applies on nodes caching placed jobs'
-#                        # builds by scope; none by default
+# windows_media = []     # approved sha256 digests for install media (Windows and Linux ISOs,
+#                        # drivers) outside a placed job's build context, whether found in the
+#                        # media cache or fetched from the registry or a URL; applies on nodes
+#                        # caching placed jobs' builds by scope; none by default
 # checkout_overlay = true  # build on a guest tmpfs overlay over the read-only host tree,
 #                        # so writes run at guest speed and the guest cannot touch the host
 #                        # tree; false shares it read-write, and the checkout is re-cloned

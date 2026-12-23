@@ -535,8 +535,8 @@ virtio-win's). A Linux guest then returns the pages it frees, and if it runs qem
 uses the guest's shell and `stat` to find a tmpfs under `/run`, `/tmp` or `/dev/shm`.
 It installs vk-agent in a private directory there and starts the trimmer after each boot.
 Set `"reclaim"` in `vm.json` to one of the values above; `vk run --reclaim` and
-`x-virtkit.reclaim` override it on a fresh boot. A CI job's Windows service also follows
-`[executor.vm] reclaim = "off"`, but no other value there.
+`x-virtkit.reclaim` override it on a fresh boot. In CI, services installed from an ISO
+have no balloon.
 
 Windows guests keep their RAM by default because virtio-win's balloon driver reports
 memory statistics instead of free pages. Any explicit `reclaim` other than `off` in
@@ -1477,7 +1477,7 @@ Server stages.
   inside a copied tree. End the destination with `/` to copy a file into an existing directory.
 - vk shares the installed base and layers through the same build cache registry as Windows.
   `vk build --reinstall` repeats the installation. Use `vk run` or a compose service to boot the
-  bundle and `vk exec` to run commands. CI jobs, `vk cp` and `vk snapshot` are unsupported.
+  bundle and `vk exec` to run commands. `vk cp` and `vk snapshot` are unsupported.
 
 **Networking.** With `vk run --net` or a compose service, vk assigns the guest an address
 at every boot, even without DHCP. vk waits for the guest's network setup or a timeout, then
@@ -1509,7 +1509,8 @@ Check the `vk-network.service` journal for failures. If the unit is missing, che
 - Before version 246, systemd-resolved (as on Ubuntu 20.04) does not forward single-label
   service names to DNS. Add the names you need to `/etc/hosts` during provisioning.
 
-Only `vk build` can build a `FROM iso:` stage. CI jobs cannot build these services yet.
+In CI, use compose `build:` with a `FROM iso:` Dockerfile. A bundle `image:` is refused. See
+[installed systems in CI](docs/gitlab-ci.md#installed-systems-windows-linux-from-an-iso).
 
 ## Operational behavior
 

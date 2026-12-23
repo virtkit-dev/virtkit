@@ -273,7 +273,7 @@ only hold a second copy of the host's own layer cache, and `--cache-registry` na
 refused. A `--reinstall` never pulls the install: its keys count this host's reinstalls, which
 another host's count may match, so it installs again and pushes over what that host pushed.
 
-**Reclaiming.** A CI host sweeps its Windows cache after each successful CI Windows build.
+**Reclaiming.** A CI host sweeps this cache after each successful CI build from an ISO.
 Fleet nodes also sweep their user's cache at startup and every 10 minutes. An entry nobody
 references and nobody used for `[executor] windows_cache_idle_secs` (7 days by default; `0` is
 refused, as a build drops its reference to the install under a layer it is publishing) goes

@@ -677,16 +677,16 @@ pub struct Executor {
     /// is removed. Reclamation runs before each host checkout and from `vk gc`; unset inherits
     /// the top-level `image_cache_idle_secs` (30 minutes by default).
     pub checkout_cache_idle_secs: Option<u64>,
-    /// How long an entry of the host's Windows build cache (a layer, an install, a medium, a
-    /// fetched ISO: tens of GB each, hours to make again) may go unused before the sweep a CI
-    /// host runs after each successful Windows build for a job removes it. Fleet nodes also
-    /// sweep every 10 minutes. Retained layers keep their backing entries. Defaults to 7 days.
-    /// Config loading rejects `0`. A sweep that scanned the layers before publication could
-    /// otherwise reclaim the new layer's install as soon as the build releases its reference.
+    /// Idle limit for the Windows build cache shared with `iso:` builds. Layers, installs,
+    /// media and fetched ISOs can take tens of GB and hours to recreate. CI hosts sweep after
+    /// each successful ISO build for a job. Fleet nodes also sweep every 10 minutes. Retained
+    /// layers keep their backing entries. The default is 7 days. Config loading rejects `0`
+    /// because a sweep that scanned layers before publication could reclaim a new layer's
+    /// install as soon as the build releases its reference.
     pub windows_cache_idle_secs: Option<std::num::NonZeroU64>,
-    /// Approved sha256 digests for install media (ISOs, drivers) outside a placed job's Windows
-    /// build context, whether from the host's media cache, the registry's file store or a
-    /// URL in the Dockerfile.
+    /// Approved sha256 digests for install media (Windows and Linux ISOs, drivers) outside a
+    /// placed job's build context, whether from the host's media cache, the registry's file store
+    /// or a URL in the Dockerfile.
     /// Applies on nodes caching placed jobs' builds by scope. The store holds whatever anyone
     /// put there, accessed under the node's credential, while the job's Dockerfile names the
     /// digest. Empty: none. Each is 64 hex digits, read lowercased.

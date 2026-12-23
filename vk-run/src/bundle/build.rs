@@ -134,7 +134,7 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
                 inside(&root, &joined).with_context(|| format!("FROM {shown}"))?;
                 if layer_record(&joined).is_some() {
                     bail!(
-                        "FROM {shown}: a CI job's Windows image builds on a winiso: medium or an \
+                        "FROM {shown}: a CI job's image builds on a winiso: or iso: medium or an \
                          earlier stage, not on a bundle"
                     );
                 }
@@ -427,6 +427,29 @@ fn runs_linux(stages: &[Stage], index: usize, context: &Path) -> bool {
         || layer_record(&context.join(image)).is_some_and(|record| record["linux"] == true)
 }
 
+/// Check whether the selected `target` runs Linux, following its base stages ([`runs_linux`]).
+/// Refuse a target based on a container image, which has no system of its own to boot.
+pub fn target_runs_linux(text: &str, target: Option<&str>, context: &Path) -> Result<bool> {
+    let stages = stages(parser::parse(text)?)?;
+    let mut index = target_index(&stages, target)?;
+    while let Some(parent) = named_stage(&stages, index, &stages[index].from.image) {
+        index = parent;
+    }
+    let image = &stages[index].from.image;
+    let medium = [crate::iso::SCHEME, crate::winiso::SCHEME]
+        .iter()
+        .any(|scheme| image.starts_with(scheme));
+    if !medium && layer_record(&context.join(image)).is_none() {
+        bail!(
+            "the target stage builds on {}, which is not an installed system: start it from \
+             winiso:, iso: or an earlier stage, or build a container image from a Dockerfile \
+             of its own",
+            crate::bundle::media::shown_spec(image)
+        );
+    }
+    Ok(runs_linux(&stages, index, context))
+}
+
 /// Find the stage named `name` before `index`.
 fn named_stage(stages: &[Stage], index: usize, name: &str) -> Option<usize> {
     stages[..index]
@@ -513,7 +536,8 @@ pub const WINDOWS_MIN_MIB: u64 = 2048;
 /// The vCPUs and memory of a stage's guests: its `# vk:` line's, else the build's, held under
 /// the build's [`Options::ceiling`]. Under a ceiling (a CI job's build), a size below what
 /// Windows needs is refused up front, rather than left to fail the install late and obscurely.
-fn guest_size(stage: &Stage, opts: &Options) -> Result<(u32, String)> {
+/// A `linux` stage has no such minimum.
+fn guest_size(stage: &Stage, opts: &Options, linux: bool) -> Result<(u32, String)> {
     let guest = &stage.from.guest;
     let cpus = guest.cpus.unwrap_or(opts.cpus);
     let mem = stage_mem(stage, &opts.mem);
@@ -521,13 +545,13 @@ fn guest_size(stage: &Stage, opts: &Options) -> Result<(u32, String)> {
     let Some((max_cpus, max_mib)) = opts.ceiling else {
         return Ok((cpus, mem));
     };
-    if max_mib < WINDOWS_MIN_MIB {
+    if !linux && max_mib < WINDOWS_MIN_MIB {
         bail!(
             "this runner's guests get at most {max_mib}M, less than the {WINDOWS_MIN_MIB}M \
              Windows needs"
         );
     }
-    if mib < WINDOWS_MIN_MIB {
+    if !linux && mib < WINDOWS_MIN_MIB {
         bail!("mem {mem}: less than the {WINDOWS_MIN_MIB}M Windows needs");
     }
     if mib > max_mib {
@@ -631,7 +655,7 @@ fn build_with(opts: &Options) -> Result<crate::bundle::cache::HeldEntries> {
              nothing was installed again"
         );
     }
-    let (cpus, mem) = guest_size(&stages[target], opts)?;
+    let (cpus, mem) = guest_size(&stages[target], opts, layer.linux)?;
     let evaluation = windows::read_evaluation(&cache.join("layers").join(&layer.key));
     write_bundle(&layer, cpus, &mem, evaluation, &opts.out)?;
     // A cached layer keeps its original evaluation or activation deadline.
@@ -705,13 +729,14 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
         bail!("--build-net declared does not apply to such a build yet");
     }
     let no_network = matches!(opts.net, crate::build::BuildNet::None);
-    if runs_linux(stages, index, &opts.context) {
+    let linux = runs_linux(stages, index, &opts.context);
+    if linux {
         linux::check_stage(stage, &opts.context, no_network)
     } else {
         windows::check_stage(stage, &opts.context, no_network)
     }
     .with_context(|| format!("stage {label}"))?;
-    let (cpus, mem) = guest_size(stage, opts)?;
+    let (cpus, mem) = guest_size(stage, opts, linux)?;
     let bundle = opts.context.join(&stage.from.image);
     let mut layer = if let Some(install) = stage.install(&opts.context)? {
         let disk = match stage.directive("disk") {
@@ -1491,28 +1516,39 @@ mod tests {
         };
         let big = &parsed("# vk: cpus=8 mem=16G\nFROM base\n")[0];
         let plain = &parsed("FROM base\n")[0];
-        assert_eq!(guest_size(big, &opts(None)).unwrap(), (8, "16G".into()));
         assert_eq!(
-            guest_size(big, &opts(Some((4, 4096)))).unwrap(),
+            guest_size(big, &opts(None), false).unwrap(),
+            (8, "16G".into())
+        );
+        assert_eq!(
+            guest_size(big, &opts(Some((4, 4096))), false).unwrap(),
             (4, "4096M".into())
         );
         assert_eq!(
-            guest_size(plain, &opts(Some((4, 4096)))).unwrap(),
+            guest_size(plain, &opts(Some((4, 4096))), false).unwrap(),
             (2, "2G".into())
         );
         // A ceiling below what Windows needs is refused, not clamped to.
-        let err = format!("{:#}", guest_size(big, &opts(Some((4, 1024)))).unwrap_err());
+        let err = format!(
+            "{:#}",
+            guest_size(big, &opts(Some((4, 1024))), false).unwrap_err()
+        );
         assert!(err.contains("Windows needs"), "{err}");
         let small = &parsed("# vk: mem=1G\nFROM base\n")[0];
         let err = format!(
             "{:#}",
-            guest_size(small, &opts(Some((4, 4096)))).unwrap_err()
+            guest_size(small, &opts(Some((4, 4096))), false).unwrap_err()
         );
         assert!(err.contains("Windows needs"), "{err}");
+        // The Windows minimum does not apply to Linux.
+        assert_eq!(
+            guest_size(small, &opts(Some((4, 1024))), true).unwrap(),
+            (2, "1G".into())
+        );
         // An invalid size is refused with or without a ceiling.
         let mut bad = opts(None);
         bad.mem = "lots".into();
-        assert!(guest_size(plain, &bad).is_err());
+        assert!(guest_size(plain, &bad, false).is_err());
     }
 
     #[test]
@@ -1649,6 +1685,31 @@ mod tests {
         std::fs::write(ctx.join("base-out").join(LAYER_RECORD), r#"{"version":1}"#).unwrap();
         assert!(windows("FROM base-out\n").unwrap());
         let _ = std::fs::remove_dir_all(&ctx);
+    }
+
+    /// A target inherits its base stage's system. Container images have no system to boot.
+    #[test]
+    fn a_targets_system_is_that_of_the_medium_it_starts_from() {
+        let text = "FROM iso:a.iso@sha256:aa AS deb\n\
+                    FROM deb AS deb-app\n\
+                    FROM winiso:ws.iso@sha256:aa AS win\n\
+                    FROM win AS win-app\n\
+                    FROM debian:13 AS img\n\
+                    FROM img AS img-app\n";
+        let linux = |target: &str| target_runs_linux(text, Some(target), Path::new("/nowhere"));
+        for (target, runs) in [
+            ("deb", true),
+            ("deb-app", true),
+            ("win", false),
+            ("win-app", false),
+        ] {
+            assert_eq!(linux(target).unwrap(), runs, "{target}");
+        }
+        for target in ["img", "img-app"] {
+            let err = linux(target).unwrap_err().to_string();
+            assert!(err.contains("builds on debian:13"), "{target}: {err}");
+        }
+        assert!(linux("none").is_err());
     }
 
     #[test]
