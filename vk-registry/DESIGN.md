@@ -142,8 +142,9 @@ image or `[artifacts]` store is refused before either is opened, and again as op
 releases 0.43.0 to 0.141.x refuse the key itself, so they cannot serve a sharded store they
 would misread. An
 update from the hub refuses a release older than 0.142.0 to a registry whose stores are
-sharded, as a node does for a sharded `vk` cache store; only the running binary itself is
-taken whatever its version, as it replaces nothing. The registry checks the release again
+sharded, as a node does for a sharded `vk` cache store. It also refuses a release older than
+0.144.0 to a registry whose artifact store has [folded files](#folds). Only the running binary
+itself is taken whatever its version, as it replaces nothing. The registry checks the release again
 against its config file just before the release starts, once nothing is served any more,
 and takes everything back on a refusal; restarting during a trial, it checks the release
 against the stores its config names then, and rolls back one that cannot read them.

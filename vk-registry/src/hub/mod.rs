@@ -2713,6 +2713,19 @@ mod tests {
             reason.contains(&format!("the sharded store at {}", artifacts.display())),
             "{reason}"
         );
+        // A release that reads shards but no folds is refused only while a file is folded.
+        let folds = artifacts.join("repos/folds").join("ab".repeat(32));
+        std::fs::create_dir_all(folds.join("tags")).unwrap();
+        let reason = refusal_of(&link, "0.143.0");
+        assert!(!reason.contains("predates"), "{reason}");
+        std::fs::write(folds.join("tags/current"), "a fold").unwrap();
+        let reason = refusal_of(&link, "0.143.0");
+        let needs = "vk-registry 0.143.0 predates 0.144.0, which the store with folded files at";
+        assert!(
+            reason.contains(needs) && reason.contains("unfold --all"),
+            "{reason}"
+        );
+        std::fs::remove_dir_all(&folds).unwrap();
         // Serving only an unsharded store, but its config file naming that sharded store now,
         // which the release would serve.
         let unsharded = crate::layout::NewUnsharded::set();

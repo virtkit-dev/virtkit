@@ -319,7 +319,7 @@ alone. Client changes are listed below.
 |---|---|---|---|
 | 1. Registration and monitoring | `vk-hub token create --kind registry`, then `vk-registry join` on the registry host | nothing: same URL, same mode, same keys, same UI | `vk-registry leave`, then restart `serve`; the registry runs as before. `vk-hub registries remove <id>` drops it from the hub |
 | 2. Steering | list `read-only` and `gc` in `[hub] allow`; set a gc schedule on the hub, and drop `vk-registry gc` from cron | nothing, unless the hub makes the registry read-only | drop them from `[hub] allow`, restart `serve`, and put the cron entry back; what the hub asked is no longer applied |
-| 3. Updates | list `update` in `[hub] allow` and keys in `[hub] release_keys`; run `serve` under a supervisor that restarts it, from a binary in a directory the service user can write (either of `install-service`'s units: the `--system` one lets its account write the binary's directory when it owns it); sign `vk-registry` releases (`vk release-key sign --program vk-registry`) and add them to the hub | the registry hands over to the new version, refusing no connection; under `install-service`'s units the transfers open finish first (`[hub] update_drain_minutes`), elsewhere they are cut | drop `update` from `[hub] allow` and restart `serve`. A release that fails its trial is rolled back on its own; to go back after one succeeded, reinstall the previous binary, kept as `<root>/hub/releases/<sha256>` until the next update or `leave`; one older than 0.142.0 cannot read a sharded store. Before reinstalling a release older than 0.143.0, wait for running CI jobs to finish: that release refuses their tokens, so they would lose access to the registry's caches, images and artifacts. If the trial of 0.143.0 fails, the CI jobs started during the trial lose this access too |
+| 3. Updates | list `update` in `[hub] allow` and keys in `[hub] release_keys`; run `serve` under a supervisor that restarts it, from a binary in a directory the service user can write (either of `install-service`'s units: the `--system` one lets its account write the binary's directory when it owns it); sign `vk-registry` releases (`vk release-key sign --program vk-registry`) and add them to the hub | the registry hands over to the new version, refusing no connection; under `install-service`'s units the transfers open finish first (`[hub] update_drain_minutes`), elsewhere they are cut | drop `update` from `[hub] allow` and restart `serve`. A release that fails its trial is rolled back on its own; to go back after one succeeded, reinstall the previous binary, kept as `<root>/hub/releases/<sha256>` until the next update or `leave`; one older than 0.142.0 cannot read a sharded store, and one older than 0.144.0 cannot read [folded files](artifact-folding.md#before-a-downgrade). Before reinstalling a release older than 0.143.0, wait for running CI jobs to finish: that release refuses their tokens, so they would lose access to the registry's caches, images and artifacts. If the trial of 0.143.0 fails, the CI jobs started during the trial lose this access too |
 | 4. Hub tokens | define namespaces on the hub; `[hub] tokens = true` on the registry, `gc` in its `[hub] allow` for the hub's per-prefix windows, and, if `[hub] min_retention_days` exceeds 2 days, `[[gc.prefix]] path = "ci-pipeline", retention_days = 2` set locally; `[registry] guest_credential = "job"` on nodes; for nodes ([4d](#4d-node-tokens)): grant nodes the prefixes they use (`--grant r:nodes`), and their own runner's jobs what they need (`--grant r:guests`), then name the registry to nodes from the hub and drop their local `[registry]` and its credential | jobs reach the registry with tokens scoped to their namespaces, guests through `registry.vk` including locks and files; nodes the hub names the registry to, with tokens of their own; other clients and their credentials keep working | `tokens = false`; nodes back to `guest_credential = "node"`, and to a local `[registry]` with a credential |
 | 5. Managed mode | `vk-hub registries import`, then `mode = "managed"` | people sign in through the hub; imported `vkr_` keys keep working, and new keys come from the hub | restore `mode = "accounts"`: `accounts.db` is archived, not deleted, but holds nothing created on the hub since the import |
 | 6. Locks on the hub | to be designed | — | — |
@@ -497,7 +497,9 @@ signed releases and this one is not. The registry:
    when signatures are required (by default, once keys are listed), or if the installed
    binary — the one `serve` last started from outside `<root>/hub/` — is not in a directory
    its user can write; whatever `allow_downgrade` says, a registry whose image or artifact
-   store is sharded refuses a release older than 0.142.0, which would find none of its blobs;
+   store is sharded refuses a release older than 0.142.0, which would find none of its blobs, and
+   a registry whose artifact store has [folded files](artifact-folding.md) refuses a release older
+   than 0.144.0, which cannot read them;
 2. downloads it from `/v1/registry/releases/<sha256>` under its own signature, checks its
    digest and size, and its `--version`;
 3. keeps the running binary under `<root>/hub/releases/`, waits for a gc under way, records a
@@ -552,8 +554,9 @@ user unit as is, or the `--system` unit, which lets its account write the binary
 (an account owning it, such as `/opt/vk-registry/`, rather than a shared `/usr/local/bin`). A
 release that crashes or hangs is restarted as the
 previous binary, which hands over again up to three starts, then takes the registry back and
-reports the update rolled back; at once if the release is older than 0.142.0 and a store the
-config names then is sharded.
+reports the update rolled back; at once if the release cannot read a store the config names then:
+the release is older than 0.142.0 and the store is sharded, or the release is older than 0.144.0 and
+the store has folded files.
 
 ## Step 4: namespaces and job tokens
 

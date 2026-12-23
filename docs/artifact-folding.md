@@ -165,6 +165,9 @@ If you skip step 1, the older release fails to read every folded file whose comp
 freed. These files are not lost: a gc by the older release keeps their decompressed form, and the
 files can be read again once you install a release that supports folding.
 
+If a vk-hub sends the update to the older release, the registry refuses the update as long as a file
+is folded.
+
 After such a return to a newer release, run a gc with the newer release before you run
 `unfold --all`. The older release may have removed files that were no longer published but kept
 their decompressed form, and `unfold` fails on those files.

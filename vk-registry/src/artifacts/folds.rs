@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use super::dirs::CURRENT;
+use super::dirs::{CURRENT, child_dirs};
 use super::durable::SyncRun;
 use super::files::MAX_CHUNK;
 use super::import::sums::MAX_SUMS;
@@ -831,6 +831,30 @@ pub(super) fn tag_at(tag: &vk_fs::At<'_>) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {tag}")),
     }
+}
+
+/// The first release that reads folds. An older release cannot read a folded file once a gc has
+/// freed the file's chunks.
+pub(crate) const FOLDS_SINCE: &str = "0.144.0";
+
+/// Whether the artifact store in `root` may have a folded file. Also true if the folds cannot be
+/// listed, or if a tag [`CURRENT`] among them names something that is not a fold.
+pub(crate) fn may_have_folds(root: &vk_fs::Dir) -> bool {
+    let any = || -> Result<bool> {
+        let at = root.at("repos").join(fold::REPOSITORIES);
+        let folds = match root.dir(at.rel()) {
+            Ok(folds) => folds,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("opening {at}")),
+        };
+        for file in child_dirs(&folds)? {
+            if tag_at(&folds.at(&file).join("tags").join(CURRENT))?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    any().unwrap_or(true)
 }
 
 /// Make it durable that there is no tag at `tag`, whose directory is gone too: a gc removes empty

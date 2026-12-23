@@ -386,6 +386,27 @@ struct Setup {
     _group: Group,
 }
 
+/// The version of the release: that of this build with the minor number raised by one. An update to
+/// this build's own version could be refused, because a store with folded files needs 0.144.0.
+fn next_version() -> String {
+    let parts: Vec<u64> = (env!("CARGO_PKG_VERSION").split('.'))
+        .map(|n| n.parse().unwrap())
+        .collect();
+    format!("{}.{}.{}", parts[0], parts[1] + 1, parts[2])
+}
+
+/// The program `built` with [`next_version`] in place of its own version.
+fn with_next_version(mut built: Vec<u8>) -> Vec<u8> {
+    let (own, next) = (env!("CARGO_PKG_VERSION").as_bytes(), next_version());
+    assert_eq!(own.len(), next.len());
+    for at in 0..built.len() - own.len() {
+        if built[at] == own[0] && built[at..].starts_with(own) {
+            built[at..at + own.len()].copy_from_slice(next.as_bytes());
+        }
+    }
+    built
+}
+
 async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
     let dir = temp_dir(tag);
     let root = dir.join("store");
@@ -394,12 +415,11 @@ async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
     for store in [&root, &dir.join("artifacts")] {
         std::fs::create_dir_all(store.join("blobs/sha256")).unwrap();
     }
-    // The installed binary, and the release: the same program, other bytes.
+    // The installed binary, and the release: the same program with a later version.
     let built = std::fs::read(env!("CARGO_BIN_EXE_vk-registry")).unwrap();
     let installed = dir.join("vk-registry");
     vk_fs::write_executable(&installed, &built, 0o755).unwrap();
-    let mut release = built;
-    release.extend_from_slice(b"\0an update's release");
+    let release = with_next_version(built);
     let sha = sha256(&release);
 
     let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -441,7 +461,7 @@ async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
         id: COMMAND_ID.into(),
         expires_at: vk_peer::now_secs() + 3600,
         op: Operation::Update {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: next_version(),
             sha256: sha.clone(),
             size: release.len() as u64,
             signature: None,

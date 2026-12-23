@@ -39,6 +39,7 @@ pub use vk_peer::trial::Start;
 
 use super::state::Persisted;
 use super::{Link, Replaced, Standing};
+use crate::artifacts::folds::{FOLDS_SINCE, may_have_folds};
 use crate::cachehome::ServerDir;
 use crate::handover::{self, Shape};
 
@@ -58,6 +59,29 @@ impl StoreRoot<'_> {
             .is_some_and(|d| crate::layout::needs_sharded_reader_in(d))
             || crate::layout::needs_sharded_reader(self.path)
     }
+
+    /// Whether this artifact store may have folded files. Like [`StoreRoot::sharded`], this looks
+    /// at the open directory and at the path.
+    fn folds(&self) -> bool {
+        self.open.is_some_and(|d| may_have_folds(d)) || may_have_folds_at(self.path)
+    }
+}
+
+/// [`may_have_folds`] for the artifact store at `root`, if there is one.
+fn may_have_folds_at(root: &Path) -> bool {
+    match Dir::open(root) {
+        Ok(root) => may_have_folds(&root),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// What a store holds, or may hold, that older releases cannot read.
+#[derive(Clone, Copy)]
+struct Holds {
+    /// The store is sharded: only [`crate::layout::SHARDED_SINCE`] and later read it.
+    shards: bool,
+    /// Files are folded: only [`FOLDS_SINCE`] and later read them. Always false for an image store.
+    folds: bool,
 }
 
 /// The previous binary's part in a trial, run by `serve` before anything else
@@ -102,9 +126,12 @@ fn take_part(image: StoreRoot<'_>, artifacts: Option<StoreRoot<'_>>, now: u64) -
         return Start::Run;
     }
     let stores = || {
-        std::iter::once(image)
-            .chain(artifacts)
-            .map(|s| (s.path, s.sharded()))
+        let of = |s: StoreRoot<'_>, folds| {
+            let shards = s.sharded();
+            Holds { shards, folds }
+        };
+        std::iter::once((image.path, of(image, false)))
+            .chain(artifacts.map(|s| (s.path, of(s, s.folds()))))
     };
     trial::on_start_admitting::<Persisted>(&dir, now, |t| {
         reads_stores(stores(), &t.version, &t.sha256)
@@ -157,9 +184,13 @@ fn reads_configured(
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
-    let roots = std::iter::once(root)
-        .chain(artifacts)
-        .map(|r| (r.as_path(), crate::layout::needs_sharded_reader(r)));
+    let of = |root: &Path, folds| {
+        let shards = crate::layout::needs_sharded_reader(root);
+        Holds { shards, folds }
+    };
+    let artifacts = artifacts.as_deref();
+    let roots = std::iter::once((root.as_path(), of(root, false)))
+        .chain(artifacts.map(|r| (r, of(r, may_have_folds_at(r)))));
     reads_stores(roots, version, sha256)
 }
 
@@ -189,24 +220,31 @@ pub(super) fn takes_over(link: &Link, version: &str, sha256: &str, dirs: bool) -
     reads_configured(&configured, version, sha256).map_err(anyhow::Error::msg)
 }
 
-/// Whether the release `version`, hashing to `sha256`, reads the stores at `roots`, each with
-/// whether it is, or may be, sharded: such a one needs a release of
-/// [`crate::layout::SHARDED_SINCE`] or later.
+/// Whether the release `version`, whose binary has the hash `sha256`, reads the stores at `roots`,
+/// each given with what it holds.
 fn reads_stores<'a>(
-    roots: impl IntoIterator<Item = (&'a Path, bool)>,
+    roots: impl IntoIterator<Item = (&'a Path, Holds)>,
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
-    match roots.into_iter().find(|(_, sharded)| *sharded) {
-        Some((root, _)) => trial::check_floor(
-            "vk-registry",
-            version,
-            sha256,
-            crate::layout::SHARDED_SINCE,
-            &format!("the sharded store at {}", root.display()),
-        ),
-        None => Ok(()),
+    let since = |floor, what: &str| trial::check_floor("vk-registry", version, sha256, floor, what);
+    for (root, holds) in roots {
+        let root = root.display();
+        if holds.shards {
+            since(
+                crate::layout::SHARDED_SINCE,
+                &format!("the sharded store at {root}"),
+            )?;
+        }
+        if holds.folds {
+            since(
+                FOLDS_SINCE,
+                &format!("the store with folded files at {root}"),
+            )
+            .map_err(|e| format!("{e}: run `vk-registry unfold --all` first"))?;
+        }
     }
+    Ok(())
 }
 
 impl Keeper for Link {
@@ -346,8 +384,18 @@ pub(super) fn accept(link: &Link, command: &Command) -> Result<Outcome, String> 
         );
     }
     let store = &link.state.store;
-    let roots = std::iter::once((store.root.shown(), store.is_sharded()))
-        .chain(store.artifacts().map(|a| (a.root(), a.is_sharded())));
+    let image = Holds {
+        shards: store.is_sharded(),
+        folds: false,
+    };
+    let artifacts = store.artifacts().map(|a| {
+        let holds = Holds {
+            shards: a.is_sharded(),
+            folds: may_have_folds(&a.store().root),
+        };
+        (a.root(), holds)
+    });
+    let roots = std::iter::once((store.root.shown(), image)).chain(artifacts);
     reads_stores(roots, version, sha256)?;
     reads_configured(&configured(link)?, version, sha256)?;
     let outcome = trial::check::<Persisted>(
@@ -589,17 +637,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A release taken while the registry served only unsharded stores, then restarted with a
-    /// sharded artifact store configured, is rolled back rather than run again.
+    /// A release on trial is rolled back, and not run again, if the registry restarts with an
+    /// artifact store that the release cannot read: a sharded store, or a store with a folded file.
+    /// The registry accepted the release while it served only stores that the release reads.
     #[test]
-    fn a_trial_restarted_beside_a_sharded_store_is_rolled_back() {
-        let (root, dir) = temp("sharded");
+    fn a_trial_restarted_beside_a_store_it_cannot_read_is_rolled_back() {
+        rolled_back_beside("sharded", "0.141.0", false, "the sharded store at");
+        rolled_back_beside("folded", "0.143.0", true, "the store with folded files at");
+    }
+
+    fn rolled_back_beside(tag: &str, version: &str, folded: bool, why: &str) {
+        let (root, dir) = temp(tag);
         let next = dir.join(trial::RELEASES).join("2".repeat(64));
         std::fs::write(&next, b"release").unwrap();
         let mut p = Persisted::default();
         p.journal("c", update(), u64::MAX, Outcome::Accepted, 0);
         p.trial = Some(Trial {
-            version: "0.141.0".into(),
+            version: version.into(),
             sha256: vk_peer::update::hash_file(&next).unwrap(),
             next,
             ..trial(&dir, 1)
@@ -612,6 +666,16 @@ mod tests {
             Start::Exec(..)
         ));
         drop(crate::Store::new(artifacts.clone()).unwrap());
+        if folded {
+            // The release reads this sharded store as long as no file is folded.
+            assert!(matches!(
+                on_start(&root, Some(&artifacts), 1),
+                Start::Exec(..)
+            ));
+            let tags = artifacts.join("repos/folds").join("ab".repeat(32));
+            std::fs::create_dir_all(tags.join("tags")).unwrap();
+            std::fs::write(tags.join("tags/current"), "a fold").unwrap();
+        }
         assert!(matches!(on_start(&root, Some(&artifacts), 1), Start::Run));
         let p = Persisted::load(&Dir::open(&dir).unwrap()).unwrap();
         assert!(p.trial.is_none());
@@ -620,7 +684,7 @@ mod tests {
             panic!("the update is not failed");
         };
         assert!(
-            message.contains(&format!("the sharded store at {}", artifacts.display())),
+            message.contains(&format!("{why} {}", artifacts.display())),
             "{message}"
         );
         let _ = std::fs::remove_dir_all(&root);
