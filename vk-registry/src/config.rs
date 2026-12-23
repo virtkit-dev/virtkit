@@ -1061,20 +1061,22 @@ impl ServerConfig {
     /// Resolve the `vk-registry status` root as [`ServerConfig::root_of`] does.
     /// An explicit `root` skips the config and returns no bindings. Otherwise a single
     /// config read supplies `[[flat]]` even if `root` is omitted. When `[hub] allow`
-    /// lists `flat`, local bindings take precedence over the hub's last valid request.
+    /// lists `flat`, local bindings take precedence over the hub's last valid request. The
+    /// `[artifacts]` store's root comes from that read too.
     pub fn status_store_of(
         config: Option<&Path>,
         root: Option<PathBuf>,
-    ) -> Result<(PathBuf, FlatStores)> {
+    ) -> Result<(PathBuf, FlatStores, Option<PathBuf>)> {
         let (Some(path), None) = (config, &root) else {
-            return Ok((Self::root_of(None, root)?, FlatStores::default()));
+            return Ok((Self::root_of(None, root)?, FlatStores::default(), None));
         };
         let f = read_file(path)?;
         let root = match f.root {
             Some(r) => r,
             None => crate::located_default_root()?,
         };
-        Ok((root, FlatStores::of(f.flat, f.hub)?))
+        let artifacts = f.artifacts.map(|a| a.root);
+        Ok((root, FlatStores::of(f.flat, f.hub)?, artifacts))
     }
 
     /// Resolve the `vk-registry gc` root and flat bindings as
@@ -2877,7 +2879,7 @@ mod tests {
         );
         assert_eq!(
             ServerConfig::status_store_of(Some(&p), Some(dir.clone())).unwrap(),
-            (dir.clone(), FlatStores::default())
+            (dir.clone(), FlatStores::default(), None)
         );
         assert_eq!(
             ServerConfig::gc_store_of(Some(&p), Some(dir.clone()))
@@ -3160,6 +3162,10 @@ cap = 1
                 publish: Vec::new(),
                 ..Default::default()
             })
+        );
+        assert_eq!(
+            ServerConfig::status_store_of(Some(&p), None).unwrap().2,
+            ServerConfig::gc_store_of(Some(&p), None).unwrap().artifacts
         );
         assert_eq!(
             ServerConfig::gc_store_of(Some(&p), None).unwrap().artifacts,

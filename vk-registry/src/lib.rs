@@ -4581,7 +4581,7 @@ pub(crate) fn live_leases(root: &vk_fs::Dir) -> Result<usize> {
     let Some((dir, names)) = lease_files(root)? else {
         return Ok(0);
     };
-    crate::migrate::step("listed leases")?;
+    crate::migrate::step(root, "listed leases")?;
     let mut live = 0;
     for name in names {
         let path = dir.at(&name);
@@ -8373,12 +8373,23 @@ fn gc_store(
 /// breakdown; see [`Store::stats`]. `cmd` is the command the caller was invoked as, so
 /// the report names the binary the operator actually typed.
 pub fn status(cmd: &str, root: PathBuf) -> Result<()> {
-    status_with(cmd, root, config::FlatStores::default())
+    status_with(cmd, root, config::FlatStores::default(), None)
 }
 
-/// [`status`] with usage for the configured flat stores.
-pub fn status_with(cmd: &str, root: PathBuf, flat: config::FlatStores) -> Result<()> {
-    status_to(&mut std::io::stdout().lock(), cmd, root, flat)
+/// [`status`] with usage for the configured flat stores. The artifact store at `artifacts` is
+/// not reported on, but one that does not open, as one whose sharding was cut short, is an
+/// error, as the store at `root` is.
+pub fn status_with(
+    cmd: &str,
+    root: PathBuf,
+    flat: config::FlatStores,
+    artifacts: Option<&Path>,
+) -> Result<()> {
+    status_to(&mut std::io::stdout().lock(), cmd, root, flat)?;
+    if let Some(at) = artifacts {
+        Store::open(at).context("the artifact store")?;
+    }
+    Ok(())
 }
 
 /// Write the [`status_with`] report to `out` so tests can inspect it.

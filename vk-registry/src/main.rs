@@ -1017,8 +1017,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Status { root, config } => {
             let (root, config) = selectors_with_env(root, config, |name| std::env::var_os(name));
-            let (root, flat) = vk_registry::ServerConfig::status_store_of(config.as_deref(), root)?;
-            vk_registry::status_with("vk-registry", root, flat)
+            let (root, flat, artifacts) =
+                vk_registry::ServerConfig::status_store_of(config.as_deref(), root)?;
+            vk_registry::status_with("vk-registry", root, flat, artifacts.as_deref())
         }
         Cmd::Gc {
             root,

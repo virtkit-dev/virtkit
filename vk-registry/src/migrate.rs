@@ -16,14 +16,18 @@
 //! store handle opens it until then. The names a change makes, [`SCRATCH`] and [`EXCHANGED`],
 //! are none a repository, a blob or a store's own file may take.
 //!
-//! The store is named by its path, resolved once; it is its owner who runs the change, under
-//! the store's locks, so only the owner could move its directories meanwhile.
+//! Each store is named by its path, resolved once: every root is opened, and locked, before
+//! any is changed, and all that follows is below the directories opened. A path found to name
+//! another directory meanwhile fails the run, once every store it marked is finished in the
+//! directory it was opened in. A directory below a root that is replaced while it is being
+//! exchanged stops the run at once, and leaves the store marked and everything in place.
 
 use std::collections::{BTreeMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use vk_fs::{At, Dir, Held, Kind, Named, Open, Stat};
 
 use crate::layout::{self, Access, Layout, Pool};
 
@@ -66,6 +70,9 @@ pub struct Selected<'a> {
     /// Where `vk`'s own local cache is, which this never changes: refused by any of its
     /// names, but as a config's image store, left as it is.
     pub builtin: &'a Path,
+    /// What each root opened runs at its [`step`]s.
+    #[cfg(test)]
+    pub(crate) hooks: vk_fs::Hooks,
 }
 
 /// The suffix of the sibling tree a directory is rebuilt in: `+` is in no repository name.
@@ -76,7 +83,7 @@ const SCRATCH: &str = "+sharding";
 const EXCHANGED: &str = "+sharded";
 
 /// The locks a change holds on one store, from before it reads it to after it is done.
-struct Held {
+struct Locks {
     _layout: vk_fs::LockFile,
     _gc: vk_fs::LockFile,
     _store: vk_fs::LockFile,
@@ -86,14 +93,22 @@ struct Held {
 struct Prepared {
     /// As named, for what is reported.
     named: PathBuf,
-    /// As resolved, for every change.
-    root: PathBuf,
-    /// The directory locked, which its layout is recorded in.
-    pin: std::sync::Arc<vk_fs::Dir>,
+    /// The directory locked and changed, whatever `named` names by now.
+    root: Arc<Dir>,
     layout: Layout,
     /// `vk`'s own local cache, sharded or not, which the change leaves as it is.
     kept: bool,
-    _held: Held,
+    /// `named` was seen to name another directory, or nothing.
+    displaced: bool,
+    _locks: Locks,
+}
+
+impl Prepared {
+    /// Look at what `named` names now. A lookup that fails tells nothing: the one at the end
+    /// of the run counts ([`settle`]).
+    fn look(&mut self) {
+        self.displaced |= matches!(self.root.names(&self.named), Named::Elsewhere | Named::Gone);
+    }
 }
 
 /// Shard the unsharded stores `sel` names, or finish sharding them, once every one of them is
@@ -101,7 +116,12 @@ struct Prepared {
 /// the store of a registry whose update is on trial, and each unsharded one holds only what
 /// sharding moves.
 pub fn migrate(sel: &Selected<'_>) -> Result<Vec<Changed>> {
-    let stores = prepare_all(sel)?;
+    let mut stores = prepare_all(sel)?;
+    let done = migrate_all(&mut stores);
+    settle(&mut stores, done)
+}
+
+fn migrate_all(stores: &mut [Prepared]) -> Result<Vec<Changed>> {
     for s in stores.iter().filter(|s| !s.kept) {
         match s.layout {
             Layout::Unsharded => check_fresh(&s.root)?,
@@ -109,20 +129,6 @@ pub fn migrate(sel: &Selected<'_>) -> Result<Vec<Changed>> {
             Layout::Migrating | Layout::Sharded => resync(&s.root)?,
         }
     }
-    // Every store found fit before any is marked.
-    for s in stores.iter().filter(|s| !s.kept) {
-        if s.layout == Layout::Unsharded {
-            layout::record(&s.pin, Layout::Migrating)?;
-            step("recorded migrating")?;
-        }
-    }
-    // A store sharded beside one still to shard, by a run cut short maybe: a release from
-    // before may have written to it since, outside its shards. Put back before any other is
-    // recorded sharded, so a run cut short after that leaves one still to shard, and the next
-    // run puts back again.
-    let partial = stores
-        .iter()
-        .any(|s| !s.kept && s.layout != Layout::Sharded);
     let mut changed: Vec<Changed> = stores
         .iter()
         .map(|s| Changed {
@@ -132,39 +138,80 @@ pub fn migrate(sel: &Selected<'_>) -> Result<Vec<Changed>> {
             ..Changed::default()
         })
         .collect();
+    // Every store found fit before any is marked; none once a path was replaced, as the run
+    // then fails.
+    for i in 0..stores.len() {
+        stores.iter_mut().for_each(Prepared::look);
+        if stores.iter().any(|s| s.displaced) {
+            break;
+        }
+        let s = &mut stores[i];
+        if s.layout == Layout::Unsharded && !s.kept {
+            layout::record(&s.root, Layout::Migrating)?;
+            s.layout = Layout::Migrating;
+            step(&s.root, "recorded migrating")?;
+        }
+    }
+    // A store sharded beside one still to shard, by a run cut short maybe: a release from
+    // before may have written to it since, outside its shards. Put back before any other is
+    // recorded sharded, so a run cut short after that leaves one still to shard, and the next
+    // run puts back again.
+    let partial = stores
+        .iter()
+        .any(|s| !s.kept && s.layout != Layout::Sharded);
     for (s, c) in stores.iter().zip(&mut changed) {
         if c.already && !s.kept && partial {
-            for (dir, pool) in sharded_dirs(&s.root, false)? {
-                c.files += put_in_place(&dir, pool)?;
-            }
+            c.files += put_back(&s.root)?;
         }
     }
-    for (s, c) in stores.iter().zip(&mut changed) {
-        if !c.already && !c.kept {
-            let dirs = sharded_dirs(&s.root, false)?;
-            for (dir, pool) in &dirs {
-                c.files += shard_dir(dir, *pool)?;
-            }
-            // Whatever a run before left unsynced.
-            for (dir, _) in &dirs {
-                if exists(dir)? {
-                    sync(dir)?;
-                    sync(parent(dir)?)?;
-                }
-            }
-            step("synced the store")?;
-            layout::record(&s.pin, Layout::Sharded)?;
-            step("recorded sharded")?;
+    for (s, c) in stores.iter_mut().zip(&mut changed) {
+        if s.layout != Layout::Migrating {
+            continue;
         }
+        let dirs = sharded_dirs(&s.root, false)?;
+        let mut done = Vec::with_capacity(dirs.len());
+        for (rel, pool) in &dirs {
+            let (moved, is) = shard_dir(&s.root, rel, *pool)?;
+            c.files += moved;
+            done.push(is);
+        }
+        // Whatever a run before left unsynced, in each directory as it was sharded: one put
+        // in its place since may not be.
+        for ((rel, _), was) in dirs.iter().zip(done) {
+            let at = s.root.at(rel);
+            let dir = dir_at(&at)?;
+            let is = dir.as_ref().map(identity).transpose()?;
+            let kept = match (&is, &was) {
+                (Some(is), Some(was)) => is.same(was),
+                (None, None) => true,
+                _ => false,
+            };
+            if !kept {
+                return Err(replaced(&at));
+            }
+            if let Some(dir) = dir {
+                sync(&dir)?;
+                sync(parent(&at)?.dir())?;
+            }
+        }
+        step(&s.root, "synced the store")?;
+        s.look();
+        layout::record(&s.root, Layout::Sharded)?;
+        s.layout = Layout::Sharded;
+        step(&s.root, "recorded sharded")?;
     }
-    drop(stores);
     Ok(changed)
 }
 
 /// Put every blob and marker the sharded stores `sel` names hold outside their shard into
 /// it, found fit as [`migrate`] finds them.
 pub fn repair(sel: &Selected<'_>) -> Result<Vec<Changed>> {
-    let stores = prepare_all(sel)?;
+    let mut stores = prepare_all(sel)?;
+    let done = repair_all(&stores);
+    settle(&mut stores, done)
+}
+
+fn repair_all(stores: &[Prepared]) -> Result<Vec<Changed>> {
     for s in stores.iter().filter(|s| !s.kept) {
         match s.layout {
             Layout::Sharded => resync(&s.root)?,
@@ -178,7 +225,7 @@ pub fn repair(sel: &Selected<'_>) -> Result<Vec<Changed>> {
         }
     }
     let mut changed = Vec::new();
-    for s in &stores {
+    for s in stores {
         let mut c = Changed {
             root: s.named.clone(),
             unsharded: s.layout == Layout::Unsharded,
@@ -186,35 +233,60 @@ pub fn repair(sel: &Selected<'_>) -> Result<Vec<Changed>> {
             ..Changed::default()
         };
         if !c.unsharded && !c.kept {
-            for (dir, pool) in sharded_dirs(&s.root, false)? {
-                c.files += put_in_place(&dir, pool)?;
-            }
+            c.files = put_back(&s.root)?;
         }
         changed.push(c);
     }
-    drop(stores);
     Ok(changed)
 }
 
-fn identity(m: &std::fs::Metadata) -> (u64, u64) {
-    (m.dev(), m.ino())
+/// What a run on `stores` answers, `done` as the run left them: an error if a store's path
+/// does not name the directory it worked in, or cannot be looked at.
+fn settle(stores: &mut [Prepared], done: Result<Vec<Changed>>) -> Result<Vec<Changed>> {
+    let mut lost = Vec::new();
+    for s in stores {
+        let why = match s.root.names(&s.named) {
+            Named::Here | Named::Unknown(_) if s.displaced => None,
+            Named::Here => continue,
+            Named::Unknown(e) => Some(format!("cannot be looked at any more ({e})")),
+            Named::Elsewhere | Named::Gone => None,
+        };
+        let why = why
+            .as_deref()
+            .unwrap_or("no longer names the directory it did when this started");
+        let state = match s.layout {
+            Layout::Sharded => "sharded",
+            Layout::Unsharded => "left unsharded",
+            Layout::Migrating => "marked as being sharded, for a run on it to finish",
+        };
+        lost.push(format!(
+            "{} {why}; the directory it named then, wherever it is now, is {state}",
+            s.named.display()
+        ));
+    }
+    match (done, lost.is_empty()) {
+        (done, true) => done,
+        (Ok(_), false) => bail!("{}", lost.join("; ")),
+        (Err(e), false) => Err(e.context(lost.join("; "))),
+    }
 }
 
 /// Sync the layout file of the store at `root` and its entry: a run before may have been cut
 /// short between writing it and syncing it.
-fn resync(root: &Path) -> Result<()> {
-    sync_file(&root.join(layout::LAYOUT_FILE))?;
+fn resync(root: &Dir) -> Result<()> {
+    let at = root.at(layout::LAYOUT_FILE);
+    at.sync().with_context(|| format!("syncing {at}"))?;
     sync(root)?;
-    step("resynced the layout")
+    step(root, "resynced the layout")
 }
 
-/// one as the image store of a config, which the change leaves as it is.
 /// [`prepare`] every store `sel` names, refusing `vk`'s own local cache, except as the image
 /// store of a config, which the change leaves as it is. Every root is opened
+/// before any is looked at, and still named by its path once all are locked.
 fn prepare_all(sel: &Selected<'_>) -> Result<Vec<Prepared>> {
     // A cache not there is none to refuse; one that cannot be looked at may be any store.
-    let builtin = match std::fs::metadata(sel.builtin) {
-        Ok(m) => Some(identity(&m)),
+    let builtin = match Dir::open(sel.builtin) {
+        Ok(dir) => Some(dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(e).with_context(|| {
@@ -225,36 +297,81 @@ fn prepare_all(sel: &Selected<'_>) -> Result<Vec<Prepared>> {
             });
         }
     };
-    let mut out = Vec::new();
+    let mut pins = Vec::new();
     for root in sel.roots {
+        let dir =
+            Dir::open(&root.path).with_context(|| format!("opening {}", root.path.display()))?;
+        #[cfg(test)]
+        let dir = dir.with_hooks(sel.hooks.clone());
+        pins.push(Arc::new(dir));
+    }
+    let mut out = Vec::new();
+    for (root, pin) in sel.roots.iter().zip(&pins) {
         let companion = sel
             .roots
             .iter()
             .any(|r| r.registry.as_deref() == Some(root.path.as_path()));
-        out.push(prepare(root, builtin, companion)?);
+        let registry = match &root.registry {
+            Some(registry) => Some(
+                match sel
+                    .roots
+                    .iter()
+                    .zip(&pins)
+                    .find(|(r, _)| r.path == *registry)
+                {
+                    Some((_, pin)) => crate::hub::state_dir(pin),
+                    None => crate::hub::state_dir_at(registry)?,
+                },
+            ),
+            None => None,
+        };
+        out.push(prepare(root, pin, registry, builtin.as_ref(), companion)?);
+    }
+    for s in &out {
+        match s.root.names(&s.named) {
+            Named::Here => {}
+            Named::Unknown(e) => {
+                return Err(e).with_context(|| format!("looking at {} again", s.named.display()));
+            }
+            Named::Elsewhere | Named::Gone => bail!(
+                "{} names another directory than when it was opened, or none; nothing was changed",
+                s.named.display()
+            ),
+        }
     }
     Ok(out)
 }
 
-/// A real directory at `path`, not a link to one; `None` if there is nothing there.
-fn real_dir(path: &Path) -> Result<Option<std::fs::Metadata>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => Ok(Some(m)),
-        Ok(_) => bail!("{} is not a directory", path.display()),
+/// The directory at `at`, or `None` if there is nothing there: a link to one is refused.
+fn dir_at(at: &At<'_>) -> Result<Option<Dir>> {
+    match at.base().dir(at.rel()) {
+        Ok(dir) => Ok(Some(dir)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("looking at {}", path.display())),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) || vk_fs::is_refused_link(&e) => {
+            Err(e).with_context(|| format!("{at} is not a directory"))
+        }
+        Err(e) => Err(e).with_context(|| format!("opening {at}")),
     }
 }
 
-/// Find the store at `named` fit for a change of its layout, and lock it against every other
-/// user: its locks and its layout. `vk`'s own local cache is refused, unless `companion`, and
-/// its layout is not changing: a store the change leaves as it is, checked as any other.
-fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Result<Prepared> {
+/// Find the store at `root`, opened as `selected` names it, fit for a change of its layout,
+/// and lock it against every other user: its locks and its layout. `registry` is where the
+/// registry that serves it as its artifact store keeps its update state. `vk`'s own local
+/// cache is refused, unless `companion`, and its layout is not changing: a store the change
+/// leaves as it is, checked as any other.
+fn prepare(
+    selected: &Root,
+    root: &Arc<Dir>,
+    registry: Option<crate::cachehome::ServerDir>,
+    builtin: Option<&Dir>,
+    companion: bool,
+) -> Result<Prepared> {
     let named = &selected.path;
-    let root =
-        std::fs::canonicalize(named).with_context(|| format!("resolving {}", named.display()))?;
-    let m = real_dir(&root)?.with_context(|| format!("{} is no store", named.display()))?;
-    let is_builtin = builtin == Some(identity(&m));
+    let looking = || format!("looking at {}", named.display());
+    let is_builtin = match builtin {
+        Some(b) => root.same(b).with_context(looking)?,
+        None => false,
+    };
     let refuse_builtin = || {
         anyhow::anyhow!(
             "{} is vk's own local cache, which this does not change: an unsharded one stays so, \
@@ -265,13 +382,14 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
     if is_builtin && !companion {
         return Err(refuse_builtin());
     }
+    let owner = root.stat().with_context(looking)?.uid;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
-    if euid != m.uid() {
+    if euid != owner {
         bail!(
-            "{} belongs to uid {}: run this as its owner, so what it makes is the owner's too",
-            named.display(),
-            m.uid()
+            "{} belongs to uid {owner}: run this as its owner, so what it makes is the owner's \
+             too",
+            named.display()
         );
     }
     for (sub, required) in [
@@ -280,11 +398,11 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
         ("blobs/zstd", false),
         ("repos", false),
     ] {
-        if real_dir(&root.join(sub))?.is_none() && required {
+        if dir_at(&root.at(sub))?.is_none() && required {
             bail!("{} is no store: it has no {sub}", named.display());
         }
     }
-    if selected.registry.is_none() && exists(&root.join(crate::artifacts::dirs::DIR_LOCKS))? {
+    if selected.registry.is_none() && exists(&root.at(crate::artifacts::dirs::DIR_LOCKS))? {
         bail!(
             "{} is an artifact store: name it by its registry's --config, so the registry's \
              update state is checked with it",
@@ -301,23 +419,13 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
             e
         }
     };
-    let pin = vk_fs::Dir::open(&root).with_context(|| format!("opening {}", named.display()))?;
-    let pin = std::sync::Arc::new(pin);
-    let held = Held {
-        _layout: layout::flock(&pin, layout::LAYOUT_LOCK, Access::Exclusive, false)
+    let locks = Locks {
+        _layout: layout::flock(root, layout::LAYOUT_LOCK, Access::Exclusive, false)
             .map_err(in_use)?,
-        _gc: layout::flock(&pin, crate::GC_LOCK, Access::Exclusive, false).map_err(in_use)?,
-        _store: layout::flock(&pin, crate::STORE_LOCK, Access::Exclusive, false).map_err(in_use)?,
+        _gc: layout::flock(root, crate::GC_LOCK, Access::Exclusive, false).map_err(in_use)?,
+        _store: layout::flock(root, crate::STORE_LOCK, Access::Exclusive, false).map_err(in_use)?,
     };
-    // The directory locked is the one looked at.
-    if real_dir(&root)?.map(|n| identity(&n)) != Some(identity(&m)) {
-        bail!("{} changed while it was being locked", named.display());
-    }
-    let registry = match &selected.registry {
-        Some(registry) => Some(crate::hub::state_dir_at(registry)?),
-        None => None,
-    };
-    let states = std::iter::once(crate::hub::state_dir(&pin)).chain(registry);
+    let states = std::iter::once(crate::hub::state_dir(root)).chain(registry);
     let mut pending = false;
     for state in states {
         pending |= crate::hub::update_pending(&state)?;
@@ -329,7 +437,7 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
             named.display()
         );
     }
-    let live = crate::live_leases(&pin)?;
+    let live = crate::live_leases(root)?;
     if live > 0 {
         bail!(
             "{}: {live} live lease(s), each a vk reading the store, maybe a VM's lazy image; \
@@ -337,100 +445,95 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
             named.display()
         );
     }
-    let layout = layout::settled(&pin)?.unwrap_or(Layout::Unsharded);
+    let layout = layout::settled(root)?.unwrap_or(Layout::Unsharded);
     if is_builtin && layout == Layout::Migrating {
         return Err(refuse_builtin());
     }
     Ok(Prepared {
         named: named.to_path_buf(),
-        root,
-        pin,
+        root: Arc::clone(root),
         layout,
         kept: is_builtin,
-        _held: held,
+        displaced: false,
+        _locks: locks,
     })
 }
 
-/// That the unsharded store at `root` holds only what sharding it moves: plain files in each
-/// directory it shards, none of them a change's own, and no sibling tree of one.
-fn check_fresh(root: &Path) -> Result<()> {
-    for (dir, pool) in sharded_dirs(root, true)? {
-        let side = sibling(&dir)?;
-        if exists(&side)? {
-            bail!(
-                "{} is there in a store never sharded; remove it first",
-                side.display()
-            );
-        }
-        let Some(_) = real_dir(&dir)? else { continue };
-        for e in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
-            let e = e.with_context(|| format!("reading {}", dir.display()))?;
-            let ft = e
-                .file_type()
-                .with_context(|| format!("looking at {}", e.path().display()))?;
-            let name = e.file_name();
-            // A file where a shard goes would keep it from being made, as one named as a
-            // shard is while it is made would.
-            let shard = name
-                .to_str()
-                .is_some_and(|n| pool.is_shard(n.strip_suffix(SCRATCH).unwrap_or(n)));
-            if !ft.is_file() || name == EXCHANGED || shard {
-                bail!(
-                    "{} is not a file an unsharded store holds; nothing was changed",
-                    e.path().display()
-                );
-            }
-        }
+/// Every entry of `dir`, each with its name in it, to `each`.
+fn each_in(dir: &Dir, mut each: impl FnMut(&At<'_>, &vk_fs::DirEntry) -> Result<()>) -> Result<()> {
+    let shown = dir.shown().display();
+    for e in dir.entries().with_context(|| format!("reading {shown}"))? {
+        let e = e.with_context(|| format!("reading {shown}"))?;
+        each(&dir.at(e.name()), &e)?;
     }
     Ok(())
 }
 
-/// Every directory the store at `root` shards: its two blob pools, and each repository's
-/// markers. A link in the repository tree is refused; so is a sibling tree when `fresh`.
-fn sharded_dirs(root: &Path, fresh: bool) -> Result<Vec<(PathBuf, Pool)>> {
-    let mut dirs = vec![
-        (root.join("blobs/sha256"), Pool::Blobs),
-        (root.join("blobs/zstd"), Pool::Blobs),
-    ];
-    let mut stack = vec![root.join("repos")];
-    while let Some(d) = stack.pop() {
-        let entries = match std::fs::read_dir(&d) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading {}", d.display())),
+/// That the unsharded store at `root` holds only what sharding it moves: plain files in each
+/// directory it shards, none of them a change's own, and no sibling tree of one.
+fn check_fresh(root: &Dir) -> Result<()> {
+    for (rel, pool) in sharded_dirs(root, true)? {
+        let side = root.at(sibling(&rel)?);
+        if exists(&side)? {
+            bail!("{side} is there in a store never sharded; remove it first");
+        }
+        let Some(dir) = dir_at(&root.at(rel))? else {
+            continue;
         };
-        for e in entries {
-            let e = e.with_context(|| format!("reading {}", d.display()))?;
-            let ft = e
-                .file_type()
-                .with_context(|| format!("looking at {}", e.path().display()))?;
-            if ft.is_symlink() {
-                bail!("{} is a link; a store holds none there", e.path().display());
+        each_in(&dir, |at, e| {
+            // A file where a shard goes would keep it from being made, as one named as a
+            // shard is while it is made would.
+            let shard = e
+                .name()
+                .to_str()
+                .is_some_and(|n| pool.is_shard(n.strip_suffix(SCRATCH).unwrap_or(n)));
+            if e.kind() != Kind::File || e.name() == EXCHANGED || shard {
+                bail!("{at} is not a file an unsharded store holds; nothing was changed");
             }
-            let name = e.file_name();
-            let scratch = name.to_str().is_some_and(|n| n.ends_with(SCRATCH));
-            if fresh && scratch {
-                bail!(
-                    "{} is there in a store never sharded; remove it first",
-                    e.path().display()
-                );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The name below `root` of every directory a store shards: its two blob pools, and each
+/// repository's markers. A link in the repository tree is refused; so is a sibling tree when
+/// `fresh`.
+fn sharded_dirs(root: &Dir, fresh: bool) -> Result<Vec<(PathBuf, Pool)>> {
+    let mut dirs = vec![
+        (PathBuf::from("blobs/sha256"), Pool::Blobs),
+        (PathBuf::from("blobs/zstd"), Pool::Blobs),
+    ];
+    let mut stack = vec![PathBuf::from("repos")];
+    while let Some(rel) = stack.pop() {
+        let Some(dir) = dir_at(&root.at(&rel))? else {
+            continue;
+        };
+        each_in(&dir, |at, e| {
+            if e.kind() == Kind::Symlink {
+                bail!("{at} is a link; a store holds none there");
             }
-            if !ft.is_dir() {
-                continue;
+            let name = e.name().to_str();
+            if fresh && name.is_some_and(|n| n.ends_with(SCRATCH)) {
+                bail!("{at} is there in a store never sharded; remove it first");
             }
-            match name.to_str() {
-                Some("blobs") => dirs.push((e.path(), Pool::Markers)),
+            if e.kind() != Kind::Dir {
+                return Ok(());
+            }
+            match name {
+                Some("blobs") => dirs.push((rel.join("blobs"), Pool::Markers)),
                 Some("tags" | "manifests") => {}
                 // The sibling tree of a repository's markers: found again from them.
                 Some(n) if n.ends_with(SCRATCH) => {}
-                _ => stack.push(e.path()),
+                _ => stack.push(rel.join(e.name())),
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(dirs)
 }
 
-/// The sibling tree [`shard_dir`] builds `dir` in.
+/// The name of the sibling tree [`shard_dir`] builds `dir` in.
 fn sibling(dir: &Path) -> Result<PathBuf> {
     let name = dir
         .file_name()
@@ -439,31 +542,28 @@ fn sibling(dir: &Path) -> Result<PathBuf> {
     Ok(dir.with_file_name(format!("{name}{SCRATCH}")))
 }
 
-fn parent(path: &Path) -> Result<&Path> {
-    path.parent()
-        .with_context(|| format!("{} has no parent", path.display()))
+/// `at` with the directory it is in, held.
+fn parent(at: &At<'_>) -> Result<Held> {
+    at.pin_parent()
+        .with_context(|| format!("opening the directory {at} is in"))
 }
 
-fn exists(p: &Path) -> Result<bool> {
-    match std::fs::symlink_metadata(p) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("looking at {}", p.display())),
-    }
+fn stat(at: &At<'_>) -> Result<Stat> {
+    at.stat().with_context(|| format!("looking at {at}"))
+}
+
+fn exists(at: &At<'_>) -> Result<bool> {
+    at.exists().with_context(|| format!("looking at {at}"))
 }
 
 /// Whether `dir` holds a directory.
-fn has_subdir(dir: &Path) -> Result<bool> {
-    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let e = e.with_context(|| format!("reading {}", dir.display()))?;
-        if e.file_type()
-            .with_context(|| format!("looking at {}", e.path().display()))?
-            .is_dir()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn has_subdir(dir: &Dir) -> Result<bool> {
+    let mut found = false;
+    each_in(dir, |_, e| {
+        found |= e.kind() == Kind::Dir;
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 /// Whether `name` is staging a writer left, which the closed store no longer finishes, as
@@ -472,361 +572,385 @@ fn is_staging(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|n| n.starts_with(".tmp."))
 }
 
-/// Whether `path`, the mark of an exchanged tree, is there: a plain file, never a link.
-fn marked(path: &Path) -> Result<bool> {
-    match std::fs::symlink_metadata(path) {
+/// Whether the tree `dir` bears the mark of an exchanged one: a plain file, never a link.
+fn marked(dir: &Dir) -> Result<bool> {
+    let at = dir.at(EXCHANGED);
+    match at.stat() {
         Ok(m) if m.is_file() => Ok(true),
-        Ok(_) => bail!("{} is not a plain file", path.display()),
+        Ok(_) => bail!("{at} is not a plain file"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("looking at {}", path.display())),
+        Err(e) => Err(e).with_context(|| format!("looking at {at}")),
     }
 }
 
-/// Shard `dir` as `pool` says, resuming where a run before stopped: build its sibling tree,
-/// exchange the two, remove the old one. Returns the files it put in a shard.
-fn shard_dir(dir: &Path, pool: Pool) -> Result<u64> {
-    let side = sibling(dir)?;
-    let Some(m) = real_dir(dir)? else {
-        if exists(&side)? {
-            bail!("{} is there without {}", side.display(), dir.display());
-        }
-        return Ok(0);
-    };
-    let owner = (m.mode() & 0o7777, m.gid());
-    let mut moved = 0;
-    if !marked(&dir.join(EXCHANGED))? {
-        if real_dir(&side)?.is_none() {
-            // Sharded by a run before, which a release from before may have written to since.
-            if has_subdir(dir)? {
-                return put_in_place(dir, pool);
-            }
-            make_dir(&side, owner)?;
-            step("made sibling")?;
-        } else {
-            set_mode(&side, owner)?;
-        }
-        let mut shards = HashSet::new();
-        for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-            let e = e.with_context(|| format!("reading {}", dir.display()))?;
-            let ft = e
-                .file_type()
-                .with_context(|| format!("looking at {}", e.path().display()))?;
-            if !ft.is_file() {
-                bail!("{} is not a plain file", e.path().display());
-            }
-            let name = e.file_name();
-            if is_staging(&name) {
-                continue;
-            }
-            let target = match name.to_str().filter(|n| crate::is_blob_hex(n)) {
-                Some(hex) => {
-                    let shard = side.join(&hex[..pool.digits()]);
-                    if shards.insert(shard.clone()) {
-                        match real_dir(&shard)? {
-                            Some(_) => set_mode(&shard, owner)?,
-                            None => make_dir(&shard, owner)?,
-                        }
-                        step("made shard")?;
-                    }
-                    moved += 1;
-                    shard.join(hex)
-                }
-                // No file of the store: kept beside the shards, as gc keeps it.
-                None => side.join(&name),
-            };
-            link_once(&e.path(), &target)?;
-            step("linked")?;
-        }
-        // Every shard, those a run before made included.
-        for e in std::fs::read_dir(&side).with_context(|| format!("reading {}", side.display()))? {
-            let e = e.with_context(|| format!("reading {}", side.display()))?;
-            let ft = e
-                .file_type()
-                .with_context(|| format!("looking at {}", e.path().display()))?;
-            if ft.is_dir() {
-                sync(&e.path())?;
-            }
-        }
-        if !marked(&side.join(EXCHANGED))? {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(side.join(EXCHANGED))
-                .with_context(|| format!("creating {}", side.join(EXCHANGED).display()))?;
-        }
-        sync(&side)?;
-        step("synced sibling")?;
-        exchange(dir, &side)?;
-        step("exchanged")?;
+/// The mode and group of `dir`, for what is made beside or in it.
+fn owner(dir: &Dir) -> Result<(u32, u32)> {
+    let m = dir
+        .stat()
+        .with_context(|| format!("looking at {}", dir.shown().display()))?;
+    Ok((m.mode & 0o7777, m.gid))
+}
+
+/// Which directory `dir` is ([`Stat::same`]).
+fn identity(dir: &Dir) -> Result<Stat> {
+    dir.stat()
+        .with_context(|| format!("looking at {}", dir.shown().display()))
+}
+
+fn replaced(at: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{at} was replaced while its store was changed; nothing more was changed")
+}
+
+/// That `at` still names the directory `dir`, looked at now.
+fn check_names(at: &Held, dir: &Dir) -> Result<()> {
+    if !(at.binds(dir)).with_context(|| format!("looking at {}", at.display()))? {
+        return Err(replaced(&at.display()));
     }
-    // Exchanged: `dir` is the new tree, and what is beside it the old one.
-    sync(parent(dir)?)?;
-    step("synced the exchange")?;
-    if real_dir(&side)?.is_some() {
-        remove_old(&side, dir, pool)?;
-        sync(parent(dir)?)?;
-        step("removed the old tree")?;
+    Ok(())
+}
+
+/// Shard the directory `rel` below `root` as `pool` says, resuming where a run before
+/// stopped: build its sibling tree, exchange the two, remove the old one. Returns the files
+/// it put in a shard, and which directory it left there, if any. Both trees and the directory
+/// they are in are held throughout, so a name replaced meanwhile, any above them below `root`
+/// included, stops it before it removes anything more.
+fn shard_dir(root: &Dir, rel: &Path, pool: Pool) -> Result<(u64, Option<Stat>)> {
+    let at = parent(&root.at(rel))?;
+    let side_at = at.dir().hold(sibling(Path::new(at.name()))?.as_os_str());
+    let (at_shown, side_shown) = (at.display(), side_at.display());
+    let side = dir_at(&side_at.at()?)?;
+    let Some(dir) = dir_at(&at.at()?)? else {
+        if side.is_some() {
+            bail!("{side_shown} is there without {at_shown}");
+        }
+        return Ok((0, None));
+    };
+    // That the store finds `there` at `rel`, and `beside` in the sibling's place.
+    let named = |there: &Dir, beside: Option<&Dir>| {
+        let at = parent(&root.at(rel))?;
+        check_names(&at, there)?;
+        beside.map_or(Ok(()), |b| check_names(&at.dir().hold(side_at.name()), b))
+    };
+    let mut moved = 0;
+    let (new, old) = if marked(&dir)? {
+        if let Some(side) = &side
+            && marked(side)?
+        {
+            bail!("both {at_shown} and {side_shown} are marked as the new tree");
+        }
+        (dir, side)
+    } else {
+        let owner = owner(&dir)?;
+        let side = match side {
+            Some(side) => {
+                set_mode(&side, owner)?;
+                side
+            }
+            // Sharded by a run before, which a release from before may have written to since.
+            None if has_subdir(&dir)? => {
+                return Ok((put_in_place(&dir, pool)?, Some(identity(&dir)?)));
+            }
+            None => {
+                let side = make_dir(&side_at.at()?, owner)?;
+                step(root, "made sibling")?;
+                side
+            }
+        };
+        moved += fill(&dir, &side, pool, owner)?;
+        // Each tree where it was opened, looked at last thing before they are exchanged and
+        // first thing after.
+        named(&dir, Some(&side))?;
+        (at.at()?.exchange(&side_at.at()?))
+            .with_context(|| format!("exchanging {at_shown} with {side_shown}"))?;
+        step(root, "exchanged")?;
+        (side, Some(dir))
+    };
+    // Exchanged: `at` names the new tree, and what is beside it is the old one.
+    let exchanged = || named(&new, old.as_ref());
+    exchanged()?;
+    sync(at.dir())?;
+    step(root, "synced the exchange")?;
+    if let Some(old) = &old {
+        remove_old(old, &new, pool, &exchanged)?;
+        exchanged()?;
+        (side_at.at()?.rmdir()).with_context(|| format!("removing {side_shown}"))?;
+        sync(at.dir())?;
+        step(root, "removed the old tree")?;
     }
     // What a release from before wrote to it while a run was cut short.
-    moved += put_in_place(dir, pool)?;
-    std::fs::remove_file(dir.join(EXCHANGED))
-        .with_context(|| format!("removing {}", dir.join(EXCHANGED).display()))?;
-    step("unmarked")?;
-    sync(dir)?;
-    step("synced unmarked")?;
+    moved += put_in_place(&new, pool)?;
+    // Unmarked only where the store finds it.
+    named(&new, None)?;
+    let mark = new.at(EXCHANGED);
+    mark.unlink().with_context(|| format!("removing {mark}"))?;
+    step(root, "unmarked")?;
+    sync(&new)?;
+    step(root, "synced unmarked")?;
+    Ok((moved, Some(identity(&new)?)))
+}
+
+/// Link every file of the unsharded tree `dir` into its shard of `side`, or beside the shards
+/// if it is no file of the store, mark `side` and sync it. Returns how many went in a shard.
+fn fill(dir: &Dir, side: &Dir, pool: Pool, owner: (u32, u32)) -> Result<u64> {
+    let mut moved = 0;
+    let mut shards = HashSet::new();
+    each_in(dir, |from, e| {
+        if e.kind() != Kind::File {
+            bail!("{from} is not a plain file");
+        }
+        if is_staging(e.name()) {
+            return Ok(());
+        }
+        let target = match e.name().to_str().filter(|n| crate::is_blob_hex(n)) {
+            Some(hex) => {
+                let shard = &hex[..pool.digits()];
+                if shards.insert(shard.to_string()) {
+                    let at = side.at(shard);
+                    match dir_at(&at)? {
+                        Some(found) => set_mode(&found, owner)?,
+                        None => drop(make_dir(&at, owner)?),
+                    }
+                    step(side, "made shard")?;
+                }
+                moved += 1;
+                side.at(pool.rel(hex, true))
+            }
+            // No file of the store: kept beside the shards, as gc keeps it.
+            None => side.at(e.name()),
+        };
+        link_once(from, &target)?;
+        step(side, "linked")
+    })?;
+    // Every shard, those a run before made included.
+    each_in(side, |at, e| {
+        if e.kind() == Kind::Dir {
+            at.sync().with_context(|| format!("syncing {at}"))?;
+        }
+        Ok(())
+    })?;
+    if !marked(side)? {
+        let mark = side.at(EXCHANGED);
+        mark.open_with(Open::new().write().create_new(0o666))
+            .with_context(|| format!("creating {mark}"))?;
+    }
+    sync(side)?;
+    step(side, "synced sibling")?;
     Ok(moved)
 }
 
-/// Remove `old`, the tree `new` was exchanged with, once each of its files is found in `new`:
+/// Remove every file of `old`, the tree `new` was exchanged with, once it is found in `new`:
 /// at the same inode where `new` puts it, or one of the same bytes. Staging goes without.
-fn remove_old(old: &Path, new: &Path, pool: Pool) -> Result<()> {
-    for e in std::fs::read_dir(old).with_context(|| format!("reading {}", old.display()))? {
-        let e = e.with_context(|| format!("reading {}", old.display()))?;
-        let path = e.path();
-        let m = std::fs::symlink_metadata(&path)
-            .with_context(|| format!("looking at {}", path.display()))?;
+/// `exchanged` checks, before each goes, that the two are still in place.
+fn remove_old(old: &Dir, new: &Dir, pool: Pool, exchanged: &dyn Fn() -> Result<()>) -> Result<()> {
+    let leaving = old.shown().display();
+    each_in(old, |at, e| {
+        let m = stat(at)?;
         if !m.is_file() {
-            bail!(
-                "{} is not a plain file; leaving {}",
-                path.display(),
-                old.display()
-            );
+            bail!("{at} is not a plain file; leaving {leaving}");
         }
-        let name = e.file_name();
-        if !is_staging(&name) {
-            let there = match name.to_str().filter(|n| crate::is_blob_hex(n)) {
-                Some(hex) => new.join(pool.rel(hex, true)),
-                None => new.join(&name),
+        if !is_staging(e.name()) {
+            let there = match e.name().to_str().filter(|n| crate::is_blob_hex(n)) {
+                Some(hex) => {
+                    // Its shard a real one: a link could reach a file of the same bytes
+                    // elsewhere.
+                    let shard = new.at(&hex[..pool.digits()]);
+                    dir_at(&shard)?.with_context(|| format!("{shard} is gone"))?;
+                    new.at(pool.rel(hex, true))
+                }
+                None => new.at(e.name()),
             };
-            // Its shard a real one: a link could reach a file of the same bytes elsewhere.
-            real_dir(parent(&there)?)?
-                .with_context(|| format!("{} is gone", parent(&there).unwrap_or(new).display()))?;
-            let same = match std::fs::symlink_metadata(&there) {
-                Ok(t) if identity(&t) == identity(&m) => true,
-                Ok(t) if t.is_file() && same_bytes(&path, &there)? => {
-                    keep_newest(&there, std::slice::from_ref(&path))?;
+            let same = match there.stat() {
+                Ok(t) if t.same(&m) => true,
+                Ok(t) if t.is_file() && same_bytes(at, &there)? => {
+                    keep_newest(&there, std::slice::from_ref(at))?;
                     true
                 }
                 Ok(_) => false,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e).with_context(|| format!("looking at {}", there.display())),
+                Err(e) => return Err(e).with_context(|| format!("looking at {there}")),
             };
             if !same {
-                bail!(
-                    "{} is not at {}; leaving {}",
-                    path.display(),
-                    there.display(),
-                    old.display()
-                );
+                bail!("{at} is not at {there}; leaving {leaving}");
             }
         }
-        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        step("removed an old link")?;
+        exchanged()?;
+        at.unlink().with_context(|| format!("removing {at}"))?;
+        step(old, "removed an old link")
+    })
+}
+
+/// [`put_in_place`] every directory the sharded store at `root` shards.
+fn put_back(root: &Dir) -> Result<u64> {
+    let mut moved = 0;
+    for (rel, pool) in sharded_dirs(root, false)? {
+        // An optional pool not there holds nothing.
+        if let Some(dir) = dir_at(&root.at(rel))? {
+            moved += put_in_place(&dir, pool)?;
+        }
     }
-    std::fs::remove_dir(old).with_context(|| format!("removing {}", old.display()))
+    Ok(moved)
 }
 
 /// Move every digest file in the sharded directory `dir` that is not in its shard into it.
 /// Every copy of one digest, and the file in its shard if there is one, must agree before
 /// any is moved.
-fn put_in_place(dir: &Path, pool: Pool) -> Result<u64> {
-    // An optional pool not there holds nothing.
-    let Some(m) = real_dir(dir)? else {
-        return Ok(0);
-    };
-    let owner = (m.mode() & 0o7777, m.gid());
+fn put_in_place(dir: &Dir, pool: Pool) -> Result<u64> {
+    let owner = owner(dir)?;
     clear_scratch_shards(dir, pool)?;
-    let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
-    let listed = vk_fs::Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
-    layout::each_entry(&listed, pool, true, |e| {
+    let mut groups = BTreeMap::<String, Vec<At<'_>>>::new();
+    layout::each_entry(dir, pool, true, |e| {
         match e.found {
             layout::Found::Misplaced => groups
                 .entry(e.hex.to_string())
                 .or_default()
-                .push(dir.join(e.rel)),
-            layout::Found::Odd => return Err(layout::stray(e, dir)),
+                .push(dir.at(e.rel)),
+            layout::Found::Odd => return Err(layout::stray(e, dir.shown())),
             _ => {}
         }
         Ok(std::ops::ControlFlow::Continue(()))
     })?;
-    if groups.is_empty() {
-        return Ok(0);
-    }
     let mut moved = 0;
-    for (hex, paths) in &groups {
-        let target = dir.join(pool.rel(hex, true));
-        let present = exists(&target)?;
-        let reference = if present { &target } else { &paths[0] };
-        for p in paths.iter().filter(|p| *p != reference) {
-            agree(p, reference)?;
+    for (hex, copies) in &groups {
+        let target = dir.at(pool.rel(hex, true));
+        let (reference, others) = if exists(&target)? {
+            (&target, &copies[..])
+        } else {
+            (&copies[0], &copies[1..])
+        };
+        for c in others {
+            agree(c, reference)?;
         }
     }
     let mut synced = HashSet::new();
-    for (hex, paths) in groups {
-        let target = dir.join(pool.rel(&hex, true));
-        let shard = parent(&target)?.to_path_buf();
+    for (hex, copies) in groups {
+        let shard = &hex[..pool.digits()];
+        let target = dir.at(pool.rel(&hex, true));
         // With the mode and group of `dir`, as a migration makes them, under a name of a
         // change's until it has them: a cut leaves no shard without them.
-        if real_dir(&shard)?.is_none() {
-            let scratch = sibling(&shard)?;
+        if dir_at(&dir.at(shard))?.is_none() {
+            let (scratch, shard) = (dir.at(sibling(Path::new(shard))?), dir.at(shard));
             make_dir(&scratch, owner)?;
-            step("made scratch shard")?;
-            std::fs::rename(&scratch, &shard).with_context(|| {
-                format!("renaming {} to {}", scratch.display(), shard.display())
-            })?;
-            step("made shard")?;
+            step(dir, "made scratch shard")?;
+            scratch
+                .rename(&shard)
+                .with_context(|| format!("renaming {scratch} to {shard}"))?;
+            step(dir, "made shard")?;
         }
         // A shard a run before made, maybe not yet synced into `dir`.
-        if synced.insert(shard.clone()) {
+        if synced.insert(shard.to_string()) {
             sync(dir)?;
         }
-        match std::fs::hard_link(&paths[0], &target) {
-            Ok(()) => step("linked")?,
+        match copies[0].link(&target) {
+            Ok(()) => step(dir, "linked")?,
             // Compared again: it may be one of other bytes the first look did not see.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => agree(&paths[0], &target)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => agree(&copies[0], &target)?,
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("linking {} at {}", paths[0].display(), target.display())
-                });
+                return Err(e).with_context(|| format!("linking {} at {target}", copies[0]));
             }
         }
-        keep_newest(&target, &paths)?;
-        sync(&shard)?;
-        for p in &paths {
-            std::fs::remove_file(p).with_context(|| format!("removing {}", p.display()))?;
-            sync(parent(p)?)?;
-            step("removed a misplaced file")?;
+        keep_newest(&target, &copies)?;
+        sync(parent(&target)?.dir())?;
+        // Again, last thing before the copies go: the file kept is still the one linked, or
+        // one of its bytes.
+        agree(&copies[0], &target)?;
+        for c in &copies {
+            c.unlink().with_context(|| format!("removing {c}"))?;
+            sync(parent(c)?.dir())?;
+            step(dir, "removed a misplaced file")?;
         }
-        moved += paths.len() as u64;
+        moved += copies.len() as u64;
     }
     Ok(moved)
 }
 
 /// Remove the shards a cut left under their scratch name in `dir` ([`put_in_place`]), empty
 /// as they are until renamed.
-fn clear_scratch_shards(dir: &Path, pool: Pool) -> Result<()> {
-    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let e = e.with_context(|| format!("reading {}", dir.display()))?;
+fn clear_scratch_shards(dir: &Dir, pool: Pool) -> Result<()> {
+    each_in(dir, |at, e| {
         let scratch = e
-            .file_name()
+            .name()
             .to_str()
             .and_then(|n| n.strip_suffix(SCRATCH))
             .is_some_and(|n| pool.is_shard(n));
         if !scratch {
-            continue;
+            return Ok(());
         }
-        let path = e.path();
-        if real_dir(&path)?.is_none() {
-            bail!("{} is not a directory", path.display());
+        if e.kind() != Kind::Dir {
+            bail!("{at} is not a directory");
         }
-        std::fs::remove_dir(&path).with_context(|| format!("removing {}", path.display()))?;
-        step("removed a scratch shard")?;
-    }
-    Ok(())
+        at.rmdir().with_context(|| format!("removing {at}"))?;
+        step(dir, "removed a scratch shard")
+    })
 }
 
 /// Give `kept` the latest modification time of it and `copies`, the same blob or marker,
 /// and sync it: gc and quotas date a file by it, so the copy kept is as recent as any.
-fn keep_newest(kept: &Path, copies: &[PathBuf]) -> Result<()> {
-    let mtime = |p: &Path| {
-        std::fs::symlink_metadata(p)
-            .and_then(|m| m.modified())
-            .with_context(|| format!("looking at {}", p.display()))
-    };
-    let own = mtime(kept)?;
+fn keep_newest(kept: &At<'_>, copies: &[At<'_>]) -> Result<()> {
+    let own = stat(kept)?.modified();
     let mut newest = own;
     for c in copies {
-        newest = newest.max(mtime(c)?);
+        newest = newest.max(stat(c)?.modified());
     }
     // Its owner dates it through any descriptor, a blob read-only to all included.
-    let f = std::fs::File::open(kept).with_context(|| format!("opening {}", kept.display()))?;
+    let f = kept.open().with_context(|| format!("opening {kept}"))?;
     if newest > own {
         f.set_modified(newest)
-            .with_context(|| format!("dating {}", kept.display()))?;
+            .with_context(|| format!("dating {kept}"))?;
     }
-    f.sync_all()
-        .with_context(|| format!("syncing {}", kept.display()))
+    f.sync_all().with_context(|| format!("syncing {kept}"))
 }
 
 /// That the files at `a` and `b` are one, or hold the same bytes; nothing is chosen between
 /// two that differ.
-fn agree(a: &Path, b: &Path) -> Result<()> {
-    let (x, y) = (
-        std::fs::symlink_metadata(a).with_context(|| format!("looking at {}", a.display()))?,
-        std::fs::symlink_metadata(b).with_context(|| format!("looking at {}", b.display()))?,
-    );
-    if identity(&x) == identity(&y) || (y.is_file() && same_bytes(a, b)?) {
+fn agree(a: &At<'_>, b: &At<'_>) -> Result<()> {
+    let (x, y) = (stat(a)?, stat(b)?);
+    if x.same(&y) || (y.is_file() && same_bytes(a, b)?) {
         return Ok(());
     }
-    bail!(
-        "{} and {} differ; refusing to choose one",
-        a.display(),
-        b.display()
-    )
+    bail!("{a} and {b} differ; refusing to choose one")
 }
 
-/// Make `dir`, private until it has `want`, the mode and group of the directory it shards:
-/// the group the store is shared through comes with it.
-fn make_dir(dir: &Path, want: (u32, u32)) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
-    set_mode(dir, want)
-}
-
-/// Give the directory `dir` exactly `want`, a mode and a group, through a descriptor of it:
-/// the group first, as changing it may drop the setgid bit.
-fn set_mode(dir: &Path, (mode, gid): (u32, u32)) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let d = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dir)
-        .with_context(|| format!("opening {}", dir.display()))?;
-    std::os::unix::fs::fchown(&d, None, Some(gid))
-        .with_context(|| format!("giving {} group {gid}", dir.display()))?;
-    d.set_permissions(std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("setting the mode of {}", dir.display()))?;
-    let m = d.metadata()?;
-    if (m.mode() & 0o7777, m.gid()) != (mode, gid) {
-        bail!(
-            "{} has mode {:o} and group {}, not {mode:o} and {gid}: is its owner in that group?",
-            dir.display(),
-            m.mode() & 0o7777,
-            m.gid()
-        );
+/// Make the directory `at`, private until it has `want`, the mode and group of the directory
+/// it shards: the group the store is shared through comes with it.
+fn make_dir(at: &At<'_>, want: (u32, u32)) -> Result<Dir> {
+    let made =
+        (at.base().dir_or_create(at.rel(), 0o700)).with_context(|| format!("creating {at}"))?;
+    if !made.made_any() {
+        bail!("{at} was made by another process meanwhile");
     }
-    Ok(())
+    let dir = made.into_dir();
+    set_mode(&dir, want)?;
+    Ok(dir)
+}
+
+/// Give the directory `dir` exactly `want`, a mode and a group.
+fn set_mode(dir: &Dir, (mode, gid): (u32, u32)) -> Result<()> {
+    dir.chgrp_chmod(gid, mode).with_context(|| {
+        format!(
+            "giving {} mode {mode:o} and group {gid}",
+            dir.shown().display()
+        )
+    })
 }
 
 /// Link `from` at `to`, unless `to` is it already, or another file with the same bytes. A
 /// file with other bytes there is refused: nothing is replaced.
-fn link_once(from: &Path, to: &Path) -> Result<()> {
-    match std::fs::hard_link(from, to) {
+fn link_once(from: &At<'_>, to: &At<'_>) -> Result<()> {
+    match from.link(to) {
         Ok(()) => Ok(()),
+        // Synced as it is dated.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             agree(from, to)?;
-            keep_newest(to, &[from.to_path_buf()])?;
-            if identity(&std::fs::symlink_metadata(from)?)
-                != identity(&std::fs::symlink_metadata(to)?)
-            {
-                sync_file(to)?;
-            }
-            Ok(())
+            keep_newest(to, std::slice::from_ref(from))
         }
-        Err(e) => Err(e).with_context(|| format!("linking {} at {}", from.display(), to.display())),
+        Err(e) => Err(e).with_context(|| format!("linking {from} at {to}")),
     }
 }
 
 /// Whether the files at `a` and `b` hold the same bytes, read in full.
-fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
+fn same_bytes(a: &At<'_>, b: &At<'_>) -> Result<bool> {
     use std::io::Read;
-    let open =
-        |p: &Path| std::fs::File::open(p).with_context(|| format!("opening {}", p.display()));
+    let open = |at: &At<'_>| at.open().with_context(|| format!("opening {at}"));
     let (mut a, mut b) = (open(a)?, open(b)?);
     if a.metadata()?.len() != b.metadata()?.len() {
         return Ok(false);
@@ -844,65 +968,41 @@ fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-/// Exchange the directories `dir` and `side`, both real ones, in one rename.
-fn exchange(dir: &Path, side: &Path) -> Result<()> {
-    for d in [dir, side] {
-        real_dir(d)?.with_context(|| format!("{} is gone", d.display()))?;
-    }
-    let c = |p: &Path| {
-        std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
-            .with_context(|| format!("{} has a NUL in it", p.display()))
-    };
-    let (a, b) = (c(dir)?, c(side)?);
-    // SAFETY: both paths are NUL-terminated and outlive the call.
-    let r = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            a.as_ptr(),
-            libc::AT_FDCWD,
-            b.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if r != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("exchanging {} with {}", dir.display(), side.display()));
-    }
-    Ok(())
+fn sync(dir: &Dir) -> Result<()> {
+    dir.sync()
+        .with_context(|| format!("syncing {}", dir.shown().display()))
 }
 
-fn sync(dir: &Path) -> Result<()> {
-    std::fs::File::open(dir)
-        .and_then(|d| d.sync_all())
-        .with_context(|| format!("syncing {}", dir.display()))
-}
-
-fn sync_file(path: &Path) -> Result<()> {
-    std::fs::File::open(path)
-        .and_then(|f| f.sync_all())
-        .with_context(|| format!("syncing {}", path.display()))
-}
-
-/// A test's hook on each step of a change.
+/// Every step of a change: a test may set a hook at each, on the root changed.
 #[cfg(test)]
-type Step = Box<dyn FnMut(&str) -> Result<()>>;
+pub(crate) const STEPS: &[&str] = &[
+    "listed leases",
+    "resynced the layout",
+    "recorded migrating",
+    "made sibling",
+    "made shard",
+    "linked",
+    "synced sibling",
+    "exchanged",
+    "synced the exchange",
+    "removed an old link",
+    "removed the old tree",
+    "unmarked",
+    "synced unmarked",
+    "synced the store",
+    "recorded sharded",
+    "made scratch shard",
+    "removed a misplaced file",
+    "removed a scratch shard",
+];
 
-#[cfg(test)]
-thread_local! {
-    /// What [`step`] runs on this thread: a test stops the change at any of its steps.
-    static STEP: std::cell::RefCell<Option<Step>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// A step of a change done: where a test may cut it short.
-pub(crate) fn step(_what: &str) -> Result<()> {
+/// A step of a change done, in the store `dir` is of: where a test may cut it short.
+pub(crate) fn step(_dir: &Dir, _what: &str) -> Result<()> {
     #[cfg(test)]
-    return STEP.with(|s| match s.borrow_mut().as_mut() {
-        Some(f) => f(_what),
-        None => Ok(()),
-    });
-    #[cfg(not(test))]
+    {
+        assert!(STEPS.contains(&_what), "{_what} is in no list of steps");
+        layout::fire(_dir, _what)?;
+    }
     Ok(())
 }
 
@@ -910,6 +1010,9 @@ pub(crate) fn step(_what: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::Store;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vk_fs::Hooks;
 
     /// The store directory at `root`, for the layout functions.
     fn pin(root: &Path) -> vk_fs::Dir {
@@ -941,76 +1044,79 @@ mod tests {
     }
 
     fn run(roots: &[PathBuf]) -> Result<Vec<Changed>> {
+        run_on(roots, &Hooks::new())
+    }
+
+    fn run_on(roots: &[PathBuf], hooks: &Hooks) -> Result<Vec<Changed>> {
         migrate(&Selected {
             roots: &alone(roots),
             builtin: &nowhere(),
+            hooks: hooks.clone(),
         })
     }
 
     fn run_repair(roots: &[PathBuf]) -> Result<Vec<Changed>> {
+        repair_on(roots, &Hooks::new())
+    }
+
+    fn repair_on(roots: &[PathBuf], hooks: &Hooks) -> Result<Vec<Changed>> {
         repair(&Selected {
             roots: &alone(roots),
             builtin: &nowhere(),
+            hooks: hooks.clone(),
         })
+    }
+
+    /// Hooks telling `at` each step taken, numbered from 0; and the steps taken so far.
+    fn at_steps(
+        at: impl FnMut(usize, &str) -> std::io::Result<()> + Send + 'static,
+    ) -> (Hooks, Arc<AtomicUsize>) {
+        let hooks = Hooks::new();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let at = Arc::new(Mutex::new(at));
+        for what in STEPS {
+            let (taken, at) = (Arc::clone(&taken), Arc::clone(&at));
+            hooks.on(what, move || {
+                (at.lock().unwrap())(taken.fetch_add(1, Ordering::SeqCst), what)
+            });
+        }
+        (hooks, taken)
     }
 
     /// Run `f` with [`step`] failing at the step numbered `cut` (from 0), if any; return it
     /// with the steps taken.
-    fn cut_at<T>(cut: Option<usize>, f: impl FnOnce() -> T) -> (T, usize) {
-        let taken = std::rc::Rc::new(std::cell::Cell::new(0));
-        let count = std::rc::Rc::clone(&taken);
-        STEP.with(|s| {
-            *s.borrow_mut() = Some(Box::new(move |what: &str| {
-                let n = count.get();
-                count.set(n + 1);
-                match Some(n) == cut {
-                    true => bail!("injected cut at {n}, after {what}"),
-                    false => Ok(()),
-                }
-            }))
+    fn cut_at<T>(cut: Option<usize>, f: impl FnOnce(&Hooks) -> T) -> (T, usize) {
+        let (hooks, taken) = at_steps(move |n, what| match Some(n) == cut {
+            true => Err(std::io::Error::other(format!(
+                "injected cut at {n}, after {what}"
+            ))),
+            false => Ok(()),
         });
-        let r = f();
-        STEP.with(|s| *s.borrow_mut() = None);
-        (r, taken.get())
+        let r = f(&hooks);
+        (r, taken.load(Ordering::SeqCst))
     }
 
     /// Run `f` with [`step`] failing the first time it is told `what`.
-    fn cut_after<T>(what: &'static str, f: impl FnOnce() -> T) -> T {
-        let mut done = false;
-        STEP.with(|s| {
-            *s.borrow_mut() = Some(Box::new(move |w: &str| {
-                if w == what && !done {
-                    done = true;
-                    bail!("injected cut after {w}");
-                }
-                Ok(())
-            }))
+    fn cut_after<T>(what: &'static str, f: impl FnOnce(&Hooks) -> T) -> T {
+        let hooks = Hooks::new();
+        hooks.once(what, move || {
+            Err(std::io::Error::other(format!("injected cut after {what}")))
         });
-        let r = f();
-        STEP.with(|s| *s.borrow_mut() = None);
-        r
+        f(&hooks)
     }
 
     /// Run `f` with `then` run the first time [`step`] is told `what`.
     fn cut_after_with<T>(
         what: &'static str,
-        then: impl FnOnce() + 'static,
-        f: impl FnOnce() -> T,
+        then: impl FnOnce() + Send + 'static,
+        f: impl FnOnce(&Hooks) -> T,
     ) -> T {
-        let mut then = Some(then);
-        STEP.with(|s| {
-            *s.borrow_mut() = Some(Box::new(move |w: &str| {
-                if w == what
-                    && let Some(then) = then.take()
-                {
-                    then();
-                }
-                Ok(())
-            }))
+        let hooks = Hooks::new();
+        hooks.once(what, move || {
+            then();
+            Ok(())
         });
-        let r = f();
-        STEP.with(|s| *s.borrow_mut() = None);
-        r
+        f(&hooks)
     }
 
     /// What a fixture store holds, to find again once sharded.
@@ -1116,7 +1222,7 @@ mod tests {
             (roots, held)
         };
         let (roots, held) = fixture("all");
-        let (done, steps) = cut_at(None, || run(&roots));
+        let (done, steps) = cut_at(None, |h| run_on(&roots, h));
         // Four blobs, the manifest's among them, and three markers.
         assert_eq!(done.unwrap()[0].files, 7);
         for (root, held) in roots.iter().zip(&held) {
@@ -1125,7 +1231,7 @@ mod tests {
         assert!(steps > 20, "{steps} steps");
         for cut in 0..steps {
             let (roots, held) = fixture(&cut.to_string());
-            let (first, _) = cut_at(Some(cut), || run(&roots));
+            let (first, _) = cut_at(Some(cut), |h| run_on(&roots, h));
             let err = message(first);
             assert!(err.contains(&format!("injected cut at {cut}")), "{err}");
             for root in &roots {
@@ -1173,6 +1279,319 @@ mod tests {
         all
     }
 
+    /// Move the store at `root` to `moved` and put at `root` another: unsharded, with a blob,
+    /// a marker and a tree a change would remove.
+    fn displace(root: &Path, moved: &Path) {
+        std::fs::rename(root, moved).unwrap();
+        for d in [
+            "blobs/sha256",
+            "blobs/sha256+sharding",
+            "blobs/zstd",
+            "repos/app/blobs",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for (hex, body) in [("a", "decoy"), ("b", "other")] {
+            std::fs::write(root.join("blobs/sha256").join(hex.repeat(64)), body).unwrap();
+            std::fs::write(root.join("repos/app/blobs").join(hex.repeat(64)), b"").unwrap();
+        }
+    }
+
+    /// Two stores, one of them renamed away at any step of the change with another put at its
+    /// path: every store marked is finished in the directory it was opened in, the run fails
+    /// naming the path, and the other store there stays as it was put.
+    #[test]
+    fn a_store_displaced_at_any_step_is_finished_where_it_went() {
+        let fixture = |n: &str| {
+            let roots = [area(&format!("gone-{n}-a")), area(&format!("gone-{n}-b"))];
+            let held = roots.each_ref().map(|r| {
+                std::fs::create_dir(r.join(crate::LEASES_DIR)).unwrap();
+                unsharded(r)
+            });
+            (roots, held)
+        };
+        let (roots, _) = fixture("all");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let (hooks, _) = at_steps(move |_, what| {
+            told.lock().unwrap().push(what.to_string());
+            Ok(())
+        });
+        run_on(&roots, &hooks).unwrap();
+        let steps = std::mem::take(&mut *seen.lock().unwrap());
+        let mark = |nth: usize| {
+            let mut marks = (steps.iter().enumerate()).filter(|(_, s)| *s == "recorded migrating");
+            marks.nth(nth).unwrap().0
+        };
+        // The first and the last of each step: in the first store changed, and in the second.
+        let first_or_last =
+            |n: &usize| !steps[..*n].contains(&steps[*n]) || !steps[n + 1..].contains(&steps[*n]);
+        for cut in (0..steps.len()).filter(first_or_last) {
+            for gone in 0..2 {
+                let (roots, held) = fixture(&format!("{cut}-{gone}"));
+                let moved = area(&format!("gone-{cut}-{gone}-moved")).join("store");
+                let decoy = Arc::new(Mutex::new(Vec::new()));
+                let (from, to, put) = (roots[gone].clone(), moved.clone(), Arc::clone(&decoy));
+                let (hooks, _) = at_steps(move |n, _| {
+                    if n == cut {
+                        displace(&from, &to);
+                        *put.lock().unwrap() = snapshot(&from);
+                    }
+                    Ok(())
+                });
+                let err = message(run_on(&roots, &hooks));
+                let shown = roots[gone].display().to_string();
+                assert!(err.contains(&shown), "{cut}, {}: {err}", steps[cut]);
+                assert_eq!(snapshot(&roots[gone]), *decoy.lock().unwrap(), "{cut}");
+                for (n, held) in held.iter().enumerate() {
+                    let at = if n == gone { &moved } else { &roots[n] };
+                    // The run marks no store once it sees the other's path replaced.
+                    let marked = cut >= mark(n);
+                    match layout::recorded(&pin(at)).unwrap() {
+                        Some(Layout::Sharded) if marked => check(at, held),
+                        None if !marked => assert!(!Store::open(at).unwrap().unwrap().is_sharded()),
+                        l => panic!("store {n} is {l:?} after {cut}, {}", steps[cut]),
+                    }
+                }
+                for dir in roots.iter().chain([&moved]) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+
+    /// A repaired store renamed away at any step, another put at its path, is repaired in the
+    /// directory it was opened in; the run fails, and the other store stays as it was put.
+    #[test]
+    fn a_repair_displaced_at_any_step_is_finished_where_the_store_went() {
+        let root = area("repair-gone");
+        misplaced(&root);
+        let (done, steps) = cut_at(None, |h| repair_on(std::slice::from_ref(&root), h));
+        done.unwrap();
+        for cut in 0..steps {
+            let root = area(&format!("repair-gone-{cut}"));
+            let moved = area(&format!("repair-gone-{cut}-moved")).join("store");
+            let (hex, _) = misplaced(&root);
+            let decoy = Arc::new(Mutex::new(Vec::new()));
+            let (from, to, put) = (root.clone(), moved.clone(), Arc::clone(&decoy));
+            let (hooks, _) = at_steps(move |n, _| {
+                if n == cut {
+                    displace(&from, &to);
+                    *put.lock().unwrap() = snapshot(&from);
+                }
+                Ok(())
+            });
+            let err = message(repair_on(std::slice::from_ref(&root), &hooks));
+            assert!(err.contains(&root.display().to_string()), "{cut}: {err}");
+            assert_eq!(snapshot(&root), *decoy.lock().unwrap(), "{cut}");
+            gc(&moved).unwrap();
+            let store = Store::open(&moved).unwrap().unwrap();
+            assert_eq!(
+                store.get_blob(&hex).unwrap().as_deref(),
+                Some(&b"plain"[..])
+            );
+            assert!(store.repo_has_blob("app", &hex));
+            drop(store);
+            for dir in [&root, &moved] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// A path found replaced by the last look of a run fails it, though the run saw nothing.
+    #[test]
+    fn a_store_displaced_at_the_last_is_reported() {
+        let root = area("settled");
+        let _held = unsharded(&root);
+        let one = std::slice::from_ref(&root);
+        let mut stores = prepare_all(&Selected {
+            roots: &alone(one),
+            builtin: &nowhere(),
+            hooks: Hooks::new(),
+        })
+        .unwrap();
+        assert!(settle(&mut stores, Ok(Vec::new())).is_ok());
+        std::fs::rename(&root, area("settled-moved").join("store")).unwrap();
+        let err = message(settle(&mut stores, Ok(Vec::new())));
+        assert!(err.contains("no longer names"), "{err}");
+    }
+
+    /// The directory a pool is in, moved away with another put in its place, stops the change
+    /// where it is: nothing more of either tree goes, and the next run finishes once it is back.
+    #[test]
+    fn a_change_stops_at_a_directory_above_replaced() {
+        for (n, what) in ["synced sibling", "exchanged", "removed an old link"]
+            .into_iter()
+            .enumerate()
+        {
+            let root = area(&format!("above-{n}"));
+            let held = unsharded(&root);
+            let (blobs, stash) = (root.join("blobs"), root.join("stash"));
+            let (from, to) = (blobs.clone(), stash.clone());
+            let was = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&was);
+            let one = std::slice::from_ref(&root);
+            let err = message(cut_after_with(
+                what,
+                move || {
+                    std::fs::rename(&from, &to).unwrap();
+                    for d in ["sha256", "sha256+sharding", "zstd"] {
+                        std::fs::create_dir_all(from.join(d)).unwrap();
+                    }
+                    *seen.lock().unwrap() = snapshot(&to);
+                },
+                |h| run_on(one, h),
+            ));
+            assert!(err.contains("was replaced"), "{what}: {err}");
+            assert_eq!(snapshot(&stash), *was.lock().unwrap(), "{what}");
+            let recorded = layout::recorded(&pin(&root)).unwrap();
+            assert_eq!(recorded, Some(Layout::Migrating), "{what}");
+            std::fs::remove_dir_all(&blobs).unwrap();
+            std::fs::rename(&stash, &blobs).unwrap();
+            run(one).unwrap();
+            check(&root, &held);
+        }
+    }
+
+    /// A pool put in place of one already sharded keeps the store from being recorded sharded,
+    /// which would hide what it holds.
+    #[test]
+    fn a_pool_replaced_once_sharded_is_not_recorded_sharded() {
+        let root = area("replaced-after");
+        let held = unsharded(&root);
+        let (pool, stash) = (root.join("blobs/sha256"), root.join("stash"));
+        let (from, to) = (pool.clone(), stash.clone());
+        let one = std::slice::from_ref(&root);
+        let err = message(cut_after_with(
+            "synced unmarked",
+            move || {
+                std::fs::rename(&from, &to).unwrap();
+                std::fs::create_dir(&from).unwrap();
+                std::fs::write(from.join("a".repeat(64)), b"flat").unwrap();
+            },
+            |h| run_on(one, h),
+        ));
+        assert!(err.contains("was replaced"), "{err}");
+        let recorded = layout::recorded(&pin(&root)).unwrap();
+        assert_eq!(recorded, Some(Layout::Migrating));
+        std::fs::remove_dir_all(&pool).unwrap();
+        std::fs::rename(&stash, &pool).unwrap();
+        run(one).unwrap();
+        check(&root, &held);
+    }
+
+    /// A repair whose link was replaced by other bytes keeps the copy it linked.
+    #[test]
+    fn a_repair_keeps_the_copy_whose_link_was_replaced() {
+        let root = area("repair-relinked");
+        let store = Store::new(root.clone()).unwrap();
+        let hex = crate::sha256_hex_raw(b"plain");
+        store.put_blob(b"plain").unwrap();
+        drop(store);
+        let pool = root.join("blobs/sha256");
+        let (shard, out) = (pool.join(&hex[..2]).join(&hex), pool.join(&hex));
+        std::fs::rename(&shard, &out).unwrap();
+        let target = shard.clone();
+        let err = message(cut_after_with(
+            "linked",
+            move || {
+                std::fs::remove_file(&target).unwrap();
+                std::fs::write(&target, b"other").unwrap();
+            },
+            |h| repair_on(std::slice::from_ref(&root), h),
+        ));
+        assert!(err.contains("differ"), "{err}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"plain");
+    }
+
+    /// The name of a pool, or of the tree it is rebuilt in, bound to another directory or to a
+    /// link before or after the two are exchanged, stops the change: the store stays marked,
+    /// what was put there is not touched and no file of the pool is gone. Once the tree is
+    /// back at its name, the next run finishes.
+    #[test]
+    fn a_change_stops_at_a_tree_replaced_around_the_exchange() {
+        let pool = "blobs/sha256";
+        let side = "blobs/sha256+sharding";
+        for (n, (what, exchanged)) in [
+            ("made sibling", false),
+            ("linked", false),
+            ("synced sibling", false),
+            ("exchanged", true),
+            ("synced the exchange", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (m, name) in [pool, side].into_iter().enumerate() {
+                for link in [false, true] {
+                    let case = format!("{what}, {name}, link {link}");
+                    let root = area(&format!("rebound-{n}-{m}-{link}"));
+                    let held = unsharded(&root);
+                    let stash = root.join("stash");
+                    let elsewhere = area(&format!("rebound-{n}-{m}-{link}-elsewhere"));
+                    std::fs::write(elsewhere.join("kept"), b"kept").unwrap();
+                    let at = root.join(name);
+                    let (from, to, far) = (at.clone(), stash.clone(), elsewhere.clone());
+                    let one = std::slice::from_ref(&root);
+                    let err = message(cut_after_with(
+                        what,
+                        move || {
+                            std::fs::rename(&from, &to).unwrap();
+                            if link {
+                                std::os::unix::fs::symlink(&far, &from).unwrap();
+                            } else {
+                                std::fs::create_dir(&from).unwrap();
+                                std::fs::write(from.join("kept"), b"kept").unwrap();
+                            }
+                        },
+                        |h| run_on(one, h),
+                    ));
+                    assert!(err.contains("was replaced"), "{case}: {err}");
+                    assert_eq!(
+                        layout::recorded(&pin(&root)).unwrap(),
+                        Some(Layout::Migrating),
+                        "{case}"
+                    );
+                    assert_eq!(std::fs::read(at.join("kept")).unwrap(), b"kept", "{case}");
+                    assert_eq!(std::fs::read_dir(&at).unwrap().count(), 1, "{case}");
+                    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1, "{case}");
+                    // The tree the pool was: under its name, or its sibling's once exchanged.
+                    let was = if exchanged { side } else { pool };
+                    let was = if was == name {
+                        stash.clone()
+                    } else {
+                        root.join(was)
+                    };
+                    for (hex, body) in held.blobs.iter().skip(1) {
+                        assert_eq!(std::fs::read(was.join(hex)).unwrap(), *body, "{case}");
+                    }
+                    if link {
+                        std::fs::remove_file(&at).unwrap();
+                    } else {
+                        std::fs::remove_dir_all(&at).unwrap();
+                    }
+                    std::fs::rename(&stash, &at).unwrap();
+                    run(one).unwrap();
+                    check(&root, &held);
+                }
+            }
+        }
+    }
+
+    /// Two trees that both say they are the new one are neither removed.
+    #[test]
+    fn a_resumed_change_refuses_two_new_trees() {
+        let root = area("two-new");
+        unsharded(&root);
+        let one = std::slice::from_ref(&root);
+        assert!(message(cut_after("synced sibling", |h| run_on(one, h))).contains("injected"));
+        std::fs::write(root.join("blobs/sha256").join(EXCHANGED), b"").unwrap();
+        let before = snapshot(&root);
+        let err = message(run(one));
+        assert!(err.contains("both"), "{err}");
+        assert_eq!(snapshot(&root), before);
+    }
+
     /// A sharded store is left as it is; a new store is sharded, and migrating it does
     /// nothing either.
     #[test]
@@ -1206,11 +1625,13 @@ mod tests {
         let err = message(migrate(&Selected {
             roots: &alone(&both),
             builtin: &root,
+            hooks: Hooks::new(),
         }));
         assert!(err.contains("vk's own local cache"), "{err}");
         let err = message(repair(&Selected {
             roots: &alone(&both),
             builtin: &root,
+            hooks: Hooks::new(),
         }));
         assert!(err.contains("vk's own local cache"), "{err}");
         // One that cannot be looked at may be any store.
@@ -1219,6 +1640,7 @@ mod tests {
         let err = message(migrate(&Selected {
             roots: &alone(&both),
             builtin: &file.join("cache"),
+            hooks: Hooks::new(),
         }));
         assert!(err.contains("vk's own local cache"), "{err}");
         untouched("builtin");
@@ -1251,11 +1673,13 @@ mod tests {
         let sel = Selected {
             roots: &by_config,
             builtin: &nowhere(),
+            hooks: Hooks::new(),
         };
         assert!(message(migrate(&sel)).contains("on trial"));
         let artifacts_only = Selected {
             roots: &by_config[1..],
             builtin: &nowhere(),
+            hooks: Hooks::new(),
         };
         assert!(message(migrate(&artifacts_only)).contains("on trial"));
         assert!(message(run(std::slice::from_ref(&registry))).contains("on trial"));
@@ -1342,7 +1766,7 @@ mod tests {
         let root = area("resumed");
         let held = unsharded(&root);
         let one = std::slice::from_ref(&root);
-        assert!(message(cut_after("made sibling", || run(one))).contains("injected"));
+        assert!(message(cut_after("made sibling", |h| run_on(one, h))).contains("injected"));
         let hex = crate::sha256_hex_raw(b"plain");
         let side = root.join("blobs/sha256+sharding");
         std::fs::create_dir_all(side.join(&hex[..2])).unwrap();
@@ -1366,7 +1790,7 @@ mod tests {
         let root = area("links");
         let held = unsharded(&root);
         let one = std::slice::from_ref(&root);
-        assert!(message(cut_after("exchanged", || run(one))).contains("injected"));
+        assert!(message(cut_after("exchanged", |h| run_on(one, h))).contains("injected"));
         let pool = root.join("blobs/sha256");
         let side = root.join("blobs/sha256+sharding");
         let hex = crate::sha256_hex_raw(b"plain");
@@ -1386,7 +1810,7 @@ mod tests {
         let root = area("links-mark");
         let held = unsharded(&root);
         let one = std::slice::from_ref(&root);
-        assert!(message(cut_after("made sibling", || run(one))).contains("injected"));
+        assert!(message(cut_after("made sibling", |h| run_on(one, h))).contains("injected"));
         let outside = area("links-mark-outside").join("made");
         let mark = root.join("blobs/sha256+sharding").join(EXCHANGED);
         std::os::unix::fs::symlink(&outside, &mark).unwrap();
@@ -1405,7 +1829,7 @@ mod tests {
         let root = area("meanwhile");
         let held = unsharded(&root);
         let one = std::slice::from_ref(&root);
-        assert!(message(cut_after("exchanged", || run(one))).contains("injected"));
+        assert!(message(cut_after("exchanged", |h| run_on(one, h))).contains("injected"));
         let late = crate::sha256_hex_raw(b"late");
         std::fs::write(root.join("blobs/sha256").join(&late), b"late").unwrap();
         run(one).unwrap();
@@ -1428,6 +1852,17 @@ mod tests {
         std::fs::create_dir(root.join(crate::artifacts::dirs::DIR_LOCKS)).unwrap();
         let err = message(Store::open(&root).map(|_| ()));
         assert!(err.contains("migrate-layout --config"), "{err}");
+
+        // `status` of a registry says so of its artifact store too.
+        let image = area("hint-image");
+        drop(Store::new(image.clone()).unwrap());
+        let status = |artifacts| {
+            crate::status_with("vk-registry", image.clone(), Default::default(), artifacts)
+        };
+        let err = message(status(Some(&root)));
+        assert!(err.contains("migrate-layout --config"), "{err}");
+        status(Some(&image)).unwrap();
+        status(None).unwrap();
     }
 
     /// A repair keeps the latest date of the copies of a blob, refuses one of other bytes
@@ -1476,7 +1911,7 @@ mod tests {
             move || {
                 std::fs::write(&after, b"OTHER").unwrap();
             },
-            || run_repair(std::slice::from_ref(&root)),
+            |h| repair_on(std::slice::from_ref(&root), h),
         ));
         assert!(err.contains("differ"), "{err}");
         assert_eq!(std::fs::read(&misplaced).unwrap(), b"other");
@@ -1505,7 +1940,7 @@ mod tests {
     /// from before wrote meanwhile.
     #[test]
     fn shards_keep_the_mode_of_their_directory() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         // Another group of this user's than its parent's, if it has one.
         let shared = |root: &Path| {
             let pool = root.join("blobs/sha256");
@@ -1545,7 +1980,7 @@ mod tests {
         unsharded(&root);
         let (pool, gid) = shared(&root);
         let one = std::slice::from_ref(&root);
-        assert!(message(cut_after("made sibling", || run(one))).contains("injected"));
+        assert!(message(cut_after("made sibling", |h| run_on(one, h))).contains("injected"));
         let side = root.join("blobs/sha256+sharding");
         std::fs::set_permissions(&side, std::fs::Permissions::from_mode(0o700)).unwrap();
         run(one).unwrap();
@@ -1553,7 +1988,9 @@ mod tests {
         check_mode(&[pool.clone(), pool.join(&hex[..2])], gid);
 
         let shard = unsharded_write(&pool);
-        assert!(message(cut_after("made scratch shard", || run_repair(one))).contains("injected"));
+        assert!(
+            message(cut_after("made scratch shard", |h| repair_on(one, h))).contains("injected")
+        );
         assert!(!shard.exists());
         assert_eq!(run_repair(one).unwrap()[0].files, 1);
         check_mode(std::slice::from_ref(&shard), gid);
@@ -1563,7 +2000,7 @@ mod tests {
         unsharded(&root);
         let (pool, gid) = shared(&root);
         let one = std::slice::from_ref(&root);
-        assert!(message(cut_after("exchanged", || run(one))).contains("injected"));
+        assert!(message(cut_after("exchanged", |h| run_on(one, h))).contains("injected"));
         let shard = unsharded_write(&pool);
         run(one).unwrap();
         check_mode(&[pool, shard], gid);
@@ -1580,7 +2017,7 @@ mod tests {
         drop(store);
         let late = crate::sha256_hex_raw(b"late");
         std::fs::write(roots[1].join("blobs/sha256").join(&late), b"late").unwrap();
-        let err = message(cut_after("recorded sharded", || run(&roots)));
+        let err = message(cut_after("recorded sharded", |h| run_on(&roots, h)));
         assert!(err.contains("injected"), "{err}");
         assert_eq!(
             layout::recorded(&pin(&roots[0])).unwrap(),
@@ -1600,7 +2037,7 @@ mod tests {
     fn a_resumed_change_of_two_stores_shards_what_was_written_to_the_first() {
         let roots = [area("partner-a"), area("partner-b")];
         let held = roots.each_ref().map(|r| unsharded(r));
-        assert!(message(cut_after("recorded sharded", || run(&roots))).contains("injected"));
+        assert!(message(cut_after("recorded sharded", |h| run_on(&roots, h))).contains("injected"));
         assert_eq!(
             layout::recorded(&pin(&roots[0])).unwrap(),
             Some(Layout::Sharded)
@@ -1650,10 +2087,12 @@ mod tests {
             let sel = Selected {
                 roots: &roots,
                 builtin: &image,
+                hooks: Hooks::new(),
             };
             let alone = Selected {
                 roots: &roots[..1],
                 builtin: &image,
+                hooks: Hooks::new(),
             };
             let cache = || {
                 let mut there = snapshot(&image);
@@ -1727,7 +2166,7 @@ mod tests {
         let pool = root.join("blobs/sha256");
         assert!(message(gc(&root)).contains("not where the store's layout puts it"));
         let one = std::slice::from_ref(&root);
-        let (changed, steps) = cut_at(None, || run_repair(one));
+        let (changed, steps) = cut_at(None, |h| repair_on(one, h));
         assert_eq!(changed.unwrap()[0].files, 3);
         let store = Store::open(&root).unwrap().unwrap();
         assert_eq!(
@@ -1748,7 +2187,7 @@ mod tests {
             let root = area(&format!("repair-cut-{cut}"));
             let (hex, _) = misplaced(&root);
             let one = std::slice::from_ref(&root);
-            let err = message(cut_at(Some(cut), || run_repair(one)).0);
+            let err = message(cut_at(Some(cut), |h| repair_on(one, h)).0);
             assert!(err.contains(&format!("injected cut at {cut}")), "{err}");
             run_repair(one).unwrap();
             gc(&root).unwrap();
@@ -1801,16 +2240,12 @@ mod tests {
         let kept = store.lease(&lock).unwrap();
         let mut released = Some(store.lease(&lock).unwrap());
         drop(lock);
-        STEP.with(|s| {
-            *s.borrow_mut() = Some(Box::new(move |what: &str| {
-                if what == "listed leases" {
-                    drop(released.take());
-                }
-                Ok(())
-            }))
+        let hooks = Hooks::new();
+        hooks.on("listed leases", move || {
+            drop(released.take());
+            Ok(())
         });
-        let live = crate::live_leases(&pin(&root));
-        STEP.with(|s| *s.borrow_mut() = None);
+        let live = crate::live_leases(&pin(&root).with_hooks(hooks));
         assert_eq!(live.unwrap(), 1);
         drop(kept);
         assert_eq!(crate::live_leases(&pin(&root)).unwrap(), 0);

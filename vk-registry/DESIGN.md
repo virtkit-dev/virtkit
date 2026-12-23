@@ -106,8 +106,8 @@ socket and what `hub/` holds are opened below that directory too when kept in th
 artifact store checks, on the directories opened, that neither store is in the other, and
 syncs the directories its root is in by going up from it. An update's trial and hand-over
 (`hub/releases/`, the check that a release reads the store, the identity of a Unix socket
-handed over), the hint naming the `migrate-layout` command to run and `migrate-layout`
-itself still go by the root's path.
+handed over) and the hint naming the `migrate-layout` command to run still go by the root's
+path.
 
 `store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
 image or `[artifacts]` store is refused before either is opened, and again as opened, and
@@ -148,7 +148,14 @@ other bytes where a blob goes is refused, never replaced; one of the same bytes 
 for a run before's. `.layout` says `migrating-v1` from the first change to the last; a run
 cut short is finished by the next, and the store opens only then. A store of the same run
 already sharded meanwhile gets back into its shards what a release from before wrote to it
-since. Going back is restoring the backup, or, for a cache, removing it. `--repair` puts
+since. Every root is opened, and locked, before any is changed, and all of a run is below the
+directories opened. A run that finds the path of one naming another directory marks no
+further store, finishes those marked in the directories it opened, and then fails naming the
+path; `--repair` finishes and fails alike. Both trees of an exchange are held throughout and
+their names, from the root down, checked before it, after it and before each file of the
+old tree goes; a pool is checked again before the store is recorded sharded: a name bound to
+anything else stops the run at once, the store still marked. Going back is restoring
+the backup, or, for a cache, removing it. `--repair` puts
 back into its shard each blob and marker a sharded store holds outside it, once every copy
 of one digest agrees: gc refuses to sweep past such a blob, a repository delete past such a
 marker, and each names the command.
