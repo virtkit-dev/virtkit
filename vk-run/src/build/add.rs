@@ -620,6 +620,8 @@ async fn get(
         hops.push(url.to_string());
         let addrs = routable_addrs(&host, port, loopback).await?;
         let client = reqwest::Client::builder()
+            // Without a User-Agent, some sites return HTML with HTTP 200.
+            .user_agent(concat!("virtkit/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(120))
@@ -1203,6 +1205,31 @@ mod tests {
         host_allowed(&reqwest::Url::parse(url).unwrap(), &layers)
             .err()
             .map(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn a_download_names_virtkit_as_its_client() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                let mut b = [0u8; 1];
+                s.read_exact(&mut b).unwrap();
+                req.push(b[0]);
+            }
+            s.write_all(&ok(b"a")).unwrap();
+            String::from_utf8(req).unwrap().to_ascii_lowercase()
+        });
+        crate::blockrt::block_on(get(&url, &[Egress::AllowAll], true, &test_cache())).unwrap();
+        let asked = asked.join().unwrap();
+        let want = concat!(
+            "\r\nuser-agent: virtkit/",
+            env!("CARGO_PKG_VERSION"),
+            "\r\n"
+        );
+        assert!(asked.contains(want), "{asked}");
     }
 
     #[test]
