@@ -6438,6 +6438,7 @@ async fn a_job_token_carries_job_claims_only_for_a_registry_taking_them() {
         let mut body = bound_body(n, 42, "group/project", 600);
         body["spec"]["sources"]["protected"] = json!(protected);
         body["spec"]["sources"]["ref_type_unknown"] = json!(unknown);
+        body["spec"]["job"]["pipeline_source"] = json!("push");
         body
     };
     let mut token_of = async |body: Value| {
@@ -6458,6 +6459,7 @@ async fn a_job_token_carries_job_claims_only_for_a_registry_taking_them() {
         hostname: "reg-1".into(),
         tokens: true,
         job_claims: true,
+        pipeline_sources: true,
         ..vk_hub_proto::registry::Inventory::default()
     };
     let write = crate::store::RegistryWrite::Inventory(inventory.clone());
@@ -6477,6 +6479,7 @@ async fn a_job_token_carries_job_claims_only_for_a_registry_taking_them() {
             before_sha: None,
             protected: true,
             pipeline: 902,
+            source: Some("push".into()),
             job_id: 2,
             job_name: "test".into(),
         }
@@ -6511,6 +6514,57 @@ async fn a_job_token_carries_job_claims_only_for_a_registry_taking_them() {
         .record_registry(&registry, write, now_secs())
         .unwrap();
     assert!(token_of(body(8, None, Some(false))).await.ci.is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Include the source reported by the relay only for registries that accept it.
+/// Older registries would reject the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_token_names_its_pipeline_s_source_only_for_a_registry_taking_it() {
+    let dir = scratch("token-source");
+    let (addr, hub) = start_jobs(&dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
+    let mut node = ready_node(addr, &hub, 16384 * 8).await;
+    let mut inventory = hub.db.node(&node.id).unwrap().unwrap().inventory.unwrap();
+    inventory.registry = Some(super::tokens::REGISTRY_URL.into());
+    inventory.job_tokens = true;
+    hub.db
+        .record_inventory(&node.id, inventory, true, now_secs())
+        .unwrap();
+    for (n, taken, said, source) in [
+        (1, false, "push", None),
+        (2, true, "push", Some("push")),
+        (3, true, "Not a source", None),
+    ] {
+        let inventory = vk_hub_proto::registry::Inventory {
+            hostname: "reg-1".into(),
+            tokens: true,
+            job_claims: true,
+            pipeline_sources: taken,
+            ..vk_hub_proto::registry::Inventory::default()
+        };
+        let write = crate::store::RegistryWrite::Inventory(inventory);
+        hub.db
+            .record_registry(&registry, write, now_secs())
+            .unwrap();
+        let mut body = bound_body(n, 42, "group/project", 600);
+        body["spec"]["job"]["pipeline_source"] = json!(said);
+        let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+        assert_eq!(resp.status, 201, "{resp:?}");
+        let HubJobMsg::Start(start) = node.job().await else {
+            panic!("expected a start");
+        };
+        let access = start.registry.expect("a registry token");
+        let keys = (hub.db.registry(&registry).unwrap().unwrap().desired)
+            .unwrap()
+            .token_keys
+            .unwrap();
+        let claims = vk_peer::token::verify(&access.token, &keys, &registry, now_secs()).unwrap();
+        let ci = claims.ci.expect("the job's claims");
+        assert_eq!(ci.source.as_deref(), source, "{said}, taken: {taken}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

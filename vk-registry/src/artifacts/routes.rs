@@ -200,9 +200,12 @@ pub(crate) async fn route(
     let Some(artifacts) = store.artifacts().cloned() else {
         return Ok(not_found());
     };
-    let Some(ci) = token.and_then(|c| c.ci.clone()) else {
+    let Some(mut ci) = token.and_then(|c| c.ci.clone()) else {
         return Ok(denied("the artifact routes take a placed job's token"));
     };
+    // Exports and publications record this identity. Older releases cannot read a record that
+    // includes the source.
+    ci.source = None;
     let dirs: Vec<_> = token.map(|c| c.dirs.clone()).unwrap_or_default();
     let method = req.method().clone();
     if path == REVOKE_PATH {

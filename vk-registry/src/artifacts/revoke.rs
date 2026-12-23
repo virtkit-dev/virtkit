@@ -375,6 +375,7 @@ mod tests {
             before_sha: None,
             protected: true,
             pipeline,
+            source: None,
             job_id: pipeline * 10,
             job_name: "build".into(),
         }

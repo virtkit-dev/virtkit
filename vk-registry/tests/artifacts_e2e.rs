@@ -11,7 +11,8 @@ use sha2::Digest;
 use vk_hub_proto::token::{CiClaims, Claims, DirGrant, Grant};
 use vk_peer::token::Signer;
 use vk_registry::accounts::{Action, EmailUpdate, Scope};
-use vk_registry::artifacts::dirs::Directory;
+use vk_registry::artifacts::dirs::{Directory, Resolved};
+use vk_registry::artifacts::dist::listing::provenance_of;
 use vk_registry::artifacts::objects::{
     self, Entry, Kind, MANIFEST, ObjectRef, Provenance, Retention, Source,
 };
@@ -66,6 +67,7 @@ fn ci(pipeline: u64) -> CiClaims {
         before_sha: None,
         protected: false,
         pipeline,
+        source: None,
         job_id: 1,
         job_name: "build".into(),
     }
@@ -3224,14 +3226,17 @@ async fn seal(
 async fn a_job_seals_reads_and_publishes_an_export() {
     let _ = vk_tls::install_default();
     let dir = tmp("exports");
-    let (state, signer, _) = open_state(&dir);
+    let (state, signer, a) = open_state(&dir);
     let url = spawn(state);
     let http = reqwest::Client::new();
     let grants = vec![dir_grant("release:iso/main/", None)];
     let job = |pipeline: u64| {
         token(
             &signer,
-            Some(branch_ci(pipeline, "main", false)),
+            Some(CiClaims {
+                source: Some("push".into()),
+                ..branch_ci(pipeline, "main", false)
+            }),
             grants.clone(),
         )
     };
@@ -3300,6 +3305,30 @@ async fn a_job_seals_reads_and_publishes_an_export() {
     assert_eq!(status, 200, "{body}");
     let (status, bytes) = read(&http, &url, &build, "release:iso/main/a.iso").await;
     assert_eq!((status, bytes.as_slice()), (200, b"the image".as_slice()));
+
+    // The stored records omit the token's pipeline source, which older releases cannot read.
+    let recorded = branch_ci(100, "main", false);
+    let export = Directory::Export {
+        gitlab: GITLAB.into(),
+        project_id: 7,
+        pipeline: 100,
+        id,
+    };
+    assert_eq!(a.export(&export).unwrap().unwrap().sealer, recorded);
+    let release = Directory::Publish {
+        root: "release".into(),
+        top: "iso".into(),
+    };
+    let (_, record) = a.current(&release).unwrap().unwrap();
+    let Some((Resolved::File(entry), _)) = a.resolve(&record.current, "main/a.iso").unwrap() else {
+        panic!("main/a.iso is not a published file");
+    };
+    let provenance = provenance_of(&a, &entry.set).unwrap();
+    assert_eq!(provenance.published.as_ref(), Some(&recorded));
+    let Source::Export { sealer, .. } = &provenance.sources["main/a.iso"] else {
+        panic!("{provenance:?}");
+    };
+    assert_eq!(**sealer, recorded);
 }
 
 /// A parent pipeline hands its children a delegation that reads one of its exports: a child

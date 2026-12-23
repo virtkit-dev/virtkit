@@ -7498,7 +7498,7 @@ impl Authz<'_> {
 enum OwnedAuthz {
     NoScopes,
     Accounts(accounts::Principal),
-    Token(vk_hub_proto::token::Claims),
+    Token(Box<vk_hub_proto::token::Claims>),
 }
 
 impl OwnedAuthz {
@@ -7506,7 +7506,7 @@ impl OwnedAuthz {
         match authz {
             Authz::NoScopes => OwnedAuthz::NoScopes,
             Authz::Accounts(p) => OwnedAuthz::Accounts((*p).clone()),
-            Authz::Token(c) => OwnedAuthz::Token((*c).clone()),
+            Authz::Token(c) => OwnedAuthz::Token(Box::new((*c).clone())),
         }
     }
 

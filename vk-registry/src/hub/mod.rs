@@ -1590,6 +1590,7 @@ impl Link {
             tokens: self.ctx.settings.tokens,
             revokes_subjects: true,
             job_claims: true,
+            pipeline_sources: true,
             artifacts: self.state.store.artifacts().is_some(),
             delegations: self.state.store.artifacts().is_some(),
             handoffs: self.state.store.artifacts().is_some(),
@@ -4214,7 +4215,7 @@ mod tests {
         };
         let link = open_link(&root, settings.clone());
         assert!(link.inventory().revokes_subjects);
-        assert!(link.inventory().job_claims);
+        assert!(link.inventory().job_claims && link.inventory().pipeline_sources);
         assert!(!link.inventory().artifacts, "no [artifacts]");
         let node = |n: u8| format!("node:{}", n.to_string().repeat(32));
         link.apply_desired(DesiredState {

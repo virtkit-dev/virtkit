@@ -1292,6 +1292,7 @@ pub(crate) mod tests {
             before_sha: None,
             protected: true,
             pipeline: 100,
+            source: None,
             job_id: 1000,
             job_name: "build".into(),
         }

@@ -172,6 +172,12 @@ impl RegistryRow {
             && self.inventory.as_ref().is_some_and(|i| i.job_claims)
     }
 
+    /// Whether the current session advertises support for both job identity and the pipeline
+    /// source in tokens.
+    pub fn takes_pipeline_sources(&self) -> bool {
+        self.takes_job_claims() && self.inventory.as_ref().is_some_and(|i| i.pipeline_sources)
+    }
+
     /// Whether it could be the hub's artifact registry with none named: it takes tokens at a
     /// bound URL and has said it serves an artifact store. It counts from its last inventory,
     /// whichever session sent it, so one restarting is no less a candidate meanwhile.

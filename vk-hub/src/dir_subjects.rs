@@ -116,6 +116,7 @@ fn too_large(job: &DirJob, dirs: &[DirGrant], handoff: Option<&Handoff>) -> bool
             before_sha: None,
             protected: job.protected,
             pipeline: 1,
+            source: job.pipeline_source.clone(),
             job_id: 1,
             job_name: job.job_name.clone(),
         }),

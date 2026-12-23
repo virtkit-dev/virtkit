@@ -118,6 +118,7 @@ fn token_of(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut Claims)) ->
             before_sha: None,
             protected: false,
             pipeline,
+            source: None,
             job_id: pipeline * 10,
             job_name: "build".into(),
         }),

@@ -492,7 +492,7 @@ impl MintCtx {
         if dirs.is_empty() {
             return Ok(dirs);
         }
-        if !ci_claims(id, ci).is_some_and(|c| c.sha.is_some()) {
+        if !ci_claims(id, ci, false).is_some_and(|c| c.sha.is_some()) {
             return Err(
                 "the hub's [[subject]] tables grant it directories, but its pipeline, job, ref \
                  or commit does not identify it in a token"
@@ -517,7 +517,7 @@ impl MintCtx {
             return Ok(None);
         };
         let handoff = crate::dirs::handoff(&self.subjects, &crate::dirs::DirJob::of(id, ci))?;
-        if handoff.is_some() && !ci_claims(id, ci).is_some_and(|c| c.sha.is_some()) {
+        if handoff.is_some() && !ci_claims(id, ci, false).is_some_and(|c| c.sha.is_some()) {
             return Err(
                 "the hub's handoff rules name it, but its pipeline, job, ref or commit does \
                  not identify it in a token"
@@ -598,7 +598,8 @@ impl MintCtx {
             iat: now,
             exp: now,
             grants: crate::store::resolve(namespaces, &claims).grants,
-            ci: (self.instance_ids.get(gitlab)).and_then(|instance| ci_claims(instance, ci)),
+            ci: (self.instance_ids.get(gitlab))
+                .and_then(|instance| ci_claims(instance, ci, reg.takes_pipeline_sources())),
             dirs: dirs.to_vec(),
         };
         with.fits()
@@ -702,6 +703,7 @@ pub fn for_job(
             .get(gitlab.as_str())
             .filter(|_| row.takes_job_claims())
             .map(String::as_str),
+        sources: row.takes_pipeline_sources(),
         dirs: if taken { dirs } else { &[] },
         space: route.is_some(),
         handoff: handoff.filter(|_| taken),
@@ -783,6 +785,9 @@ struct MintTarget<'a> {
     /// The enrollment ID of the job's GitLab instance, when the registry takes a job's claims
     /// ([`vk_hub_proto::registry::Inventory::job_claims`]).
     instance: Option<&'a str>,
+    /// Whether the registry takes the source of the job's pipeline in those claims
+    /// ([`vk_hub_proto::registry::Inventory::pipeline_sources`]).
+    sources: bool,
     /// The job's directory grants, when its node reaches the artifact registry.
     dirs: &'a [DirGrant],
     /// Whether the job gets its pipeline's space ([`JobRegistry::space`]): its node reaches
@@ -824,6 +829,7 @@ fn mint_for_job(
         build_cache,
         media,
         instance,
+        sources,
         dirs,
         space,
         handoff,
@@ -853,7 +859,7 @@ fn mint_for_job(
         iat: now,
         exp: now.saturating_add(ttl),
         grants: resolved.grants,
-        ci: instance.and_then(|id| ci_claims(id, ci)),
+        ci: instance.and_then(|id| ci_claims(id, ci, sources)),
         dirs: Vec::new(),
     };
     // Directory grants and a part in handoffs that fit no token, even one of their own: the
@@ -900,7 +906,8 @@ fn mint_for_job(
             let key = signing_key(&ctx.keys, row)
                 .and_then(|k| ctx.signers.get(&k.public.kid))
                 .ok_or_else(|| anyhow!("registry {id} has no token-signing key loaded"))?;
-            let ci = (ctx.instance_ids.get(gitlab)).and_then(|instance| ci_claims(instance, ci));
+            let ci = (ctx.instance_ids.get(gitlab))
+                .and_then(|instance| ci_claims(instance, ci, row.takes_pipeline_sources()));
             match ci {
                 Some(ci) => {
                     let with = Claims {
@@ -1070,7 +1077,12 @@ fn mint_for_job(
 
 /// Identify the relay's job by GitLab enrollment ID and include only full commit hashes.
 /// Log and omit invalid job claims so the job can still receive a token.
-pub(crate) fn ci_claims(gitlab: &str, ci: &vk_hub_proto::job::CiJob) -> Option<CiClaims> {
+/// Include the pipeline source only when `sources` indicates registry support.
+pub(crate) fn ci_claims(
+    gitlab: &str,
+    ci: &vk_hub_proto::job::CiJob,
+    sources: bool,
+) -> Option<CiClaims> {
     let commit =
         |sha: &str| crate::client::commit(sha).filter(|c| vk_hub_proto::token::full_commit(c));
     let claims = CiClaims {
@@ -1083,6 +1095,8 @@ pub(crate) fn ci_claims(gitlab: &str, ci: &vk_hub_proto::job::CiJob) -> Option<C
         before_sha: commit(&ci.sources.before_sha).filter(|c| vk_hub_proto::token::real_commit(c)),
         protected: ci.sources.protected == Some(true),
         pipeline: ci.job.pipeline_id,
+        source: (ci.job.pipeline_source.clone())
+            .filter(|s| sources && vk_hub_proto::job::valid_pipeline_source(s)),
         job_id: ci.job.id,
         job_name: ci.job.name.clone(),
     };

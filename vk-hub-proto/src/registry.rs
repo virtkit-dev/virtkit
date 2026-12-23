@@ -183,6 +183,11 @@ pub struct Inventory {
     /// [`Claims::dirs`]: crate::token::Claims::dirs
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job_claims: bool,
+    /// Whether the registry accepts [`CiClaims::source`](crate::token::CiClaims::source).
+    /// Older registries reject a token that names a source, so the hub adds the source only if
+    /// the registry advertises support.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pipeline_sources: bool,
     /// Whether the registry serves `[artifacts]` under `/artifacts/`, including publication
     /// batches. A registry can accept job claims without serving artifacts. Older registries
     /// omit this flag.
@@ -1079,6 +1084,7 @@ mod tests {
                 tokens: false,
                 revokes_subjects: false,
                 job_claims: false,
+                pipeline_sources: false,
                 artifacts: false,
                 delegations: false,
                 handoffs: false,

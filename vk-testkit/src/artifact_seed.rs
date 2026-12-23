@@ -50,6 +50,7 @@ pub fn run(s: &Seed) -> Result<u8> {
         before_sha: None,
         protected: false,
         pipeline: s.pipeline,
+        source: None,
         job_id: s.pipeline * 10,
         job_name: "seed".into(),
     };
