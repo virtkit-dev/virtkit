@@ -9,3 +9,4 @@
 FROM iso:ubuntu.iso@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
     --kernel=/casper/vmlinuz --initrd=/casper/initrd --append="autoinstall" \
     --seed=seed --seed-label=CIDATA
+RUN apt-get --version

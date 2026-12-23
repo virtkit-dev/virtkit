@@ -1394,6 +1394,8 @@ It requires systemd and a kernel with vsock. No preinstalled guest agent or netw
 FROM iso:debian.iso@sha256:<digest> \
     --kernel=/install.amd/vmlinuz --initrd=/install.amd/initrd.gz \
     --append="auto=true priority=critical" --initrd-dir=d-i
+COPY setup.sh /usr/local/sbin/
+RUN /usr/local/sbin/setup.sh
 ```
 
 ```sh
@@ -1441,8 +1443,9 @@ Server stages.
 - The installer has no network. Use an ISO that holds every package it installs, not a netinst.
   After 10 minutes without console or disk progress, vk fails the build and shows the last
   console lines.
-- Changes to the ISO digest, kernel or initrd paths, kernel arguments, injected files or
-  seed label change the install key. Changing firmware alone reuses the install.
+- Prefer `RUN` to installer hooks to cache changes separately. The install key covers the
+  ISO digest, kernel and initrd paths, kernel arguments, injected files and seed label.
+  Changing only the firmware reuses the installation.
 - vk boots without the installer and waits for systemd before shutting down. It warns
   about failed units and lists pending units after 2 minutes without progress, for example
   while waiting for input or a network. Either way, vk can still cache the base.
@@ -1454,7 +1457,22 @@ Server stages.
   installer can prepare a UEFI disk without booting under UEFI itself. Set `disk=<size>`
   (default 40G) larger than the ISO so installers that choose the largest disk pick the
   target. Both `disk` and `mem` affect the install cache key.
-- vk shares the installed base through the same build cache registry as Windows.
+- Each `RUN` or `COPY` produces a cached qcow2 layer. On a cache miss, vk boots an overlay,
+  runs the step as root and shuts down. Steps can start before the system finishes booting.
+  A step must not restart or power off the guest.
+- `RUN` has no network unless you specify `--network=default`. The system must then configure
+  its interface by DHCP. If no default route appears within 2 minutes, vk warns and runs
+  the step anyway.
+- `ENV` applies to later `RUN` steps without changing the installed environment. vk honours
+  `WORKDIR` and `SHELL` and records `CMD` in the bundle. It rejects every other instruction
+  (`USER`, `ARG`, `ADD`, `ENTRYPOINT`, `LABEL`, `EXPOSE`, `VOLUME`, `HEALTHCHECK`, `STOPSIGNAL`,
+  `ONBUILD`), `RUN --mount` and `--security`, and `COPY --from`, `--chown`, `--chmod`, `--link`
+  and `--exclude`.
+- `COPY` accepts files and directories from the build context, honours `.dockerignore` and
+  takes no wildcards. Copied files belong to root and retain only the executable bit.
+  `COPY` skips empty directories, follows file symlinks and rejects directory symlinks
+  inside a copied tree. End the destination with `/` to copy a file into an existing directory.
+- vk shares the installed base and layers through the same build cache registry as Windows.
   `vk build --reinstall` repeats the installation. Use `vk run` to boot the bundle and
   `vk exec` to run commands. Compose services, CI jobs, `vk cp` and `vk snapshot` are unsupported.
 

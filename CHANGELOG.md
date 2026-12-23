@@ -7,8 +7,9 @@ All notable changes to virtkit will be documented in this file.
 ### Added
 
 - **`vk build` can install Linux from an ISO.** Use `FROM iso:` to automate the
-  installation and reuse the cached system. It boots its own kernel through BIOS
-  or UEFI and supports `vk exec` without a preinstalled guest agent.
+  installation. Rebuilds can reuse the installed system and each `RUN` and `COPY`
+  layer. The system boots its own kernel through BIOS or UEFI and supports
+  `vk exec` without a preinstalled guest agent.
 - **`FROM iso:` and `FROM winiso:` accept HTTP(S) URLs.** vk prefers a registry
   copy and caches downloads after verifying the digest.
 

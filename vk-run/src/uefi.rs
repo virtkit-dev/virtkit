@@ -1593,6 +1593,9 @@ fn disk_error(vmm_log: &str) -> Option<&str> {
 impl Drop for Guest {
     fn drop(&mut self) {
         force_off_blocking(&mut self.ch, &self.work);
+        // A failed step keeps its logs. Try to avoid leaving a full copy of vk-agent
+        // beside them. The disk is useless once the guest stops.
+        let _ = remove_files(&self.work, [crate::diskagent::DISK]);
     }
 }
 
@@ -2076,6 +2079,24 @@ mod tests {
             assert!(err.contains("did not shut down cleanly"), "{err}");
         }
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Keep the logs for diagnosing failed steps.
+    #[test]
+    fn a_guest_that_ends_leaves_its_logs_without_the_agent_disk() {
+        let work = crate::testtmp::Scratch::dir("uefi-agent-disk");
+        std::fs::write(work.join(crate::diskagent::DISK), "").unwrap();
+        std::fs::write(work.join(crate::run::CONSOLE_LOG), "").unwrap();
+        let mut ch = std::process::Command::new("true").spawn().unwrap();
+        ch.wait().unwrap();
+        drop(Guest {
+            ch,
+            work: work.to_path_buf(),
+            boots_once: false,
+            _firmware: None,
+        });
+        assert!(!work.join(crate::diskagent::DISK).exists());
+        assert!(work.join(crate::run::CONSOLE_LOG).exists());
     }
 
     /// A reset ends a guest that boots once. An interrupted restart during Windows Setup

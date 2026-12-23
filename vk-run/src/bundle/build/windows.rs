@@ -15,8 +15,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use super::{
-    AGENT_TIMEOUT, Layer, Stage, Steps, SwitchGuard, copy_sources, disk_size, first_line, flag,
-    layer_record, network_mode, remote_step, shell, step, step_key,
+    AGENT_TIMEOUT, Layer, Stage, Steps, cached_step, copy_sources, disk_size, first_line, flag,
+    layer_record, network_mode, remote_step, shell, spawn_step_switch, step_key,
 };
 use crate::build::parser::{self, Cmdline, Instruction};
 use crate::bundle::cache::Lookup;
@@ -503,7 +503,7 @@ fn copy_plan(
     context: &Path,
     workdir: Option<&str>,
 ) -> Result<(Vec<(String, PathBuf)>, String)> {
-    let (files, has_dir) = copy_sources(context, &copy.sources)?;
+    let (files, has_dir) = copy_sources(context, &copy.sources, None)?;
     let dest = copy.dest.replace('/', "\\");
     let into_dir = names_dir(&dest) || files.len() > 1 || has_dir;
     let base = absolute(&dest, workdir);
@@ -596,6 +596,21 @@ fn restart_guest(ga: &mut Client, code: i32, guest: &mut crate::uefi::Guest) -> 
     Ok(())
 }
 
+/// Make the layer `material` names on top of `layer`, or take it from the cache: boot the guest
+/// on an overlay, with a `network` or none, make the variables `ENV` set and the directory
+/// `WORKDIR` named since the last step, apply `act`, and power off.
+fn step(
+    layer: &mut Layer,
+    material: &str,
+    steps: &Steps,
+    network: bool,
+    act: impl FnOnce(&mut Client, &Layer, &mut crate::uefi::Guest) -> Result<()>,
+) -> Result<()> {
+    cached_step(layer, material, steps, |layer, work, disk| {
+        make_step(layer, work, disk, steps, network, act)
+    })
+}
+
 /// Boot the cached `layer` without a network to query Windows' licensing and record the answer
 /// in its directory `dir`. Later builds reuse it: the answer is a date.
 pub(super) fn evaluate_cached(layer: &Layer, dir: &Path, steps: &Steps) -> Result<()> {
@@ -619,7 +634,7 @@ pub(super) fn evaluate_cached(layer: &Layer, dir: &Path, steps: &Steps) -> Resul
 /// switch of its own as `vk run --net` has; make the variables `ENV` set and the directory
 /// `WORKDIR` named since the last step, apply `act`, and power off. Returns what Windows said
 /// of its licensing when `steps` asks for it.
-pub(super) fn make_step(
+fn make_step(
     layer: &Layer,
     work: &Path,
     disk: &Path,
@@ -634,43 +649,7 @@ pub(super) fn make_step(
         );
     }
     // Declared before the guest, so it outlives it.
-    let mut switch = SwitchGuard(None);
-    let mut nics = Vec::new();
-    if network {
-        let vsock = work.join("vsock.sock");
-        let (allow_ip, allow_name, restrict) = steps.net.switch_policy();
-        let spawn = crate::run::spawn_vm_switch(
-            &vsock,
-            work,
-            crate::run::NET_VSOCK_PORT,
-            allow_ip,
-            allow_name,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            restrict,
-            steps.net.cap(),
-            None,
-            None,
-            crate::prio::Prio::Normal,
-        );
-        let (child, attach) = match tokio::runtime::Handle::try_current() {
-            Ok(rt) => rt.block_on(spawn),
-            Err(_) => tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("starting a runtime to spawn the step's switch")?
-                .block_on(spawn),
-        }?;
-        switch.0 = Some(child);
-        nics = attach.nics;
-    }
+    let (_switch, nics) = spawn_step_switch(work, steps, network)?;
     if layer.secure_boot {
         crate::uefi::seed_secure_boot(work)?;
     }

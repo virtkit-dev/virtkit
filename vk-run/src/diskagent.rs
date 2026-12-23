@@ -120,13 +120,43 @@ pub async fn power_off(addr: &SocketAddr) -> Result<()> {
     }
 }
 
-/// Write a new empty file: `sh -c CREATE vk <path>`, its directory made.
+/// How long [`ROUTE`] waits for a default route.
+const ROUTE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// Some DHCP clients configure DNS after the default route.
+const NAME_SERVER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `sh -c ROUTE vk <seconds> <seconds>` waits for a default route, then a DNS server.
+/// Only the route timeout fails the check.
+const ROUTE: &str = r#"
+has_route() {
+	while read -r _ dest _ _ _ _ _ mask _; do
+		[ "$dest$mask" != 0000000000000000 ] || return 0
+	done </proc/net/route
+	return 1
+}
+wait_for() {
+	left=$1
+	until "$2"; do
+		[ "$left" -gt 0 ] || return 1
+		left=$((left - 1))
+		sleep 1
+	done
+}
+has_server() {
+	grep -q '^nameserver' /etc/resolv.conf 2>/dev/null
+}
+wait_for "$1" has_route || exit 1
+wait_for "$2" has_server || :"#;
+
+/// `sh -c CREATE vk <path> <mode>` creates the parent directories and file,
+/// then reads the first bytes from stdin.
 const CREATE: &str = r#"umask 022
 if [ -d "$1" ]; then
 	echo "it is a directory: a destination that ends with / copies into it"
 	exit 1
 fi
-mkdir -p "${1%/*}/" && rm -f "$1" && : >"$1""#;
+mkdir -p "${1%/*}/" && rm -f "$1" && : >"$1" && chmod "$2" "$1" && cat >>"$1""#;
 
 /// Keep only the tail of guest output to bound host memory use.
 #[derive(Default)]
@@ -289,27 +319,38 @@ impl Agent {
         self.exec(argv, env, dir, Vec::new(), None, out)
     }
 
+    /// Return `false` if the guest gets no default route within [`ROUTE_TIMEOUT`].
+    pub fn wait_route(&self) -> Result<bool> {
+        let [route, server] =
+            [ROUTE_TIMEOUT, NAME_SERVER_TIMEOUT].map(|limit| limit.as_secs().to_string());
+        let command = ["/bin/sh", "-c", ROUTE, "vk", &route, &server].map(String::from);
+        let mut said = Tail::default();
+        let limit = Some(CHECK_TIMEOUT);
+        let code = self
+            .exec(&command, Vec::new(), None, Vec::new(), limit, &mut said)
+            .context("waiting for the guest's network")?;
+        Ok(code == 0)
+    }
+
     /// Copy `src` to `path` in the guest, creating parent directories and setting mode `mode`.
     pub fn put(&self, path: &str, mode: u32, src: &mut dyn Read) -> Result<()> {
         /// How much of a file is held in memory at once.
         const PIECE: u64 = 16 << 20;
-        self.check(CREATE, &[path], Vec::new())
-            .with_context(|| format!("creating {path}"))?;
+        let mode = format!("{mode:o}");
+        // A `COPY` may send thousands of files. Those smaller than `PIECE` need one command.
+        let args = [path, &mode];
+        let (mut script, mut args) = (CREATE, &args[..]);
         loop {
             let mut piece = Vec::new();
             src.take(PIECE).read_to_end(&mut piece)?;
-            if piece.is_empty() {
-                break;
-            }
-            self.check(r#"cat >>"$1""#, &[path], piece)
+            let last = (piece.len() as u64) < PIECE;
+            self.check(script, args, piece)
                 .with_context(|| format!("writing {path}"))?;
+            if last {
+                return Ok(());
+            }
+            (script, args) = (r#"cat >>"$1""#, &args[..1]);
         }
-        self.check(
-            r#"chmod "$1" "$2""#,
-            &[&format!("{mode:o}"), path],
-            Vec::new(),
-        )
-        .with_context(|| format!("setting the permissions of {path}"))
     }
 }
 
@@ -339,6 +380,73 @@ mod tests {
         said.write_all(b"end").unwrap();
         assert_eq!(said.0.len(), Tail::KEPT);
         assert!(said.0.ends_with(b"aend"));
+    }
+
+    #[test]
+    fn a_file_is_created_with_its_directory_mode_and_first_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testtmp::Scratch::dir("diskagent-create");
+        let create = |path: &Path, mode: &str, bytes: &[u8]| {
+            let mut sh = std::process::Command::new("sh")
+                .args(["-c", CREATE, "vk"])
+                .arg(path)
+                .arg(mode)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // A refused file is not read.
+            let _ = sh.stdin.take().unwrap().write_all(bytes);
+            let ended = sh.wait_with_output().unwrap();
+            let said = String::from_utf8(ended.stdout).unwrap();
+            (ended.status.success(), said)
+        };
+        let path = dir.join("a/b/file");
+        assert!(create(&path, "755", b"one").0);
+        assert!(create(&path, "644", b"two").0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o644);
+        // A link is replaced, not written through.
+        let link = dir.join("a/link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(create(&link, "644", b"").0);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let (created, said) = create(&dir.join("a/b"), "644", b"x");
+        assert!(!created && said.contains("it is a directory"), "{said}");
+    }
+
+    #[test]
+    fn a_network_is_up_once_it_has_a_default_route() {
+        let dir = crate::testtmp::Scratch::dir("diskagent-route");
+        let (routes, resolv) = (dir.join("route"), dir.join("resolv.conf"));
+        let script = ROUTE
+            .replace("/proc/net/route", routes.to_str().unwrap())
+            .replace("/etc/resolv.conf", resolv.to_str().unwrap());
+        let up = || {
+            std::process::Command::new("sh")
+                .args(["-c", &script, "vk", "0", "0"])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let head =
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n";
+        let lan = "eth0\t007FA8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0  \n";
+        // Half of the addresses, as VPNs route them.
+        let half = "tun0\t00000000\t017FA8C0\t0003\t0\t0\t0\t00000080\t0\t0\t0  \n";
+        let default = "eth0\t00000000\t017FA8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0  \n";
+        for (table, want) in [
+            (head.to_string(), false),
+            (format!("{head}{lan}{half}"), false),
+            (format!("{head}{lan}{default}"), true),
+        ] {
+            std::fs::write(&routes, &table).unwrap();
+            assert_eq!(up(), want, "{table}");
+        }
+        std::fs::write(&resolv, "nameserver 192.168.127.1\n").unwrap();
+        assert!(up());
     }
 
     /// A directory for a test, with [`TOOLS`] that write to its `console` and read its `mounts`.

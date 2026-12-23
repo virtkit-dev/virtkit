@@ -22,7 +22,7 @@ use crate::build::parser::{self, Instruction};
 use crate::build::{hex, interp};
 use crate::bundle::cache::Lookup;
 use crate::bundle::install::Installer;
-use crate::qga::Client;
+use vk_core::dockerignore::Ignore;
 use vk_ro_img::ChunkDirs;
 
 pub use linux::kept_mode;
@@ -756,10 +756,6 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
     if layer.pending.is_none() {
         b.refs.reference_chain(cache, &layer.disk)?;
     }
-    if layer.linux {
-        b.built.insert(index, layer.clone());
-        return Ok(layer);
-    }
     let steps = Steps {
         cpus,
         mem: &mem,
@@ -770,7 +766,11 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
         refs: b.refs,
         evaluation: false,
     };
-    windows::apply(&mut layer, stage, &label, &opts.context, target, &steps)?;
+    if layer.linux {
+        linux::apply(&mut layer, stage, &label, &opts.context, &steps)?;
+    } else {
+        windows::apply(&mut layer, stage, &label, &opts.context, target, &steps)?;
+    }
     b.built.insert(index, layer.clone());
     Ok(layer)
 }
@@ -932,8 +932,13 @@ fn first_line(s: &str) -> &str {
 
 /// The files `sources` (context-relative, files or directories) name: (relative name, path),
 /// sorted, and whether a source is a directory. Nothing outside `context` is read: a source
-/// or a symlink leading out of it is refused, as is a symlink to a directory.
-fn copy_sources(context: &Path, sources: &[String]) -> Result<(Vec<(String, PathBuf)>, bool)> {
+/// or a symlink leading out of it is refused. Follow directory symlinks only as explicit
+/// sources. Check `ignored` against each link's own name before resolving it.
+fn copy_sources(
+    context: &Path,
+    sources: &[String],
+    ignored: Option<&Ignore>,
+) -> Result<(Vec<(String, PathBuf)>, bool)> {
     let context = context
         .canonicalize()
         .with_context(|| format!("build context {}", context.display()))?;
@@ -941,6 +946,7 @@ fn copy_sources(context: &Path, sources: &[String]) -> Result<(Vec<(String, Path
     let mut has_dir = false;
     for source in sources {
         let relative = Path::new(source);
+        let source = crate::build::add::shown_source(source);
         if relative.is_absolute() || relative.components().any(|c| c == Component::ParentDir) {
             bail!("COPY {source}: a source is a path inside the build context");
         }
@@ -948,10 +954,17 @@ fn copy_sources(context: &Path, sources: &[String]) -> Result<(Vec<(String, Path
         if std::fs::symlink_metadata(&path).is_err() {
             bail!("COPY {source}: not found in the build context");
         }
+        let named = relative.components().filter(|c| *c != Component::CurDir);
+        if !keeps(ignored, &context, &context.join(named.collect::<PathBuf>())) {
+            continue;
+        }
         let real = inside(&context, &path).with_context(|| format!("COPY {source}"))?;
+        if !keeps(ignored, &context, &real) {
+            bail!("COPY {source}: leads to what .dockerignore excludes");
+        }
         if real.is_dir() {
             has_dir = true;
-            walk(&context, &real, &mut files).with_context(|| format!("COPY {source}"))?;
+            walk(&context, &real, ignored, &mut files).with_context(|| format!("COPY {source}"))?;
         } else {
             let name = path
                 .file_name()
@@ -962,6 +975,13 @@ fn copy_sources(context: &Path, sources: &[String]) -> Result<(Vec<(String, Path
     }
     files.sort();
     Ok((files, has_dir))
+}
+
+/// Keep `context`, included paths and directories that may contain re-included files.
+fn keeps(ignored: Option<&Ignore>, context: &Path, path: &Path) -> bool {
+    ignored.is_none_or(|ignored| {
+        path == context || ignored.keeps_match(path, ignored.parent_excluded(path))
+    })
 }
 
 /// `path` past any symlink, refused unless it stays inside `context` (canonical).
@@ -977,16 +997,30 @@ fn inside(context: &Path, path: &Path) -> Result<PathBuf> {
 
 /// Add the files under the directory `root` to `files`, named relative to it. A symlink to a
 /// file is followed if it stays inside `context`; one to a directory is refused, so the walk
-/// cannot loop.
-fn walk(context: &Path, root: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+/// cannot loop. Skip excluded links and reject links to excluded files.
+fn walk(
+    context: &Path,
+    root: &Path,
+    ignored: Option<&Ignore>,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    let excludes = |path: &Path, parent| ignored.is_some_and(|i| i.excluded(path, parent));
+    let above = ignored.is_some_and(|i| i.parent_excluded(root));
+    let top = root != context && excludes(root, above);
+    let mut stack = vec![(root.to_path_buf(), top)];
+    while let Some((dir, parent)) = stack.pop() {
         for entry in std::fs::read_dir(&dir).with_context(|| format!("{}", dir.display()))? {
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
+            let excluded = excludes(&path, parent);
             if kind.is_dir() {
-                stack.push(path);
+                if !excluded || ignored.is_some_and(|i| i.could_reinclude_under(&path)) {
+                    stack.push((path, excluded));
+                }
+                continue;
+            }
+            if excluded {
                 continue;
             }
             let rel = path
@@ -1000,6 +1034,9 @@ fn walk(context: &Path, root: &Path, files: &mut Vec<(String, PathBuf)>) -> Resu
                 let real = inside(context, &path)?;
                 if real.is_dir() {
                     bail!("{rel}: a symlink to a directory, which such a build does not follow");
+                }
+                if !keeps(ignored, context, &real) {
+                    bail!("{rel}: a symlink to a file .dockerignore excludes");
                 }
                 files.push((rel, real));
             } else {
@@ -1031,15 +1068,14 @@ fn step_key(layer: &Layer, material: &str) -> String {
     ))
 }
 
-/// Make the layer `material` names on top of `layer`, or take it from the cache: boot the guest
-/// on an overlay, with a `network` or none, make the variables `ENV` set and the directory
-/// `WORKDIR` named since the last step, apply `act`, and power off.
-fn step(
+/// Look up `material` on top of `layer`. On a miss, `make` boots an overlay on the parent disk
+/// in the supplied run directory, applies the change and shuts down. It returns the Windows
+/// licensing result when requested.
+fn cached_step(
     layer: &mut Layer,
     material: &str,
     steps: &Steps,
-    network: bool,
-    act: impl FnOnce(&mut Client, &Layer, &mut crate::uefi::Guest) -> Result<()>,
+    make: impl FnOnce(&Layer, &Path, &Path) -> Result<Option<crate::wineval::Evaluation>>,
 ) -> Result<()> {
     let key = step_key(layer, material);
     let dir = steps.cache.join("layers").join(&key);
@@ -1084,7 +1120,7 @@ fn step(
         let disk = scratch.path().join(crate::bundle::cache::BUILT_DISK);
         crate::qcow2::create_new_overlay(&disk, &layer.disk)?;
         let started = Instant::now();
-        let evaluation = match windows::make_step(layer, &work, &disk, steps, network, act) {
+        let evaluation = match make(layer, &work, &disk) {
             Ok(evaluation) => evaluation,
             Err(e) => {
                 // The step's logs stay for whoever reads the error; its disk is no use to them.
@@ -1141,7 +1177,7 @@ fn step(
     layer.generalized = false;
     // Made by a build that did not ask Windows, or could not. Its pull is no best effort: a
     // layer that cannot be pulled fails the build as a [`PullFailed`].
-    if (cached || layer.pending.is_some()) && steps.evaluation && !evaluated {
+    if !layer.linux && (cached || layer.pending.is_some()) && steps.evaluation && !evaluated {
         ensure(layer, steps.cache, steps.registry, steps.refs)?;
         if let Err(e) = windows::evaluate_cached(layer, &dir, steps) {
             crate::wineval::warn_unread(&e);
@@ -1151,8 +1187,8 @@ fn step(
 }
 
 /// Remove what earlier attempts at the layer `key` left in `layers`: a failed step keeps its
-/// logs (see [`step`]), and a killed build its whole directory. An attempt under way is left
-/// alone; the new attempt replaces the logs of the others, however recent.
+/// logs (see [`windows::step`]), and a killed build its whole directory. An attempt under way is
+/// left alone; the new attempt replaces the logs of the others, however recent.
 fn clear_attempts(layers: &Path, key: &str) {
     crate::bundle::cache::clear_dead_scratch(
         layers,
@@ -1282,6 +1318,50 @@ fn push_step(
             &key[..12]
         );
     }
+}
+
+/// Start the step's switch in `work` and return the guest NICs.
+/// Skip both when `network` is false.
+fn spawn_step_switch(
+    work: &Path,
+    steps: &Steps,
+    network: bool,
+) -> Result<(SwitchGuard, Vec<crate::vmm::Nic>)> {
+    if !network {
+        return Ok((SwitchGuard(None), Vec::new()));
+    }
+    let vsock = work.join("vsock.sock");
+    let (allow_ip, allow_name, restrict) = steps.net.switch_policy();
+    let spawn = crate::run::spawn_vm_switch(
+        &vsock,
+        work,
+        crate::run::NET_VSOCK_PORT,
+        allow_ip,
+        allow_name,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        None,
+        None,
+        restrict,
+        steps.net.cap(),
+        None,
+        None,
+        crate::prio::Prio::Normal,
+    );
+    let (child, attach) = match tokio::runtime::Handle::try_current() {
+        Ok(rt) => rt.block_on(spawn),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("starting a runtime to spawn the step's switch")?
+            .block_on(spawn),
+    }?;
+    Ok((SwitchGuard(Some(child)), attach.nics))
 }
 
 /// A step's switch, stopped however the step ends.
@@ -1784,15 +1864,15 @@ mod tests {
         std::fs::write(ctx.join("scripts/a.ps1"), "a").unwrap();
         std::fs::write(ctx.join("scripts/sub/b.ps1"), "b").unwrap();
         std::os::unix::fs::symlink(ctx.join("one.ps1"), ctx.join("scripts/link.ps1")).unwrap();
-        let (files, has_dir) = copy_sources(&ctx, &["one.ps1".into()]).unwrap();
+        let (files, has_dir) = copy_sources(&ctx, &["one.ps1".into()], None).unwrap();
         assert_eq!(files, vec![("one.ps1".to_string(), ctx.join("one.ps1"))]);
         assert!(!has_dir);
-        let (files, has_dir) = copy_sources(&ctx, &["scripts".into()]).unwrap();
+        let (files, has_dir) = copy_sources(&ctx, &["scripts".into()], None).unwrap();
         let names: Vec<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
         assert_eq!(names, vec!["a.ps1", "link.ps1", "sub/b.ps1"]);
         assert_eq!(files[1].1, ctx.join("one.ps1"));
         assert!(has_dir);
-        assert!(copy_sources(&ctx, &["missing".into()]).is_err());
+        assert!(copy_sources(&ctx, &["missing".into()], None).is_err());
         let _ = std::fs::remove_dir_all(&ctx);
     }
 
@@ -1805,7 +1885,7 @@ mod tests {
         std::fs::write(ctx.join("ok"), "o").unwrap();
         let refused = |sources: &[&str]| {
             let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
-            copy_sources(&ctx, &sources).is_err()
+            copy_sources(&ctx, &sources, None).is_err()
         };
         assert!(refused(&["../secret"]));
         assert!(refused(&["dir/../../secret"]));
