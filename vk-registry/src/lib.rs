@@ -8215,7 +8215,7 @@ pub fn gc(
         root,
         (retention, grace, dry_run),
         Vec::new(),
-        Vec::new(),
+        config::FlatStores::default(),
     )
 }
 
@@ -8267,7 +8267,7 @@ fn gc_to(
     root: PathBuf,
     policy: (Duration, Duration, bool),
     windows: Vec<PrefixWindow>,
-    flat: Vec<flat::FlatBinding>,
+    flat: config::FlatStores,
 ) -> Result<()> {
     let store = Store::open(&root)?;
     gc_store(out, cmd, &root, store, policy, windows, flat)
@@ -8281,7 +8281,7 @@ fn gc_store(
     store: Option<Store>,
     (retention, grace, dry_run): (Duration, Duration, bool),
     windows: Vec<PrefixWindow>,
-    flat: Vec<flat::FlatBinding>,
+    flat: config::FlatStores,
 ) -> Result<()> {
     let Some(store) = store else {
         writeln!(
@@ -8314,6 +8314,7 @@ fn gc_store(
             r.bytes_leased as f64 / f64::from(1u32 << 20),
         )?;
     }
+    let flat = flat.bindings(&store.root);
     if flat.is_empty() {
         return Ok(());
     }
@@ -8372,11 +8373,11 @@ fn gc_store(
 /// breakdown; see [`Store::stats`]. `cmd` is the command the caller was invoked as, so
 /// the report names the binary the operator actually typed.
 pub fn status(cmd: &str, root: PathBuf) -> Result<()> {
-    status_with(cmd, root, Vec::new())
+    status_with(cmd, root, config::FlatStores::default())
 }
 
-/// [`status`] with usage for the configured `[[flat]]` stores.
-pub fn status_with(cmd: &str, root: PathBuf, flat: Vec<flat::FlatBinding>) -> Result<()> {
+/// [`status`] with usage for the configured flat stores.
+pub fn status_with(cmd: &str, root: PathBuf, flat: config::FlatStores) -> Result<()> {
     status_to(&mut std::io::stdout().lock(), cmd, root, flat)
 }
 
@@ -8385,7 +8386,7 @@ fn status_to(
     out: &mut impl std::io::Write,
     cmd: &str,
     root: PathBuf,
-    flat: Vec<flat::FlatBinding>,
+    flat: config::FlatStores,
 ) -> Result<()> {
     let Some(store) = Store::open(&root)? else {
         // Not an error: a host that has cached nothing has an empty store by definition,
@@ -8456,6 +8457,7 @@ fn status_to(
     } else {
         writeln!(out, "  No repositories.")?;
     }
+    let flat = flat.bindings(&store.root);
     if !flat.is_empty() {
         store.bind_flat(flat, flat::Use::Inspect)?;
         writeln!(out)?;
@@ -9739,11 +9741,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Store::new(dir.clone()).unwrap();
         let zero = Duration::from_secs(0);
-        let bindings = || {
-            vec![
+        let bindings = || config::FlatStores {
+            own: vec![
                 flat::FlatBinding::new("cc", 1000),
                 flat::FlatBinding::new("unused", 1000),
-            ]
+            ],
+            hub: false,
         };
         {
             let fs = flatstore::FlatStore::open(&dir.join("flat/cc"), Default::default()).unwrap();
@@ -9814,7 +9817,7 @@ mod tests {
 
         let render = |cmd: &str| {
             let mut s = Vec::new();
-            status_to(&mut s, cmd, dir.clone(), Vec::new()).unwrap();
+            status_to(&mut s, cmd, dir.clone(), Default::default()).unwrap();
             let mut g = Vec::new();
             gc_to(
                 &mut g,
@@ -9822,7 +9825,7 @@ mod tests {
                 dir.clone(),
                 (zero, zero, true),
                 Vec::new(),
-                Vec::new(),
+                Default::default(),
             )
             .unwrap();
             (String::from_utf8(s).unwrap(), String::from_utf8(g).unwrap())
@@ -11181,7 +11184,7 @@ mod tests {
                 root: image.clone(),
                 windows: Vec::new(),
                 unapplied: 0,
-                flat: Vec::new(),
+                flat: config::FlatStores::default(),
                 artifacts: Some(artifacts.clone()),
             };
             gc_stores_to(

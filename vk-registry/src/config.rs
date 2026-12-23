@@ -852,34 +852,46 @@ fn flat_bindings(entries: Vec<FileFlat>) -> Result<Vec<crate::flat::FlatBinding>
     Ok(bindings)
 }
 
-/// A config's `[[flat]]` bindings and, when `[hub] allow` lists `flat`, the hub's last
-/// valid request for the store at `root`. Local bindings take precedence.
-fn flat_of(
-    own: Vec<FileFlat>,
-    hub: Option<FileHub>,
-    root: &Path,
-) -> Result<Vec<crate::flat::FlatBinding>> {
-    let own = flat_bindings(own)?;
-    let allows = hub.is_some_and(|h| {
-        h.allow
-            .iter()
-            .any(|a| a == vk_hub_proto::registry::ALLOW_FLAT)
-    });
-    if !allows {
-        return Ok(own);
+/// The flat stores a config binds in the store it names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlatStores {
+    /// Its `[[flat]]` bindings.
+    pub own: Vec<crate::flat::FlatBinding>,
+    /// Whether `[hub] allow` lists `flat`: those the store's hub last asked for are bound too.
+    pub hub: bool,
+}
+
+impl FlatStores {
+    fn of(own: Vec<FileFlat>, hub: Option<FileHub>) -> Result<FlatStores> {
+        Ok(FlatStores {
+            own: flat_bindings(own)?,
+            hub: hub.is_some_and(|h| {
+                h.allow
+                    .iter()
+                    .any(|a| a == vk_hub_proto::registry::ALLOW_FLAT)
+            }),
+        })
     }
-    let asked = crate::hub::asked_flat(root);
-    Ok(crate::hub::flat_bindings(&own, true, asked.as_deref()).0)
+
+    /// The bindings in the store open on `root`, whose hub's last valid request is the one
+    /// read. Local bindings take precedence.
+    pub(crate) fn bindings(self, root: &Arc<vk_fs::Dir>) -> Vec<crate::flat::FlatBinding> {
+        if !self.hub {
+            return self.own;
+        }
+        let asked = crate::hub::asked_flat(root);
+        crate::hub::flat_bindings(&self.own, true, asked.as_deref()).0
+    }
 }
 
 /// What `vk-registry gc` sweeps ([`ServerConfig::gc_store_of`]).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GcStore {
     pub root: PathBuf,
     pub windows: Vec<crate::PrefixWindow>,
     /// Number of config windows skipped for an explicit root.
     pub unapplied: usize,
-    pub flat: Vec<crate::flat::FlatBinding>,
+    pub flat: FlatStores,
     /// The `[artifacts]` store's root, collected too.
     pub artifacts: Option<PathBuf>,
 }
@@ -890,7 +902,7 @@ impl GcStore {
             root,
             windows: Vec::new(),
             unapplied: 0,
-            flat: Vec::new(),
+            flat: FlatStores::default(),
             artifacts: None,
         }
     }
@@ -1053,17 +1065,16 @@ impl ServerConfig {
     pub fn status_store_of(
         config: Option<&Path>,
         root: Option<PathBuf>,
-    ) -> Result<(PathBuf, Vec<crate::flat::FlatBinding>)> {
+    ) -> Result<(PathBuf, FlatStores)> {
         let (Some(path), None) = (config, &root) else {
-            return Ok((Self::root_of(None, root)?, Vec::new()));
+            return Ok((Self::root_of(None, root)?, FlatStores::default()));
         };
         let f = read_file(path)?;
         let root = match f.root {
             Some(r) => r,
             None => crate::located_default_root()?,
         };
-        let flat = flat_of(f.flat, f.hub, &root)?;
-        Ok((root, flat))
+        Ok((root, FlatStores::of(f.flat, f.hub)?))
     }
 
     /// Resolve the `vk-registry gc` root and flat bindings as
@@ -1094,7 +1105,7 @@ impl ServerConfig {
             Some(r) => r,
             None => crate::located_default_root()?,
         };
-        let flat = flat_of(f.flat, f.hub, &root)?;
+        let flat = FlatStores::of(f.flat, f.hub)?;
         let artifacts = f.artifacts.map(|a| a.root);
         // Check before either sweep. Artifact gc ignores the image store's prefix windows.
         if let Some(a) = &artifacts {
@@ -2856,23 +2867,23 @@ mod tests {
             ]
         );
         assert_eq!(
-            ServerConfig::status_store_of(Some(&p), None).unwrap().1,
+            ServerConfig::status_store_of(Some(&p), None).unwrap().1.own,
             cfg.flat,
             "the store the config names"
         );
         assert_eq!(
-            ServerConfig::gc_store_of(Some(&p), None).unwrap().flat,
+            ServerConfig::gc_store_of(Some(&p), None).unwrap().flat.own,
             cfg.flat
         );
         assert_eq!(
             ServerConfig::status_store_of(Some(&p), Some(dir.clone())).unwrap(),
-            (dir.clone(), Vec::new())
+            (dir.clone(), FlatStores::default())
         );
-        assert!(
+        assert_eq!(
             ServerConfig::gc_store_of(Some(&p), Some(dir.clone()))
                 .unwrap()
-                .flat
-                .is_empty()
+                .flat,
+            FlatStores::default()
         );
         let hash = cfg.hub_facts().config_hash;
         assert_ne!(hash, "e3609a2059e9c15e");

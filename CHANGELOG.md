@@ -54,6 +54,8 @@ All notable changes to virtkit will be documented in this file.
 - **`vk-registry accounts` never makes an accounts database.** Run as a registry starting for
   the first time after an upgrade moved it, it could make an empty one in its place and list
   no users.
+- **`vk-registry gc` caps the flat stores as the hub of the store it sweeps asked**, also when
+  another store took its path as it started.
 
 ## [0.141.2] - 2026-12-23
 

@@ -556,9 +556,9 @@ fn restore_flat(dir: &ServerDir, state: &ServerState, ctx: &Facts) -> Result<()>
     Ok(())
 }
 
-/// The last valid flat store request from the hub this store is enrolled with.
-pub fn asked_flat(root: &Path) -> Option<Vec<FlatSetting>> {
-    last_asked(&state_dir_at(root).ok()?).and_then(|(_, applied)| applied?.flat)
+/// The last valid flat store request from the hub the store open on `root` is enrolled with.
+pub(crate) fn asked_flat(root: &Arc<Dir>) -> Option<Vec<FlatSetting>> {
+    last_asked(&state_dir(root)).and_then(|(_, applied)| applied?.flat)
 }
 
 /// Return local bindings followed by permitted hub bindings, and the refused hub prefixes.
@@ -3311,6 +3311,67 @@ mod tests {
         assert!(bound.is_empty());
         assert_eq!(refused, vec!["sccache".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `gc` caps a flat store as the hub of the store it opened asked, whatever was at its path
+    /// when its config was read.
+    #[test]
+    fn gc_takes_the_flat_stores_of_the_store_it_opens() {
+        let base = crate::testtmp::root().join("gc-flat-hub");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let store = |tag: &str, cap| {
+            let root = enrolled(tag);
+            let settings = HubSettings {
+                allow: vec![ALLOW_FLAT.into()],
+                ..HubSettings::default()
+            };
+            let link = open_link(&root, settings);
+            link.apply_desired(DesiredState {
+                generation: 1,
+                flat: Some(vec![FlatSetting {
+                    prefix: "cc".into(),
+                    cap,
+                    evict_to_percent: None,
+                    durable: None,
+                }]),
+                ..DesiredState::default()
+            })
+            .unwrap();
+            drop(link);
+            let area = root.join("flat/cc");
+            let area = crate::flatstore::FlatStore::open(&area, Default::default()).unwrap();
+            for k in ["a", "b", "c"] {
+                area.put(k.as_bytes(), &mut &[0u8; 600][..]).unwrap();
+            }
+            root
+        };
+        let (small, large) = (
+            store("gc-flat-small", 1000),
+            store("gc-flat-large", 1 << 30),
+        );
+        let (config, root) = (base.join("c.toml"), base.join("store"));
+        std::fs::write(
+            &config,
+            format!("root = {root:?}\n\n[hub]\nallow = [\"flat\"]\n"),
+        )
+        .unwrap();
+        std::fs::rename(&small, &root).unwrap();
+        let stores = crate::ServerConfig::gc_store_of(Some(&config), None).unwrap();
+        std::fs::rename(&root, &small).unwrap();
+        std::fs::rename(&large, &root).unwrap();
+        let gc = |stores| {
+            let mut said = Vec::new();
+            let policy = (Duration::ZERO, Duration::ZERO, false);
+            crate::gc_stores_to(&mut said, "vk-registry", stores, policy).unwrap();
+            String::from_utf8(said).unwrap()
+        };
+        let said = gc(stores.clone());
+        assert!(said.contains("flat cc: evicted 0 object(s)"), "{said}");
+        std::fs::rename(&root, &large).unwrap();
+        std::fs::rename(&small, &root).unwrap();
+        let said = gc(stores);
+        assert!(said.contains("flat cc: evicted 2 object(s)"), "{said}");
     }
 
     /// What `start` restores before serving, for flat stores.
