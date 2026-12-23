@@ -383,14 +383,17 @@ impl Provisioning {
         );
         let declared = match &unit.source {
             crate::compose::Source::Bundle { command, .. } => command.clone(),
-            _ => None,
+            // CI builds the service from its Dockerfile.
+            _ => unit.command.clone().map(crate::compose::Cmd::List),
         };
         let command = if record.linux {
             linux::argv(declared, record.provision)
                 .with_context(|| format!("service {}: command", svc.name))?
                 .map(Command::Argv)
         } else {
+            // CI has split `command:` into words, so the original Windows command line is lost.
             declared
+                .filter(|_| matches!(unit.source, crate::compose::Source::Bundle { .. }))
                 .map(|command| command.windows_line())
                 .or(record.provision)
                 .map(Command::Line)
@@ -651,7 +654,8 @@ mod tests {
         provisioning_from(base, &record, compose)
     }
 
-    /// [`provisioning_in`], over a bundle with the layer record `record`.
+    /// Like [`provisioning_in`] with a supplied layer `record`. Name the bundle in the
+    /// service unless `compose` specifies `build:`, as in CI.
     fn provisioning_from(
         base: &Path,
         record: &serde_json::Value,
@@ -661,10 +665,14 @@ mod tests {
         std::fs::create_dir_all(&bundle).unwrap();
         std::fs::write(bundle.join(crate::uefi::MANIFEST), "{}").unwrap();
         std::fs::write(bundle.join("layer.json"), record.to_string()).unwrap();
-        let yaml = format!(
-            "services:\n  dc:\n    image: ./{}\n{compose}",
-            bundle.file_name().unwrap().to_str().unwrap()
-        );
+        let source = match compose.contains("build:") {
+            true => String::new(),
+            false => format!(
+                "    image: ./{}\n",
+                bundle.file_name().unwrap().to_str().unwrap()
+            ),
+        };
+        let yaml = format!("services:\n  dc:\n{source}{compose}");
         let parsed = crate::compose::parse(&yaml, base, &|_| None, None);
         let provisioning = parsed.and_then(|units| {
             let unit = &units[0];
@@ -795,6 +803,30 @@ mod tests {
         let tap = "    x-virtkit:\n      tap: { name: vktap0, mac: '52:54:00:00:00:01' }\n";
         let err = checked(linux, tap).unwrap_err();
         assert!(err.contains("x-virtkit.tap"), "{err}");
+    }
+
+    /// The Linux system of a CI job's service, whose source is a `build:`.
+    #[test]
+    fn a_built_linux_service_runs_its_command_else_the_image_cmd() {
+        let base = project();
+        let record = serde_json::json!({
+            "version": 1,
+            "key": "c".repeat(64),
+            "shell": ["/bin/sh", "-c"],
+            "env": [],
+            "linux": true,
+            "provision": "image cmd",
+        });
+        let run = |command: &str| {
+            let compose = format!("    build: .\n{command}");
+            let p = provisioning_from(&base, &record, &compose).unwrap();
+            match p.command {
+                Some(Command::Argv(argv)) => argv,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(run("    command: setup 'a b'\n"), ["setup", "a b"]);
+        assert_eq!(run(""), ["/bin/sh", "-c", "image cmd"]);
     }
 
     #[test]

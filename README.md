@@ -1487,7 +1487,8 @@ its guest requests a DHCP lease.
 - `healthcheck:` and `vk exec --service` use vk-agent.
 - Only [machines](#windows-guests) accept `x-virtkit.tap`. Configure the tap address in the guest.
 
-Only `vk build` can build a `FROM iso:` stage. CI jobs cannot build these services yet.
+In CI, use compose `build:` with a `FROM iso:` Dockerfile. Linux and Windows share the same
+media approvals, resource limits and cache. The 2 GiB minimum applies only to Windows.
 
 ## Operational behavior
 

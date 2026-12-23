@@ -17,6 +17,7 @@ All notable changes to virtkit will be documented in this file.
 - **`vk run --net` assigns `FROM iso:` guests an address at every boot**, even without DHCP.
 - **Compose services can run `FROM iso:` bundles.** If set, `command:` or the image's `CMD`
   must succeed as root before the service is ready.
+- **CI jobs can build `FROM iso:` services** with compose `build:`, just like Windows services.
 
 ### Fixed
 

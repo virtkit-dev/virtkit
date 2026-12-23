@@ -111,9 +111,8 @@ pub fn default_size() -> (u32, String) {
     )
 }
 
-/// Refuse a Dockerfile one of whose `FROM`s names a path outside `context` — a `winiso:`
-/// medium (`--drivers=` too) given absolute, through `..`, or through a symlink leading out —
-/// or a bundle to build on anywhere. For a Dockerfile a CI job wrote, whose `FROM` must not
+/// Reject bundle bases. For `FROM` paths, including `winiso:`, `iso:` and drivers, reject
+/// absolute paths, `..` and symlinks leading outside `context`. A CI job's `FROM` must never
 /// probe the host's files, nor build on a bundle: its layer record names a layer by key alone,
 /// which would hand the job any layer of the host's cache or the registry, another project's
 /// included. A path naming nothing there is left alone: an image reference, or a medium
@@ -154,7 +153,7 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
                 inside(&root, &joined).with_context(|| format!("FROM {}", from.image))?;
                 if layer_record(&joined).is_some() {
                     bail!(
-                        "FROM {}: a CI job's Windows image builds on a winiso: medium or an \
+                        "FROM {}: a CI job's image builds on a winiso: or iso: medium or an \
                          earlier stage, not on a bundle",
                         from.image
                     );
@@ -445,6 +444,12 @@ fn runs_linux(stages: &[Stage], index: usize, context: &Path) -> bool {
         || layer_record(&context.join(image)).is_some_and(|record| record["linux"] == true)
 }
 
+/// Check whether the selected `target` runs Linux, following its base stages ([`runs_linux`]).
+pub fn target_runs_linux(text: &str, target: Option<&str>, context: &Path) -> Result<bool> {
+    let stages = stages(parser::parse(text)?)?;
+    Ok(runs_linux(&stages, target_index(&stages, target)?, context))
+}
+
 /// Find the stage named `name` before `index`.
 fn named_stage(stages: &[Stage], index: usize, name: &str) -> Option<usize> {
     stages[..index]
@@ -530,8 +535,9 @@ pub const WINDOWS_MIN_MIB: u64 = 2048;
 
 /// The vCPUs and memory of a stage's guests: its `# vk:` line's, else the build's, held under
 /// the build's [`Options::ceiling`]. Under a ceiling (a CI job's build), a size below what
-/// Windows needs is refused up front, rather than left to fail the install late and obscurely.
-fn guest_size(stage: &Stage, opts: &Options) -> Result<(u32, String)> {
+/// Windows needs is rejected up front to avoid a hard-to-diagnose installer failure.
+/// This minimum applies only to Windows.
+fn guest_size(stage: &Stage, opts: &Options, linux: bool) -> Result<(u32, String)> {
     let guest = &stage.from.guest;
     let cpus = guest.cpus.unwrap_or(opts.cpus);
     let mem = stage_mem(stage, &opts.mem);
@@ -539,13 +545,13 @@ fn guest_size(stage: &Stage, opts: &Options) -> Result<(u32, String)> {
     let Some((max_cpus, max_mib)) = opts.ceiling else {
         return Ok((cpus, mem));
     };
-    if max_mib < WINDOWS_MIN_MIB {
+    if !linux && max_mib < WINDOWS_MIN_MIB {
         bail!(
             "this runner's guests get at most {max_mib}M, less than the {WINDOWS_MIN_MIB}M \
              Windows needs"
         );
     }
-    if mib < WINDOWS_MIN_MIB {
+    if !linux && mib < WINDOWS_MIN_MIB {
         bail!("mem {mem}: less than the {WINDOWS_MIN_MIB}M Windows needs");
     }
     if mib > max_mib {
@@ -649,7 +655,7 @@ fn build_with(opts: &Options) -> Result<crate::wincache::HeldEntries> {
              nothing was installed again"
         );
     }
-    let (cpus, mem) = guest_size(&stages[target], opts)?;
+    let (cpus, mem) = guest_size(&stages[target], opts, layer.linux)?;
     let evaluation = read_evaluation(&cache.join("layers").join(&layer.key));
     write_bundle(&layer, cpus, &mem, evaluation, &opts.out)?;
     // A cached layer keeps its original evaluation or activation deadline.
@@ -842,13 +848,14 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
         bail!("--build-net declared does not apply to such a build yet");
     }
     let no_network = matches!(opts.net, crate::build::BuildNet::None);
-    if runs_linux(stages, index, &opts.context) {
+    let linux = runs_linux(stages, index, &opts.context);
+    if linux {
         linux::check_stage(stage, &opts.context, no_network)
     } else {
         check_stage(stage, &opts.context, no_network)
     }
     .with_context(|| format!("stage {label}"))?;
-    let (cpus, mem) = guest_size(stage, opts)?;
+    let (cpus, mem) = guest_size(stage, opts, linux)?;
     let bundle = opts.context.join(&stage.from.image);
     let mut layer = if let Some(install) = stage.install(&opts.context)? {
         let disk = match stage.directive("disk") {
@@ -2133,28 +2140,39 @@ mod tests {
         };
         let big = &parsed("# vk: cpus=8 mem=16G\nFROM base\n")[0];
         let plain = &parsed("FROM base\n")[0];
-        assert_eq!(guest_size(big, &opts(None)).unwrap(), (8, "16G".into()));
         assert_eq!(
-            guest_size(big, &opts(Some((4, 4096)))).unwrap(),
+            guest_size(big, &opts(None), false).unwrap(),
+            (8, "16G".into())
+        );
+        assert_eq!(
+            guest_size(big, &opts(Some((4, 4096))), false).unwrap(),
             (4, "4096M".into())
         );
         assert_eq!(
-            guest_size(plain, &opts(Some((4, 4096)))).unwrap(),
+            guest_size(plain, &opts(Some((4, 4096))), false).unwrap(),
             (2, "2G".into())
         );
         // A ceiling below what Windows needs is refused, not clamped to.
-        let err = format!("{:#}", guest_size(big, &opts(Some((4, 1024)))).unwrap_err());
+        let err = format!(
+            "{:#}",
+            guest_size(big, &opts(Some((4, 1024))), false).unwrap_err()
+        );
         assert!(err.contains("Windows needs"), "{err}");
         let small = &parsed("# vk: mem=1G\nFROM base\n")[0];
         let err = format!(
             "{:#}",
-            guest_size(small, &opts(Some((4, 4096)))).unwrap_err()
+            guest_size(small, &opts(Some((4, 4096))), false).unwrap_err()
         );
         assert!(err.contains("Windows needs"), "{err}");
+        // The Windows minimum does not apply to Linux.
+        assert_eq!(
+            guest_size(small, &opts(Some((4, 1024))), true).unwrap(),
+            (2, "1G".into())
+        );
         // An invalid size is refused with or without a ceiling.
         let mut bad = opts(None);
         bad.mem = "lots".into();
-        assert!(guest_size(plain, &bad).is_err());
+        assert!(guest_size(plain, &bad, false).is_err());
     }
 
     #[test]
@@ -2719,20 +2737,23 @@ mod tests {
     }
 
     /// A `FROM` reaching outside the context — absolute, through `..`, or through a symlink
-    /// out — is refused, for a bundle and for a `winiso:` medium or any drivers ISO alike, and so
-    /// is a bundle inside it; image references and other paths inside pass.
+    /// out — is refused, for a bundle and for a `winiso:` or `iso:` medium or any drivers ISO
+    /// alike, and so is a bundle inside it; image references and other paths inside pass.
     #[test]
     fn a_from_outside_the_context_is_refused() {
         let root = scratch("confined");
         let context = root.join("ctx");
         std::fs::create_dir_all(context.join("out")).unwrap();
         std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("elsewhere/a.iso"), "").unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), context.join("link")).unwrap();
         let pin = format!("@sha256:{}", "a".repeat(64));
         for ok in [
             "FROM debian:13\n".to_string(),
             "FROM out\n".to_string(),
             format!("FROM winiso:ws.iso{pin} --drivers=v.iso{pin}\n"),
+            format!("FROM iso:a.iso{pin}\n"),
+            format!("FROM iso:https://example.org/../a.iso{pin}\n"),
         ] {
             check_confined(&ok, &context).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
         }
@@ -2743,6 +2764,9 @@ mod tests {
             // A base is never downloaded: this is a path.
             "FROM https://example.org/../b\n".to_string(),
             format!("FROM winiso:/etc/passwd{pin} --drivers=v.iso{pin}\n"),
+            format!("FROM iso:/etc/passwd{pin}\n"),
+            format!("FROM iso:../a.iso{pin}\n"),
+            format!("FROM iso:link/a.iso{pin}\n"),
             format!("FROM winiso:ws.iso{pin} --drivers=../v.iso{pin}\n"),
             format!(
                 "FROM winiso:ws.iso{pin} --drivers=v.iso{pin} --serial-rng-drivers=../o.iso{pin}\n"

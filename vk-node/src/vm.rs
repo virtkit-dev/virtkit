@@ -619,7 +619,7 @@ async fn wait_for_services(
     Ok(())
 }
 
-/// Wait up to `ready` for the Windows service `name`, whose runtime dir is `dir`, to be
+/// Wait up to `ready` for the ISO-based service `name` with runtime directory `dir` to be
 /// provisioned: its supervisor thread marks the outcome there. `start` is when the services
 /// began booting. `supervisor` says why no outcome can come any more, once the supervisor that
 /// runs the provisioning is gone.
@@ -653,7 +653,7 @@ async fn wait_for_windows(
         }
         if said.elapsed() >= Duration::from_secs(60) {
             println!(
-                "vk: service {name}: Windows still starting ({:.0}s)",
+                "vk: service {name}: still starting ({:.0}s)",
                 start.elapsed().as_secs_f32()
             );
             said = Instant::now();
@@ -1180,21 +1180,23 @@ fn compose_service_units(fleet: &ComposeFleet) -> Result<Vec<crate::compose::Uni
 /// Why a CI job does not boot the Windows service `unit`.
 fn windows_service_refused(unit: &crate::compose::Unit) -> anyhow::Error {
     anyhow!(
-        "service {}: a CI job builds its Windows services from their Dockerfile (`build:`); \
+        "service {}: a CI job builds its services from their Dockerfile (`build:`); \
          a bundle `image:` path runs under `vk run --compose` only",
         unit.name
     )
 }
 
-/// What a compose `build:` unit with a Windows Dockerfile builds.
+/// A compose `build:` for Windows (`FROM winiso:`) or Linux (`FROM iso:`).
 struct WindowsBuild {
+    /// Whether the selected `target` runs Linux.
+    linux: bool,
     dockerfile: PathBuf,
     context: PathBuf,
     target: Option<String>,
 }
 
-/// The Windows build of `unit`, if it is a `build:` unit one of whose Dockerfiles builds
-/// Windows. Its `FROM`s must stay inside its context ([`crate::winbuild::check_confined`]): the
+/// Identify a `build:` Dockerfile that targets Windows or installs Linux with `FROM iso:`.
+/// Confine `FROM` paths to the context ([`crate::winbuild::check_confined`]) because the
 /// Dockerfile is the job's, and its paths must not reach another job's bundle or the host.
 fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     let crate::compose::Source::Build {
@@ -1213,20 +1215,11 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
         let Ok(text) = std::fs::read_to_string(dockerfile) else {
             continue;
         };
-        if crate::winbuild::installs_linux(&text)
-            .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?
-        {
-            bail!(
-                "service {}: {}: only `vk build` builds a `FROM iso:` stage, not a CI job's \
-                 service yet",
-                unit.name,
-                dockerfile.display()
-            );
-        }
         // By its text alone: a job may not build on a bundle (see `check_confined`), so the
         // filesystem is not probed for one.
-        if crate::winbuild::installs_windows(&text)
-            .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?
+        let at = || format!("service {}: {}", unit.name, dockerfile.display());
+        if crate::winbuild::installs_linux(&text).with_context(at)?
+            || crate::winbuild::installs_windows(&text).with_context(at)?
         {
             windows = Some((dockerfile, text));
             break;
@@ -1238,18 +1231,34 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     crate::winbuild::check_confined(&text, context)
         .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?;
     // Before the build, which a first install makes long.
-    refuse_handoff(unit, "a Windows guest")?;
+    refuse_handoff(unit, "an installed system")?;
     refuse_windows_nics(unit)?;
     refuse_windows_kernel(unit)?;
     refuse_windows_login_env(unit)?;
     if dockerfiles.len() > 1 || !build_contexts.is_empty() || !args.is_empty() {
         bail!(
-            "service {}: a Windows build takes one Dockerfile, without build args or \
+            "service {}: a build from an ISO takes one Dockerfile, without build args or \
              additional contexts",
             unit.name
         );
     }
+    let linux = crate::winbuild::target_runs_linux(&text, target.as_deref(), context)
+        .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?;
+    if linux && unit.entrypoint.is_some() {
+        bail!(
+            "service {}: a system installed from an ISO has no `entrypoint:`; `command:` says what \
+             provisions it",
+            unit.name
+        );
+    }
+    if linux && unit.user.is_some() {
+        bail!(
+            "service {}: `command:` runs as root in a system installed from an ISO, without `user:`",
+            unit.name
+        );
+    }
     Ok(Some(WindowsBuild {
+        linux,
         dockerfile: dockerfile.clone(),
         context: context.clone(),
         target: target.clone(),
@@ -1319,7 +1328,7 @@ fn build_windows_unit(
         // The chain uses another cache than the job's now: its scope changed since prepare, or
         // its token expired. Rebuild rather than leave it to the sweep.
         eprintln!(
-            "virtkit: {}: the prepared Windows build stands on another cache now, building it again",
+            "virtkit: {}: the prepared build stands on another cache now, building it again",
             unit.name
         );
     }
@@ -1328,7 +1337,7 @@ fn build_windows_unit(
     // A Windows build's steps are on a switch of their own that takes no layer but its own.
     if hub_bound(ctx, EgressPhase::Build)?.is_some() {
         bail!(
-            "service {}: a Windows image's build steps cannot be held to {}; build it where \
+            "service {}: the build steps of an image from an ISO cannot be held to {}; build it where \
              the hub's rules leave the build phase unrestricted",
             unit.name,
             hub_rules_label(ctx)
@@ -1336,8 +1345,8 @@ fn build_windows_unit(
     }
     if audit {
         println!(
-            "virtkit: warning: service {}: [egress.build] audit does not cover a Windows build's \
-             steps",
+            "virtkit: warning: service {}: [egress.build] audit does not cover the steps of a \
+             build from an ISO",
             unit.name
         );
     }
@@ -1379,12 +1388,12 @@ fn build_windows_unit(
         // A job's Dockerfile sizes its build guests no larger than its services.
         ceiling: Some(service_ceiling(cfg)?),
     };
-    println!("virtkit: service {}: building its Windows image", unit.name);
+    println!("virtkit: service {}: building its image", unit.name);
     // A step's switch needs a runtime outside prepare's runtime.
     let held = std::thread::spawn(move || crate::winbuild::build(&opts))
         .join()
-        .map_err(|_| anyhow!("the Windows build panicked"))?
-        .with_context(|| format!("service {}: building its Windows image", unit.name))?;
+        .map_err(|_| anyhow!("the build panicked"))?
+        .with_context(|| format!("service {}: building its image", unit.name))?;
     // Bound what the host's Windows cache costs, holding this job's own chain.
     crate::wincache::gc_all(&crate::run::windows_cache()?, cfg.windows_cache_idle());
     Ok((out, held))
@@ -1462,7 +1471,8 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
     refuse_job_usb(&unit.name, &unit.usb)?;
     if windows_build(unit)?.is_some() {
         bail!(
-            "service {}: the job VM runs the script and is Linux; a Windows service runs beside it",
+            "service {}: the job VM runs the script on an image; a system installed from an ISO \
+             runs beside it",
             unit.name
         );
     }
@@ -1941,7 +1951,10 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
                     } = crate::winsvc::boot(svc, &dir, cfg.net.net_port, gateway)
                         .with_context(|| format!("booting service {}", svc.name))?;
                     firmwares.push(firmware);
-                    println!("virtkit: service {} booting Windows ({})", svc.name, svc.ip);
+                    println!(
+                        "virtkit: service {} booting its disk ({})",
+                        svc.name, svc.ip
+                    );
                     let pid = child.id();
                     helpers.children.push(child);
                     std::thread::spawn(move || {
@@ -2695,7 +2708,13 @@ fn plan_services(
             guards.extend(held.guards);
             let manifest = crate::uefi::Bundle::open(&bundle)?.manifest;
             refuse_job_usb(&unit.name, &manifest.usb)?;
-            size_windows_service(&ctx.cfg, &mut unit, manifest.cpus, manifest.mem)?;
+            size_windows_service(
+                &ctx.cfg,
+                &mut unit,
+                manifest.cpus,
+                manifest.mem,
+                build.linux,
+            )?;
             let config = crate::compose::merged_config(&Default::default(), &unit);
             let mut prov =
                 crate::units::provisioned(&unit, bundle, config, siting(slot, extra_ips), None)?;
@@ -3853,7 +3872,7 @@ fn refuse_handoff(unit: &crate::compose::Unit, guest: &str) -> Result<()> {
 fn refuse_windows_nics(unit: &crate::compose::Unit) -> Result<()> {
     if unit.nics > 1 {
         bail!(
-            "service {}: x-virtkit.nics: a Windows service has one NIC in a CI job",
+            "service {}: x-virtkit.nics: a system installed from an ISO has one NIC in a CI job",
             unit.name
         );
     }
@@ -3871,7 +3890,7 @@ fn refuse_windows_kernel(unit: &crate::compose::Unit) -> Result<()> {
         return Ok(());
     };
     bail!(
-        "service {}: {key}: a Windows service has no Linux kernel",
+        "service {}: {key}: a system installed from an ISO boots its own kernel",
         unit.name
     );
 }
@@ -3881,7 +3900,8 @@ fn refuse_windows_kernel(unit: &crate::compose::Unit) -> Result<()> {
 fn refuse_windows_login_env(unit: &crate::compose::Unit) -> Result<()> {
     if unit.login_env.is_some() {
         bail!(
-            "service {}: x-virtkit.login_env: a Windows service has no login profile",
+            "service {}: x-virtkit.login_env: a system installed from an ISO has its own login \
+             environment",
             unit.name
         );
     }
@@ -3897,11 +3917,13 @@ fn size_windows_service(
     unit: &mut crate::compose::Unit,
     cpus: Option<u32>,
     mem: Option<String>,
+    linux: bool,
 ) -> Result<()> {
     unit.cpus = unit.cpus.or(cpus);
     unit.mem = unit.mem.take().or(mem);
     clamp_service_size(cfg, unit)?;
-    if let Some(mem) = &unit.mem
+    if !linux
+        && let Some(mem) = &unit.mem
         && crate::run::parse_mem_mib(mem)
             .with_context(|| format!("service {}: invalid mem {mem:?}", unit.name))?
             < crate::winbuild::WINDOWS_MIN_MIB
@@ -4181,7 +4203,7 @@ fn services_size(ctx: &JobCtx) -> Result<(u32, u64)> {
                     (build_cpus, &build_mem),
                 )
                 .with_context(|| format!("service {}", unit.name))?;
-                size_windows_service(&ctx.cfg, &mut sized, Some(win_cpus), Some(mem))?;
+                size_windows_service(&ctx.cfg, &mut sized, Some(win_cpus), Some(mem), build.linux)?;
             }
             None => {
                 sized.mem = sized
@@ -5626,6 +5648,14 @@ mod tests {
             ),
         )
         .unwrap();
+        for (name, iso) in [("deb", "a.iso"), ("debout", "../other-job/a.iso")] {
+            let from = format!(
+                "FROM iso:{iso}@sha256:{pin} --kernel=/k --initrd=/i AS deb\n\
+                 FROM winiso:ws.iso@sha256:{pin} --drivers=v.iso@sha256:{pin} AS win\n",
+                pin = pin("a")
+            );
+            std::fs::write(dir.join(format!("{name}.Dockerfile")), from).unwrap();
+        }
         // Not even probed for: a bundle is no base a job may build on.
         std::fs::write(dir.join("bundle.Dockerfile"), "FROM ../other-job/win-dc\n").unwrap();
         std::fs::write(
@@ -5638,7 +5668,14 @@ mod tests {
              \x20 ctx:\n    build:\n      context: .\n      dockerfile: win.Dockerfile\n      \
              additional_contexts: { shared: ./shared }\n\
              \x20 escape:\n    build: { context: ., dockerfile: escape.Dockerfile }\n\
-             \x20 bundle:\n    build: { context: ., dockerfile: bundle.Dockerfile }\n",
+             \x20 bundle:\n    build: { context: ., dockerfile: bundle.Dockerfile }\n\
+             \x20 deb:\n    build: { context: ., dockerfile: deb.Dockerfile, target: deb }\n\
+             \x20 debwin:\n    build: { context: ., dockerfile: deb.Dockerfile, target: win }\n\
+             \x20 debentry:\n    build: { context: ., dockerfile: deb.Dockerfile, target: deb }\n    \
+             entrypoint: /x\n\
+             \x20 debuser:\n    build: { context: ., dockerfile: deb.Dockerfile, target: deb }\n    \
+             user: www-data\n\
+             \x20 debout:\n    build: { context: ., dockerfile: debout.Dockerfile }\n",
         )
         .unwrap();
         let units = crate::compose::load(&dir.join("compose.yaml"), None).unwrap();
@@ -5646,18 +5683,29 @@ mod tests {
         let win = windows_build(unit("win")).unwrap().unwrap();
         assert!(win.dockerfile.ends_with("win.Dockerfile"));
         assert_eq!(win.target.as_deref(), Some("base"));
+        assert!(!win.linux);
+        for (name, linux) in [("deb", true), ("debwin", false)] {
+            let build = windows_build(unit(name)).unwrap().unwrap();
+            assert_eq!(build.linux, linux, "{name}");
+        }
+        let err = windows_build(unit("debentry")).err().unwrap().to_string();
+        assert!(err.contains("`entrypoint:`"), "{err}");
+        let err = windows_build(unit("debuser")).err().unwrap().to_string();
+        assert!(err.contains("without `user:`"), "{err}");
         assert!(windows_build(unit("lin")).unwrap().is_none());
         for name in ["args", "two", "ctx"] {
             let err = format!("{:#}", windows_build(unit(name)).err().unwrap());
             assert!(err.contains("without build args"), "{name}: {err}");
         }
-        let err = format!("{:#}", windows_build(unit("escape")).err().unwrap());
-        assert!(err.contains("outside the build context"), "{err}");
+        for name in ["escape", "debout"] {
+            let err = format!("{:#}", windows_build(unit(name)).err().unwrap());
+            assert!(err.contains("outside the build context"), "{name}: {err}");
+        }
         assert!(windows_build(unit("bundle")).unwrap().is_none());
         let ctx = JobCtx::new_for_job(Config::default(), "1".into()).unwrap();
         let err = format!("{:#}", compose_unit_media(&ctx, unit("win")).err().unwrap());
         assert!(
-            err.contains("the job VM runs the script and is Linux"),
+            err.contains("the job VM runs the script on an image"),
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -7014,17 +7062,18 @@ mod tests {
             .unwrap()
         };
         let mut unit = service("");
-        size_windows_service(&ctx.cfg, &mut unit, Some(32), Some("6G".into())).unwrap();
+        size_windows_service(&ctx.cfg, &mut unit, Some(32), Some("6G".into()), false).unwrap();
         assert_eq!((unit.cpus, unit.mem.as_deref()), (Some(16), Some("6G")));
         let mut unit = service("    x-virtkit: { cpus: 2, mem: 100G }\n");
-        size_windows_service(&ctx.cfg, &mut unit, Some(8), Some("6G".into())).unwrap();
+        size_windows_service(&ctx.cfg, &mut unit, Some(8), Some("6G".into()), false).unwrap();
         assert_eq!((unit.cpus, unit.mem.as_deref()), (Some(2), Some("65536M")));
         let mut unit = service("    x-virtkit: { mem: 1G }\n");
         let err = format!(
             "{:#}",
-            size_windows_service(&ctx.cfg, &mut unit, None, None).unwrap_err()
+            size_windows_service(&ctx.cfg, &mut unit, None, None, false).unwrap_err()
         );
         assert!(err.contains("Windows needs"), "{err}");
+        size_windows_service(&ctx.cfg, &mut unit, None, None, true).unwrap();
         assert!(refuse_windows_nics(&service("")).is_ok());
         let err = format!(
             "{:#}",
@@ -7040,7 +7089,9 @@ mod tests {
             let yaml = format!("    x-virtkit: {{ {marker} }}\n");
             let err = format!("{:#}", refuse_windows_kernel(&service(&yaml)).unwrap_err());
             assert!(
-                err.contains(&format!("{key}: a Windows service has no Linux kernel")),
+                err.contains(&format!(
+                    "{key}: a system installed from an ISO boots its own"
+                )),
                 "{err}"
             );
         }
