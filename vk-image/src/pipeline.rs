@@ -53,8 +53,8 @@ impl BuildRef {
             },
             None => (rest, None),
         };
-        if !vk_hub_proto::token::valid_component(name) {
-            bail!("invalid pipeline image name {name:?} (want one repository name component)");
+        if !valid_name(name) {
+            bail!("invalid pipeline image name {name:?} (want {NAME_RULE})");
         }
         Ok(BuildRef {
             name: name.to_string(),
@@ -83,6 +83,18 @@ impl std::fmt::Display for BuildRef {
         }
         Ok(())
     }
+}
+
+/// The [`valid_name`] rules for error messages.
+pub const NAME_RULE: &str = "one repository name component (lowercase letters, digits, `.`, \
+     `_`, `-`) of at most 255 bytes, other than `tags`, `manifests` and `blobs`";
+
+/// Check the final component of a pipeline image's repository name. The registry reserves
+/// [`RESERVED_COMPONENTS`](vk_hub_proto::token::RESERVED_COMPONENTS) for its own directories.
+/// [`builds`] checks the length of the full path, including the pipeline prefix.
+pub fn valid_name(name: &str) -> bool {
+    use vk_hub_proto::token::{MAX_PREFIX_LEN, RESERVED_COMPONENTS, valid_component};
+    name.len() <= MAX_PREFIX_LEN && valid_component(name) && !RESERVED_COMPONENTS.contains(&name)
 }
 
 /// GitLab job IDs are numbers, written without leading zeros so one job has one tag.
@@ -114,12 +126,21 @@ fn checked(prefix: &str) -> Result<&str> {
 }
 
 /// The node's `[registry]` at `<prefix>/builds`, with `token` in place of its credential when
-/// given.
+/// given. `<prefix>/builds/<name>` must pass [`vk_hub_proto::token::servable_prefix`].
 fn builds(
     cfg: &Config,
     prefix: &str,
+    name: &str,
     token: Option<crate::config::JobToken>,
 ) -> Result<crate::config::Registry> {
+    if !vk_hub_proto::token::servable_prefix(&format!("{prefix}/{BUILDS}/{name}")) {
+        bail!(
+            "pipeline image name {name:?} does not fit under this pipeline's namespace {prefix}: \
+             a repository name has at most {} bytes and {} components",
+            vk_hub_proto::token::MAX_PREFIX_LEN,
+            vk_hub_proto::token::MAX_PREFIX_COMPONENTS
+        );
+    }
     let rg = cfg
         .registry
         .as_ref()
@@ -159,7 +180,7 @@ fn resolve_build(
     spec: &str,
 ) -> Result<ResolvedImage> {
     let r = BuildRef::parse(spec)?;
-    let rg = pull_registry(cfg, job)?;
+    let rg = pull_registry(cfg, job, &r.name)?;
     let found =
         crate::registry::resolve_tag(cfg, state_dir, &rg, &r.name, &r.tag(), r.digest.as_deref())
             .with_context(|| format!("image {r}"))?;
@@ -175,14 +196,19 @@ fn resolve_build(
     }
 }
 
-/// Pull from the pipeline's `builds/` with its job token, scoped by the hub to that pipeline,
+/// For pulls from `builds/<name>`, use the job token scoped by the hub to this pipeline,
 /// as [`publication`] does. The token is required: past its expiry the pull fails, rather
 /// than reach the pipeline namespace with any of the node's own credentials.
-fn pull_registry(cfg: &Config, job: Option<&JobRegistry>) -> Result<crate::config::Registry> {
+fn pull_registry(
+    cfg: &Config,
+    job: Option<&JobRegistry>,
+    name: &str,
+) -> Result<crate::config::Registry> {
     let prefix = prefix(job)?;
     builds(
         cfg,
         prefix,
+        name,
         job.map(|j| crate::config::JobToken::of(j).required()),
     )
 }
@@ -333,8 +359,8 @@ fn publication(
     job_id: &str,
     name: &str,
 ) -> Result<crate::config::Registry> {
-    if !vk_hub_proto::token::valid_component(name) {
-        bail!("invalid pipeline image name {name:?} (want one repository name component)");
+    if !valid_name(name) {
+        bail!("invalid pipeline image name {name:?} (want {NAME_RULE})");
     }
     if !job_id_ok(job_id) {
         bail!("invalid job id {job_id:?} for a pipeline image tag");
@@ -344,7 +370,7 @@ fn publication(
         .filter(|j| vk_peer::now_secs() < j.expires_at)
         .map(|j| crate::config::JobToken::of(j).required())
         .context("the job's registry token has expired")?;
-    builds(cfg, prefix, Some(token))
+    builds(cfg, prefix, name, Some(token))
 }
 
 #[cfg(test)]
@@ -415,6 +441,9 @@ mod tests {
             "../x",
             "-x",
             "x-",
+            "tags",
+            "manifests:job-1",
+            &"n".repeat(256),
             "runner:latest",
             "runner:current",
             "runner:job-",
@@ -887,12 +916,35 @@ mod tests {
         let c = cfg("[registry]\nrepo = \"reg.example/team\"\n");
         let dir = std::env::temp_dir();
         let own = job(Some("ci-pipeline/gl/42/7"));
-        for bad in ["", "a/b", "Up", "x:y"] {
-            assert!(
-                publish_build(&c, Some(&own), "7", bad, &dir).is_err(),
-                "{bad:?}"
-            );
+        assert!(valid_name("files") && valid_name(&"n".repeat(255)));
+        let long = "n".repeat(256);
+        for bad in [
+            "",
+            "a/b",
+            "Up",
+            "x:y",
+            "tags",
+            "manifests",
+            "blobs",
+            long.as_str(),
+        ] {
+            let err = publish_build(&c, Some(&own), "7", bad, &dir).unwrap_err();
+            assert!(format!("{err:#}").contains(NAME_RULE), "{bad:?}: {err:#}");
         }
+        // Valid alone, too long under the pipeline's namespace.
+        let long = "n".repeat(255);
+        let err = publish_build(&c, Some(&own), "7", &long, &dir).unwrap_err();
+        assert!(format!("{err:#}").contains("does not fit"), "{err:#}");
+        let image = format!("{BUILD_REF}{long}");
+        let err = refusal(resolve_ref(&c, &dir, Some(&own), &image));
+        assert!(err.contains("does not fit"), "{err}");
+        // The limits themselves: 255 bytes and 16 components with `/builds/<name>`.
+        let prefix = "ci-pipeline/gl/42/7";
+        let fits = "n".repeat(255 - format!("{prefix}/{BUILDS}/").len());
+        assert!(builds(&c, prefix, &fits, None).is_ok());
+        assert!(builds(&c, prefix, &format!("{fits}n"), None).is_err());
+        assert!(builds(&c, &["a"; 14].join("/"), "n", None).is_ok());
+        assert!(builds(&c, &["a"; 15].join("/"), "n", None).is_err());
         for bad in ["", "dev", "7a", "-7", "0", "07"] {
             assert!(
                 publish_build(&c, Some(&own), bad, "runner", &dir).is_err(),

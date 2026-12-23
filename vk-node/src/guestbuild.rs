@@ -76,10 +76,10 @@ pub fn request(argv: &[String]) -> Result<BuildRequest, ExitCode> {
             return Err(ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2)));
         }
     };
-    if !vk_hub_proto::token::valid_component(&name) {
+    if !crate::pipeline::valid_name(&name) {
         return Err(refuse(format!(
-            "invalid image name {name:?} for --as: want one repository name component \
-             (lowercase letters, digits, `.`, `_`, `-`)"
+            "invalid image name {name:?} for --as: want {}",
+            crate::pipeline::NAME_RULE
         )));
     }
     if let Some(stage) = target.as_deref().filter(|s| !stage_ok(s)) {
@@ -1090,6 +1090,7 @@ mod tests {
             &["vk", "build", "--as", "Runner"],
             &["vk", "build", "--as", "a/b"],
             &["vk", "build", "--as", "../x"],
+            &["vk", "build", "--as", "tags"],
             &["vk", "build", "--as", ""],
             &["vk", "build", "--as", "r", "./ctx"],
             &["vk", "build", "--as", "r", "-f", "Dockerfile"],

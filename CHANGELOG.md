@@ -6,6 +6,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **`vk-agent build --as` explains why it rejects the three reserved image names**
+  `tags`, `manifests` and `blobs` before contacting the registry.
 - **`ADD <url>` sends `User-Agent: virtkit/<version>`.** Without this header,
   sites such as fedorapeople.org returned HTML instead of the file.
 - **`vk exec` preserves trailing output** even if the client is slow or a
