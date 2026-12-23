@@ -53,7 +53,7 @@ pub const MAX_PARTS: usize = 256;
 /// The top component of the folds' repositories. No directory or staging area uses this top
 /// component, and neither does the revocation list. Users only choose names below other top
 /// components, such as `publish/`.
-const REPOSITORIES: &str = "folds";
+pub(crate) const REPOSITORIES: &str = "folds";
 
 const A_FILE: &str = "org.virtkit.fold.file";
 /// On the first layer of each span: [`RAW`] or [`FOLDED`].
@@ -520,6 +520,13 @@ enum Body {
     Parts(Vec<ObjectRef>),
 }
 
+/// Whether `bytes` is a JSON object whose `artifactType` is not that of a fold.
+pub(crate) fn is_another(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| {
+        v.is_object() && v.get("artifactType").and_then(|t| t.as_str()) != Some(FOLD)
+    })
+}
+
 /// Parses `bytes`, the manifest or index of a fold.
 pub fn parse(bytes: &[u8]) -> Result<FoldRoot> {
     let v: serde_json::Value = serde_json::from_slice(bytes).context("not a fold object")?;
@@ -748,12 +755,15 @@ mod tests {
         let built = f.build().unwrap();
         let got: serde_json::Value = serde_json::from_slice(&built[0].bytes).unwrap();
         assert_eq!(got, want);
-        assert!(parse(&built[0].bytes).is_ok());
+        assert!(!is_another(&built[0].bytes) && parse(&built[0].bytes).is_ok());
 
         // A fold that the gc of an older release could delete is refused.
-        let mut idle = want;
+        let mut idle = want.clone();
         idle["annotations"]["org.virtkit.retention"] = "idle".into();
         assert!(parse(idle.to_string().as_bytes()).is_err());
+        let mut image = want;
+        image.as_object_mut().unwrap().remove("artifactType");
+        assert!(is_another(image.to_string().as_bytes()) && !is_another(b"no manifest"));
     }
 
     /// A fold is refused when its spans do not make up the file, or when a raw span names chunks

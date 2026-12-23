@@ -717,11 +717,11 @@ mod tests {
 
     use super::super::dirs::MissingObject;
     use super::super::dirs::tests::{
-        Durability, age, entry, open, open_at, publish, set, store_file,
+        Durability, age, entry, file, open, open_at, publish, set, store_file,
     };
     use super::super::durable::log::{self, Event};
-    use super::super::objects::Retention;
     use super::super::objects::fold::Engine;
+    use super::super::objects::{Entry, Retention};
     use super::*;
 
     const DAY: Duration = Duration::from_secs(86_400);
@@ -1386,6 +1386,32 @@ mod tests {
     }
     }
 
+    /// Replace the content of the directory `top` with `entries`, and keep no history. `entries`
+    /// gets the set that holds the provenance of the entry `f`.
+    fn name(a: &Artifacts, top: &str, entries: impl FnOnce(&ObjectRef) -> Vec<Entry>) {
+        let dir = publish(top);
+        let txn = a.begin(&dir).unwrap();
+        let set = set(&txn, &["f"]);
+        drop(txn);
+        let entries = entries(&set);
+        let txn = a.begin(&dir).unwrap();
+        let tree = txn.put_tree(&objects::tree(entries).unwrap()).unwrap();
+        txn.commit(&tree, Retention::Keep, None, false, vk_peer::now_secs())
+            .unwrap();
+    }
+
+    /// Publish a file of `bytes` as the only entry of the directory `top`. Returns the digest of
+    /// the file object.
+    fn published(a: &Artifacts, top: &str, bytes: &[u8]) -> String {
+        let mut digest = String::new();
+        name(a, top, |set| {
+            let e = file(a, "f", bytes, set);
+            digest = e.object.digest.clone();
+            vec![e]
+        });
+        digest
+    }
+
     /// The digests of the chunks of the file object `file`, in order.
     fn chunks_of(a: &Artifacts, file: &str) -> Vec<String> {
         let stored = a.store.stored_file(digest_hex(file).unwrap()).unwrap();
@@ -1501,6 +1527,78 @@ mod tests {
         commit("meanwhile").unwrap();
         assert_eq!(forms(&a, &file), (true, false));
     }
+    }
+
+    /// The report counts the content of a folded file once, in the repository that names the file,
+    /// whether its chunks are stored or not. It shows all the folds as one repository.
+    #[test]
+    fn statistics_count_a_folded_file_once() {
+        let a = open("fold-stats");
+        let (one, two) = (
+            published(&a, "one", BYTES),
+            published(&a, "two", b"another file"),
+        );
+        let before = a.store.stats().unwrap();
+        fold(&a, &one, BYTES);
+        fold(&a, &two, b"another file");
+        for chunks in [true, false] {
+            let s = a.store.stats().unwrap();
+            assert_eq!(s.logical_naive, before.logical_naive);
+            assert_eq!(s.total_tags, before.total_tags + 2);
+            assert_eq!(s.repos.len(), before.repos.len() + 1);
+            let folds = s.repos.iter().find(|r| r.name == "folds").unwrap();
+            assert_eq!((folds.tags, folds.logical_bytes), (2, 0));
+            assert_eq!(
+                s.referenced_ondisk,
+                s.identity_bytes + s.zstd_bytes,
+                "some stored blobs are not referenced"
+            );
+            if chunks {
+                drop_chunks(&a, &one);
+                drop_chunks(&a, &two);
+            }
+        }
+
+        // The empty repository of a fold that was removed is not shown.
+        std::fs::remove_file(tag(&a, &one)).unwrap();
+        std::fs::remove_file(tag(&a, &two)).unwrap();
+        let s = a.store.stats().unwrap();
+        assert!(s.repos.iter().all(|r| !r.name.starts_with("folds")));
+    }
+
+    /// In a store that is not an artifact store, a repository named like that of a fold is shown
+    /// under its own name, even if it holds a fold.
+    #[test]
+    fn an_image_store_has_no_folds() {
+        let a = open("fold-elsewhere");
+        let (_, file) = store_file(&a, BYTES).unwrap();
+        fold(&a, &file, BYTES);
+        std::fs::remove_dir_all(a.root().join(super::super::dirs::DIR_LOCKS)).unwrap();
+        let s = a.store.stats().unwrap();
+        let name = fold::repository(&file).unwrap();
+        assert!(s.repos.iter().any(|r| r.name == name));
+    }
+
+    /// An image whose repository is named like that of a fold is reported like any other image.
+    #[test]
+    fn an_image_is_not_reported_as_a_fold() {
+        let a = open("fold-image");
+        let layer = a.store.put_blob(b"layer").unwrap();
+        let image = serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{"mediaType": "x", "digest": layer, "size": 5}],
+        });
+        let name = format!("folds/{}", "ab".repeat(32));
+        let ctype = crate::DEFAULT_MANIFEST_TYPE;
+        a.store
+            .put_manifest(&name, CURRENT, ctype, image.to_string().as_bytes())
+            .unwrap();
+        let stats = a.store.stats().unwrap();
+        let shown = stats.repos.iter().find(|r| r.name == name).unwrap();
+        assert!(shown.logical_bytes >= 5);
+        let large = a.store.put_blob(&vec![b' '; crate::MAX_MANIFEST_BYTES + 1]);
+        let large = large.unwrap();
+        assert!(!a.store.is_fold(digest_hex(&large).unwrap()).unwrap());
     }
 
     /// If the fold's object is already stored but damaged, publishing fails and the file gets no

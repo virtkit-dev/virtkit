@@ -2923,6 +2923,31 @@ impl Store {
         Ok((tags_dirs, man_dirs))
     }
 
+    /// Whether to treat the tag of a fold repository as a fold, when the tag names the manifest
+    /// `hex`. True if the manifest is a fold, is missing, or is not a JSON object. False if it is a
+    /// JSON object of another type or without a type, or if it is too large.
+    fn is_fold(&self, hex: &str) -> Result<bool> {
+        match self
+            .read_blob_capped(hex, MAX_MANIFEST_BYTES)
+            .with_context(|| format!("reading the fold sha256:{hex}"))?
+        {
+            Some(bytes) => Ok(!artifacts::objects::fold::is_another(&bytes)),
+            None => Ok(self.locate_blob(hex)?.is_none()),
+        }
+    }
+
+    /// Whether this is an artifact store. Only an artifact store has the directory of lock files:
+    /// the registry makes sure that this directory exists each time it opens an artifact store. So
+    /// the answer does not depend on the configuration.
+    fn is_artifact_store(&self) -> Result<bool> {
+        let at = self.root.at(artifacts::dirs::DIR_LOCKS);
+        match at.stat() {
+            Ok(m) => Ok(m.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("looking at {at}")),
+        }
+    }
+
     /// Mark what `roots` reach, those not yet walked, into `plan`.
     fn mark(&self, roots: &HashSet<String>, plan: &mut GcPlan) -> Result<()> {
         let fresh: HashSet<String> = roots
@@ -3321,12 +3346,22 @@ impl Store {
                 s.referenced_ondisk += path.metadata().map(|m| m.len()).unwrap_or(0);
             }
         };
+        // If this check fails, the report does not fail: it shows each fold as a separate
+        // repository.
+        let folding = self.is_artifact_store().unwrap_or(false);
+        // The index in `s.repos` of the single entry for all the folds.
+        let mut folds_at: Option<usize> = None;
         for repo_dir in repo_dirs {
             let name = repo_dir
                 .strip_prefix(base)
                 .unwrap_or(repo_dir.as_path())
                 .to_string_lossy()
                 .into_owned();
+            // Each fold has its own repository. The report shows all the folds as one repository.
+            // The content of a fold is that of its file, which is already counted in the
+            // repositories that name the file. So the blobs of the fold count in
+            // `referenced_ondisk`, but not in the logical sizes.
+            let folded = folding && artifacts::objects::fold::file_of(&name).is_some();
             let mut r = RepoStat {
                 name,
                 ..Default::default()
@@ -3380,16 +3415,31 @@ impl Store {
                 }
             }
             r.latest_tag = latest.map(|(_, n)| n);
+            // Removing a fold leaves its repository empty until the next gc removes it.
+            if folded && r.tags + r.manifests + r.members == 0 {
+                continue;
+            }
             // logical (uncompressed) size of the blobs those manifests reference, through
             // an index's child manifests as the gc mark walks them, deduped within the repo;
             // `logical_naive`/`referenced_ondisk` accumulate globally.
             let mut repo_seen: HashSet<String> = HashSet::new();
+            let folded = folded
+                && !manifest_hexes.is_empty()
+                && manifest_hexes
+                    .iter()
+                    .all(|h| self.is_fold(h).unwrap_or(false));
             // Not strict, so the walk cannot fail: what it could not read references nothing.
             let _ = self.walk_manifests(&manifest_hexes, false, |hex, manifest| {
                 ondisk(hex, &mut s, &mut referenced);
                 let Some((bytes, refs)) = manifest else {
                     return;
                 };
+                if folded {
+                    for (dhex, _) in &refs.blobs {
+                        ondisk(dhex, &mut s, &mut referenced);
+                    }
+                    return;
+                }
                 // the manifest blob is in `referenced_ondisk` (above), so its own bytes
                 // count toward the logical total too — keeps the packing ratio symmetric.
                 s.logical_naive += bytes.len() as u64;
@@ -3413,6 +3463,18 @@ impl Store {
             s.total_tags += r.tags;
             s.total_manifests += r.manifests;
             s.total_members += r.members;
+            if folded {
+                r.name = artifacts::objects::fold::REPOSITORIES.to_string();
+                r.latest_tag = None;
+                if let Some(at) = folds_at {
+                    let all: &mut RepoStat = &mut s.repos[at];
+                    all.tags += r.tags;
+                    all.manifests += r.manifests;
+                    all.members += r.members;
+                    continue;
+                }
+                folds_at = Some(s.repos.len());
+            }
             s.repos.push(r);
         }
         Ok(s)
@@ -4418,7 +4480,8 @@ pub struct RepoStat {
     pub tags: usize,
     pub manifests: usize,
     pub latest_tag: Option<String>,
-    /// size of the blobs this repo's tagged manifests reference, deduped within the repo
+    /// size of the blobs this repo's tagged manifests reference, deduped within the repo; 0 for
+    /// `folds` in an artifact store: the files are counted in the repositories that name them
     pub logical_bytes: u64,
     /// membership markers this repo holds — one inode per blob it may serve, which is the
     /// only on-disk cost repo-scoping adds

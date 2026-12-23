@@ -1424,6 +1424,11 @@ publish, the second publish syncs the tag, then answers that the file already ha
 A file of 1 MiB or less gets no fold. It may be a checksum file, and an import reads the chunks of
 such a file directly.
 
+`vk-registry status --root <artifact store>` shows all the folds as one repository, `folds`. The
+sizes of stored and referenced blobs include the blobs of the folds. The logical size of a folded
+file counts in each repository that names the file, and not again under `folds`. A repository below
+`folds/` with a tag that names something other than a fold is shown like any other repository.
+
 ### Chunks, files and reads (`/artifacts/`)
 
 Only a placed job's [hub token](#hub-tokens) carrying its identity (`ci`) reaches these routes,
