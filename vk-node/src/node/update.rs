@@ -38,6 +38,7 @@ use super::core::Core;
 use super::session::{Node, now_secs};
 use super::state::{Job, Persisted, Trial};
 use crate::config::Config;
+use vk_image::registry::ChunkCache;
 pub(super) use vk_peer::update::sweep_partial;
 pub use vk_peer::update::{Binary, exec, known_sha256, own_sha256, under};
 use vk_peer::update::{
@@ -301,12 +302,55 @@ pub fn check_version(own: &str, candidate: &str, allow_downgrade: bool) -> Resul
     }
 }
 
+/// Something on this host a release has to be able to read: one of before
+/// [`vk_registry::layout::SHARDED_SINCE`] does not, once it is sharded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalStore {
+    /// The store at this path.
+    Store(std::path::PathBuf),
+    /// The pulled-chunk cache of the registry tier at this path ([`ChunkCache`]).
+    Chunks(std::path::PathBuf),
+}
+
+impl LocalStore {
+    fn needs_sharded_reader(&self) -> bool {
+        match self {
+            LocalStore::Store(root) => {
+                vk_registry::layout::needs_sharded_reader(root) || leads_nowhere(root)
+            }
+            LocalStore::Chunks(tier) => {
+                ChunkCache::needs_sharded_reader(tier) || leads_nowhere(tier)
+            }
+        }
+    }
+}
+
+/// Whether `path`, or a directory above it, is a link to nothing: on a disk not mounted for
+/// now, it may be, where a missing one holds nothing.
+fn leads_nowhere(path: &Path) -> bool {
+    path.ancestors().any(|at| {
+        at.is_symlink()
+            && matches!(at.metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+impl std::fmt::Display for LocalStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LocalStore::Store(root) => write!(f, "the sharded store at {}", root.display()),
+            LocalStore::Chunks(tier) => {
+                write!(f, "the sharded chunk cache in {}", tier.display())
+            }
+        }
+    }
+}
+
 /// Whether `candidate`, hashing to `sha256`, reads the local stores this node's `vk` uses, `configured` and its
 /// builtin cache: one of them sharded, a release from before
 /// [`vk_registry::layout::SHARDED_SINCE`] would find none of its blobs. Stores of other users,
 /// or that a command line names, are not known here.
 pub fn check_stores(
-    configured: &[std::path::PathBuf],
+    configured: &[LocalStore],
     candidate: &str,
     sha256: &str,
 ) -> Result<(), String> {
@@ -315,7 +359,7 @@ pub fn check_stores(
         return check_stores_at(&stores, candidate, sha256);
     }
     // No builtin cache to be found is none to read.
-    stores.extend(vk_registry::located_default_root());
+    stores.extend(vk_registry::located_default_root().map(LocalStore::Store));
     // The Windows caches, the host's and each local scope's, as they are now; located without
     // moving the cache, as only a run does.
     if let Ok(root) = vk_registry::cachehome::locate("windows", &[]) {
@@ -351,10 +395,10 @@ fn host_stores_seen() -> bool {
     true
 }
 
-/// The layout roots ([`vk_image::registry::chunk_layout_root`]) of the pulled-chunk caches of
-/// the Windows cache at `root` and of each local scope's under it. A missing scopes directory
-/// has none; one that cannot be listed, or a link that leads nowhere, is an error.
-fn windows_chunk_caches(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+/// The pulled-chunk caches of the Windows cache at `root` and of each local scope's under it.
+/// A missing scopes directory has none; one that cannot be listed, or a link that leads
+/// nowhere, is an error.
+fn windows_chunk_caches(root: &std::path::Path) -> anyhow::Result<Vec<LocalStore>> {
     let dir = root.join(crate::winbuild::SCOPES);
     let mut roots = vec![root.to_path_buf()];
     match std::fs::read_dir(&dir) {
@@ -375,25 +419,23 @@ fn windows_chunk_caches(root: &std::path::Path) -> anyhow::Result<Vec<std::path:
     }
     Ok(roots
         .into_iter()
-        .map(|r| vk_image::registry::chunk_layout_root(&r.join("registry/chunks")))
+        .map(|r| LocalStore::Chunks(r.join("registry")))
         .collect())
 }
 
 /// The local stores `cfg` has this node's `vk` use beside its builtin cache: a `[registry]`
 /// or `[build] cache_registry` that is a path, the shared cache's store, and the cache of
 /// the chunks jobs pull, which lazy images read.
-pub fn configured_stores(cfg: &Config) -> Vec<std::path::PathBuf> {
-    let mut stores = configured_paths(cfg);
-    stores.extend(vk_image::sharedcache::store_root().ok());
-    stores.push(vk_image::registry::chunk_layout_root(
-        &cfg.state_dir().join("registry/chunks"),
-    ));
-    stores
+pub fn configured_stores(cfg: &Config) -> Vec<LocalStore> {
+    let shared = vk_image::sharedcache::store_root().ok();
+    let stores = configured_paths(cfg).into_iter().chain(shared);
+    let chunks = LocalStore::Chunks(cfg.state_dir().join("registry"));
+    stores.map(LocalStore::Store).chain([chunks]).collect()
 }
 
 /// [`configured_stores`] of `cfg` and of the config as it is now, looked for as `cfg` was: the
 /// release reads it afresh, and it may name another store since.
-fn stores_now(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
+fn stores_now(cfg: &Config) -> Result<Vec<LocalStore>> {
     let current = cfg
         .reload(super::layer::lay)
         .context("reading the config again")?;
@@ -413,31 +455,15 @@ fn configured_paths(cfg: &Config) -> Vec<std::path::PathBuf> {
     registry.into_iter().chain(cache).collect()
 }
 
-/// Whether `path`, or a directory above it, is a link to nothing: on a disk not mounted for
-/// now, it may be, where a missing one holds nothing.
-fn leads_nowhere(path: &Path) -> bool {
-    path.ancestors().any(|at| {
-        at.is_symlink()
-            && matches!(at.metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
-/// [`check_stores`] over the stores at `roots`.
-fn check_stores_at(
-    roots: &[std::path::PathBuf],
-    candidate: &str,
-    sha256: &str,
-) -> Result<(), String> {
-    match roots
-        .iter()
-        .find(|r| vk_registry::layout::needs_sharded_reader(r) || leads_nowhere(r))
-    {
-        Some(root) => vk_peer::trial::check_floor(
+/// [`check_stores`] over `stores`.
+fn check_stores_at(stores: &[LocalStore], candidate: &str, sha256: &str) -> Result<(), String> {
+    match stores.iter().find(|s| s.needs_sharded_reader()) {
+        Some(store) => vk_peer::trial::check_floor(
             "vk",
             candidate,
             sha256,
             vk_registry::layout::SHARDED_SINCE,
-            &format!("the sharded store at {}", root.display()),
+            &store.to_string(),
         ),
         None => Ok(()),
     }
@@ -1152,7 +1178,7 @@ mod tests {
             let trial = on_trial(&dir, 1, u64::MAX, confirmed);
             let store = dir.join("store");
             drop(vk_registry::Store::new(store.clone()).unwrap());
-            let stores = [store];
+            let stores = [LocalStore::Store(store)];
             let check = |v: &str, sha256: &str| check_stores_at(&stores, v, sha256);
             assert!(matches!(on_start(&dir, 10, check).unwrap(), Start::Run));
             let (o, state, phase) = outcome(&dir);
@@ -1370,9 +1396,10 @@ mod tests {
         drop(vk_registry::Store::new(new.clone()).unwrap());
         let floor = vk_registry::layout::SHARDED_SINCE;
         let sha = "0".repeat(64);
-        check_stores_at(&[old.clone(), none.clone()], "0.100.0", &sha).unwrap();
-        check_stores_at(&[old.clone(), new.clone()], floor, &sha).unwrap();
-        let err = check_stores_at(&[old, new.clone()], "0.141.0", &sha).unwrap_err();
+        let at = |roots: [&PathBuf; 2]| roots.map(|r| LocalStore::Store(r.clone()));
+        check_stores_at(&at([&old, &none]), "0.100.0", &sha).unwrap();
+        check_stores_at(&at([&old, &new]), floor, &sha).unwrap();
+        let err = check_stores_at(&at([&old, &new]), "0.141.0", &sha).unwrap_err();
         assert!(
             err.contains("predates") && err.contains(&*new.to_string_lossy()),
             "{err}"
@@ -1390,33 +1417,40 @@ mod tests {
         let file = dir.join("config.toml");
         std::fs::write(&file, "").unwrap();
         let read = Config::load(Some(&file), |_| {}).unwrap();
-        assert!(!stores_now(&read).unwrap().contains(&new));
+        let new_store = LocalStore::Store(new.clone());
+        assert!(!stores_now(&read).unwrap().contains(&new_store));
         std::fs::write(
             &file,
             format!("[registry]\nrepo = \"file://{}\"\n", new.display()),
         )
         .unwrap();
-        assert!(stores_now(&read).unwrap().contains(&new));
+        assert!(stores_now(&read).unwrap().contains(&new_store));
 
         // A pulled-chunk cache holding shards, of a scope's Windows cache here.
         let win = dir.join("win");
-        let cache = crate::winbuild::scope_root(&win, "ab12").join("registry/chunks");
-        let marker = vk_image::registry::chunk_layout_root(&cache);
+        let tier = crate::winbuild::scope_root(&win, "ab12").join("registry");
+        let (cache, blobs) = (LocalStore::Chunks(tier.clone()), tier.join("chunks/blobs"));
         let caches = windows_chunk_caches(&win).unwrap();
-        assert!(!caches.contains(&marker));
-        std::fs::create_dir_all(&marker).unwrap();
+        assert!(!caches.contains(&cache));
+        std::fs::create_dir_all(&blobs).unwrap();
         let caches = windows_chunk_caches(&win).unwrap();
-        assert!(caches.contains(&marker), "{caches:?}");
+        assert!(caches.contains(&cache), "{caches:?}");
         check_stores_at(&caches, "0.141.0", &sha).unwrap();
-        std::fs::write(marker.join(vk_registry::layout::LAYOUT_FILE), b"").unwrap();
+        let mark = blobs.join(vk_registry::layout::LAYOUT_FILE);
+        std::fs::write(&mark, b"").unwrap();
+        assert!(check_stores_at(&caches, "0.141.0", &sha).is_err());
+        // One behind a symlink in the tier is not looked at, and may hold shards.
+        std::fs::remove_file(&mark).unwrap();
+        check_stores_at(&caches, "0.141.0", &sha).unwrap();
+        std::fs::rename(&blobs, dir.join("blobs")).unwrap();
+        std::os::unix::fs::symlink(dir.join("blobs"), &blobs).unwrap();
         assert!(check_stores_at(&caches, "0.141.0", &sha).is_err());
         // So may what a link leads to once its disk is mounted: a tier, a scope.
         let scopes = win.join(crate::winbuild::SCOPES);
-        let tier = cache.parent().unwrap();
         let scope = tier.parent().unwrap();
-        std::fs::remove_dir_all(tier).unwrap();
+        std::fs::remove_dir_all(&tier).unwrap();
         check_stores_at(&windows_chunk_caches(&win).unwrap(), "0.141.0", &sha).unwrap();
-        for link in [tier, scope] {
+        for link in [tier.as_path(), scope] {
             std::fs::remove_dir_all(link).ok();
             std::os::unix::fs::symlink(dir.join("unmounted"), link).unwrap();
             let caches = windows_chunk_caches(&win).unwrap();

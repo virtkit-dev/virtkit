@@ -224,12 +224,7 @@ impl Drop for Lent {
     }
 }
 
-/// Read the chunk file at `path` into a pooled buffer.
-pub(super) fn read_file(pool: &Arc<ChunkPool>, path: &std::path::Path) -> std::io::Result<Lent> {
-    read_opened(pool, std::fs::File::open(path)?, &path.display())
-}
-
-/// [`read_file`] of the file `file`, `path` naming it in errors.
+/// Read the chunk `file` into a pooled buffer, `path` naming it in errors.
 pub(super) fn read_opened(
     pool: &Arc<ChunkPool>,
     file: std::fs::File,

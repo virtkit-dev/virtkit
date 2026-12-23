@@ -234,13 +234,7 @@ fn clear(cfg: &Config, images: bool, ours: &Binaries) -> Result<String> {
     }
     crate::checkout::gc_idle(&cfg.checkout_root(), Duration::ZERO);
     if images {
-        let state = cfg.state_dir();
-        let registry = state.join("registry");
-        crate::image::gc_idle(&registry, Duration::ZERO);
-        crate::image::sweep_chunks(&registry);
-        for tier in ["docker", "build"] {
-            crate::image::gc_idle(&state.join(tier), Duration::ZERO);
-        }
+        crate::image::evict_idle_images(cfg.state_dir(), Duration::ZERO);
     }
     crate::image::sweep_orphaned_staging(cfg.state_dir(), crate::image::Leftovers::Name);
     // The sweeps say themselves what they evicted; a tree in use is left.

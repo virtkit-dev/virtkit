@@ -16,14 +16,16 @@
 //! While a host makes a layer it holds the registry's build lock on its key, so the others
 //! wait for its push instead of installing Windows again, for up to [`LOCK_WAIT`].
 
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use vk_fs::LockFile;
+use vk_fs::{Dir, Kind, LockFile, Named};
 
 use crate::config::Registry;
+use crate::registry::ChunkCache;
 
 const CACHE_REPO: &str = vk_registry::BUILD_CACHE_REPO;
 /// The disk of a layer this host made: a qcow2 overlay over its parent's.
@@ -146,49 +148,46 @@ pub fn remote(rg: &Registry, key: &str) -> Result<Option<(String, serde_json::Va
 }
 
 /// Pull layer `key` — the manifest `digest` names when given, else what its tag names now —
-/// into the unpublished layer directory `tmp`, the chunks into the shared chunk cache under
-/// `root`. Returns what the layer was pushed with, or `None` when the registry does not have it.
+/// into the unpublished layer directory `tmp`, the chunks into the chunk store `chunks` holds,
+/// one for every Windows layer of its cache. Returns what the layer was pushed with, or `None`
+/// when the registry does not have it.
 pub fn pull(
     rg: &Registry,
-    root: &Path,
+    chunks: &HeldChunks,
     key: &str,
     digest: Option<&str>,
     tmp: &Path,
 ) -> Result<Option<serde_json::Value>> {
-    // The chunk cache is `<staging>/../chunks` (see `registry::chunks_cache_dir`): one cache for
-    // every Windows layer, whichever directory the layer itself ends up in.
-    let staging = scratch_beside(&root.join("registry").join(key))?;
-    let result = (|| -> Result<Option<serde_json::Value>> {
-        let view = staging.join(PULLED_DISK);
-        let label = format!("Windows layer {}", &key[..12]);
-        let reference = digest.map_or_else(|| tag(key), str::to_string);
-        // The view outlives this process, so it takes no lease: over a local store, what keeps
-        // its chunks is the layer's `win-` tag, which `vk gc` never drops, but which a store gc
-        // that does not keep that prefix — `vk registry gc`, `vk-registry gc`, a hub-run gc —
-        // drops past its retention like any other.
-        let Some(crate::registry::LazyView { digest, .. }) = crate::registry::try_pull_ext4_lazy(
-            rg, CACHE_REPO, &reference, &view, &label, None, None,
-        )?
-        else {
-            return Ok(None);
-        };
-        // By digest: the tag may have moved since.
-        let meta = crate::registry::fetch_bundle(rg, CACHE_REPO, &digest)?
-            .with_context(|| format!("{label}: {digest} vanished from the registry"))?
-            .meta
-            .unwrap_or_default();
-        std::fs::rename(&view, tmp.join(PULLED_DISK))
-            .with_context(|| format!("placing {} in {}", view.display(), tmp.display()))?;
-        std::fs::write(tmp.join(DIGEST), &digest)
-            .with_context(|| format!("writing {}", tmp.join(DIGEST).display()))?;
-        if let Some(password) = meta["password"].as_str() {
-            write_password(tmp, password)?;
-        }
-        Ok(Some(meta))
-    })();
-    // Best effort: a staging dir left behind costs disk, not correctness.
-    let _ = std::fs::remove_dir_all(&staging);
-    result
+    let label = format!("Windows layer {}", &key[..12]);
+    let reference = digest.map_or_else(|| tag(key), str::to_string);
+    // The view outlives this process, so it takes no lease: over a local store, what keeps
+    // its chunks is the layer's `win-` tag, which `vk gc` never drops, but which a store gc
+    // that does not keep that prefix — `vk registry gc`, `vk-registry gc`, a hub-run gc —
+    // drops past its retention like any other.
+    let Some(crate::registry::LazyView { digest, .. }) = crate::registry::try_pull_ext4_lazy_into(
+        rg,
+        CACHE_REPO,
+        &reference,
+        &tmp.join(PULLED_DISK),
+        &label,
+        &chunks.cache,
+    )?
+    else {
+        return Ok(None);
+    };
+    // By digest: the tag may have moved since.
+    let meta = crate::registry::fetch_bundle(rg, CACHE_REPO, &digest)?
+        .with_context(|| format!("{label}: {digest} vanished from the registry"))?
+        .meta
+        .unwrap_or_default();
+    std::fs::write(tmp.join(DIGEST), &digest)
+        .with_context(|| format!("writing {}", tmp.join(DIGEST).display()))?;
+    if let Some(password) = meta["password"].as_str() {
+        write_password(tmp, password)?;
+    }
+    // The view names the store by its path, for whoever opens it later.
+    chunks.still_there()?;
+    Ok(Some(meta))
 }
 
 /// Push the layer `key` whose disk is `disk`, a qcow2 overlay in the published layer directory,
@@ -249,29 +248,28 @@ pub fn push(
     Ok(digest)
 }
 
-/// The kinds of entry of the Windows cache rooted at `root` whose disk can stand on another
-/// entry's: a layer, an install's settled base, the install itself.
+/// The directories of a Windows cache, from its root, that hold one entry each, by key: a layer,
+/// an install's settled base, the install itself, an install's medium, a fetched ISO.
+const ENTRY_KINDS: [&str; 5] = [
+    "layers",
+    "winiso/settled",
+    "winiso/install",
+    "winiso/media",
+    "winiso/iso",
+];
+
+/// How many of [`ENTRY_KINDS`], the first ones, have a disk that can stand on another entry's.
+const CHAINED: usize = 3;
+
+/// The first [`CHAINED`] directories of [`ENTRY_KINDS`] of the Windows cache rooted at `root`.
 fn chained_kinds(root: &Path) -> [PathBuf; 3] {
-    let winiso = root.join("winiso");
-    [
-        root.join("layers"),
-        winiso.join("settled"),
-        winiso.join("install"),
-    ]
+    let [layers, settled, install, ..] = entry_dirs(root);
+    [layers, settled, install]
 }
 
-/// The directories of the Windows cache rooted at `root` that hold one entry each, by key: the
-/// [`chained_kinds`], an install's medium, a fetched ISO.
+/// The directories of [`ENTRY_KINDS`] of the Windows cache rooted at `root`.
 fn entry_dirs(root: &Path) -> [PathBuf; 5] {
-    let [layers, settled, install] = chained_kinds(root);
-    let winiso = root.join("winiso");
-    [
-        layers,
-        settled,
-        install,
-        winiso.join("media"),
-        winiso.join("iso"),
-    ]
+    ENTRY_KINDS.map(|kind| root.join(kind))
 }
 
 /// The [`crate::cachelock`] sidecars of the cache entry `dir`, beside it.
@@ -525,20 +523,111 @@ fn gone(path: &Path) -> bool {
     matches!(look(path), Ok(None))
 }
 
+/// The directory `name` of the Windows cache open as `root`, one of [`ENTRY_KINDS`] or [`TIER`];
+/// `None` when there is none. This is as far as a link is followed, once: a part of the cache
+/// may be kept on another disk. One that leads nowhere is an error, as its disk may only not be
+/// mounted.
+fn part(root: &Dir, name: &str) -> Result<Option<Arc<Dir>>> {
+    let mut dir = root.try_clone()?;
+    for name in name.split('/') {
+        match step(&dir, name)? {
+            Some(next) => dir = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(Arc::new(dir)))
+}
+
+/// [`part`], made if missing.
+fn make_part(root: &Dir, name: &str) -> Result<Arc<Dir>> {
+    let mut dir = root.try_clone()?;
+    for name in name.split('/') {
+        dir = match step(&dir, name)? {
+            Some(next) => next,
+            None => (dir.dir_or_create(name.as_ref(), 0o777))
+                .with_context(|| format!("creating {}", dir.at(name)))?
+                .into_dir(),
+        };
+    }
+    Ok(Arc::new(dir))
+}
+
+/// The directory `name` in `dir`, a link there followed.
+fn step(dir: &Dir, name: &str) -> Result<Option<Dir>> {
+    let absent = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let opening = || format!("opening {}", dir.at(name));
+    match dir.dir(name.as_ref()) {
+        Ok(next) => return Ok(Some(next)),
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) if vk_fs::is_refused_link(&e) => {}
+        Err(e) => return Err(e).with_context(opening),
+    }
+    let link = std::ffi::CString::new(name)?;
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: `dir` keeps its descriptor open and `link` is NUL-terminated.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), link.as_ptr(), flags) };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if absent(&e) {
+            bail!("{} is a link that leads nowhere", dir.at(name));
+        }
+        return Err(e).with_context(opening);
+    }
+    // SAFETY: `openat` just returned it, and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let next = Dir::from_fd(fd, dir.shown().join(name)).with_context(opening)?;
+    Ok(Some(next))
+}
+
+/// The registry tier of a Windows cache, from its root: its chunk store, and the store's
+/// [`crate::cachelock`] sidecars.
+const TIER: &str = "registry";
+const CHUNKS_INUSE: &str = "chunks.inuse";
+const CHUNKS_USED: &str = "chunks.used";
+
+/// The chunk store of a Windows cache, held for a pull: the store and the sidecars that hold it
+/// are those of the one directory opened, on release as well.
+pub struct HeldChunks {
+    cache: ChunkCache,
+    _held: crate::cachelock::Guard,
+}
+
+impl HeldChunks {
+    /// That the store is still what its path names.
+    fn still_there(&self) -> Result<()> {
+        let tier = self.cache.tier();
+        match tier.names(tier.shown()) {
+            Named::Here => Ok(()),
+            Named::Elsewhere | Named::Gone => bail!(
+                "{} was replaced or removed during the pull",
+                tier.shown().display()
+            ),
+            Named::Unknown(e) => {
+                Err(e).with_context(|| format!("looking at {}", tier.shown().display()))
+            }
+        }
+    }
+}
+
 /// Hold the chunk store of the Windows cache rooted at `root` for a pull, from before its first
 /// chunk until its view is published under its entry's name: [`gc`] sweeps the store only while
 /// no pull holds it, so it never takes a chunk a view it has yet to see reads. Only Windows
-/// pulls fill this store (`registry::chunks_cache_dir` under `root`); a Linux pull fills
-/// `<state_dir>/registry/chunks`, which `image::sweep_chunks` sweeps by the `chunks.list` each
-/// pull writes first, and takes no such lock.
-pub fn hold_chunks(root: &Path) -> Result<crate::cachelock::Guard> {
-    let registry = root.join("registry");
-    std::fs::create_dir_all(&registry)
-        .with_context(|| format!("creating {}", registry.display()))?;
-    crate::cachelock::acquire_shared(
-        &registry.join("chunks.inuse"),
-        &registry.join("chunks.used"),
-    )
+/// pulls fill this store; a Linux pull fills `<state_dir>/registry/chunks`, which
+/// `image::sweep_chunks` sweeps by the `chunks.list` each pull writes first, and takes no such
+/// lock.
+pub fn hold_chunks(root: &Path) -> Result<HeldChunks> {
+    let root =
+        Dir::create_all(root, 0o777).with_context(|| format!("creating {}", root.display()))?;
+    hold_chunks_in(&root)
+}
+
+fn hold_chunks_in(root: &Dir) -> Result<HeldChunks> {
+    let made = || format!("opening {}", root.at(TIER));
+    let tier = make_part(root, TIER)?;
+    Ok(HeldChunks {
+        _held: crate::cachelock::acquire_shared_in(&tier, CHUNKS_INUSE, CHUNKS_USED)?,
+        cache: ChunkCache::new_in(tier).with_context(made)?,
+    })
 }
 
 /// [`gc`] on the host's Windows cache at `root` and on every local scope's under it
@@ -968,7 +1057,15 @@ pub fn scratch_beside(dir: &Path) -> Result<Scratch> {
             Err(e) if e.kind() == AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
         }
-        match claim(&path) {
+        let claimed = Dir::open(&path).and_then(|dir| {
+            let claim = claim(&dir)?;
+            match dir.names(&path) {
+                Named::Here => Ok(claim),
+                Named::Elsewhere | Named::Gone => Err(NotFound.into()),
+                Named::Unknown(e) => Err(e),
+            }
+        });
+        match claimed {
             Ok(_claim) => return Ok(Scratch { path, _claim }),
             // A sweep took it for a dead process's before it was claimed.
             Err(e) if matches!(e.kind(), NotFound | WouldBlock) => {}
@@ -981,10 +1078,11 @@ pub fn scratch_beside(dir: &Path) -> Result<Scratch> {
     }
 }
 
-/// Lock the unpublished directory `path`, without waiting: `WouldBlock` when it is claimed,
-/// `NotFound` when it went meanwhile, `None` where the filesystem has no such lock.
-fn claim(path: &Path) -> std::io::Result<Option<LockFile>> {
-    let file = LockFile::new(std::fs::File::open(path)?);
+/// Lock the unpublished directory `dir`, without waiting: `WouldBlock` when it is claimed, `None`
+/// where the filesystem has no such lock.
+fn claim(dir: &Dir) -> std::io::Result<Option<LockFile>> {
+    let file = vk_fs::reopen_dir(dir.as_fd()).map_err(std::io::Error::other)?;
+    let file = LockFile::new(std::fs::File::from(file));
     // SAFETY: the fd is owned by `file`, which outlives the call.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
@@ -994,11 +1092,7 @@ fn claim(path: &Path) -> std::io::Result<Option<LockFile>> {
             _ => Err(e),
         };
     }
-    match crate::cachelock::same_file(&file, path) {
-        Ok(true) => Ok(Some(file)),
-        Ok(false) => Err(std::io::ErrorKind::NotFound.into()),
-        Err(e) => Err(std::io::Error::other(e)),
-    }
+    Ok(Some(file))
 }
 
 /// Remove unpublished directories ([`scratch_beside`]) in `kind` which nobody claims, whose
@@ -1012,9 +1106,21 @@ pub fn clear_dead_scratch(
     idle: std::time::Duration,
     now: std::time::SystemTime,
 ) -> usize {
+    Dir::open(kind).map_or(0, |kind| {
+        clear_dead_scratch_in(&Arc::new(kind), key, idle, now)
+    })
+}
+
+/// [`clear_dead_scratch`] of the kind `kind` holds open.
+fn clear_dead_scratch_in(
+    kind: &Arc<Dir>,
+    key: Option<&str>,
+    idle: std::time::Duration,
+    now: std::time::SystemTime,
+) -> usize {
     let mut removed = 0usize;
-    for entry in std::fs::read_dir(kind).into_iter().flatten().flatten() {
-        let name = entry.file_name();
+    for entry in kind.entries().into_iter().flatten().flatten() {
+        let name = entry.name();
         let Some((of, pid)) = name.to_str().and_then(|n| n.split_once(".tmp-")) else {
             continue;
         };
@@ -1031,11 +1137,14 @@ pub fn clear_dead_scratch(
         else {
             continue;
         };
-        if key.is_some_and(|k| k != of) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if key.is_some_and(|k| k != of) {
             continue;
         }
+        let Ok(dir) = kind.dir(name.as_ref()) else {
+            continue;
+        };
         // Held while it goes. An error is its maker's claim, or says nothing of it.
-        let Ok(claim) = claim(&entry.path()) else {
+        let Ok(claim) = claim(&dir) else {
             continue;
         };
         // This process claims all of its own: unclaimed, it is of one that had the pid before,
@@ -1045,79 +1154,116 @@ pub fn clear_dead_scratch(
             continue;
         }
         // Held while it goes, too. A pull's staging has none: the chunk store's lock covers it.
-        let lock = sidecars(&kind.join(of)).0;
-        let entry_lock = (!claimed && !gone(&lock)).then(|| crate::cachelock::try_exclusive(&lock));
-        if matches!(entry_lock, Some(None)) {
+        let lock = format!("{of}.inuse");
+        let entry_lock = (!claimed && !matches!(kind.at(&lock).exists(), Ok(false)))
+            .then(|| crate::cachelock::try_exclusive_in(kind, &lock));
+        if !matches!(entry_lock, None | Some(Ok(Some(_)))) {
             continue;
         }
-        let quiet = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| now.duration_since(t).unwrap_or_default() >= idle);
-        if quiet && std::fs::remove_dir_all(entry.path()).is_ok() {
+        let quiet = dir
+            .stat()
+            .is_ok_and(|st| now.duration_since(st.modified()).unwrap_or_default() >= idle);
+        if quiet
+            && vk_fs::remove_tree_in(kind.as_fd(), name, dir.as_fd())
+                .is_ok_and(|done| done.skipped.is_empty())
+        {
             removed = removed.saturating_add(1);
         }
     }
     removed
 }
 
-/// Remove the chunks under `root`'s chunk cache that no pulled layer reads — published, or a
-/// pull's still staged — and nothing used for `idle`, with the staging files and directories
-/// of pulls whose process is gone. Only while no pull holds the store ([`hold_chunks`]): one
-/// gathers its chunks before it writes the view that reads them. Returns how many chunks went.
+/// Remove the chunks under `root`'s chunk cache that no pulled layer reads — published, or an
+/// earlier release's pull still staged — and nothing used for `idle`, with the staging files and
+/// directories of pulls whose process is gone. Only while no pull holds the store
+/// ([`hold_chunks`]): one gathers its chunks before it writes the view that reads them. Returns
+/// how many chunks went.
 fn sweep_chunks(root: &Path, idle: std::time::Duration, now: std::time::SystemTime) -> usize {
-    let registry = root.join("registry");
-    let Some(_store) = crate::cachelock::try_exclusive(&registry.join("chunks.inuse")) else {
-        return 0;
+    let mut removed = 0;
+    let swept = match Dir::open(root) {
+        Ok(root) => sweep_chunks_in(&root, idle, now, &mut removed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("opening {}", root.display())),
     };
-    clear_dead_scratch(&registry, None, idle, now);
-    let live = match live_chunks(root, &registry) {
-        Ok(live) => live,
-        // A hidden or unreadable view could reference any chunk.
-        Err(e) => {
-            warn(&format!("chunks not swept: {e:#}"));
-            return 0;
-        }
-    };
-    let mut removed = 0usize;
-    // A chunk is named by its hex digest, in any generation of the cache.
-    crate::registry::for_each_chunk_file(&registry.join("chunks"), |entry, name| {
-        if name.ends_with(".tmp") {
-            if crate::image::staging_writer_is_gone(name)
-                && std::fs::remove_file(entry.path()).is_ok()
-            {
-                removed = removed.saturating_add(1);
-            }
-            return;
-        }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| now.duration_since(t).unwrap_or_default() >= idle);
-        if old && !live.contains(name) && std::fs::remove_file(entry.path()).is_ok() {
-            removed = removed.saturating_add(1);
-        }
-    });
+    if let Err(e) = swept {
+        warn(&format!("chunks not swept: {e:#}"));
+    }
     removed
 }
 
-/// Chunk names referenced by views staged in `registry` or in layers and bases under `root`.
-fn live_chunks(root: &Path, registry: &Path) -> Result<std::collections::HashSet<String>> {
-    // Scan staging first so a view moving to its entry can't escape both listings.
-    let mut dirs = vec![(registry.to_path_buf(), list_dir(registry, Err)?)];
-    dirs.extend(list_chained(root)?);
+/// [`sweep_chunks`] of the cache whose root is open as `root`: its lock, the views that say what
+/// is live and the chunks are all reached from there. Counts what goes in `removed`.
+fn sweep_chunks_in(
+    root: &Dir,
+    idle: std::time::Duration,
+    now: std::time::SystemTime,
+    removed: &mut usize,
+) -> Result<()> {
+    let Some(tier) = part(root, TIER)? else {
+        return Ok(());
+    };
+    let Some(_store) = crate::cachelock::try_exclusive_in(&tier, CHUNKS_INUSE)? else {
+        return Ok(());
+    };
+    clear_dead_scratch_in(&tier, None, idle, now);
+    let live = live_chunks(root, &tier)?;
+    let cache = ChunkCache::new_in(tier).with_context(|| format!("opening {}", root.at(TIER)))?;
+    // A chunk is named by its hex digest, in any generation of the cache.
+    cache.for_each_file(|chunk| {
+        let name = chunk.name();
+        let dead = if name.ends_with(".tmp") {
+            crate::image::staging_writer_is_gone(name)
+        } else {
+            !live.contains(name)
+                && chunk
+                    .stat()
+                    .is_ok_and(|st| now.duration_since(st.modified()).unwrap_or_default() >= idle)
+        };
+        if dead && chunk.unlink().is_ok() {
+            *removed = removed.saturating_add(1);
+        }
+    })
+}
+
+/// The chunks read by the views of the Windows cache open as `root`: those of its published
+/// layers and bases and unpublished ones, and those staged in `tier` by a pull of an earlier
+/// release. A kind's directory not there holds none; one that cannot be listed, or an entry or
+/// a view that cannot be read, a symlink included, is an error: it reads chunks nobody can name.
+fn live_chunks(root: &Dir, tier: &Dir) -> Result<std::collections::HashSet<String>> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut live = std::collections::HashSet::new();
-    for (parent, entries) in dirs {
-        for (name, _) in entries.into_iter().filter(|(_, is_dir)| *is_dir) {
-            let path = parent.join(name).join(PULLED_DISK);
-            if look(&path)?.is_none() {
+    let mut read = |kind: &Dir| -> Result<()> {
+        let listing = || format!("listing {}", kind.shown().display());
+        for entry in kind.entries().with_context(listing)? {
+            let entry = entry.with_context(listing)?;
+            let name = entry.name();
+            // A name with a dot is a scratch directory's or a sidecar's, never a linked entry's.
+            let hides = match entry.kind() {
+                Kind::Dir => name != "lost+found",
+                Kind::Symlink => !name.as_encoded_bytes().contains(&b'.'),
+                _ => false,
+            };
+            if !hides {
                 continue;
             }
-            match crate::qcow2::VkRoImg::open(&path) {
-                Ok(view) => live.extend(view.digests().map(|d| crate::build::hex(d))),
-                Err(e) if crate::cachelock::is_not_found(&e) => {}
-                Err(e) => return Err(e.context(path.display().to_string())),
-            }
+            let view = kind.at(name).join(PULLED_DISK);
+            let bytes = match view.read() {
+                Ok(bytes) => bytes,
+                // None there, or the entry gone meanwhile.
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(e).with_context(|| format!("reading {view}")),
+            };
+            let view = crate::qcow2::VkRoImg::parse(&bytes, Path::new(&view.to_string()))?;
+            live.extend(view.digests().map(|d| crate::build::hex(d)));
+        }
+        Ok(())
+    };
+    // An earlier release moves a view from its staging to its entry: staging first, so it is
+    // seen in either.
+    read(tier)?;
+    for kind in &ENTRY_KINDS[..CHAINED] {
+        if let Some(dir) = part(root, kind)? {
+            read(&dir)?;
         }
     }
     Ok(live)
@@ -1271,7 +1417,8 @@ mod tests {
         // Host B pulls the step alone, and gets every byte of it.
         let pulled = host_b.join("layers").join(key(2));
         std::fs::create_dir_all(&pulled).unwrap();
-        let meta = pull(rg, &host_b, &key(2), None, &pulled).unwrap().unwrap();
+        let held = hold_chunks(&host_b).unwrap();
+        let meta = pull(rg, &held, &key(2), None, &pulled).unwrap().unwrap();
         assert_eq!(meta["password"], "pa");
         assert_eq!(password(&pulled).unwrap().as_deref(), Some("pa"));
         assert!(layer_disk(&pulled).ends_with(PULLED_DISK));
@@ -1279,7 +1426,7 @@ mod tests {
         if over_http {
             let chunks = host_b.join("registry").join("chunks");
             let mut found = 0;
-            crate::registry::for_each_chunk_file(&chunks, |_, _| found += 1);
+            held.cache.for_each_file(|_| found += 1).unwrap();
             assert!(found > 0, "no chunk in {}", chunks.display());
         }
 
@@ -1300,16 +1447,15 @@ mod tests {
         .unwrap();
         let again = tmp.join("c").join(key(3));
         std::fs::create_dir_all(&again).unwrap();
-        let meta = pull(rg, &tmp.join("c"), &key(3), None, &again)
-            .unwrap()
-            .unwrap();
+        let held_c = hold_chunks(&tmp.join("c")).unwrap();
+        let meta = pull(rg, &held_c, &key(3), None, &again).unwrap().unwrap();
         assert_eq!(meta["password"], "pb");
         assert_eq!(contents(&layer_disk(&again), tmp), contents(&next, tmp));
 
         // A layer the registry does not have.
         let none = tmp.join("none");
         std::fs::create_dir_all(&none).unwrap();
-        assert!(pull(rg, &host_b, &key(9), None, &none).unwrap().is_none());
+        assert!(pull(rg, &held, &key(9), None, &none).unwrap().is_none());
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -2244,6 +2390,39 @@ mod tests {
         paths
     }
 
+    /// A cache replaced once its sweep has opened it: the lock, the views and the chunks are
+    /// those of the directory opened, and nothing goes from the one at the path, whose chunks
+    /// no view reads.
+    #[test]
+    fn a_sweep_stays_in_the_cache_it_opened() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-displaced");
+        let (root, held, decoy) = (tmp.join("root"), tmp.join("held"), tmp.join("decoy"));
+        read_and_unread(&root);
+        let there = read_and_unread(&decoy).map(|p| root.join(p.strip_prefix(&decoy).unwrap()));
+        std::fs::remove_dir_all(decoy.join("layers")).unwrap();
+        let hooks = vk_fs::Hooks::new();
+        let (from, to) = (root.clone(), held.clone());
+        hooks.once(vk_fs::dir::hook::COMPONENT, move || {
+            std::fs::rename(&from, &to)?;
+            std::fs::rename(&decoy, &from)
+        });
+        let pin = Dir::open(&root).unwrap().with_hooks(hooks);
+        let mut removed = 0;
+        let (idle, now) = (
+            std::time::Duration::from_secs(60),
+            std::time::SystemTime::now(),
+        );
+        sweep_chunks_in(&pin, idle, now, &mut removed).unwrap();
+        assert_eq!(removed, 1);
+        let [read, unread] = there
+            .clone()
+            .map(|p| held.join(p.strip_prefix(&root).unwrap()));
+        assert!(read.exists() && !unread.exists());
+        assert!(held.join("registry/chunks.inuse").exists());
+        assert!(there.iter().all(|c| c.exists()));
+        assert!(!root.join("registry/chunks.inuse").exists());
+    }
+
     /// A symlink where a shard, or the directory of the codecs, goes is no chunk: a view may
     /// read through it, and the sweep leaves it and what it names.
     #[test]
@@ -2283,6 +2462,38 @@ mod tests {
         swap(&blobs, &tmp.join("blobs"));
         assert_eq!(sweep_chunks(&root, idle, now), 0);
         assert!(blobs.is_symlink() && read.exists());
+    }
+
+    /// A store held for a pull is held where it was opened, and dated there on release, the
+    /// cache at its path another one by then; a pull that ends so fails, its view naming the
+    /// store by path.
+    #[test]
+    fn a_held_store_stays_the_one_opened() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-held");
+        let (root, held) = (tmp.join("root"), tmp.join("held"));
+        let [_, unread] = read_and_unread(&root);
+        let pull = hold_chunks(&root).unwrap();
+        pull.still_there().unwrap();
+        std::fs::rename(&root, &held).unwrap();
+        let err = pull.still_there().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("replaced or removed"),
+            "{err:#}"
+        );
+        read_and_unread(&root);
+        assert!(pull.still_there().is_err());
+        let (idle, now) = (
+            std::time::Duration::from_secs(60),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(sweep_chunks(&held, idle, now), 0, "held under its new path");
+        assert_eq!(sweep_chunks(&root, idle, now), 1, "nobody holds the other");
+        assert!(!unread.exists());
+        std::fs::remove_file(held.join("registry/chunks.used")).unwrap();
+        drop(pull);
+        assert!(held.join("registry/chunks.used").exists());
+        assert!(!root.join("registry/chunks.used").exists());
+        assert_eq!(sweep_chunks(&held, idle, now), 1);
     }
 
     /// A backing chain that loops is an error, not a hang.

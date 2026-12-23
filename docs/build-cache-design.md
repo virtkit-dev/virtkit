@@ -267,9 +267,9 @@ node's disk use by its number of scopes.
 ### What a node stores twice today
 
 - A pulled bundle (`<state>/registry/<name>/<digest>`) keeps its chunks compressed in a
-  chunk directory two levels up (`<state>/registry/chunks` for a one-component name, another
-  for a longer one) and its whole filesystem again, decompressed, in `runner.ext4`. Two
-  bundles sharing chunks download them once but store their bytes once each.
+  chunk directory beside the bundles (`<state>/registry/chunks`) and its whole filesystem
+  again, decompressed, in `runner.ext4`. Two bundles sharing chunks download them once but
+  store their bytes once each.
 - A build-tier entry (`<state>/build/<fp>`) is a standalone qcow2, flattened. The same stage
   key in two local scopes is two entries, two full copies.
 - A restore from a remote build cache caches its chunks beside its output: inside the tier

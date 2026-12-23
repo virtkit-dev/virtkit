@@ -1694,10 +1694,10 @@ fn pull_step(
     digest: &str,
     dir: &Path,
 ) -> Result<bool> {
-    let _chunks = crate::wincache::hold_chunks(cache)?;
+    let chunks = crate::wincache::hold_chunks(cache)?;
     let tmp = crate::wincache::scratch_beside(dir)?;
     let pulled = (|| -> Result<bool> {
-        let Some(meta) = crate::wincache::pull(rg, cache, key, Some(digest), &tmp)? else {
+        let Some(meta) = crate::wincache::pull(rg, &chunks, key, Some(digest), &tmp)? else {
             return Ok(false);
         };
         // Without the password of its install the layer cannot be logged into.

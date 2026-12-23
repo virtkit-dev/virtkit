@@ -36,6 +36,9 @@ All notable changes to virtkit will be documented in this file.
   A node whose job or Windows chunk cache holds such subdirectories refuses a hub update
   to a release older than 0.142.0, whose lazy images would not find their chunks, and,
   restarting during a trial, rolls back such a release when any store it uses is sharded.
+- **A cache of pulled chunks below which a directory is a symbolic link is refused**, by
+  pulls and by cleanups, for service images and Windows layers alike; the link may still be
+  the cache's root, or that of a part of the Windows cache.
 - **Artifact uploads can deduplicate better between builds.** `vk-agent artifact put` cuts
   most files into smaller chunks than before, so a small change in a rebuilt file can cost
   less to upload and store. Against a registry older than this release it cuts files as

@@ -63,7 +63,7 @@ pub struct Core {
     allow_downgrade: AtomicBool,
     /// The local stores the node's configuration has its `vk` use beside its builtin cache
     /// ([`super::update::configured_stores`]).
-    stores: Mutex<Vec<PathBuf>>,
+    stores: Mutex<Vec<super::update::LocalStore>>,
     /// What an update's release must be signed with (`[node] release_keys`, or the keys
     /// pinned at enrollment).
     release_policy: Mutex<crate::release_key::Policy>,
@@ -298,7 +298,7 @@ impl Core {
     }
 
     /// Refuse an update to a release that cannot read `stores` ([`super::update::check_stores`]).
-    pub fn set_stores(&self, stores: Vec<PathBuf>) {
+    pub fn set_stores(&self, stores: Vec<super::update::LocalStore>) {
         *lock(&self.stores) = stores;
     }
 

@@ -1410,6 +1410,12 @@ const CHUNK_ENTRY_SIZE: usize = 8 + 4 + 1 + 32;
 impl VkRoImg {
     pub fn open(path: &Path) -> Result<VkRoImg> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&bytes, path)
+    }
+
+    /// The view the manifest `bytes`, named `path` in errors, describes. Opens nothing of the
+    /// cache it names.
+    pub fn parse(bytes: &[u8], path: &Path) -> Result<VkRoImg> {
         let mut p = 0usize;
         let mut take = |n: usize| -> Result<&[u8]> {
             let end = p

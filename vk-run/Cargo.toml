@@ -62,6 +62,7 @@ tokio = { workspace = true, features = ["test-util"] }
 vk-accounting = { path = "../vk-accounting", features = ["test-util"] }
 vk-config = { path = "../vk-config", features = ["test-util"] }
 vk-disk = { path = "../vk-disk", features = ["test-util"] }
+vk-fs = { path = "../vk-fs", features = ["test-util"] }
 vk-guest = { path = "../vk-guest", features = ["test-util"] }
 vk-host = { path = "../vk-host", features = ["test-util"] }
 vk-image = { path = "../vk-image", features = ["test-util"] }

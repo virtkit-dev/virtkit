@@ -1139,11 +1139,11 @@ pub fn pull_base(
     }
     let root = cache.parent().unwrap_or(cache);
     // Held until the base is published, so a sweep keeps the chunks its view reads.
-    let _chunks = crate::wincache::hold_chunks(root)?;
+    let chunks = crate::wincache::hold_chunks(root)?;
     let tmp = scratch_beside(&dir)?;
     let placed = (|| {
         let record =
-            crate::wincache::pull(rg, root, key, Some(digest), &tmp)?.with_context(|| {
+            crate::wincache::pull(rg, &chunks, key, Some(digest), &tmp)?.with_context(|| {
                 format!(
                     "base {}: gone from the build cache since this build found it there; build \
                      again",
