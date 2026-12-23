@@ -1,8 +1,15 @@
 //! Rebuilds a file from its fold ([`super::objects::fold`]). Once gc has freed the file's chunks,
 //! this is the only way to get the file back.
+//!
+//! [`decompose`] does the reverse: it takes a file apart, which is the first step of making a fold.
 
 pub(crate) mod body;
 pub(crate) mod copies;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a later change folds files with this module")
+)]
+pub mod decompose;
 pub mod worker;
 
 use std::fs::File;

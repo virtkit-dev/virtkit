@@ -1555,6 +1555,22 @@ The engine is linked at a fixed commit. The build fails if the engine's recipe v
 version that folds name: a release with another recipe version could not rebuild the files folded so
 far.
 
+### Taking a file apart
+
+To fold a file, the registry first needs the file's decompressed content and the recipe. A child
+process finds both. It is confined like the child that [rebuilds a file](#rebuilding-a-folded-file),
+and for the same reasons. The child receives the file through its socket, decompresses the gzip
+streams and the ZIP entries that it finds, and sends back the recipe and the leaves.
+
+The child does not look for compressed streams inside the content of a gzip stream or of a ZIP
+entry, even an entry stored without compression. Decompressing these inner streams takes longer, and
+it saved no space on the files measured.
+
+The registry writes the answer to a file without a name. It checks that the answer has the length
+that the child announced, and that the recipe and the leaves are within the limits of a fold. It
+does not trust the answer beyond that: a fold may be published only after the file has been rebuilt
+from it. Nothing in the registry uses this child yet.
+
 ### Reading a folded file
 
 A read uses the file's chunks if all the chunks that the range touches are stored. Otherwise the

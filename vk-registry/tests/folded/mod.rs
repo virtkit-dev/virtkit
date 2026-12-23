@@ -78,9 +78,8 @@ fn publish(image: &Path, artifacts: &Path, files: &[(&str, &[u8])]) -> (Artifact
     (a, objects)
 }
 
-/// [`publish`] a gzip file as `product:top/f.gz`, fold the file and remove its chunk. Returns the
-/// bytes of the file.
-pub fn publish_folded(image: &Path, artifacts: &Path) -> Vec<u8> {
+/// A gzip file that is large enough to be given a fold.
+pub fn gzip() -> Vec<u8> {
     let mut file = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
     // The content compresses little, so that the gzip file is larger than 1 MiB: a file of 1 MiB or
     // less is given no fold.
@@ -91,6 +90,13 @@ pub fn publish_folded(image: &Path, artifacts: &Path) -> Vec<u8> {
     }
     let bytes = file.finish().unwrap();
     assert!(bytes.len() > 1 << 20);
+    bytes
+}
+
+/// [`publish`] a gzip file as `product:top/f.gz`, fold the file and remove its chunk. Returns the
+/// bytes of the file.
+pub fn publish_folded(image: &Path, artifacts: &Path) -> Vec<u8> {
+    let bytes = gzip();
     let (a, objects) = publish(image, artifacts, &[("f.gz", &bytes)]);
     let object = &objects[0];
 

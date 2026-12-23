@@ -1,5 +1,5 @@
-//! Files rebuilt by the `vk-registry` binary itself. One test runs only the child process that
-//! rebuilds. The other runs a registry that serves a file whose chunks are gone.
+//! Files taken apart and rebuilt by the `vk-registry` binary itself. One test runs only the child
+//! processes that do this. The other runs a registry that serves a file whose chunks are gone.
 
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -7,43 +7,48 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use vk_registry::artifacts::objects::fold;
-use vk_registry::artifacts::rebuild::worker::SUBCOMMAND;
+use vk_registry::artifacts::rebuild::{decompose, worker};
 
 mod folded;
 
-/// The hidden subcommand reads a recipe and its leaves from standard input, which is a socket. It
-/// writes the rebuilt bytes to the same socket, closes the socket and exits with success.
-#[test]
-fn the_binary_rebuilds_a_span() {
-    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
-    for n in 0..20_000 {
-        write!(gzip, "line {n}, ").unwrap();
-    }
-    let gzip = gzip.finish().unwrap();
-    let d = vk_bitfold::decompose(&gzip, &Default::default());
-    assert!(!d.leaves.is_empty());
-    let lengths: Vec<u64> = d.leaves.iter().map(|l| l.len() as u64).collect();
-    let recipe = fold::recipe_blob(&lengths, &d.recipe.to_bytes().unwrap()).unwrap();
-
+/// Run the hidden `subcommand`, which reads its standard input, a socket, and answers on the same
+/// socket. Send it the numbers `head`, then `parts`. Returns its answer. The child must close the
+/// socket and exit with success.
+fn answer(subcommand: &str, head: &[usize], parts: &[&[u8]]) -> Vec<u8> {
     let (mut ours, theirs) = UnixStream::pair().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_vk-registry"))
-        .arg(SUBCOMMAND)
+        .arg(subcommand)
         .env_clear()
         .stdin(OwnedFd::from(theirs))
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    for n in [gzip.len(), recipe.len()] {
-        ours.write_all(&(n as u64).to_le_bytes()).unwrap();
+    for n in head {
+        ours.write_all(&(*n as u64).to_le_bytes()).unwrap();
     }
-    ours.write_all(&recipe).unwrap();
-    ours.write_all(&d.leaves.concat()).unwrap();
+    for part in parts {
+        ours.write_all(part).unwrap();
+    }
     ours.shutdown(std::net::Shutdown::Write).unwrap();
     let mut out = Vec::new();
     ours.read_to_end(&mut out).unwrap();
     assert!(child.wait().unwrap().success());
-    assert!(out == gzip);
+    out
+}
+
+/// One hidden subcommand takes a file apart into a recipe and its leaves. The other rebuilds the
+/// file from them.
+#[test]
+fn the_binary_takes_a_file_apart_and_rebuilds_it() {
+    let gzip = folded::gzip();
+    let apart = answer(decompose::SUBCOMMAND, &[gzip.len()], &[&gzip]);
+    let (head, rest) = apart.split_at(16);
+    let [recipe, leaves] =
+        [&head[..8], &head[8..]].map(|n| u64::from_le_bytes(n.try_into().unwrap()) as usize);
+    assert!(recipe > 0 && leaves > gzip.len());
+    assert_eq!(rest.len(), recipe + leaves);
+    let rebuilt = answer(worker::SUBCOMMAND, &[gzip.len(), recipe], &[rest]);
+    assert!(rebuilt == gzip);
 }
 
 /// A process that is killed when the test ends, whether the test passes or fails.

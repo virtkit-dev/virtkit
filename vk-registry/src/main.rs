@@ -368,6 +368,9 @@ enum Cmd {
     /// Rebuild part of a file from its fold. The registry runs this command itself
     #[command(name = vk_registry::artifacts::rebuild::worker::SUBCOMMAND, hide = true)]
     RebuildSpan,
+    /// Take a file apart to fold it. The registry runs this command itself
+    #[command(name = vk_registry::artifacts::rebuild::decompose::SUBCOMMAND, hide = true)]
+    DecomposeFile,
 }
 
 /// Which accounts a subcommand works on, and how it reaches them. The db is an explicit
@@ -724,12 +727,14 @@ fn resolve_root(root: Option<PathBuf>) -> Result<PathBuf> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    // The registry runs this command as a child process with limited resources. The command does
-    // not start the async runtime, whose threads would use part of these resources.
-    if let Cmd::RebuildSpan = cli.cmd {
-        return vk_registry::artifacts::rebuild::worker::serve();
+    // The registry runs `rebuild-span` and `decompose-file` as child processes with limited
+    // resources. These commands do not start the async runtime, whose threads would use part of
+    // these resources.
+    match cli.cmd {
+        Cmd::RebuildSpan => vk_registry::artifacts::rebuild::worker::serve(),
+        Cmd::DecomposeFile => vk_registry::artifacts::rebuild::decompose::serve(),
+        _ => start(cli),
     }
-    start(cli)
 }
 
 #[tokio::main]
@@ -1059,10 +1064,11 @@ async fn run(cli: Cli) -> Result<()> {
             let policy = (days(retention_days), days(grace_days), dry_run);
             vk_registry::gc_stores("vk-registry", stores, policy)
         }
-        // These three are handled before this dispatch.
+        // These four are handled before this dispatch.
         Cmd::Update { .. } => unreachable!("update is handled in `start`"),
         Cmd::ArtifactImport { .. } => unreachable!("artifact-import is handled in `start`"),
         Cmd::RebuildSpan => unreachable!("rebuild-span is handled in `main`"),
+        Cmd::DecomposeFile => unreachable!("decompose-file is handled in `main`"),
         Cmd::Accounts { store, cmd } => run_accounts(store, cmd),
         Cmd::MaintenanceKey { name } => {
             let (key, line) = vk_registry::artifacts::maintenance::new_key(&name)?;

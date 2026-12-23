@@ -41,9 +41,10 @@ const LAST_WORDS: Duration = Duration::from_secs(30);
 /// The most bytes kept of a child's error message.
 const MAX_SAID: usize = 2048;
 
-const NOT_STARTED: &str = "cannot start a process to rebuild a file";
+const NOT_STARTED: &str = "cannot start a process to take a file apart or to rebuild it";
 
-/// What a rebuild may use, and what each of its children may use.
+/// What the work on a file, to rebuild it or to take it apart, may use, and what each of its
+/// children may use.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     /// Elapsed time for the whole file, including the work of the registry and of every child.
@@ -90,25 +91,25 @@ impl Default for Program {
     }
 }
 
-/// The error of a rebuild that was told to stop.
+/// The error of the work on a file, to rebuild it or to take it apart, that was told to stop.
 #[derive(Debug)]
 pub(crate) struct Stopped;
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the rebuild was stopped")
+        f.write_str("the work on this file was stopped")
     }
 }
 
 impl std::error::Error for Stopped {}
 
-/// The error of a rebuild that ran out of time.
+/// The error of the work on a file, to rebuild it or to take it apart, that ran out of time.
 #[derive(Debug)]
 pub(crate) struct TooLong;
 
 impl std::fmt::Display for TooLong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the rebuild took too long")
+        f.write_str("the work on this file took too long")
     }
 }
 
@@ -121,22 +122,22 @@ pub(crate) struct OverLimit;
 
 impl std::fmt::Display for OverLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the rebuild takes more CPU time than its limit allows")
+        f.write_str("the child process used more CPU time than its limit allows")
     }
 }
 
 impl std::error::Error for OverLimit {}
 
-/// When a rebuild must end, even unfinished: at `deadline`, or once `stop` returns true.
+/// When the work on a file must end, even unfinished: at `deadline`, or once `stop` returns true.
 #[derive(Clone, Copy)]
 pub(crate) struct Until<'a> {
     pub(crate) deadline: Instant,
-    /// Whether the rebuild is told to stop.
+    /// Whether the work is told to stop.
     pub(crate) stop: &'a dyn Fn() -> bool,
 }
 
 impl Until<'_> {
-    /// The time left before the deadline. Fails if the rebuild must end now.
+    /// The time left before the deadline. Fails if the work must end now.
     pub(crate) fn left(&self) -> Result<Duration> {
         if (self.stop)() {
             return Err(Stopped.into());
@@ -202,7 +203,7 @@ pub(crate) fn run(
 }
 
 /// A child that has closed its socket.
-struct Ended {
+pub(super) struct Ended {
     worker: Worker,
     stderr: ChildStderr,
     said: Vec<u8>,
@@ -213,7 +214,7 @@ struct Ended {
 impl Ended {
     /// The error of this child, whose answer was too short. It says what the child `did`, how the
     /// child ended, and what the child wrote to its standard error.
-    fn failure(mut self, until: &Until<'_>, did: &str) -> Result<anyhow::Error> {
+    pub(super) fn failure(mut self, until: &Until<'_>, did: &str) -> Result<anyhow::Error> {
         let patience = Instant::now() + LAST_WORDS;
         while self.listening && Instant::now() < patience {
             let left = until.left()?;
@@ -245,7 +246,7 @@ impl Ended {
 
 /// Start a child. Send it `head`, then everything `next` gives. Pass what the child answers to
 /// `out`, until the child closes its socket.
-fn converse(
+pub(super) fn converse(
     program: &Program,
     limits: &Limits,
     until: &Until<'_>,
@@ -575,6 +576,12 @@ fn spawn(cmd: Command, until: &Until<'_>) -> Result<Worker> {
 /// The child's side. Reads a recipe and its leaves from standard input, which is a socket, writes
 /// the rebuilt bytes to the same socket, and returns the exit status.
 pub fn serve() -> ExitCode {
+    serve_with(answer)
+}
+
+/// Run `answer` on the child's socket, which is its standard input, and return the exit status of
+/// the child.
+pub(super) fn serve_with(answer: fn(std::fs::File) -> Result<()>) -> ExitCode {
     // SAFETY: descriptor 0 is this process's own, and nothing else here uses it.
     let socket = unsafe { std::fs::File::from_raw_fd(0) };
     match answer(socket) {
@@ -625,14 +632,14 @@ fn answer(mut socket: std::fs::File) -> Result<()> {
 }
 
 /// Read the next length from `from`: 64 bits, little endian.
-fn long(from: &mut impl Read) -> Result<u64> {
+pub(super) fn long(from: &mut impl Read) -> Result<u64> {
     let mut b = [0u8; 8];
     from.read_exact(&mut b).context("reading a length")?;
     Ok(u64::from_le_bytes(b))
 }
 
 /// The next `n` bytes of `from`.
-fn take(from: &mut impl Read, n: u64) -> Result<Vec<u8>> {
+pub(super) fn take(from: &mut impl Read, n: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(usize::try_from(n)?)?;
     from.take(n).read_to_end(&mut bytes)?;
@@ -644,6 +651,7 @@ fn take(from: &mut impl Read, n: u64) -> Result<Vec<u8>> {
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use super::super::decompose;
     use super::*;
 
     /// The environment variable that tells [`the_child`] what to do.
@@ -690,6 +698,13 @@ pub(crate) mod tests {
                     false => 1,
                 });
             }
+            "decompose" => {
+                std::mem::forget(socket);
+                std::process::exit(match decompose::serve() == ExitCode::SUCCESS {
+                    true => 0,
+                    false => 1,
+                });
+            }
             "crash" => {
                 read();
                 eprintln!("the last words");
@@ -729,6 +744,19 @@ pub(crate) mod tests {
                 loop {
                     std::thread::park();
                 }
+            }
+            // `says:RECIPE,LEAVES,WRITTEN` answers as `decompose` does, with the sizes RECIPE and
+            // LEAVES, then writes WRITTEN bytes. A size given as `-` is not sent.
+            mode if mode.starts_with("says:") => {
+                read();
+                let mut said = mode["says:".len()..].split(',').map(str::parse::<u64>);
+                let mut head = Vec::new();
+                for size in said.by_ref().take(2).flatten() {
+                    head.extend(size.to_le_bytes());
+                }
+                let written = said.next().unwrap().unwrap();
+                head.resize(head.len() + written as usize, 7);
+                let _ = socket.write_all(&head);
             }
             mode => panic!("no such mode: {mode}"),
         }
