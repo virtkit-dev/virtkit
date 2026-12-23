@@ -12,6 +12,8 @@ All notable changes to virtkit will be documented in this file.
   `vk exec` without a preinstalled guest agent.
 - **`FROM iso:` and `FROM winiso:` accept HTTP(S) URLs.** vk prefers a registry
   copy and caches downloads after verifying the digest.
+- **`vk run --net` assigns `FROM iso:` guests an address at every boot, even without
+  DHCP.** Without a tap, vk also adds a default route and a name server if missing.
 
 ### Fixed
 

@@ -2,9 +2,11 @@
 //!
 //! A `FROM iso:` installer calls [`FINISH`] to install the systemd launcher ([`UNIT`]).
 //! At each boot a small read-only disk ([`disk`]) triggers the unit and supplies its
-//! [`START`] script and agent. The agent defaults to vk's own and answers over vsock.
+//! [`start_script`] and agent. The agent defaults to vk's own and answers over vsock.
+//! The script also schedules [`Network`] setup if requested.
 
 use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,8 +31,8 @@ pub const INSTALLED: &str = "virtkit: the installation is complete";
 /// Console line [`FAIL`] writes, up to the reason the installation failed.
 pub const FAILED: &str = "virtkit: the installation failed: ";
 
-/// What [`UNIT`] runs.
-const START: &str = "#!/bin/sh\nexec /run/vk-agent/vk-agent --socket vsock://4444 serve\n";
+/// Sets up a [`Network`] in the guest.
+const NETWORK: &str = include_str!("diskagent/network.sh");
 
 /// The agent disk's volume label, which [`UNIT`] waits for.
 const LABEL: &str = "VKAGENT";
@@ -61,15 +63,57 @@ pub fn tools_archive() -> Result<Vec<u8>> {
     Ok(cpio.finish()?)
 }
 
-/// Write the agent disk in `work` using `agent` if supplied or vk's own agent otherwise.
-pub fn disk(work: &Path, agent: Option<&Path>) -> Result<Disk> {
+/// The guest's switch address, assigned even if it never requests a lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Network {
+    pub addr: Ipv4Addr,
+    pub prefix: u8,
+    /// Use the switch as gateway and name server unless a host tap is present.
+    pub gateway: Option<Ipv4Addr>,
+}
+
+/// Run `network` setup in a separate unit so the agent can answer while the guest
+/// configures its network. Failures go to the `vk-network.service` journal.
+/// Without `network`, remove only vk's previous name server before starting the agent.
+fn start_script(network: Option<&Network>) -> String {
+    let mut script = "#!/bin/sh\n".to_string();
+    if let Some(Network {
+        addr,
+        prefix,
+        gateway,
+    }) = network
+    {
+        // Support systemd 219. `--no-block` came later and `-p After=` needs 233.
+        let mac = vk_core::net::mac_for_ip(*addr);
+        let gateway = gateway.map_or("none".to_string(), |ip| ip.to_string());
+        script.push_str(&format!(
+            "[ -e /run/vk-network ] || systemd-run --quiet --unit=vk-network \\\n\
+             \t/run/vk-agent/network {mac} {addr}/{prefix} {gateway}\n"
+        ));
+    } else {
+        script.push_str("/run/vk-agent/network\n");
+    }
+    script.push_str(&format!(
+        "exec /run/vk-agent/vk-agent --socket vsock://{PORT} serve\n"
+    ));
+    script
+}
+
+/// Write the agent disk in `work` with the guest's `network` settings. Use `agent` if
+/// supplied or vk's own agent otherwise.
+pub fn disk(work: &Path, agent: Option<&Path>, network: Option<&Network>) -> Result<Disk> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let agent = crate::guesttrim::Agent::load(agent)?;
     // A user-supplied run directory may already contain an `agent` directory.
     let tree = work.join(format!("agent-{}", crate::scratch::random_nonce()?));
     std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
-    for (name, content) in [("vk-agent", agent.bytes()), ("start", START.as_bytes())] {
+    let start = start_script(network);
+    for (name, content) in [
+        ("vk-agent", agent.bytes()),
+        ("start", start.as_bytes()),
+        ("network", NETWORK.as_bytes()),
+    ] {
         let path = tree.join(name);
         std::fs::OpenOptions::new()
             .write(true)
@@ -364,7 +408,6 @@ mod tests {
         assert!(UNIT.contains(&format!("/dev/disk/by-label/{LABEL} ")));
         assert!(UNIT.contains("ExecStart=/run/vk-agent/start\n"));
         assert!(UNIT.contains("\nConditionVirtualization=vm\n"));
-        assert!(START.contains(&format!("--socket vsock://{PORT} serve")));
         let device = format!(r"dev-disk-by\x2dlabel-{LABEL}.device");
         assert!(UNIT.contains(&format!("WantedBy={device} multi-user.target\n")));
         // The shell reads two backslashes as one.
@@ -447,6 +490,290 @@ mod tests {
         }
         std::fs::write(&resolv, "nameserver 192.168.127.1\n").unwrap();
         assert!(up());
+    }
+
+    #[test]
+    fn the_agent_starts_with_or_without_a_network() {
+        let serve = "exec /run/vk-agent/vk-agent --socket vsock://4444 serve\n";
+        let script = start_script(None);
+        assert_eq!(script, format!("#!/bin/sh\n/run/vk-agent/network\n{serve}"));
+        let mut network = Network {
+            addr: Ipv4Addr::new(192, 168, 127, 2),
+            prefix: 24,
+            gateway: Some(Ipv4Addr::new(192, 168, 127, 1)),
+        };
+        let script = start_script(Some(&network));
+        assert!(script.ends_with(serve), "{script}");
+        let setup = "/run/vk-agent/network 52:54:00:a8:7f:02 192.168.127.2/24 192.168.127.1\n";
+        assert!(script.contains(setup), "{script}");
+        network.gateway = None;
+        let script = start_script(Some(&network));
+        assert!(script.contains(" 192.168.127.2/24 none\n"), "{script}");
+        for script in [script.as_str(), NETWORK] {
+            let parsed = std::process::Command::new("sh")
+                .args(["-n", "-c", script])
+                .status()
+                .unwrap();
+            assert!(parsed.success(), "{script}");
+        }
+    }
+
+    /// Private `/sys`, `/etc` and `/run` for [`NETWORK`]. Stubs log commands that
+    /// would change the host.
+    struct FakeGuest(crate::testtmp::Scratch);
+
+    impl FakeGuest {
+        const MAC: &str = "52:54:00:a8:7f:02";
+        const RESOLV: &str = "etc/resolv.conf";
+        const UPSTREAM: &str = "run/systemd/resolve/resolv.conf";
+
+        fn new(name: &str) -> FakeGuest {
+            let guest = FakeGuest(crate::testtmp::Scratch::dir(name));
+            for dir in ["bin", "etc", "run/systemd/resolve"] {
+                std::fs::create_dir_all(guest.0.join(dir)).unwrap();
+            }
+            // `ip` stores vk's address and route in `addr.<card>` and `route`, separate
+            // from the guest's `own-route`. Each line in `flushes` simulates the network
+            // manager removing both. Each line in `jobs` keeps network.target pending
+            // for one poll.
+            const IP: &str = r#"case "$*" in
+"address replace "*) echo "    inet $3 scope global $5" >"addr.$5" ;;
+"route replace default via "*) echo "default via $5 dev $7" >route ;;
+"-4 route show default") cat route own-route 2>/dev/null ;;
+"-4 address show dev "*)
+	if [ -s flushes ]; then
+		sed 1d flushes >left && mv left flushes
+		rm -f "addr.$5" route
+	fi
+	[ ! -e "addr.$5" ] || cat "addr.$5" ;;
+esac"#;
+            const SYSTEMCTL: &str = r#"case "$*" in
+"show -p Job network.target")
+	if [ -s jobs ]; then
+		sed 1d jobs >left && mv left jobs
+		echo Job=12
+	fi ;;
+"is-active --quiet NetworkManager") [ -e networkmanager ] ;;
+esac"#;
+            for (command, does) in [
+                ("ip", IP),
+                ("systemctl", SYSTEMCTL),
+                ("udevadm", ""),
+                ("nm-online", ""),
+            ] {
+                let at = guest.0.display();
+                let stub = format!("#!/bin/sh\ncd '{at}'\necho \"{command} $*\" >>log\n{does}\n");
+                let path = guest.0.join("bin").join(command);
+                // Write the stub in a child so another test's fork can't inherit a writable
+                // descriptor and make execution fail with ETXTBSY.
+                let written = std::process::Command::new("sh")
+                    .args(["-c", r#"printf %s "$2" >"$1" && chmod 755 "$1""#, "sh"])
+                    .arg(&path)
+                    .arg(&stub)
+                    .status()
+                    .unwrap();
+                assert!(written.success());
+            }
+            guest.card("lo", "00:00:00:00:00:00", false);
+            guest.card("eth0", "52:54:00:00:00:01", true);
+            guest.card("eth1", FakeGuest::MAC, true);
+            // A VLAN takes the MAC of its card.
+            guest.card("eth1.5", FakeGuest::MAC, false);
+            guest
+        }
+
+        fn card(&self, name: &str, mac: &str, device: bool) {
+            let dir = format!("sys/class/net/{name}");
+            std::fs::create_dir_all(self.0.join(&dir)).unwrap();
+            self.write(&format!("{dir}/address"), &format!("{mac}\n"));
+            if device {
+                self.write(&format!("{dir}/device"), "");
+            }
+        }
+
+        fn write(&self, path: &str, content: &str) {
+            std::fs::write(self.0.join(path), content).unwrap();
+        }
+
+        /// The content of `path`, empty if it does not exist.
+        fn read(&self, path: &str) -> String {
+            std::fs::read_to_string(self.0.join(path)).unwrap_or_default()
+        }
+
+        /// Boot with `args` for [`NETWORK`]. Return whether it succeeded and the commands it ran.
+        fn boot(&self, args: &[&str]) -> (bool, String) {
+            for path in ["log", "route", "addr.eth1", "addr.br0", "run/vk-network"] {
+                let _ = std::fs::remove_file(self.0.join(path));
+            }
+            let at = self.0.display();
+            let mut script = NETWORK.to_string();
+            for (own, test) in [
+                ("sleep 1", format!("echo sleep >>'{at}/log'")),
+                ("left=300\n", "left=3\n".into()),
+                ("tries=60\n", "tries=5\n".into()),
+            ] {
+                assert!(script.contains(own), "{own}");
+                script = script.replace(own, &test);
+            }
+            for root in [
+                "/sys/class/",
+                "/etc/resolv.conf",
+                "/run/systemd/",
+                "/run/vk-network",
+            ] {
+                assert!(script.contains(root), "{root}");
+                script = script.replace(root, &format!("{at}{root}"));
+            }
+            let path = std::env::var("PATH").unwrap();
+            let status = std::process::Command::new("sh")
+                .args(["-c", &script, "network"])
+                .args(args)
+                .env("PATH", format!("{at}/bin:{path}"))
+                .status()
+                .unwrap();
+            let done = self.0.join("run/vk-network").exists();
+            assert_eq!(done, status.success() && !args.is_empty());
+            (status.success(), self.read("log"))
+        }
+
+        fn boot_with(&self, gateway: &str) -> String {
+            let (ok, log) = self.boot(&[FakeGuest::MAC, "192.168.127.2/24", gateway]);
+            assert!(ok, "{log}");
+            log
+        }
+    }
+
+    const GATEWAY: &str = "192.168.127.1";
+
+    #[test]
+    fn the_card_with_the_mac_gets_the_address_and_a_missing_route() {
+        let guest = FakeGuest::new("diskagent-card");
+        let log = guest.boot_with(GATEWAY);
+        assert!(log.contains("ip link set eth1 up\n"), "{log}");
+        assert!(guest.read("addr.eth1").contains("inet 192.168.127.2/24 "));
+        assert_eq!(guest.read("route"), "default via 192.168.127.1 dev eth1\n");
+        for other in ["lo", "eth0", "eth1.5"] {
+            assert!(!log.contains(&format!(" {other} ")), "{log}");
+        }
+
+        // With a tap, vk adds neither a default route nor a name server.
+        let log = guest.boot_with("none");
+        assert!(!log.contains("route"), "{log}");
+        assert_eq!(guest.read(FakeGuest::RESOLV), "");
+
+        // The bridge holds the addresses of its port.
+        guest.card("br0", FakeGuest::MAC, false);
+        std::os::unix::fs::symlink("../br0", guest.0.join("sys/class/net/eth1/master")).unwrap();
+        let log = guest.boot_with(GATEWAY);
+        assert!(
+            log.contains("ip link set eth1 up\nip link set br0 up\n"),
+            "{log}"
+        );
+        assert!(guest.read("addr.br0").contains("inet 192.168.127.2/24 "));
+        assert_eq!(guest.read("addr.eth1"), "");
+        assert_eq!(guest.read("route"), "default via 192.168.127.1 dev br0\n");
+
+        let (ok, log) = guest.boot(&["52:54:00:00:00:09", "192.168.127.2/24", GATEWAY]);
+        assert!(!ok && !log.contains("ip "), "{log}");
+    }
+
+    #[test]
+    fn the_address_outlasts_the_guests_own_network_setup() {
+        let guest = FakeGuest::new("diskagent-settle");
+        // Skip nm-online when NetworkManager is inactive.
+        assert!(!guest.boot_with(GATEWAY).contains("nm-online"));
+
+        guest.write("jobs", "1\n2\n");
+        guest.write("networkmanager", "");
+        guest.write("flushes", "1\n2\n");
+        let log = guest.boot_with(GATEWAY);
+        let waiting = "systemctl show -p Job network.target\nsleep\n".repeat(2);
+        let reached = "systemctl show -p Job network.target\nudevadm ";
+        assert!(log.starts_with(&format!("{waiting}{reached}")), "{log}");
+        let waited = log.find("nm-online -s -q -t 60\n").unwrap();
+        assert!(waited < log.find("ip ").unwrap(), "{log}");
+        // Restore both the address and the route after each flush.
+        assert_eq!(log.matches("ip address replace ").count(), 3, "{log}");
+        assert_eq!(log.matches("ip route replace ").count(), 3, "{log}");
+        assert!(guest.read("addr.eth1").contains("192.168.127.2/24"));
+
+        // Every wait ends.
+        guest.write("jobs", &"1\n".repeat(20));
+        guest.write("flushes", &"1\n".repeat(20));
+        let (ok, log) = guest.boot(&[FakeGuest::MAC, "192.168.127.2/24", GATEWAY]);
+        assert!(!ok);
+        assert_eq!(log.matches("show -p Job").count(), 4, "{log}");
+        assert_eq!(log.matches("ip address replace ").count(), 5, "{log}");
+    }
+
+    #[test]
+    fn a_default_route_and_a_name_server_of_the_guests_own_stay() {
+        let guest = FakeGuest::new("diskagent-own");
+        let own = "search lan\nnameserver 10.0.0.53";
+        guest.write(FakeGuest::RESOLV, own);
+        guest.write("own-route", "default via 10.0.0.1 dev eth0\n");
+        let log = guest.boot_with(GATEWAY);
+        assert!(!log.contains("route replace"), "{log}");
+        assert_eq!(guest.read(FakeGuest::RESOLV), own);
+    }
+
+    #[test]
+    fn the_name_server_is_replaced_at_each_boot() {
+        let guest = FakeGuest::new("diskagent-resolv");
+        let mark = "# added by vk, which replaces it at each boot\n";
+        // Cover a missing final newline, a final newline and a missing file.
+        for (before, own) in [
+            ("search lan", "search lan\n"),
+            ("search lan\n", "search lan\n"),
+        ] {
+            guest.write(FakeGuest::RESOLV, before);
+            for gateway in [GATEWAY, GATEWAY, "192.168.231.1"] {
+                guest.boot_with(gateway);
+                let want = format!("{own}{mark}nameserver {gateway}\n");
+                assert_eq!(guest.read(FakeGuest::RESOLV), want);
+            }
+            // Remove vk's old name server if this boot has no switch or uses a tap.
+            assert_eq!(guest.boot(&[]), (true, String::new()));
+            assert_eq!(guest.read(FakeGuest::RESOLV), own);
+            guest.boot_with(GATEWAY);
+            guest.boot_with("none");
+            assert_eq!(guest.read(FakeGuest::RESOLV), own);
+            // Nor does it outlive a failed setup.
+            guest.boot_with(GATEWAY);
+            assert!(
+                !guest
+                    .boot(&["52:54:00:00:00:09", "192.168.127.2/24", GATEWAY])
+                    .0
+            );
+            assert_eq!(guest.read(FakeGuest::RESOLV), own);
+        }
+        std::fs::remove_file(guest.0.join(FakeGuest::RESOLV)).unwrap();
+        assert!(guest.boot(&[]).0);
+        assert!(!guest.0.join(FakeGuest::RESOLV).exists());
+        guest.boot_with(GATEWAY);
+        let want = format!("{mark}nameserver {GATEWAY}\n");
+        assert_eq!(guest.read(FakeGuest::RESOLV), want);
+    }
+
+    #[test]
+    fn systemd_resolved_gets_the_name_server_it_lacks() {
+        let guest = FakeGuest::new("diskagent-resolved");
+        let stub = "nameserver 127.0.0.53\noptions edns0 trust-ad\n";
+        let config = "run/systemd/resolved.conf.d/vk.conf";
+        let restart = "systemctl restart systemd-resolved\n";
+        guest.write(FakeGuest::RESOLV, stub);
+        guest.write(FakeGuest::UPSTREAM, "nameserver 192.168.127.1\n");
+        assert!(!guest.boot_with(GATEWAY).contains(restart));
+        assert!(!guest.0.join(config).exists());
+
+        guest.write(FakeGuest::UPSTREAM, "# No DNS servers known.\n");
+        assert!(guest.boot_with(GATEWAY).contains(restart));
+        assert!(
+            guest
+                .read(config)
+                .starts_with("[Resolve]\nDNS=192.168.127.1\n")
+        );
+        assert_eq!(guest.read(FakeGuest::RESOLV), stub);
     }
 
     /// A directory for a test, with [`TOOLS`] that write to its `console` and read its `mounts`.
@@ -608,7 +935,7 @@ mod tests {
         std::fs::write(dir.join("agent/notes"), "").unwrap();
         // Twice, as when a machine starts again in its run directory.
         for _ in 0..2 {
-            let disk = disk(&dir, Some(&dir.join("bin"))).unwrap();
+            let disk = disk(&dir, Some(&dir.join("bin")), None).unwrap();
             assert!(disk.readonly);
         }
         assert!(dir.join("agent/notes").exists());

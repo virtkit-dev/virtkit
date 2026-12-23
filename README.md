@@ -1476,6 +1476,16 @@ Server stages.
   `vk build --reinstall` repeats the installation. Use `vk run` to boot the bundle and
   `vk exec` to run commands. Compose services, CI jobs, `vk cp` and `vk snapshot` are unsupported.
 
+**Networking.** At each boot, `vk run --net` assigns the guest an address even without
+DHCP. vk waits for the guest's network setup or a timeout, then sets the address on the
+interface or its bridge or bond. Without a tap, vk adds a missing default route and
+supplies a name server if needed. If `/etc/resolv.conf` has no `nameserver` line, vk adds
+one and marks it for replacement or removal at the next boot. If the file lists only the
+systemd-resolved stub and it has no upstream server, vk configures one until shutdown.
+
+Check the `vk-network.service` journal for failures. Builds skip this setup.
+`RUN --network=default` still relies on the guest to request a DHCP lease.
+
 ## Operational behavior
 
 ### Isolation and privilege
