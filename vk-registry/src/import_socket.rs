@@ -150,23 +150,35 @@ pub(crate) struct Importer {
 
 impl Importer {
     /// Open every directory of `from` once, as the anchor of every import; refuse one that is
-    /// or holds a directory of `protected`, by identity again on the descriptor.
-    pub(crate) fn open(store: Arc<crate::Store>, from: &crate::config::ImportFrom) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
+    /// or holds a store's, the config file's or `accounts`, the accounts db's, by identity on
+    /// the directories open, wherever they are by now.
+    pub(crate) fn open(
+        store: Arc<crate::Store>,
+        accounts: Option<&vk_fs::Dir>,
+        from: &crate::config::ImportFrom,
+    ) -> Result<Self> {
         let mut protected = Vec::new();
         let mut above = Vec::new();
-        for p in &from.protected {
-            let Ok(real) = std::fs::canonicalize(p) else {
-                continue;
-            };
-            for (i, up) in real.ancestors().enumerate() {
-                if let Ok(m) = std::fs::metadata(up) {
-                    if i == 0 {
-                        protected.push((m.dev(), m.ino()));
-                    }
-                    above.push((m.dev(), m.ino()));
+        let mut protect = |dir: &vk_fs::Dir| -> std::io::Result<()> {
+            let id = |dir: &vk_fs::Dir| dir.stat().map(|st| (st.dev, st.ino));
+            protected.push(id(dir)?);
+            let mut at = dir.try_clone()?;
+            loop {
+                above.push(id(&at)?);
+                match at.above()? {
+                    Some(up) => at = up,
+                    None => return Ok(()),
                 }
             }
+        };
+        let config = vk_fs::Dir::open(&from.config_dir)
+            .with_context(|| format!("opening {}", from.config_dir.display()))?;
+        let artifacts = store.artifacts().map(|a| &*a.store().root);
+        let dirs = [Some(&*store.root), artifacts, accounts, Some(&config)];
+        for dir in dirs.into_iter().flatten() {
+            protect(dir).with_context(|| {
+                format!("looking at the directories {} is in", dir.shown().display())
+            })?;
         }
         let mut anchors = Vec::new();
         for dir in &from.dirs {
@@ -734,6 +746,37 @@ mod tests {
     fn only_its_own_user_and_root_reach_the_socket() {
         assert!(admitted(1000, 1000) && admitted(0, 1000) && admitted(0, 0));
         assert!(!admitted(1001, 1000) && !admitted(1000, 0));
+    }
+
+    /// The stores and the accounts db protected are those open, wherever they were moved since,
+    /// not what their paths name; one that cannot be looked at lets no import run.
+    #[test]
+    fn the_directories_open_are_protected() {
+        let base = crate::testtmp::root().join("import-protected");
+        let _ = std::fs::remove_dir_all(&base);
+        let store = Arc::new(crate::Store::new(base.join("store")).unwrap());
+        let (config_dir, import) = (base.join("etc"), base.join("import"));
+        let accounts = base.join("accounts");
+        for d in [&config_dir, &import, &accounts] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let accounts_dir = vk_fs::Dir::open(&accounts).unwrap();
+        let from = crate::config::ImportFrom {
+            dirs: vec![import.clone()],
+            config_dir: config_dir.clone(),
+        };
+        let open = || Importer::open(store.clone(), Some(&accounts_dir), &from).map(|_| ());
+        open().unwrap();
+        for dir in [&base.join("store"), &accounts, &config_dir] {
+            let moved = import.join("moved");
+            std::fs::rename(dir, &moved).unwrap();
+            let e = format!("{:#}", open().unwrap_err());
+            let config = dir == &config_dir;
+            assert!(e.contains("opening") == config, "{e}");
+            assert!(e.contains("is, or holds") != config, "{e}");
+            std::fs::rename(&moved, dir).unwrap();
+        }
+        open().unwrap();
     }
 
     /// Check `starting` and `read-only` after decoding the request but before validating

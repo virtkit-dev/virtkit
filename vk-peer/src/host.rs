@@ -82,15 +82,25 @@ fn stat_cpus(stat: &str) -> u32 {
 /// The filesystem device number (major, minor) for [`usage`]. Returns `None` for tmpfs
 /// or when `path` cannot be read.
 pub fn device(path: &Path) -> Option<(u32, u32)> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)
+        .ok()?;
+    device_of(&file)
+}
+
+/// [`device`] of an open file or directory, an `O_PATH` one included.
+pub fn device_of(file: impl std::os::fd::AsFd) -> Option<(u32, u32)> {
+    use std::os::fd::AsRawFd;
     /// `statfs`' `f_type` for tmpfs.
     const TMPFS_MAGIC: u64 = 0x0102_1994;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = file.as_fd().as_raw_fd();
     let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: buf is writable, and assume_init runs only after statfs succeeds.
+    // SAFETY: buf is writable, and assume_init runs only after fstatfs succeeds.
     let fs = unsafe {
-        if libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) != 0 {
+        if libc::fstatfs(fd, buf.as_mut_ptr()) != 0 {
             return None;
         }
         buf.assume_init()
@@ -100,8 +110,15 @@ pub fn device(path: &Path) -> Option<(u32, u32)> {
     if fs.f_type as u64 == TMPFS_MAGIC {
         return None;
     }
-    let dev = std::fs::metadata(path).ok()?.dev();
-    Some((libc::major(dev), libc::minor(dev)))
+    let mut buf = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: buf is writable, and assume_init runs only after fstat succeeds.
+    let st = unsafe {
+        if libc::fstat(fd, buf.as_mut_ptr()) != 0 {
+            return None;
+        }
+        buf.assume_init()
+    };
+    Some((libc::major(st.st_dev), libc::minor(st.st_dev)))
 }
 
 /// Convert a `/proc/meminfo` field from kB to MiB.

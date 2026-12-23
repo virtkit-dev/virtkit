@@ -89,7 +89,7 @@ pub(super) fn refused(link: &Link, code: RefusalCode, reason: &str) -> anyhow::E
     if matches!(code, RefusalCode::NotEnrolled | RefusalCode::Revoked) {
         link.close_tokens();
     }
-    refusal(code, reason, &link.dir)
+    refusal(code, reason, &link.path)
 }
 
 /// One session, from dial to its end.

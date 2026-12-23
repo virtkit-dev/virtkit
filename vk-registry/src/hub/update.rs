@@ -30,6 +30,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use vk_fs::Dir;
 use vk_hub_proto::registry::{Command, Operation};
 use vk_hub_proto::{Outcome, UpdatePhase, UpdateProgress};
 use vk_peer::trial::{self, Asked, Keeper, TRIAL_WINDOW, Trial};
@@ -48,7 +49,8 @@ use crate::handover::{self, Shape};
 /// new enrollment after `join --replace`.
 pub fn on_start(root: &Path, artifacts: Option<&Path>, now: u64) -> Start {
     let dir = super::dir(root);
-    if let (Ok(enrollment), Ok(p)) = (super::read_enrollment(&dir), Persisted::load_state(&dir))
+    if let Ok(dir) = Dir::open(&dir)
+        && let (Ok(enrollment), Ok(p)) = (super::read_enrollment(&dir), Persisted::load_state(&dir))
         && p.trial.is_some()
         && p.issuer
             .is_some_and(|(hub, id)| hub != enrollment.hub || id != enrollment.registry_id)
@@ -105,7 +107,7 @@ impl Keeper for Link {
     type Ledger = Persisted;
 
     fn dir(&self) -> &Path {
-        &self.dir
+        &self.path
     }
 
     fn trial(&self) -> Option<Trial> {
@@ -191,7 +193,7 @@ pub(super) fn accept(link: &Link, command: &Command) -> Result<Outcome, String> 
         link.ctx.settings.allow_downgrade,
         &link.policy,
         link.persisted().installed.as_deref(),
-        &link.dir,
+        &link.path,
     )?;
     if outcome == Outcome::Accepted {
         link.in_place().map_err(|e| format!("{e:#}"))?;
@@ -257,7 +259,7 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
     let installed = link.persisted().installed.clone();
     link.in_place()?;
     let staged =
-        trial::stage::<Persisted>(&link.dir, &fetch, &command.id, version, installed).await;
+        trial::stage::<Persisted>(&link.path, &fetch, &command.id, version, installed).await;
     // Report replacement first because it can explain a staging failure.
     link.in_place()?;
     let (trial, binary) = staged?;
@@ -385,9 +387,9 @@ mod tests {
         let mut p = Persisted::default();
         p.journal("c", update(), u64::MAX, Outcome::Accepted, 0);
         p.trial = Some(trial(&dir, trial::MAX_ATTEMPTS));
-        p.save(&dir).unwrap();
+        p.save(&Dir::open(&dir).unwrap()).unwrap();
         assert!(matches!(on_start(&root, None, 1), Start::Run));
-        let p = Persisted::load(&dir).unwrap();
+        let p = Persisted::load(&Dir::open(&dir).unwrap()).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
         assert!(matches!(*p.outcome("c").unwrap(), Outcome::Failed { .. }));
@@ -409,7 +411,7 @@ mod tests {
             next,
             ..trial(&dir, 1)
         });
-        p.save(&dir).unwrap();
+        p.save(&Dir::open(&dir).unwrap()).unwrap();
         let artifacts = root.with_extension("artifacts");
         let _ = std::fs::remove_dir_all(&artifacts);
         assert!(matches!(
@@ -418,7 +420,7 @@ mod tests {
         ));
         drop(crate::Store::new(artifacts.clone()).unwrap());
         assert!(matches!(on_start(&root, Some(&artifacts), 1), Start::Run));
-        let p = Persisted::load(&dir).unwrap();
+        let p = Persisted::load(&Dir::open(&dir).unwrap()).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
         let Some(Outcome::Failed { message }) = p.outcome("c") else {
@@ -461,13 +463,13 @@ mod tests {
             confirmed: true,
             ..trial(&dir, 1)
         });
-        p.save(&dir).unwrap();
+        p.save(&Dir::open(&dir).unwrap()).unwrap();
         let Start::Exec(binary, deadline) = on_start(&root, None, 1) else {
             panic!("the installed release is not run");
         };
         assert_eq!((binary.path(), deadline), (exe.as_path(), None));
         assert_eq!(vk_peer::update::hash_file(&exe).unwrap(), sha);
-        let p = Persisted::load(&dir).unwrap();
+        let p = Persisted::load(&Dir::open(&dir).unwrap()).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::Done);
         assert_eq!(*p.outcome("c").unwrap(), Outcome::Done);

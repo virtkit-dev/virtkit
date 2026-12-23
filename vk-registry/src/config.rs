@@ -529,9 +529,9 @@ struct FileArtifacts {
 pub struct ImportFrom {
     /// The directories an import may read below.
     pub dirs: Vec<PathBuf>,
-    /// The directories none of them may be, hold or lie in: the stores, the config file's,
-    /// the accounts db's. An import does not descend into them either.
-    pub protected: Vec<PathBuf>,
+    /// The config file's directory: none of them may be, hold or lie in it, nor the stores, nor
+    /// the accounts db's directory. An import does not descend into them either.
+    pub config_dir: PathBuf,
 }
 
 impl FileArtifacts {
@@ -959,6 +959,9 @@ struct FileUpstream {
     ca_file: Option<PathBuf>,
 }
 
+const ACCOUNTS_DIR: &str = "accounts";
+const ACCOUNTS_DB: &str = "accounts.db";
+
 /// The accounts db of a server of the store at `root`, when no `accounts_db` names one;
 /// [`crate::cachehome::server_dir`] picks its directory. A directory of its own rather than
 /// the root itself: `Db::open` requests 0700 when creating it, whereas `Store::new` makes the
@@ -966,10 +969,10 @@ struct FileUpstream {
 /// group member can write to lets them rename the db aside and plant one naming themselves
 /// admin, `0600` on the file notwithstanding.
 ///
-/// The single source of the default: `into_state` opens the db here, and the `vk-registry
-/// accounts` CLI finds it here, so the two cannot drift onto different files.
+/// `into_state` opens the db here, below the directory the store is open on, and the
+/// `vk-registry accounts` CLI finds it here.
 pub fn default_accounts_db(root: &Path) -> PathBuf {
-    crate::cachehome::server_dir(root, "accounts").join("accounts.db")
+    crate::cachehome::server_dir(root, ACCOUNTS_DIR).join(ACCOUNTS_DB)
 }
 
 /// The admin socket beside an accounts db, in the db's own directory: filesystem access to
@@ -984,8 +987,11 @@ pub fn default_admin_socket(accounts_db: &Path) -> PathBuf {
     accounts_db
         .parent()
         .unwrap_or(Path::new(""))
-        .join("admin.sock")
+        .join(ADMIN_SOCKET)
 }
+
+/// The admin socket's name beside the accounts db.
+pub(crate) const ADMIN_SOCKET: &str = "admin.sock";
 
 /// Where the server listens when neither a flag nor a config file names an address.
 /// Loopback: a store served to the world is a deliberate act, not a default.
@@ -1570,7 +1576,7 @@ impl ServerConfig {
         let mut protected = vec![
             ("the image store", self.root.clone()),
             ("the artifact store", a.root.clone()),
-            ("the config file's directory", config_dir),
+            ("the config file's directory", config_dir.clone()),
         ];
         if self.mode == AuthMode::Accounts
             && let Some(dir) = self.resolved_accounts_db().parent()
@@ -1604,7 +1610,7 @@ impl ServerConfig {
         }
         Ok(ImportFrom {
             dirs: from,
-            protected: protected.into_iter().map(|(_, p)| p).collect(),
+            config_dir,
         })
     }
 
@@ -1825,13 +1831,17 @@ impl ServerConfig {
         // `Store::new` first: the store owns the root, so it is the one that gets to
         // create it — `Db::open` would otherwise bring it into being as a side effect of
         // making room for the db file under it.
-        let db_path = self.resolved_accounts_db();
         // Before either store is opened, which makes a new one sharded but leaves one from
         // before as it is.
         if self.require_sharded {
-            let roots = std::iter::once(&self.root).chain(self.artifacts.iter().map(|a| &a.root));
-            for root in roots {
-                let dir = match vk_fs::Dir::open(root) {
+            let roots = std::iter::once((&self.root, self.root_dir.as_ref()))
+                .chain(self.artifacts.iter().map(|a| (&a.root, None)));
+            for (root, open) in roots {
+                let opened = match open {
+                    Some(dir) => dir.try_clone(),
+                    None => vk_fs::Dir::open(root),
+                };
+                let dir = match opened {
                     // None yet: a new store is sharded.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     r => r.with_context(|| format!("opening {}", root.display()))?,
@@ -1877,7 +1887,24 @@ impl ServerConfig {
         let auth = match oidc_cfg {
             None => crate::Authenticator::Shared(auth),
             Some(cfg) => crate::Authenticator::Accounts {
-                db: Arc::new(accounts::Db::open(&db_path)?),
+                db: Arc::new(match &self.accounts_db {
+                    Some(path) => match store.configured(path, true) {
+                        Ok(Some(at)) => accounts::Db::open_at(at)?,
+                        Ok(None) => accounts::Db::open(path)?,
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("opening the directory of accounts_db {}", path.display())
+                            });
+                        }
+                    },
+                    None => {
+                        let state = crate::cachehome::ServerDir::of(&store.root, ACCOUNTS_DIR);
+                        let dir = state
+                            .create()
+                            .with_context(|| format!("creating {}", state.path().display()))?;
+                        accounts::Db::open_at(Arc::new(dir).hold(ACCOUNTS_DB.as_ref()))?
+                    }
+                }),
                 oidc: Arc::new(OidcClient::new(cfg)),
             },
         };
@@ -2982,7 +3009,7 @@ mod tests {
         let q = |p: &Path| format!("{:?}", p.display().to_string());
         let cfg = load(Some(&q(&import))).unwrap();
         assert_eq!(cfg.import.dirs, std::slice::from_ref(&import));
-        assert!(cfg.import.protected.contains(&store) && cfg.import.protected.contains(&etc));
+        assert_eq!(cfg.import.config_dir, etc);
         let off = load(None).unwrap();
         assert!(off.import.dirs.is_empty());
         assert_ne!(off.hub_facts().config_hash, cfg.hub_facts().config_hash);

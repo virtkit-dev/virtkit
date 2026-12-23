@@ -161,18 +161,23 @@ pub fn roots_from_pem(pem: &[u8], origin: &Path) -> Result<rustls::RootCertStore
 /// must not also be trusted through public roots. Otherwise use the platform verifier,
 /// like `vk`'s other HTTPS clients.
 pub fn client_tls(ca: Option<&Path>) -> Result<Arc<rustls::ClientConfig>> {
+    match ca {
+        Some(path) => client_tls_with(Some((&read_nofollow(path)?, path))),
+        None => client_tls_with(None),
+    }
+}
+
+/// [`client_tls`] with the CA's PEM already read, and where from, for messages.
+pub fn client_tls_with(ca: Option<(&[u8], &Path)>) -> Result<Arc<rustls::ClientConfig>> {
     // TLS 1.3 only: the auth signs the connection's exporter, which TLS 1.2 ties to the
     // handshake only with the extended master secret (RFC 7627).
     let builder = rustls::ClientConfig::builder_with_provider(vk_tls::provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("building the TLS client config")?;
     let config = match ca {
-        Some(path) => {
-            let pem = read_nofollow(path)?;
-            builder
-                .with_root_certificates(roots_from_pem(&pem, path)?)
-                .with_no_client_auth()
-        }
+        Some((pem, path)) => builder
+            .with_root_certificates(roots_from_pem(pem, path)?)
+            .with_no_client_auth(),
         None => {
             use rustls_platform_verifier::BuilderVerifierExt;
             builder
@@ -226,6 +231,15 @@ pub fn read_nofollow(path: &Path) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// [`read_nofollow`] of a file below an open directory.
+pub fn read_at(at: &vk_fs::At<'_>) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    at.open()
+        .and_then(|f| f.take(MAX_INPUT).read_to_end(&mut buf))
+        .map_err(|e| anyhow::Error::new(e).context(format!("reading {}", at.display())))?;
+    Ok(buf)
+}
+
 pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -247,6 +261,15 @@ pub fn check_private(dir: &Path) -> Result<()> {
     check_private_to(dir, unsafe { libc::geteuid() })
 }
 
+/// [`check_private`] of a directory already open.
+pub fn check_private_dir(dir: &vk_fs::Dir) -> Result<()> {
+    let st = dir
+        .stat()
+        .with_context(|| format!("statting {}", dir.shown().display()))?;
+    // SAFETY: `geteuid` reads this process's own id and cannot fail.
+    private_to(dir.shown(), (st.uid, st.mode), unsafe { libc::geteuid() })
+}
+
 /// That `dir` is a directory of `uid`'s that nobody else can enter, judged off a descriptor
 /// opened without following a symlink. A missing one is an `io::Error` of kind `NotFound` at
 /// the root of the chain.
@@ -254,13 +277,17 @@ pub fn check_private_to(dir: &Path, uid: u32) -> Result<()> {
     let meta = std::fs::File::from(vk_fs::open_dir_nofollow(dir)?)
         .metadata()
         .with_context(|| format!("statting {}", dir.display()))?;
-    if meta.uid() != uid || meta.mode() & 0o077 != 0 {
+    private_to(dir, (meta.uid(), meta.mode()), uid)
+}
+
+/// That a directory with `owner` and `mode` is `uid`'s and nobody else can enter it.
+fn private_to(dir: &Path, (owner, mode): (u32, u32), uid: u32) -> Result<()> {
+    if owner != uid || mode & 0o077 != 0 {
         bail!(
-            "{} must belong to uid {uid} and be private to it (chmod 700); it is uid {} with \
-             mode {:o}",
+            "{} must belong to uid {uid} and be private to it (chmod 700); it is uid {owner} \
+             with mode {:o}",
             dir.display(),
-            meta.uid(),
-            meta.mode() & 0o7777
+            mode & 0o7777
         );
     }
     Ok(())

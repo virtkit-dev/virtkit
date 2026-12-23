@@ -991,6 +991,22 @@ impl Store {
         write_staged(&self.made_parent(at)?, data)
     }
 
+    /// The file a setting of this server names at `path`, held in its directory, when it is in
+    /// this store or its artifact store ([`cachehome::hold_below`]).
+    pub(crate) fn configured(
+        &self,
+        path: &Path,
+        make: bool,
+    ) -> std::io::Result<Option<vk_fs::Held>> {
+        let artifacts = self.artifacts().map(|a| &a.store().root);
+        for root in std::iter::once(&self.root).chain(artifacts) {
+            if let Some(at) = cachehome::hold_below(root, path, make)? {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
+
     /// `uploads/`, made if missing (its mode left to the umask) and held.
     pub(crate) fn uploads(&self) -> Result<Arc<vk_fs::Dir>> {
         let at = self.uploads_dir();
@@ -4727,7 +4743,7 @@ pub async fn serve(addr: SocketAddr, root: PathBuf) -> Result<()> {
 
 /// Run the registry from a full [`ServerConfig`] (relay upstreams, listen address,
 /// store root).
-pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
+pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
     // A registry its hub is updating: the release on trial, or the binary it replaces taking
     // its turn, before anything is bound.
     if let hub::Start::Exec(binary, deadline) = hub::on_start(
@@ -4743,11 +4759,27 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
             .collect();
         return Err(vk_peer::update::exec_with(&binary, deadline, &env));
     }
-    // Not in a hand-over, when the registry handing over may still use the state where it is.
-    if std::env::var_os(vk_peer::handoff::ENV).is_none() {
-        cachehome::adopt_server_state(&cfg.root, cfg.accounts_db.as_deref());
+    // Opened once: the store whose state is adopted is the one served. One not there yet is
+    // made when the state is built.
+    if cfg.root_dir.is_none() {
+        cfg.root_dir = match vk_fs::Dir::open(&cfg.root) {
+            Ok(dir) => Some(Arc::new(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("opening {}", cfg.root.display())),
+        };
     }
-    cachehome::note_moved_accounts(&cfg.root, cfg.accounts_db.as_deref());
+    // Not in a hand-over, when the registry handing over may still use the state where it is.
+    if let Some(root) = &cfg.root_dir
+        && std::env::var_os(vk_peer::handoff::ENV).is_none()
+    {
+        cachehome::adopt_server_state(root, cfg.accounts_db.as_deref());
+    }
+    hub::check_dir(cfg.root_dir.as_ref(), &cfg.root)?;
+    cachehome::note_moved_accounts(
+        &cfg.root,
+        cfg.root_dir.as_deref(),
+        cfg.accounts_db.as_deref(),
+    );
     // What a registry handing over to this release passed it: its sockets, its lock table.
     let mut taken = handover::Taken::from_env();
     for problem in &taken.problems {
@@ -4805,6 +4837,7 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
     // Resolved before `into_state` consumes the config; bound after it, because the
     // listener is only worth having once the db behind it is open.
     let admin_socket = cfg.resolved_admin_socket();
+    let beside_db = !matches!(cfg.admin_socket, config::AdminSocket::At(_));
     let import_from = cfg.import.clone();
     let limits = ConnLimits {
         connections: cfg.max_connections,
@@ -4854,7 +4887,10 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
                         "none was handed over, and the registry this release updates holds its path"
                     ))
                 } else {
-                    admin::bind(&path)
+                    match db.beside(config::ADMIN_SOCKET).filter(|_| beside_db) {
+                        Some(at) => admin::bind_at(&at, admin::SOCKET),
+                        None => admin::bind(&path),
+                    }
                 }
             }
         };
@@ -4904,8 +4940,8 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
     }
     // Handed over, not configured: the socket goes once this release serves, so an update
     // that does not take over leaves the old registry's.
-    if let Some(path) = unused_import {
-        let _ = std::fs::remove_file(&path);
+    if let Some(socket) = unused_import {
+        let _ = socket.unlink();
     }
     // One loop per socket; the first to end ends the process, as the registry's alone did.
     let mut loops = tokio::task::JoinSet::new();
@@ -4925,26 +4961,33 @@ pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
 
 /// Serve the import socket when `[artifacts] import_from` is set: taken over from the
 /// registry this release updates, else bound afresh unless that one holds it. A failure is a
-/// warning. With it unset, the path of a socket handed over, to remove once serving.
+/// warning. With it unset, the name of a socket handed over, to remove once serving.
 fn serve_imports(
     state: &Arc<ServerState>,
     taken: &mut handover::Taken,
     from: &config::ImportFrom,
-) -> (Option<Arc<import_socket::Importer>>, Option<PathBuf>) {
+) -> (Option<Arc<import_socket::Importer>>, Option<vk_fs::Held>) {
     let Some(a) = state.store.artifacts() else {
         return (None, None);
     };
+    let at = a.store().root.hold(import_socket::SOCKET_NAME.as_ref());
+    // For the hand-over, which identifies the socket file by path, and for messages.
     let path = import_socket::socket_path(a.root());
     if from.dirs.is_empty() {
         return match taken.sockets.take_unix(handover::IMPORT_SOCKET, &path) {
             Some(Ok(listener)) => {
                 drop(listener);
-                (None, Some(path))
+                (None, Some(at))
             }
             _ => (None, None),
         };
     }
-    let importer = match import_socket::Importer::open(state.store.clone(), from) {
+    let accounts = match &state.auth {
+        Authenticator::Accounts { db, .. } => db.beside(config::ADMIN_SOCKET),
+        _ => None,
+    };
+    let accounts = accounts.as_ref().map(|at| &**at.dir());
+    let importer = match import_socket::Importer::open(state.store.clone(), accounts, from) {
         Ok(i) => Arc::new(i),
         Err(e) => {
             eprintln!("vk-registry: warning: no import socket: {e:#}");
@@ -4962,7 +5005,7 @@ fn serve_imports(
                     "none was handed over, and the registry this release updates holds its path"
                 ))
             } else {
-                admin::bind_as(&path, "import socket")
+                admin::bind_at(&at, "import socket")
             }
         }
     };
@@ -7953,24 +7996,10 @@ fn write_staged(path: &vk_fs::Held, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Warn when `path` is reachable in a way it should not be — `forbidden` is the mode bits
-/// that must be clear (`0o077` for "owner only", `0o022` for "nobody else may write").
-/// A warning, not an error: the operator may have a reason, and refusing to start would be
-/// a worse answer than saying so.
-///
-/// For a file that is about to be opened anyway, prefer [`warn_if_file_mode`]: this
-/// resolves the path a second time, so the mode it reports is not necessarily the file the
-/// caller goes on to open.
-#[cfg(unix)]
-pub(crate) fn warn_if_mode(path: &Path, forbidden: u32, what: &str, advice: &str) {
-    if let Ok(meta) = std::fs::metadata(path) {
-        warn_mode(&meta, path, forbidden, what, advice);
-    }
-}
-
-/// [`warn_if_mode`] against an open descriptor — one path resolution, so the mode reported
-/// is the file that got opened.
-#[cfg(unix)]
+/// Warn when the open `file`, at `path`, is reachable in a way it should not be — `forbidden`
+/// is the mode bits that must be clear (`0o077` for "owner only", `0o022` for "nobody else may
+/// write"). A warning, not an error: the operator may have a reason, and refusing to start
+/// would be a worse answer than saying so.
 pub(crate) fn warn_if_file_mode(
     file: &std::fs::File,
     path: &Path,
@@ -7978,15 +8007,20 @@ pub(crate) fn warn_if_file_mode(
     what: &str,
     advice: &str,
 ) {
+    use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = file.metadata() {
-        warn_mode(&meta, path, forbidden, what, advice);
+        warn_mode(meta.permissions().mode(), path, forbidden, what, advice);
     }
 }
 
-#[cfg(unix)]
-fn warn_mode(meta: &std::fs::Metadata, path: &Path, forbidden: u32, what: &str, advice: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = meta.permissions().mode();
+/// [`warn_if_file_mode`] for a directory held open.
+pub(crate) fn warn_if_dir_mode(dir: &vk_fs::Dir, forbidden: u32, what: &str, advice: &str) {
+    if let Ok(st) = dir.stat() {
+        warn_mode(st.mode, dir.shown(), forbidden, what, advice);
+    }
+}
+
+fn warn_mode(mode: u32, path: &Path, forbidden: u32, what: &str, advice: &str) {
     if mode & forbidden != 0 {
         eprintln!(
             "vk-registry: warning: {what} {} has mode {:o}; {advice}",
@@ -7994,19 +8028,6 @@ fn warn_mode(meta: &std::fs::Metadata, path: &Path, forbidden: u32, what: &str, 
             mode & 0o7777
         );
     }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn warn_if_mode(_path: &Path, _forbidden: u32, _what: &str, _advice: &str) {}
-
-#[cfg(not(unix))]
-pub(crate) fn warn_if_file_mode(
-    _file: &std::fs::File,
-    _path: &Path,
-    _forbidden: u32,
-    _what: &str,
-    _advice: &str,
-) {
 }
 
 /// Lowercase hex of a byte slice.

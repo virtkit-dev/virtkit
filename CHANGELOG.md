@@ -17,7 +17,8 @@ All notable changes to virtkit will be documented in this file.
   that cache, until it is removed for `vk` to fill again. A store whose layout is unknown or
   being changed refuses to open instead of waiting or guessing.
 - **A registry or `vk` local store never moves to another directory** put at its path while
-  it is open, and refuses a store directory below its root that is a symbolic link.
+  it is open, and refuses a store directory below its root that is a symbolic link, one an
+  `accounts_db` or `admin_socket` kept in the store goes through included.
 - **`vk-registry migrate-layout` shards an existing store**, offline and for good, after
   every `vk-registry` and `vk` using it is upgraded and stopped; `--repair` puts back what
   a sharded store holds outside its shards. `serve` names it for an unsharded store. It
@@ -47,6 +48,12 @@ All notable changes to virtkit will be documented in this file.
   subdirectories, as from a store from before; a store sharded under a running VM stays
   readable. A lazy image naming a chunk layout this release does not know is refused instead
   of read as another.
+
+### Fixed
+
+- **`vk-registry accounts` never makes an accounts database.** Run as a registry starting for
+  the first time after an upgrade moved it, it could make an empty one in its place and list
+  no users.
 
 ## [0.141.2] - 2026-12-23
 

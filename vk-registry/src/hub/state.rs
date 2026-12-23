@@ -11,11 +11,12 @@
 //! it has forgotten the command. Withhold delete acknowledgments from 0.121.0, which answers
 //! unknown commands as recorded.
 
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use vk_fs::{At, Dir};
 use vk_hub_proto::registry::{DeleteKind, DeleteRun, DesiredState, GcRun, Operation};
 use vk_hub_proto::{CommandAck, Outcome, UpdatePhase, UpdateProgress};
 use vk_peer::trial::{Event, Ledger};
@@ -105,11 +106,16 @@ impl Ledger for Persisted {
     const STATE_FILE: &'static str = STATE_FILE;
 
     fn load(dir: &Path) -> Result<Self> {
-        Persisted::load(dir)
+        match Dir::open(dir) {
+            Ok(dir) => Persisted::load(&dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Persisted::default()),
+            Err(e) => Err(e).with_context(|| format!("opening {}", dir.display())),
+        }
     }
 
     fn save(&self, dir: &Path) -> Result<()> {
-        Persisted::save(self, dir)
+        let dir = Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+        Persisted::save(self, &dir)
     }
 
     fn trial(&mut self) -> &mut Option<Trial> {
@@ -172,29 +178,22 @@ impl Persisted {
 
     /// The state in `dir`, empty if absent. Parse failures include a [`serde_json::Error`]
     /// in the error chain, identified by [`Persisted::unparsable`].
-    pub fn load(dir: &Path) -> Result<Self> {
+    pub fn load(dir: &Dir) -> Result<Self> {
         let mut p = Persisted::load_state(dir)?;
-        p.deletes = read(&dir.join(DELETES_FILE))?.unwrap_or_default();
+        p.deletes = read(&dir.at(DELETES_FILE))?.unwrap_or_default();
         Ok(p)
     }
 
     /// [`Persisted::load`] without the delete journal, which a desired state never depends on.
-    pub fn load_state(dir: &Path) -> Result<Self> {
-        let mut p: Persisted = read(&dir.join(STATE_FILE))?.unwrap_or_default();
+    pub fn load_state(dir: &Dir) -> Result<Self> {
+        let mut p: Persisted = read(&dir.at(STATE_FILE))?.unwrap_or_default();
         p.seed_recent_gc();
         Ok(p)
     }
 
     /// Write it whole and private, then sync its directory: confirmation must survive a
     /// crash before the release is installed.
-    pub fn save(&self, dir: &Path) -> Result<()> {
-        let opened = vk_fs::open_dir(dir)?;
-        self.save_in(opened.as_fd())
-            .with_context(|| format!("saving the hub state in {}", dir.display()))
-    }
-
-    /// [`Persisted::save`] through the open directory `dir`, even after a rename.
-    pub fn save_in(&self, dir: BorrowedFd<'_>) -> Result<()> {
+    pub fn save(&self, dir: &Dir) -> Result<()> {
         write(dir, DELETES_FILE, &self.deletes)?;
         write(dir, STATE_FILE, self)
     }
@@ -206,40 +205,23 @@ impl Persisted {
     }
 
     /// Move each file in `dir` that does not parse to `<file>.unreadable`, replacing the
-    /// previous copy through the directory's descriptor. Saving fresh state next syncs the
-    /// directory; this rename does not.
-    pub fn set_aside(dir: &Path) -> Result<()> {
-        let fd = vk_fs::open_dir_nofollow(dir)?;
+    /// previous copy. Saving fresh state next syncs the directory; this rename does not.
+    pub fn set_aside(dir: &Dir) -> Result<()> {
         let unparsable = |r: Result<()>| r.as_ref().is_err_and(Persisted::unparsable);
-        for (name, from, to, bad) in [
+        for (name, bad) in [
             (
                 STATE_FILE,
-                c"state.json",
-                c"state.json.unreadable",
-                unparsable(read::<Persisted>(&dir.join(STATE_FILE)).map(drop)),
+                unparsable(read::<Persisted>(&dir.at(STATE_FILE)).map(drop)),
             ),
             (
                 DELETES_FILE,
-                c"deletes.json",
-                c"deletes.json.unreadable",
-                unparsable(read::<Deletes>(&dir.join(DELETES_FILE)).map(drop)),
+                unparsable(read::<Deletes>(&dir.at(DELETES_FILE)).map(drop)),
             ),
         ] {
-            if !bad {
-                continue;
-            }
-            // SAFETY: the descriptor is live and both names are NUL-terminated.
-            let rc = unsafe {
-                libc::renameat(
-                    std::os::fd::AsRawFd::as_raw_fd(&fd),
-                    from.as_ptr(),
-                    std::os::fd::AsRawFd::as_raw_fd(&fd),
-                    to.as_ptr(),
-                )
-            };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .with_context(|| format!("setting {} aside", dir.join(name).display()));
+            if bad {
+                let from = dir.at(name);
+                from.rename(&dir.at(format!("{name}.unreadable")))
+                    .with_context(|| format!("setting {} aside", from.display()))?;
             }
         }
         Ok(())
@@ -444,8 +426,8 @@ fn prune<T>(journal: &mut Vec<T>, settled: impl Fn(&T) -> bool) {
 }
 
 /// The JSON file at `path`, `None` if absent.
-fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
-    match vk_peer::net::read_nofollow(path) {
+fn read<T: for<'de> Deserialize<'de>>(path: &At<'_>) -> Result<Option<T>> {
+    match vk_peer::net::read_at(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .with_context(|| format!("parsing {}", path.display())),
@@ -455,15 +437,19 @@ fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
 }
 
 /// Atomically write `value` to `name` in `dir` with mode `0600`, then sync `dir`.
-fn write(dir: BorrowedFd<'_>, name: &str, value: &impl Serialize) -> Result<()> {
+fn write(dir: &Dir, name: &str, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value).context("encoding the hub state")?;
-    vk_fs::write_atomic_durable_in(dir, name.as_ref(), &bytes, 0o600)
-        .with_context(|| format!("writing {name}"))
+    vk_fs::write_atomic_durable_in(dir.as_fd(), name.as_ref(), &bytes, 0o600)
+        .with_context(|| format!("writing {}", dir.at(name).display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opened(dir: &Path) -> Dir {
+        Dir::open(dir).unwrap()
+    }
 
     fn gc() -> Operation {
         Operation::Gc {
@@ -506,7 +492,7 @@ mod tests {
             )
         };
         std::fs::write(dir.join(STATE_FILE), older(false)).unwrap();
-        let mut p = Persisted::load(&dir).unwrap();
+        let mut p = Persisted::load(&opened(&dir)).unwrap();
         p.ran_gc(GcRun {
             at: 6,
             ..GcRun::default()
@@ -514,7 +500,7 @@ mod tests {
         let ats: Vec<u64> = p.recent_gc.iter().map(|g| g.at).collect();
         assert_eq!(ats, [5, 6]);
         std::fs::write(dir.join(STATE_FILE), older(true)).unwrap();
-        assert!(Persisted::load(&dir).unwrap().recent_gc.is_empty());
+        assert!(Persisted::load(&opened(&dir)).unwrap().recent_gc.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -681,8 +667,8 @@ mod tests {
         }
         p.journal("g", gc(), 10, Outcome::Done, 0);
         settle(&mut p, "g");
-        p.save(&dir).unwrap();
-        let mut p = Persisted::load(&dir).unwrap();
+        p.save(&opened(&dir)).unwrap();
+        let mut p = Persisted::load(&opened(&dir)).unwrap();
         p.journal("d-last", delete_repository(), 10, Outcome::Done, 0);
         assert!(p.outcome("g").is_some(), "a delete pushed out a newer gc");
         assert!(p.outcome("d0").is_none() && p.outcome("d1").is_some());
@@ -791,7 +777,7 @@ mod tests {
             removed: 1,
             ..DeleteRun::default()
         });
-        p.save(&dir).unwrap();
+        p.save(&opened(&dir)).unwrap();
 
         // 0.121.0 reads the state and saves it again.
         let bytes = std::fs::read(dir.join(STATE_FILE)).unwrap();
@@ -801,7 +787,7 @@ mod tests {
         assert_eq!(ids, ["g"]);
         std::fs::write(dir.join(STATE_FILE), serde_json::to_vec(&old).unwrap()).unwrap();
 
-        let mut back = Persisted::load(&dir).unwrap();
+        let mut back = Persisted::load(&opened(&dir)).unwrap();
         assert!(!back.adopt_issuer("https://hub", "r"));
         let ids: Vec<&str> = back.journal.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["g"]);
@@ -826,13 +812,13 @@ mod tests {
         let mut p = Persisted::default();
         p.adopt_issuer("https://hub", "r");
         p.journal("g", gc(), 10, Outcome::Done, 0);
-        p.save(&dir).unwrap();
+        p.save(&opened(&dir)).unwrap();
         std::fs::write(dir.join(DELETES_FILE), b"{ not json").unwrap();
-        let e = Persisted::load(&dir).unwrap_err();
+        let e = Persisted::load(&opened(&dir)).unwrap_err();
         assert!(Persisted::unparsable(&e), "{e:#}");
-        Persisted::set_aside(&dir).unwrap();
+        Persisted::set_aside(&opened(&dir)).unwrap();
         assert!(dir.join("deletes.json.unreadable").is_file());
-        let p = Persisted::load(&dir).unwrap();
+        let p = Persisted::load(&opened(&dir)).unwrap();
         assert!(p.outcome("g").is_some());
     }
 

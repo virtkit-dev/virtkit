@@ -89,7 +89,7 @@ struct Prepared {
     /// As resolved, for every change.
     root: PathBuf,
     /// The directory locked, which its layout is recorded in.
-    pin: vk_fs::Dir,
+    pin: std::sync::Arc<vk_fs::Dir>,
     layout: Layout,
     /// `vk`'s own local cache, sharded or not, which the change leaves as it is.
     kept: bool,
@@ -302,6 +302,7 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
         }
     };
     let pin = vk_fs::Dir::open(&root).with_context(|| format!("opening {}", named.display()))?;
+    let pin = std::sync::Arc::new(pin);
     let held = Held {
         _layout: layout::flock(&pin, layout::LAYOUT_LOCK, Access::Exclusive, false)
             .map_err(in_use)?,
@@ -312,8 +313,16 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
     if real_dir(&root)?.map(|n| identity(&n)) != Some(identity(&m)) {
         bail!("{} changed while it was being locked", named.display());
     }
-    let registry = selected.registry.as_deref().unwrap_or(&root);
-    if crate::hub::update_pending(&root)? || crate::hub::update_pending(registry)? {
+    let registry = match &selected.registry {
+        Some(registry) => Some(crate::hub::state_dir_at(registry)?),
+        None => None,
+    };
+    let states = std::iter::once(crate::hub::state_dir(&pin)).chain(registry);
+    let mut pending = false;
+    for state in states {
+        pending |= crate::hub::update_pending(&state)?;
+    }
+    if pending {
         bail!(
             "{}: an update of its registry is under way or on trial; change the layout once \
              it is confirmed or rolled back",

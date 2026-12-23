@@ -3,11 +3,14 @@
 //! enrolling again as a new peer.
 
 use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsFd;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ring::signature::{Ed25519KeyPair, KeyPair};
+use vk_fs::Dir;
 
 const KEY_FILE: &str = "key.pk8";
 
@@ -21,8 +24,12 @@ pub struct Identity {
 impl Identity {
     /// The identity in `dir`, generated there first if there is none.
     pub fn load_or_create(dir: &Path) -> Result<Self> {
-        let path = dir.join(KEY_FILE);
-        match Self::load(dir) {
+        Self::load_or_create_in(&open_dir(dir)?)
+    }
+
+    /// [`Identity::load_or_create`] in a directory already open.
+    pub fn load_or_create_in(dir: &Dir) -> Result<Self> {
+        match Self::load_in(dir) {
             Ok(identity) => return Ok(identity),
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
@@ -33,28 +40,31 @@ impl Identity {
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
             .map_err(|_| anyhow!("generating the peer's ed25519 key"))?;
         // Private from the moment it exists, and published whole by `rename`.
-        vk_fs::write_atomic(&path, pkcs8.as_ref(), 0o600)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Self::load(dir)
+        vk_fs::write_atomic_durable_in(dir.as_fd(), KEY_FILE.as_ref(), pkcs8.as_ref(), 0o600)
+            .with_context(|| format!("writing {}", dir.at(KEY_FILE).display()))?;
+        Self::load_in(dir)
     }
 
     /// The identity in `dir`. A missing key is an `io::Error` of kind `NotFound` at the root
     /// of the chain, so a caller can tell "not enrolled" from "unreadable".
     pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join(KEY_FILE);
-        // `O_NOFOLLOW` and the mode judged off the descriptor: a key file swapped for a link,
+        Self::load_in(&open_dir(dir)?)
+    }
+
+    /// [`Identity::load`] from a directory already open.
+    pub fn load_in(dir: &Dir) -> Result<Self> {
+        let path = dir.at(KEY_FILE);
+        // No symlink followed and the mode judged off the descriptor: a key file swapped for a link,
         // or one others can read, is not this peer's secret any more. Its owner is left to
         // the directory, which the peer requires be this user's alone.
-        let mut file = std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
+        let mut file = path
+            .open()
             .map_err(|e| anyhow::Error::new(e).context(format!("opening {}", path.display())))?;
-        let mode = file
-            .metadata()
-            .with_context(|| format!("statting {}", path.display()))?
-            .permissions()
-            .mode();
+        let mode = std::os::unix::fs::MetadataExt::mode(
+            &file
+                .metadata()
+                .with_context(|| format!("statting {}", path.display()))?,
+        );
         if mode & 0o077 != 0 {
             bail!(
                 "{} has mode {:o}: the peer's private key must be readable by its owner only \
@@ -81,6 +91,12 @@ impl Identity {
     pub fn sign(&self, message: &[u8]) -> String {
         vk_hub_proto::to_hex(self.key.sign(message).as_ref())
     }
+}
+
+/// The state directory `dir`; a missing one is an `io::Error` of kind `NotFound`, as a missing
+/// key is.
+fn open_dir(dir: &Path) -> Result<Dir> {
+    Dir::open(dir).map_err(|e| anyhow::Error::new(e).context(format!("opening {}", dir.display())))
 }
 
 /// Where the key lives, for messages that name it.

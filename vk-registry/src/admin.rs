@@ -32,8 +32,7 @@
 //! on-disk format, with a forward-compatibility rule about rows written by older builds,
 //! and a protocol has different obligations than a file.
 
-use std::io::{Read, Write};
-use std::os::unix::fs::FileTypeExt;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,6 +44,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::accounts::{ApiKey, Db, Scope, User, scope_summary};
+
+/// What messages call the socket [`bind`] makes.
+pub(crate) const SOCKET: &str = "admin socket";
 
 /// The envelope version. Bumped only for a change an older peer could misread; adding a
 /// `Call` variant does not need one, since an unknown operation is already reported as
@@ -275,57 +277,57 @@ fn from_epoch(secs: i64) -> SystemTime {
 /// untouched: a `connect` to a regular file also fails with `ECONNREFUSED`, so "nobody
 /// answered" is not evidence that the file is a socket to throw away.
 pub fn bind(path: &Path) -> Result<std::os::unix::net::UnixListener> {
-    bind_as(path, "admin socket")
+    let (Some(name), parent) = (path.file_name(), path.parent().unwrap_or(Path::new(""))) else {
+        bail!("{} is not a path the {SOCKET} can be at", path.display());
+    };
+    let parent = match parent.as_os_str().is_empty() {
+        true => Path::new("."),
+        false => parent,
+    };
+    let dir = match vk_fs::Dir::open(parent) {
+        Ok(dir) => dir,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => bail!(
+            "no directory {} for the {SOCKET} — create it, owned by the user vk-registry runs \
+             as",
+            parent.display()
+        ),
+        Err(e) => return Err(e).with_context(|| format!("opening {}", parent.display())),
+    };
+    bind_at(&Arc::new(dir).hold(name), SOCKET)
 }
 
-/// [`bind`] for the socket `what` names in its messages.
-pub fn bind_as(path: &Path, what: &str) -> Result<std::os::unix::net::UnixListener> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-        && !dir.is_dir()
-    {
-        bail!(
-            "no directory {} for the {what} — create it, owned by the user \
-             vk-registry runs as",
-            dir.display()
-        );
-    }
-    // `symlink_metadata`: a symlink at the path is the link, not what it points at, so a
-    // link planted over the name cannot make the target below look replaceable.
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_socket() => bail!(
-            "{} is not a socket — the {what} must have a path of its own, and this one \
-             is left alone rather than replaced",
-            path.display()
+/// [`bind`] at a name in a directory already open, for the socket `what` names in messages.
+pub(crate) fn bind_at(at: &vk_fs::Held, what: &str) -> Result<std::os::unix::net::UnixListener> {
+    // A symlink at the name is the link, not what it points at, so a link planted over the
+    // name cannot make the target below look replaceable.
+    match at.stat() {
+        Ok(st) if st.mode & libc::S_IFMT != libc::S_IFSOCK => bail!(
+            "{at} is not a socket — the {what} must have a path of its own, and this one is \
+             left alone rather than replaced"
         ),
-        Ok(_) => match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => match vk_fs::connect_at(at) {
             Ok(_) => bail!(
-                "something is already listening on {} — only one server may serve a \
-                 {what} at a path",
-                path.display()
+                "something is already listening on {at} — only one server may serve a {what} \
+                 at a path"
             ),
             // Nobody is listening: the socket outlived the server that made it, and the
             // `rename` below replaces it.
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused) => {}
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
             Err(e) => {
-                return Err(anyhow!(e).context(format!(
-                    "probing what is at {} before binding it",
-                    path.display()
-                )));
+                return Err(e)
+                    .with_context(|| format!("probing what is at {at} before binding it"));
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(anyhow!(e).context(format!("inspecting {}", path.display())));
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {at}")),
     }
     // Atomically replace the stale socket admitted above.
-    let listener = vk_fs::bind_private(path)
-        .with_context(|| format!("binding the {what} at {}", path.display()))?;
+    let listener =
+        vk_fs::bind_private_at(at).with_context(|| format!("binding the {what} at {at}"))?;
     // The import socket lives in the artifact store's root, whose mode is the store's.
-    if let Some(dir) = path.parent().filter(|_| what == "admin socket") {
-        crate::warn_if_mode(
-            dir,
+    if what == SOCKET {
+        crate::warn_if_dir_mode(
+            at.dir(),
             0o077,
             &format!("the {what}'s directory"),
             "the socket's own 0600 and the peer-uid check still hold, but restrict it to 0700",
@@ -938,6 +940,41 @@ mod tests {
         // The socket got there through a staging directory of its own, and nothing of it is
         // left to enter.
         assert_eq!(entries(&loose), ["admin.sock"]);
+        drop(listener);
+    }
+
+    /// The socket is bound in the directory opened, whatever its path names by then, and what
+    /// is at the name there is what decides whether it may be.
+    #[test]
+    fn a_socket_is_bound_in_the_directory_held() {
+        let base = crate::testtmp::root().join("admin-held");
+        let (dir, moved) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = Arc::new(vk_fs::Dir::open(&dir).unwrap()).hold("s.sock".as_ref());
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("s.sock"), b"decoy").unwrap();
+        let listener = bind_at(&at, "import socket").unwrap();
+        std::os::unix::net::UnixStream::connect(moved.join("s.sock")).unwrap();
+        let err = bind_at(&at, "import socket").unwrap_err();
+        assert!(err.to_string().contains("already listening"), "{err:#}");
+        drop(listener);
+        assert_eq!(std::fs::read(dir.join("s.sock")).unwrap(), b"decoy");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// A stale socket is replaced however long its name is, as long as clients reach its path.
+    #[test]
+    fn a_stale_socket_with_a_long_name_is_replaced() {
+        let base = crate::testtmp::root().join("admin-long-name");
+        std::fs::create_dir_all(&base).unwrap();
+        let fd = std::fs::File::open(&base).unwrap().into();
+        let dir = Arc::new(vk_fs::Dir::from_fd(fd, "/s".into()).unwrap());
+        let at = dir.hold("a".repeat(100).as_ref());
+        drop(bind_at(&at, SOCKET).unwrap());
+        let listener = bind_at(&at, SOCKET).unwrap();
+        let err = bind_at(&at, SOCKET).unwrap_err();
+        assert!(err.to_string().contains("already listening"), "{err:#}");
         drop(listener);
     }
 

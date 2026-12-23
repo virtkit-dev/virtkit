@@ -1004,13 +1004,21 @@ mod tests {
     fn a_lock_whose_name_is_replaced_once_taken_is_refused() {
         let root = area("relocked");
         drop(Store::new(root.clone()).unwrap());
+        // The file locked stays at `aside`, to look at its lock.
+        let aside = root.join("aside");
         let replace = |name: &'static str| {
-            let root = root.clone();
+            let (root, aside) = (root.clone(), aside.clone());
             move || {
-                let fresh = root.join("fresh");
-                std::fs::write(&fresh, b"")?;
-                std::fs::rename(&fresh, root.join(name))
+                std::fs::rename(root.join(name), aside)?;
+                std::fs::write(root.join(name), b"")
             }
+        };
+        let released = || {
+            let f = std::fs::File::open(&aside).unwrap();
+            // SAFETY: flock(2) on a descriptor `f` keeps open; LOCK_NB never waits.
+            let got = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            drop(vk_fs::LockFile::new(f));
+            got == 0
         };
         let hooks = vk_fs::Hooks::new();
         let opened = || Dir::open(&root).unwrap().with_hooks(hooks.clone());
@@ -1021,6 +1029,7 @@ mod tests {
             "{err}"
         );
         assert!(err.contains(LAYOUT_LOCK), "{err}");
+        assert!(released());
         drop(lock(&pin(&root), Access::Exclusive).unwrap());
 
         let store = Store::open_in(opened()).unwrap().unwrap();
@@ -1030,13 +1039,15 @@ mod tests {
             err.contains("was replaced while it was being locked"),
             "{err}"
         );
-        let gone = root.join(crate::STORE_LOCK);
-        hooks.once(hook::LOCKED, move || std::fs::remove_file(&gone));
+        assert!(released());
+        let (gone, kept) = (root.join(crate::STORE_LOCK), aside.clone());
+        hooks.once(hook::LOCKED, move || std::fs::rename(&gone, kept));
         let err = message(store.lock_shared());
         assert!(
             err.contains("was removed while it was being locked"),
             "{err}"
         );
+        assert!(released());
         drop(store.lock_exclusive().unwrap());
     }
 }

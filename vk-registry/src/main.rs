@@ -693,19 +693,14 @@ fn open_accounts_ops(store: &StoreArgs) -> Result<(Box<dyn accounts_cli::Account
 /// every subcommand would then report truthfully about the wrong file — "no users yet"
 /// for a registry that has plenty. `serve` is what brings an accounts db into being.
 fn open_accounts_db(path: &Path) -> Result<vk_registry::accounts::Db> {
-    // Advisory only, and deliberately so: this resolves the path a second time, but it is
-    // a usability guard (do not leave an empty db behind a mistyped `--root`), not a
-    // security one. `Db::open` is the gate — it opens `O_NOFOLLOW` and judges the mode off
-    // the descriptor, so a symlink or a file swapped in after this check is still refused.
-    if !path.is_file() {
-        anyhow::bail!(
+    vk_registry::accounts::Db::open_existing(path)?.with_context(|| {
+        format!(
             "no accounts db at {} — check --root/--config/--accounts-db (or \
              VK_REGISTRY_ROOT/VK_REGISTRY_CONFIG), or start the server once in \
              mode = \"accounts\" to create it",
             path.display()
-        );
-    }
-    vk_registry::accounts::Db::open(path)
+        )
+    })
 }
 
 /// This binary as `update` replaces it: the release asset `vk-registry` ships as, and

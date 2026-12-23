@@ -21,9 +21,7 @@ mod state;
 mod update;
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::os::fd::AsFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use vk_fs::{Dir, Held, Named};
 use vk_hub_proto::registry::{
     ALLOW_FLAT, ALLOW_GC, ALLOW_READ_ONLY, Command, DeleteKind, DeleteRun, DesiredState,
     FlatSetting, GcPolicy, GcRun, Heartbeat, Inventory, MAX_DELETE_BYTES, MAX_DELETE_NAMES,
@@ -41,11 +40,13 @@ use vk_hub_proto::registry::{
 use vk_hub_proto::{CommandAck, EnrollRequest, Outcome};
 use vk_peer::identity::Identity;
 
+use crate::cachehome::ServerDir;
 use crate::config::{GcPrefix, HubSettings};
 use crate::{PrefixWindow, ServerState};
 pub use state::Persisted;
 pub use update::{Start, on_start};
 
+const HUB_DIR: &str = "hub";
 const ENROLLMENT_FILE: &str = "enrollment.json";
 const CA_FILE: &str = "ca.pem";
 
@@ -58,19 +59,17 @@ const USAGE_EVERY: Duration = Duration::from_secs(600);
 /// Maximum queued store counts. A new count displaces the oldest when full.
 const UNSENT_COUNTS: usize = 8;
 
-/// Hub enrollment lives at `<root>/hub` except where [`crate::cachehome::server_dir`]
-/// selects the default store's enrollment directory.
-/// Whether the registry serving the store at `root` has an update under way or on trial:
+/// Whether the registry keeping its hub state in `state` has an update under way or on trial:
 /// its release may be one that cannot read what a change of the layout makes.
-pub(crate) fn update_pending(root: &Path) -> Result<bool> {
-    let dir = dir(root);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(_) => {}
+pub(crate) fn update_pending(state: &ServerDir) -> Result<bool> {
+    let shown = state.path();
+    let dir = match state.open() {
+        Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("looking at {}", dir.display())),
-    }
+        Err(e) => return Err(e).with_context(|| format!("looking at {}", shown.display())),
+    };
     let p = state::Persisted::load(&dir)
-        .with_context(|| format!("reading the update state in {}", dir.display()))?;
+        .with_context(|| format!("reading the update state in {}", shown.display()))?;
     Ok(p.trial.is_some() || p.update_under_way())
 }
 
@@ -94,11 +93,40 @@ pub(crate) fn put_on_trial(root: &Path) {
         }),
         ..state::Persisted::default()
     };
-    p.save(&dir).unwrap();
+    p.save(&Dir::open(&dir).unwrap()).unwrap();
 }
 
-pub fn dir(root: &Path) -> PathBuf {
-    crate::cachehome::server_dir(root, "hub")
+/// What the registry serving the store open on `root` keeps for its hub, `<root>/hub` except
+/// where [`crate::cachehome::server_dir`] selects the default store's enrollment directory.
+pub(crate) fn state_dir(root: &Arc<Dir>) -> ServerDir {
+    ServerDir::of(root, HUB_DIR)
+}
+
+/// [`state_dir`] of the store at `root`, opened now.
+pub(crate) fn state_dir_at(root: &Path) -> Result<ServerDir> {
+    ServerDir::at(root, HUB_DIR)
+}
+
+/// Refuse what the registry of the store at `path`, open on `root` once there is one, keeps for
+/// its hub when that is a symlink, as any directory of a store is: none is read through one,
+/// and the registry would serve as if it were not enrolled.
+pub(crate) fn check_dir(root: Option<&Arc<Dir>>, path: &Path) -> Result<()> {
+    let state = match root {
+        Some(root) => state_dir(root),
+        None => state_dir_at(path)?,
+    };
+    match state.open() {
+        Err(e) if vk_fs::is_refused_link(&e) => {
+            Err(e).context("the registry's enrollment with its hub cannot be read")
+        }
+        // Whatever else is wrong with it is said as it is read, and the registry serves.
+        _ => Ok(()),
+    }
+}
+
+/// [`state_dir`] by path, for an update's trial, which goes from one process to the next.
+fn dir(root: &Path) -> PathBuf {
+    crate::cachehome::server_dir(root, HUB_DIR)
 }
 
 /// What `join` leaves for `serve`.
@@ -123,11 +151,8 @@ pub async fn join(
     replace: bool,
 ) -> Result<String> {
     let hub = vk_peer::net::normalize_hub_url(hub)?;
-    let dir = dir(root);
-    // Opened before it is read, to tell it from another found there later.
-    let existing = vk_fs::open_dir(&dir)
-        .ok()
-        .and_then(|opened| Some((read_enrollment(&dir).ok()?, File::from(opened))));
+    let state = state_dir_at(root)?;
+    let existing = (state.open().ok()).and_then(|dir| Some((read_enrollment(&dir).ok()?, dir)));
     if let Some((existing, _)) = &existing
         && !replace
     {
@@ -153,19 +178,35 @@ pub async fn join(
         }
         None => None,
     };
+    // What follows is one directory's: the name the enrollment has there, and the one it is
+    // moved aside to.
+    let place = (state.hold())
+        .with_context(|| format!("opening the directory {} is in", state.path().display()))?;
     let aside = match existing {
-        Some((_, opened)) => {
-            // Another `join` may have replaced it while the token was waited for.
-            if !is_at(&opened, &dir)? {
-                bail!(
-                    "the enrollment in {} was replaced meanwhile; the new one is left as it is",
-                    dir.display()
-                );
-            }
-            Some(move_aside(&dir)?)
-        }
+        Some((_, dir)) => Some(move_aside(&place, &dir)?),
         None => None,
     };
+    let made = match place.dir().dir_or_create(Path::new(place.name()), 0o700) {
+        Ok(made) => made,
+        Err(e) => {
+            if let Some(aside) = &aside {
+                aside
+                    .rename_noreplace(&place)
+                    .with_context(|| format!("{e}; and putting back {}", aside.display()))?;
+            }
+            return Err(e).with_context(|| format!("creating {}", place.display()));
+        }
+    };
+    if let Some(aside) = &aside
+        && !made.made_any()
+    {
+        bail!(
+            "{} was made again meanwhile and is left as it is; the previous enrollment is in {}",
+            place.display(),
+            aside.display()
+        );
+    }
+    let dir = made.into_dir();
     let enrolled = enroll(&dir, &hub, token, ca_pem.as_deref()).await;
     match (enrolled, aside) {
         (Ok(id), Some(aside)) => {
@@ -176,12 +217,7 @@ pub async fn join(
             Ok(id)
         }
         (Err(e), Some(aside)) => {
-            if let Err(e) = std::fs::remove_dir_all(&dir)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("vk-registry: removing {}: {e}", dir.display());
-            }
-            std::fs::rename(&aside, &dir).with_context(|| {
+            put_back(&place, &dir, &aside).with_context(|| {
                 format!(
                     "{e:#}; and putting the previous enrollment back from {}",
                     aside.display()
@@ -196,25 +232,25 @@ pub async fn join(
 /// Directory prefix for enrollments moved aside by `join --replace`.
 const REPLACED: &str = "hub.replaced-";
 
-/// Whether `exe` runs from an enrollment moved aside from `dir`. A confirmed release
-/// or one still on trial can run there. Neither counts as the installed binary.
-fn in_replaced(exe: &Path, dir: &Path) -> bool {
-    dir.parent()
-        .and_then(|beside| std::fs::canonicalize(beside).ok())
-        .and_then(|beside| exe.strip_prefix(beside).ok()?.components().next())
-        .is_some_and(|c| {
-            c.as_os_str()
-                .as_encoded_bytes()
-                .starts_with(REPLACED.as_bytes())
-        })
+/// Whether `exe` runs from an enrollment moved aside from `place`. A confirmed release
+/// or one still on trial can run there.
+fn in_replaced(exe: &Path, place: &ServerDir) -> bool {
+    let Ok(place) = place.hold() else {
+        return false;
+    };
+    exe.ancestors().skip(1).any(|dir| {
+        dir.file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(REPLACED.as_bytes()))
+            && dir
+                .parent()
+                .is_some_and(|beside| matches!(place.dir().names(beside), Named::Here))
+    })
 }
 
-/// Whether the directory `opened` is the one at `dir`.
-fn is_at(opened: &File, dir: &Path) -> Result<bool> {
+/// Whether the directory `opened` is the one at `place`.
+fn is_at(opened: &Dir, place: &ServerDir) -> Result<bool> {
     // Holding the directory open prevents inode reuse.
-    let opened = opened.metadata()?;
-    let now = std::fs::metadata(dir).with_context(|| format!("looking at {}", dir.display()))?;
-    Ok((now.dev(), now.ino()) == (opened.dev(), opened.ino()))
+    Ok(open_dir(place)?.same(opened)?)
 }
 
 /// A different directory occupies the link's enrollment path.
@@ -233,27 +269,68 @@ impl std::fmt::Display for Replaced {
 
 impl std::error::Error for Replaced {}
 
-/// Move the enrollment in `dir` to a sibling of its own, `hub.replaced-<time>`, and return
-/// where.
-fn move_aside(dir: &Path) -> Result<PathBuf> {
+/// Put the enrollment `aside` back at `place`, in the stead of `dir`, made there for one that
+/// failed. Another there by now, as of a `join` meanwhile, is left as it is.
+fn put_back(place: &Held, dir: &Dir, aside: &Held) -> Result<()> {
+    if let Err(e) = remove_dir(place, dir) {
+        eprintln!("vk-registry: removing {}: {e:#}", place.display());
+    }
+    Ok(aside.rename_noreplace(place)?)
+}
+
+/// Move the enrollment open as `dir`, at `place`, to a sibling of its own,
+/// `hub.replaced-<time>`, and return where. Another there by now, as of a `join` meanwhile, is
+/// left as it is.
+fn move_aside(place: &Held, dir: &Dir) -> Result<Held> {
+    if !(place.binds(dir)).with_context(|| format!("looking at {}", place.display()))? {
+        bail!(
+            "the enrollment in {} was replaced or removed meanwhile; what is there is left as \
+             it is",
+            place.display()
+        );
+    }
     let stem = format!("{REPLACED}{}", vk_peer::now_secs());
     // A rename onto an empty directory would replace it, hence a name found free.
     let aside = (0..)
         .map(|n| match n {
-            0 => dir.with_file_name(&stem),
-            n => dir.with_file_name(format!("{stem}.{n}")),
+            0 => place.dir().hold(stem.as_ref()),
+            n => place.dir().hold(format!("{stem}.{n}").as_ref()),
         })
-        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .find(|p| p.stat().is_err())
         .context("no free name to move the enrollment aside to")?;
-    std::fs::rename(dir, &aside)
-        .with_context(|| format!("moving {} aside to {}", dir.display(), aside.display()))?;
+    place
+        .rename(&aside)
+        .with_context(|| format!("moving {} aside to {}", place.display(), aside.display()))?;
     Ok(aside)
 }
 
-/// Enroll a new key under `dir` with `hub`, and write the enrollment there.
-async fn enroll(dir: &Path, hub: &str, token: String, ca_pem: Option<&[u8]>) -> Result<String> {
-    vk_peer::net::create_dir(dir)?;
-    let identity = Identity::load_or_create(dir)?;
+/// Remove the directory at `place` and all it holds; whether there was one.
+fn remove(place: &Held) -> Result<bool> {
+    let dir = match place.dir().dir(Path::new(place.name())) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    remove_dir(place, &dir)?;
+    Ok(true)
+}
+
+/// Remove `dir`, if it is the directory at `place`, and all it holds.
+fn remove_dir(place: &Held, dir: &Dir) -> Result<()> {
+    let done = vk_fs::remove_tree_in(place.dir().as_fd(), place.name(), dir.as_fd())?;
+    if !done.skipped.is_empty() {
+        bail!(
+            "left in place: {}",
+            done.kept(place.dir().shown()).join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Enroll a new key in the directory `dir` with `hub`, and write the enrollment there.
+async fn enroll(dir: &Dir, hub: &str, token: String, ca_pem: Option<&[u8]>) -> Result<String> {
+    vk_peer::net::check_private_dir(dir)?;
+    let identity = Identity::load_or_create_in(dir)?;
     let ask = EnrollRequest {
         signature: identity.sign(&vk_hub_proto::enroll_message(&token, identity.public_key())),
         public_key: vk_hub_proto::to_hex(identity.public_key()),
@@ -269,7 +346,8 @@ async fn enroll(dir: &Path, hub: &str, token: String, ca_pem: Option<&[u8]>) -> 
         );
     }
     if let Some(pem) = ca_pem {
-        vk_fs::write_atomic(&dir.join(CA_FILE), pem, 0o600).context("keeping the CA")?;
+        vk_fs::write_atomic_durable_in(dir.as_fd(), CA_FILE.as_ref(), pem, 0o600)
+            .context("keeping the CA")?;
     }
     let enrollment = Enrollment {
         hub: hub.to_string(),
@@ -277,25 +355,27 @@ async fn enroll(dir: &Path, hub: &str, token: String, ca_pem: Option<&[u8]>) -> 
         ca: ca_pem.is_some(),
     };
     let json = serde_json::to_vec_pretty(&enrollment).context("encoding the enrollment")?;
-    vk_fs::write_atomic(&dir.join(ENROLLMENT_FILE), &json, 0o600)
+    vk_fs::write_atomic_durable_in(dir.as_fd(), ENROLLMENT_FILE.as_ref(), &json, 0o600)
         .context("writing the enrollment")?;
     Ok(answer.registry_id)
 }
 
 /// `vk-registry leave`: forget the hub. Whether there was an enrollment to forget.
 pub fn leave(root: &Path) -> Result<bool> {
-    let dir = dir(root);
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("removing {}", dir.display())),
+    let state = state_dir_at(root)?;
+    match state.open() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        _ => {}
     }
+    (state.hold().map_err(Into::into))
+        .and_then(|place| remove(&place))
+        .with_context(|| format!("removing {}", state.path().display()))
 }
 
 /// `enrollment.json`, checked as `join` writes it.
-pub fn read_enrollment(dir: &Path) -> Result<Enrollment> {
-    let path = dir.join(ENROLLMENT_FILE);
-    let bytes = vk_peer::net::read_nofollow(&path)?;
+fn read_enrollment(dir: &Dir) -> Result<Enrollment> {
+    let path = dir.at(ENROLLMENT_FILE);
+    let bytes = vk_peer::net::read_at(&path)?;
     let mut e: Enrollment =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     e.hub = vk_peer::net::normalize_hub_url(&e.hub)?;
@@ -335,9 +415,11 @@ pub struct Facts {
 /// A registry's link to its hub while it serves.
 pub(crate) struct Link {
     /// Enrollment path. `vk-registry leave` removes it and `join --replace` replaces it.
-    dir: PathBuf,
+    dir: ServerDir,
     /// The link saves state only in this directory, even after a rename.
-    opened: File,
+    opened: Dir,
+    /// The operator's path of it, which an update's trial goes by.
+    path: PathBuf,
     /// Whether the link has logged this replacement.
     replaced_said: AtomicBool,
     /// Whether [`Link::left`] saw a missing enrollment without detecting a replacement.
@@ -373,17 +455,17 @@ pub(crate) struct Link {
 /// Hold the hub link for as long as `serve` runs: wait for an enrollment if there is none,
 /// then apply what the hub last asked and keep a session with it.
 pub fn start(state: Arc<ServerState>, ctx: Facts) -> Result<()> {
-    restore_read_only(&dir(state.store.root.shown()), &state, &ctx.settings);
-    restore_prefix_windows(&dir(state.store.root.shown()), &state, &ctx);
-    restore_flat(&dir(state.store.root.shown()), &state, &ctx)?;
-    restore_token_keys(&dir(state.store.root.shown()), &state, &ctx);
+    let dir = state_dir(&state.store.root);
+    restore_read_only(&dir, &state, &ctx.settings);
+    restore_prefix_windows(&dir, &state, &ctx);
+    restore_flat(&dir, &state, &ctx)?;
+    restore_token_keys(&dir, &state, &ctx);
     tokio::spawn(async move {
-        let root = state.store.root.shown().to_path_buf();
         let mut waiting_said = false;
         let link = loop {
             // Looked up each time: the default store keeps an enrollment an older release left
             // in it there only while it is there, so not while `join --replace` has it aside.
-            match open(&dir(&root), &state, &ctx) {
+            match open(&state_dir(&state.store.root), &state, &ctx) {
                 Ok(Some(link)) => break Arc::new(link),
                 Ok(None) => {}
                 Err(e) => {
@@ -410,7 +492,7 @@ pub fn start(state: Arc<ServerState>, ctx: Facts) -> Result<()> {
 
 /// Make the registry read-only again if the hub last asked so, before `serve` takes a
 /// connection, whether or not its link to the hub opens.
-fn restore_read_only(dir: &Path, state: &ServerState, settings: &HubSettings) {
+fn restore_read_only(dir: &ServerDir, state: &ServerState, settings: &HubSettings) {
     let asked = last_asked(dir)
         .and_then(|(_, applied)| applied)
         .is_some_and(|d| d.read_only == Some(true));
@@ -420,12 +502,19 @@ fn restore_read_only(dir: &Path, state: &ServerState, settings: &HubSettings) {
     }
 }
 
+/// Open `dir`; a missing one is an `io::Error` of kind `NotFound`, as a missing enrollment is.
+fn open_dir(dir: &ServerDir) -> Result<Dir> {
+    dir.open()
+        .map_err(|e| anyhow::Error::new(e).context(format!("opening {}", dir.path().display())))
+}
+
 /// The enrollment, and what its hub last asked when the state on disk is that hub's; `None`
 /// when the registry is not enrolled. A read that fails otherwise is logged, and taken as
 /// not enrolled, or as nothing asked.
-fn last_asked(dir: &Path) -> Option<(Enrollment, Option<DesiredState>)> {
-    let enrollment = match read_enrollment(dir) {
-        Ok(e) => e,
+fn last_asked(dir: &ServerDir) -> Option<(Enrollment, Option<DesiredState>)> {
+    let opened = open_dir(dir).and_then(|dir| Ok((read_enrollment(&dir)?, dir)));
+    let (enrollment, dir) = match opened {
+        Ok(opened) => opened,
         Err(e) if vk_peer::net::is_not_found(&e) => return None,
         Err(e) => {
             eprintln!("vk-registry: hub: {e:#}");
@@ -433,7 +522,7 @@ fn last_asked(dir: &Path) -> Option<(Enrollment, Option<DesiredState>)> {
         }
     };
     // Not the delete journal: one that does not parse must not undo a read-only request.
-    let applied = match Persisted::load_state(dir) {
+    let applied = match Persisted::load_state(&dir) {
         Ok(p) => p
             .issuer
             .filter(|i| *i == (enrollment.hub.clone(), enrollment.registry_id.clone()))
@@ -448,7 +537,7 @@ fn last_asked(dir: &Path) -> Option<(Enrollment, Option<DesiredState>)> {
 
 /// Apply the retention windows the hub last set, before `serve` takes a connection, whether
 /// or not its link to the hub opens.
-fn restore_prefix_windows(dir: &Path, state: &ServerState, ctx: &Facts) {
+fn restore_prefix_windows(dir: &ServerDir, state: &ServerState, ctx: &Facts) {
     let applied = last_asked(dir).and_then(|(_, applied)| applied);
     state
         .store
@@ -458,7 +547,7 @@ fn restore_prefix_windows(dir: &Path, state: &ServerState, ctx: &Facts) {
 /// Restore hub bindings before accepting connections, even when the hub is offline.
 /// An open failure stops startup, as for `[[flat]]`. Falling back to tags would hide
 /// intervening writes once the flat store opens.
-fn restore_flat(dir: &Path, state: &ServerState, ctx: &Facts) -> Result<()> {
+fn restore_flat(dir: &ServerDir, state: &ServerState, ctx: &Facts) -> Result<()> {
     let asked = last_asked(dir).and_then(|(_, applied)| applied?.flat);
     if asked.as_ref().is_some_and(|a| !a.is_empty()) {
         bind_flat(state, ctx, asked.as_deref())
@@ -469,7 +558,7 @@ fn restore_flat(dir: &Path, state: &ServerState, ctx: &Facts) -> Result<()> {
 
 /// The last valid flat store request from the hub this store is enrolled with.
 pub fn asked_flat(root: &Path) -> Option<Vec<FlatSetting>> {
-    last_asked(&dir(root)).and_then(|(_, applied)| applied?.flat)
+    last_asked(&state_dir_at(root).ok()?).and_then(|(_, applied)| applied?.flat)
 }
 
 /// Return local bindings followed by permitted hub bindings, and the refused hub prefixes.
@@ -513,7 +602,7 @@ fn bind_flat(state: &ServerState, ctx: &Facts, asked: Option<&[FlatSetting]>) ->
 
 /// Restore the hub's verification keys before `serve` accepts connections,
 /// whether or not the connection to the hub succeeds.
-fn restore_token_keys(dir: &Path, state: &ServerState, ctx: &Facts) {
+fn restore_token_keys(dir: &ServerDir, state: &ServerState, ctx: &Facts) {
     if !ctx.settings.tokens {
         return;
     }
@@ -586,21 +675,24 @@ fn prefix_windows(ctx: &Facts, desired: Option<&DesiredState>) -> (Vec<PrefixWin
 
 /// The link for an enrolled registry, with what the hub last asked applied; `None` when it
 /// is not enrolled.
-fn open(dir: &Path, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link>> {
+fn open(dir: &ServerDir, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link>> {
     // Open before reading and check again afterward to reject a change of directory.
-    let opened = match vk_fs::open_dir(dir) {
-        Ok(fd) => File::from(fd),
+    let place = dir;
+    let opened = open_dir(place).and_then(|dir| Ok((read_enrollment(&dir)?, dir)));
+    let (enrollment, dir) = match opened {
+        Ok(opened) => opened,
         Err(e) if vk_peer::net::is_not_found(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let enrollment = match read_enrollment(dir) {
-        Ok(e) => e,
-        Err(e) if vk_peer::net::is_not_found(&e) => return Ok(None),
-        Err(e) => return Err(e),
+    let path = place.path();
+    vk_peer::net::check_private_dir(&dir)?;
+    let identity = Identity::load_in(&dir)?;
+    let tls = if enrollment.ca {
+        let pem = vk_peer::net::read_at(&dir.at(CA_FILE))?;
+        vk_peer::net::client_tls_with(Some((&pem, &path.join(CA_FILE))))?
+    } else {
+        vk_peer::net::client_tls_with(None)?
     };
-    vk_peer::net::check_private(dir)?;
-    let identity = Identity::load(dir)?;
-    let tls = vk_peer::net::client_tls(enrollment.ca.then(|| dir.join(CA_FILE)).as_deref())?;
     let mut incarnation = [0u8; vk_hub_proto::ID_BYTES];
     vk_peer::fill_random(&mut incarnation)?;
     // Start afresh if state does not parse so the hub can steer the registry again.
@@ -608,15 +700,15 @@ fn open(dir: &Path, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link
     // commands whose acks the hub has not stored may run again, and any trial is dropped.
     // A release on trial runs unconfirmed and takes no update until `serve` restarts
     // from the installed binary. Return read errors so the next attempt can retry.
-    let (mut persisted, mut changed) = match Persisted::load(dir) {
+    let (mut persisted, mut changed) = match Persisted::load(&dir) {
         Ok(p) => (p, false),
         Err(e) if Persisted::unparsable(&e) => {
-            if let Err(set) = Persisted::set_aside(dir) {
+            if let Err(set) = Persisted::set_aside(&dir) {
                 return Err(set.context(format!("{e:#}")));
             }
             eprintln!("vk-registry: hub: {e:#}; set aside as .unreadable, starting afresh");
             // Saved below, which also makes the rename durable. What still parses is kept.
-            (Persisted::load(dir)?, true)
+            (Persisted::load(&dir)?, true)
         }
         Err(e) => return Err(e),
     };
@@ -624,22 +716,22 @@ fn open(dir: &Path, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option<Link
     changed |= persisted.fail_interrupted();
     if let Ok(exe) = std::env::current_exe()
         && let Some(installed) =
-            vk_peer::trial::installed_after::<Persisted>(persisted.installed.as_deref(), exe, dir)
-        && !in_replaced(&installed, dir)
+            vk_peer::trial::installed_after::<Persisted>(persisted.installed.as_deref(), exe, &path)
     {
         persisted.installed = Some(installed);
         changed = true;
     }
-    if !is_at(&opened, dir)? {
-        bail!("the enrollment in {} is being replaced", dir.display());
+    if !is_at(&dir, place)? {
+        bail!("the enrollment in {} is being replaced", path.display());
     }
     if changed {
-        persisted.save_in(opened.as_fd())?;
+        persisted.save(&dir)?;
     }
     let policy = ctx.settings.release_policy()?;
     let link = Link {
-        dir: dir.to_path_buf(),
-        opened,
+        dir: place.clone(),
+        opened: dir,
+        path,
         replaced_said: AtomicBool::new(false),
         missing: AtomicBool::new(false),
         enrollment,
@@ -683,7 +775,7 @@ impl Link {
                 if !self.replaced_said.swap(true, Ordering::Relaxed) {
                     eprintln!(
                         "vk-registry: hub: {}; until then it goes on under {}",
-                        Replaced(self.dir.clone()),
+                        Replaced(self.path.clone()),
                         self.enrollment.hub
                     );
                 }
@@ -696,7 +788,7 @@ impl Link {
     /// Return [`Replaced`] if the enrollment directory has changed.
     fn in_place(&self) -> Result<()> {
         if self.replaced() {
-            return Err(Replaced(self.dir.clone()).into());
+            return Err(Replaced(self.path.clone()).into());
         }
         Ok(())
     }
@@ -715,10 +807,10 @@ impl Link {
             }
             let mut next = p.clone();
             let out = f(&mut next);
-            next.save_in(self.opened.as_fd()).with_context(|| {
+            next.save(&self.opened).with_context(|| {
                 format!(
                     "saving the state of the enrollment opened at {}",
-                    self.dir.display()
+                    self.path.display()
                 )
             })?;
             *p = next;
@@ -1258,10 +1350,10 @@ impl Link {
     /// empty directory, and the original may return. Require two consecutive misses
     /// unless the open directory is already unlinked. A replacement resets the count.
     fn left(&self) -> bool {
-        if self.opened.metadata().is_ok_and(|m| m.nlink() == 0) {
+        if self.opened.stat().is_ok_and(|st| st.nlink == 0) {
             return true;
         }
-        let none = matches!(read_enrollment(&self.dir), Err(e) if vk_peer::net::is_not_found(&e));
+        let none = matches!(open_dir(&self.dir).and_then(|dir| read_enrollment(&dir)), Err(e) if vk_peer::net::is_not_found(&e));
         if !none || self.replaced() {
             self.missing.store(false, Ordering::Relaxed);
             return false;
@@ -1346,20 +1438,14 @@ impl Link {
             gc_prefixes_incomplete: self.ctx.gc_prefixes.len() > MAX_NAMES,
             hour_windows: true,
             host: Some(vk_peer::host::host()),
-            store_device: vk_peer::host::device(self.state.store.root.shown())
+            store_device: vk_peer::host::device_of(&*self.state.store.root)
                 .map(|(major, minor)| format!("{major}:{minor}")),
             deletes: true,
         }
     }
 
     fn heartbeat(&self) -> Heartbeat {
-        let uploads = std::fs::read_dir(self.state.store.root.shown().join("uploads"))
-            .map(|d| {
-                d.flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                    .count()
-            })
-            .unwrap_or(0);
+        let uploads = self.state.store.dir_files(Path::new("uploads")).len();
         let free = self.state.store.space().map(|s| s.1);
         Heartbeat {
             connections: u32::try_from(self.state.store.connections()).unwrap_or(u32::MAX),
@@ -1370,7 +1456,7 @@ impl Link {
             store_unreadable: free.is_none(),
             mem_available_mib: vk_peer::host::mem_available_mib(),
             usage: vk_peer::host::usage(
-                &vk_peer::host::device(self.state.store.root.shown())
+                &vk_peer::host::device_of(&*self.state.store.root)
                     .into_iter()
                     .collect(),
             ),
@@ -1634,6 +1720,16 @@ async fn count_usage(link: Arc<Link>) {
 mod tests {
     use super::*;
 
+    fn home(root: &Path) -> ServerDir {
+        state_dir_at(root).unwrap()
+    }
+
+    /// The enrollment of the store at `root`, moved aside.
+    fn moved_aside(root: &Path) -> Held {
+        let home = home(root);
+        move_aside(&home.hold().unwrap(), &home.open().unwrap()).unwrap()
+    }
+
     /// A fresh store `tag`, enrolled with a hub it never reaches.
     fn enrolled(tag: &str) -> PathBuf {
         let root = crate::testtmp::root().join(format!("registry-link-{tag}"));
@@ -1658,11 +1754,14 @@ mod tests {
         .unwrap();
     }
 
-    /// The link `serve` opens on `root`, configured with `settings`.
     /// The state `serve` builds over the store at `root`.
     fn server_state(root: &Path) -> Arc<ServerState> {
+        state_over(crate::Store::new(root.to_path_buf()).unwrap())
+    }
+
+    fn state_over(store: crate::Store) -> Arc<ServerState> {
         Arc::new(ServerState {
-            store: Arc::new(crate::Store::new(root.to_path_buf()).unwrap()),
+            store: Arc::new(store),
             upstreams: Vec::new(),
             locks: crate::lock::LockManager::new(),
             auth: crate::Authenticator::Shared(crate::auth::Auth::None),
@@ -1673,12 +1772,17 @@ mod tests {
         })
     }
 
+    /// The link `serve` opens on `root`, configured with `settings`.
     fn open_link(root: &Path, settings: HubSettings) -> Arc<Link> {
         let state = server_state(root);
         Arc::new(
-            open(&dir(root), &state, &facts(settings, Vec::new()))
-                .unwrap()
-                .unwrap(),
+            open(
+                &state_dir(&state.store.root),
+                &state,
+                &facts(settings, Vec::new()),
+            )
+            .unwrap()
+            .unwrap(),
         )
     }
 
@@ -1831,7 +1935,7 @@ mod tests {
             .store
             .bind_flat(ctx.flat.clone(), crate::flat::Use::Serve)
             .unwrap();
-        let link = Arc::new(open(&dir(&root), &state, &ctx).unwrap().unwrap());
+        let link = Arc::new(open(&home(&root), &state, &ctx).unwrap().unwrap());
         assert!(link.inventory().deletes);
         for repo in ["team/app", "team/odd", "team/b1", "team/b2"] {
             state
@@ -2405,7 +2509,7 @@ mod tests {
             }),
             ..facts(settings, Vec::new())
         };
-        let link = open(&dir(&root), &state, &ctx).unwrap().unwrap();
+        let link = open(&home(&root), &state, &ctx).unwrap().unwrap();
         let reason = refusal(&link);
         assert!(
             reason.contains(&format!("the sharded store at {}", artifacts.display())),
@@ -2449,7 +2553,7 @@ mod tests {
             }),
             ..facts(settings, Vec::new())
         };
-        let link = Arc::new(open(&dir(&root), &state, &ctx).unwrap().unwrap());
+        let link = Arc::new(open(&home(&root), &state, &ctx).unwrap().unwrap());
         // A release taking sockets handed over, which fails the test should it ever run.
         let release = format!(
             "#!/bin/sh\n# {}\n[ \"$1\" = --version ] && {{ echo \"vk-registry 0.141.0\"; exit 0; }}\nexit 97\n",
@@ -2511,7 +2615,12 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(read_enrollment(&dir).unwrap().registry_id, "0".repeat(32));
+        assert_eq!(
+            read_enrollment(&Dir::open(&dir).unwrap())
+                .unwrap()
+                .registry_id,
+            "0".repeat(32)
+        );
         assert_eq!(
             std::fs::read(vk_peer::identity::key_path(&dir)).unwrap(),
             key
@@ -2530,55 +2639,52 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(read_enrollment(&dir).unwrap().registry_id, "0".repeat(32));
+        assert_eq!(
+            read_enrollment(&Dir::open(&dir).unwrap())
+                .unwrap()
+                .registry_id,
+            "0".repeat(32)
+        );
     }
 
-    /// `join --replace` moves aside only the enrollment it found: another `join` may put one
-    /// there while it waits for its token.
+    /// A registry whose `hub/` is a symlink does not start, rather than serve without its hub.
+    #[tokio::test]
+    async fn a_linked_enrollment_is_refused() {
+        let root = enrolled("linked");
+        let elsewhere = root.join("elsewhere");
+        std::fs::rename(dir(&root), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(HUB_DIR)).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let serving = crate::serve_config(crate::ServerConfig::local(addr, root));
+        let ended = tokio::time::timeout(Duration::from_secs(60), serving);
+        let refused = format!("{:#}", ended.await.expect("it serves").unwrap_err());
+        assert!(refused.contains("hub is a symbolic link"), "{refused}");
+    }
+
+    /// An enrollment another `join` made while a replacement failed is neither removed nor
+    /// replaced: the previous one stays aside.
     #[test]
-    fn a_replace_leaves_an_enrollment_made_meanwhile() {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = vk_tls::install_default();
-        let root = enrolled("replace-raced");
-        let hub = dir(&root);
-        let token = root.join("token");
-        let c_token = std::ffi::CString::new(token.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: NUL-terminated and outlives the call.
-        assert_eq!(unsafe { libc::mkfifo(c_token.as_ptr(), 0o600) }, 0);
-        let joining = std::thread::spawn({
-            let (root, token) = (root.clone(), vk_peer::net::TokenSource::File(token.clone()));
-            move || {
-                (tokio::runtime::Builder::new_current_thread().enable_all())
-                    .build()
-                    .unwrap()
-                    .block_on(join(&root, "http://127.0.0.1:1", &token, None, true))
-            }
-        });
-        // Opens once `join` reads its token, the enrollment looked at.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut waiting = loop {
-            let open = (File::options().write(true))
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&token);
-            match open {
-                Ok(fifo) => break fifo,
-                Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ENXIO)),
-            }
-            assert!(!joining.is_finished() && Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        std::fs::rename(&hub, root.join("found")).unwrap();
-        enrolled_at(&hub);
-        let there = File::from(vk_fs::open_dir(&hub).unwrap());
-        waiting.write_all(b"t\n").unwrap();
-        drop(waiting);
-        let refused = joining.join().unwrap().unwrap_err();
-        assert!(
-            format!("{refused:#}").contains("replaced meanwhile"),
-            "{refused:#}"
-        );
-        assert!(is_at(&there, &hub).unwrap());
+    fn putting_an_enrollment_back_spares_another_there() {
+        let root = crate::testtmp::root().join("hub-put-back");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("aside")).unwrap();
+        let parent = Arc::new(Dir::open(&root).unwrap());
+        let (place, aside) = (parent.hold("hub".as_ref()), parent.hold("aside".as_ref()));
+        std::fs::create_dir(root.join("hub")).unwrap();
+        let made = parent.dir(Path::new("hub")).unwrap();
+        std::fs::rename(root.join("hub"), root.join("failed")).unwrap();
+        std::fs::create_dir(root.join("hub")).unwrap();
+        std::fs::write(root.join("hub/kept"), b"kept").unwrap();
+        assert!(put_back(&place, &made, &aside).is_err());
+        assert_eq!(std::fs::read(root.join("hub/kept")).unwrap(), b"kept");
+        assert!(root.join("aside").is_dir());
+        // Its own goes, and the previous one is back.
+        std::fs::rename(root.join("hub"), root.join("other")).unwrap();
+        std::fs::rename(root.join("failed"), root.join("hub")).unwrap();
+        std::fs::write(root.join("aside/old"), b"old").unwrap();
+        put_back(&place, &made, &aside).unwrap();
+        assert_eq!(std::fs::read(root.join("hub/old")).unwrap(), b"old");
+        assert!(!root.join("aside").exists());
     }
 
     /// An enrollment kept in the default store, aside as `serve` starts, is found once a
@@ -2597,7 +2703,7 @@ mod tests {
         let hub = root.join("hub");
         enrolled_at(&hub);
         assert_eq!(dir(&root), hub);
-        let aside = move_aside(&hub).unwrap();
+        let aside = moved_aside(&root);
         // On a clock that moves only once every task waits: the link is looked for before the
         // first sleep here ends, then once during the second.
         let runtime = (tokio::runtime::Builder::new_current_thread().enable_all())
@@ -2611,7 +2717,7 @@ mod tests {
             )
             .unwrap();
             tokio::time::sleep(POLL / 2).await;
-            std::fs::rename(&aside, &hub).unwrap();
+            std::fs::rename(root.join(aside.name()), &hub).unwrap();
             assert!(!hub.join("state.json").exists());
             tokio::time::sleep(POLL).await;
         });
@@ -2639,15 +2745,45 @@ mod tests {
             })
             .unwrap();
         let state = server_state(&root);
-        restore_read_only(&dir(&root), &state, &HubSettings::default());
+        restore_read_only(&home(&root), &state, &HubSettings::default());
         assert!(!state.store.read_only(), "its config no longer allows it");
-        restore_read_only(&dir(&root), &state, &settings);
+        restore_read_only(&home(&root), &state, &settings);
         assert!(state.store.read_only());
         // A delete journal that does not parse leaves the request standing.
         std::fs::write(dir(&root).join("deletes.json"), b"{ not json").unwrap();
         let state = server_state(&root);
-        restore_read_only(&dir(&root), &state, &settings);
+        restore_read_only(&home(&root), &state, &settings);
         assert!(state.store.read_only());
+    }
+
+    /// The store replaced at its path while a change is saved: the change goes to the store
+    /// served, and what was put at its path is left alone.
+    #[test]
+    fn state_is_saved_in_the_store_served() {
+        let root = enrolled("state-replaced");
+        let hooks = vk_fs::Hooks::new();
+        let dir = Dir::open(&root).unwrap().with_hooks(hooks.clone());
+        let state = state_over(crate::Store::new_in(Arc::new(dir)).unwrap());
+        let ctx = facts(HubSettings::default(), Vec::new());
+        let link = open(&state_dir(&state.store.root), &state, &ctx)
+            .unwrap()
+            .unwrap();
+        let moved = root.with_extension("moved");
+        let (from, to) = (root.clone(), moved.clone());
+        hooks.once(vk_fs::dir::hook::COMPONENT, move || {
+            std::fs::rename(&from, &to)?;
+            std::fs::create_dir_all(from.join("hub"))?;
+            std::fs::write(from.join("hub/state.json"), b"decoy")
+        });
+        link.record(|p| p.scheduled_gc_at = Some(7)).unwrap();
+        let saved = Persisted::load(&Dir::open(&moved.join("hub")).unwrap()).unwrap();
+        assert_eq!(saved.scheduled_gc_at, Some(7));
+        assert!(!link.left());
+        assert_eq!(
+            std::fs::read(root.join("hub/state.json")).unwrap(),
+            b"decoy"
+        );
+        assert_eq!(std::fs::read_dir(root.join("hub")).unwrap().count(), 1);
     }
 
     /// A link handed to the release saves nothing until taken back.
@@ -2656,10 +2792,20 @@ mod tests {
         let link = link("handed-over", HubSettings::default());
         link.hand_over();
         assert!(link.update(|p| p.scheduled_gc_at = Some(1)).is_err());
-        assert_eq!(Persisted::load(&link.dir).unwrap().scheduled_gc_at, None);
+        assert_eq!(
+            Persisted::load(&link.dir.open().unwrap())
+                .unwrap()
+                .scheduled_gc_at,
+            None
+        );
         link.take_back();
         link.update(|p| p.scheduled_gc_at = Some(1)).unwrap();
-        assert_eq!(Persisted::load(&link.dir).unwrap().scheduled_gc_at, Some(1));
+        assert_eq!(
+            Persisted::load(&link.dir.open().unwrap())
+                .unwrap()
+                .scheduled_gc_at,
+            Some(1)
+        );
     }
 
     /// Snapshot entry names and readable file contents in `dir`.
@@ -2706,7 +2852,8 @@ mod tests {
             p.journal("u", update_command("u").op, u64::MAX, Outcome::Accepted, 0);
         })
         .unwrap();
-        let aside = move_aside(&dir(&root)).unwrap();
+        let aside = moved_aside(&root);
+        let aside = aside.dir().shown().join(aside.name());
         // An empty replacement directory does not mean the registry left its hub.
         vk_peer::net::create_dir(&dir(&root)).unwrap();
         assert!(!link.left() && !link.left());
@@ -2748,10 +2895,11 @@ mod tests {
         // A failed `join --replace` restores the enrollment with all intervening changes.
         std::fs::remove_dir_all(&hub).unwrap();
         std::fs::rename(&aside, &hub).unwrap();
-        let p = Persisted::load(&hub).unwrap();
+        let load = || Persisted::load(&Dir::open(&hub).unwrap()).unwrap();
+        let p = load();
         assert!(!p.update_under_way() && p.applied.is_some());
         link.record(|p| p.scheduled_gc_at = Some(2)).unwrap();
-        assert_eq!(Persisted::load(&hub).unwrap().scheduled_gc_at, Some(2));
+        assert_eq!(load().scheduled_gc_at, Some(2));
 
         // After removal the link can no longer save state.
         assert!(leave(&root).unwrap());
@@ -2833,6 +2981,23 @@ mod tests {
         assert!(vk_peer::update::alarm(None, 0));
     }
 
+    /// `join --replace` moves aside no enrollment but the one it found.
+    #[test]
+    fn another_enrollment_than_the_one_found_is_not_moved() {
+        let root = enrolled("moved-other");
+        let hub = dir(&root);
+        let (place, found) = (home(&root).hold().unwrap(), Dir::open(&hub).unwrap());
+        std::fs::rename(&hub, root.join("aside")).unwrap();
+        enrolled_at(&hub);
+        let there = Dir::open(&hub).unwrap();
+        let refused = move_aside(&place, &found).unwrap_err().to_string();
+        assert!(
+            refused.contains("replaced or removed meanwhile"),
+            "{refused}"
+        );
+        assert!(is_at(&there, &home(&root)).unwrap());
+    }
+
     /// Startup skips a trial an older release left in another enrollment.
     /// Opening the link clears it.
     #[test]
@@ -2853,7 +3018,7 @@ mod tests {
             deadline: 1 << 40,
             confirmed: false,
         });
-        p.save(&hub).unwrap();
+        p.save(&Dir::open(&hub).unwrap()).unwrap();
         let before = files(&hub);
         assert!(matches!(on_start(&root, None, 1), Start::Run));
         assert_eq!(files(&hub), before);
@@ -2865,10 +3030,10 @@ mod tests {
     #[test]
     fn a_release_moved_aside_with_its_enrollment_is_not_installed() {
         let root = enrolled("moved-exe");
-        let hub = dir(&root);
-        let aside = move_aside(&hub).unwrap();
-        let beside = std::fs::canonicalize(aside.parent().unwrap()).unwrap();
-        let aside = beside.join(aside.file_name().unwrap());
+        let hub = home(&root);
+        let aside = moved_aside(&root);
+        let beside = std::fs::canonicalize(aside.dir().shown()).unwrap();
+        let aside = beside.join(aside.name());
         assert!(in_replaced(
             &aside.join("releases").join("0".repeat(64)),
             &hub
@@ -2889,7 +3054,7 @@ mod tests {
             ..HubSettings::default()
         };
         let link = link("unsaved", settings);
-        let mode = |m| std::fs::set_permissions(&link.dir, std::fs::Permissions::from_mode(m));
+        let mode = |m| std::fs::set_permissions(&link.path, std::fs::Permissions::from_mode(m));
         mode(0o500).unwrap();
         assert!(link.command(gc_command("g", 30)).is_err());
         let desired = DesiredState {
@@ -2922,7 +3087,7 @@ mod tests {
             std::fs::read(dir(&root).join("state.json.unreadable")).unwrap(),
             b"{ not json"
         );
-        let fresh = Persisted::load(&dir(&root)).unwrap();
+        let fresh = Persisted::load(&home(&root).open().unwrap()).unwrap();
         assert!(fresh.issuer.is_some() && fresh.journal.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2935,7 +3100,7 @@ mod tests {
         let state = server_state(&root);
         assert!(
             open(
-                &dir(&root),
+                &home(&root),
                 &state,
                 &facts(HubSettings::default(), Vec::new())
             )
@@ -2959,7 +3124,7 @@ mod tests {
                 signature: None,
             },
         };
-        let releases = link.dir.join("releases");
+        let releases = link.path.join("releases");
         std::fs::create_dir_all(&releases).unwrap();
         for release in ["0", "1"] {
             std::fs::write(releases.join(release.repeat(64)), b"r").unwrap();
@@ -2970,7 +3135,7 @@ mod tests {
                 command: "u".into(),
                 version: "9.9.9".into(),
                 sha256: "0".repeat(64),
-                exe: link.dir.join("exe"),
+                exe: link.path.join("exe"),
                 exe_id: (0, 0),
                 next: releases.join("0".repeat(64)),
                 previous: "1".repeat(64),
@@ -2981,7 +3146,7 @@ mod tests {
         })
         .unwrap();
         update::failed(&link, &command, "exec failed").unwrap();
-        let p = Persisted::load(&link.dir).unwrap();
+        let p = Persisted::load(&link.dir.open().unwrap()).unwrap();
         assert!(p.trial.is_none());
         assert!(matches!(*p.outcome("u").unwrap(), Outcome::Failed { .. }));
         assert_eq!(p.update.unwrap().phase, vk_hub_proto::UpdatePhase::Failed);
@@ -3003,7 +3168,7 @@ mod tests {
         };
         let ctx = facts(settings, Vec::new());
         let state = server_state(&root);
-        let link = open(&dir(&root), &state, &ctx).unwrap().unwrap();
+        let link = open(&home(&root), &state, &ctx).unwrap().unwrap();
         let windows = |state: &ServerState| -> Vec<(String, u64)> {
             state
                 .store
@@ -3032,7 +3197,7 @@ mod tests {
         );
 
         let state = server_state(&root);
-        restore_prefix_windows(&dir(&root), &state, &ctx);
+        restore_prefix_windows(&home(&root), &state, &ctx);
         assert_eq!(windows(&state), images);
 
         // Enrolled with another hub since: what the first one set is not restored.
@@ -3047,7 +3212,7 @@ mod tests {
         )
         .unwrap();
         let state = server_state(&root);
-        restore_prefix_windows(&dir(&root), &state, &ctx);
+        restore_prefix_windows(&home(&root), &state, &ctx);
         assert!(windows(&state).is_empty(), "no windows from another hub");
     }
 
@@ -3071,7 +3236,7 @@ mod tests {
             .store
             .bind_flat(ctx.flat.clone(), crate::flat::Use::Serve)
             .unwrap();
-        let link = open(&dir(&root), &state, &ctx).unwrap().unwrap();
+        let link = open(&home(&root), &state, &ctx).unwrap().unwrap();
         assert!(link.inventory().flat);
         let setting = |prefix: &str, cap| FlatSetting {
             prefix: prefix.into(),
@@ -3129,9 +3294,9 @@ mod tests {
         .unwrap();
         assert_eq!(bound(&state), want, "the stores bound before stay");
         assert_eq!(link.report().flat_refused, ["sccache", "broken"]);
-        assert!(restore_flat(&dir(&root), &server_state(&root), &ctx).is_err());
+        assert!(restore_flat(&home(&root), &server_state(&root), &ctx).is_err());
 
-        let link = open(&dir(&root), &state, &ctx).unwrap().unwrap();
+        let link = open(&home(&root), &state, &ctx).unwrap().unwrap();
         link.apply_desired(DesiredState {
             generation: 5,
             flat: Some(Vec::new()),
@@ -3154,7 +3319,7 @@ mod tests {
             .store
             .bind_flat(ctx.flat.clone(), crate::flat::Use::Serve)
             .unwrap();
-        restore_flat(&dir(state.store.root.shown()), state, ctx).unwrap();
+        restore_flat(&state_dir(&state.store.root), state, ctx).unwrap();
     }
 
     fn facts(settings: HubSettings, gc_prefixes: Vec<GcPrefix>) -> Facts {
@@ -3203,7 +3368,7 @@ mod tests {
             retention_hours: 6,
         }];
         let link = open(
-            &dir(&root),
+            &home(&root),
             &server_state(&root),
             &facts(settings.clone(), own),
         )
@@ -3227,7 +3392,7 @@ mod tests {
                 retention_hours: 48,
             })
             .collect();
-        let link = open(&dir(&root), &server_state(&root), &facts(settings, own))
+        let link = open(&home(&root), &server_state(&root), &facts(settings, own))
             .unwrap()
             .unwrap();
         let inventory = link.inventory();
@@ -3239,7 +3404,7 @@ mod tests {
         assert!(inventory.gc_prefixes_incomplete);
         // No floor set reports 0, so the hub tells it from an older registry, which reports none.
         let link = open(
-            &dir(&root),
+            &home(&root),
             &server_state(&root),
             &facts(HubSettings::default(), Vec::new()),
         )
@@ -3357,11 +3522,11 @@ mod tests {
         assert_eq!(link.state.tokens.keys(), Some(vec![key.clone()]));
 
         let state = server_state(&root);
-        restore_token_keys(&dir(&root), &state, &facts(settings.clone(), Vec::new()));
+        restore_token_keys(&home(&root), &state, &facts(settings.clone(), Vec::new()));
         assert_eq!(state.tokens.keys(), Some(vec![key]));
         let state = server_state(&root);
         restore_token_keys(
-            &dir(&root),
+            &home(&root),
             &state,
             &facts(HubSettings::default(), Vec::new()),
         );
@@ -3380,7 +3545,7 @@ mod tests {
         )
         .unwrap();
         let state = server_state(&root);
-        restore_token_keys(&dir(&root), &state, &facts(settings, Vec::new()));
+        restore_token_keys(&home(&root), &state, &facts(settings, Vec::new()));
         assert_eq!(
             state.tokens.keys(),
             Some(Vec::new()),
@@ -3429,7 +3594,7 @@ mod tests {
         assert_eq!(link.state.tokens.revoked(), Some(vec![node(1), node(2)]));
 
         let state = server_state(&root);
-        restore_token_keys(&dir(&root), &state, &facts(settings.clone(), Vec::new()));
+        restore_token_keys(&home(&root), &state, &facts(settings.clone(), Vec::new()));
         assert_eq!(state.tokens.revoked(), Some(vec![node(1), node(2)]));
 
         // The hub drops one once no token for it can be live.
@@ -3441,7 +3606,7 @@ mod tests {
         .unwrap();
         assert_eq!(link.state.tokens.revoked(), Some(vec![node(2)]));
         let state = server_state(&root);
-        restore_token_keys(&dir(&root), &state, &facts(settings, Vec::new()));
+        restore_token_keys(&home(&root), &state, &facts(settings, Vec::new()));
         assert_eq!(state.tokens.revoked(), Some(vec![node(2)]));
     }
 
@@ -3476,7 +3641,7 @@ mod tests {
             "a token is refused, not taken for another credential"
         );
         let state = server_state(&root);
-        restore_token_keys(&dir(&root), &state, &facts(settings.clone(), Vec::new()));
+        restore_token_keys(&home(&root), &state, &facts(settings.clone(), Vec::new()));
         assert_eq!(state.tokens.keys(), Some(Vec::new()), "nor after a restart");
 
         let root = enrolled("tokens-left");

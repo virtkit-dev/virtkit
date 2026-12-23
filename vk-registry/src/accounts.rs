@@ -25,7 +25,7 @@
 //! request reads or writes. `/lock/*` stops at authentication — lock names are not
 //! necessarily repo names, so there is nothing to scope-check there yet.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -232,8 +232,9 @@ pub struct Db {
     /// `None` once handed to the release updating the registry ([`Db::hand_over`]). Each call
     /// holds a read lock while using it, so the hand-over waits for active calls.
     db: std::sync::RwLock<Option<Database>>,
-    /// Original path for [`Db::take_back`]; `None` for an in-memory database.
-    path: Option<PathBuf>,
+    /// Its file, in the directory it was opened in, for [`Db::take_back`]; `None` for an
+    /// in-memory database.
+    at: Option<vk_fs::Held>,
 }
 
 /// The accounts db was handed to the release updating this registry: the request is for the
@@ -252,6 +253,18 @@ impl std::error::Error for HandedOver {}
 /// Whether `e` is, or was caused by, [`HandedOver`].
 pub fn is_handed_over_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<HandedOver>())
+}
+
+/// The directory of the database at `path`, and its name there.
+fn split(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} is not a file's path", path.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Ok((parent, name))
 }
 
 /// The database, held open for one call.
@@ -290,7 +303,7 @@ impl Db {
     /// The last commit is a durable one, after the `last_used_at` bumps that are not: should it
     /// fail, the database stays open here rather than reach the release half-written.
     pub fn hand_over(&self) -> Result<()> {
-        if self.path.is_none() {
+        if self.at.is_none() {
             bail!("an accounts db in memory cannot be handed over");
         }
         let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
@@ -311,10 +324,10 @@ impl Db {
         if db.is_some() {
             return Ok(());
         }
-        let Some(path) = &self.path else {
+        let Some(at) = &self.at else {
             bail!("an accounts db in memory is not opened again");
         };
-        let reopened = Self::open(path)?;
+        let reopened = Self::open_at(at.clone())?;
         *db = reopened.db.into_inner().unwrap_or_else(|e| e.into_inner());
         Ok(())
     }
@@ -332,59 +345,61 @@ impl Db {
     /// configured `accounts_db` pointing into one) keeps its own mode and is warned about
     /// rather than silently tightened.
     pub fn open(path: &Path) -> Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let (parent, name) = split(path)?;
+        let dir = vk_fs::Dir::create_all(parent, 0o700)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        Self::open_at(std::sync::Arc::new(dir).hold(name))
+    }
 
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let mut b = std::fs::DirBuilder::new();
-            b.recursive(true);
-            #[cfg(unix)]
-            b.mode(0o700);
-            b.create(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-            crate::warn_if_mode(
-                parent,
-                0o022,
-                "the directory holding the accounts db",
-                "it is writable by others, who could replace the db in it",
-            );
-        }
-
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true);
-        #[cfg(unix)]
-        {
-            opts.mode(0o600);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        // `create_new` rather than `create`: creation is the one moment the mode above is
-        // honoured, and the one moment a planted symlink can be rejected outright.
-        let file = match opts.clone().create_new(true).open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Open first, then judge the mode off the descriptor: checking the path and
-                // then opening it resolves it twice, and the file described would not have
-                // to be the file opened. `O_NOFOLLOW` is why a symlink is worth naming here
-                // — the caller otherwise sees a bare ELOOP.
-                let file = opts.open(path).with_context(|| {
-                    format!(
-                        "opening {} (a symlink at this path is refused)",
-                        path.display()
-                    )
-                })?;
-                crate::warn_if_file_mode(
-                    &file,
-                    path,
-                    0o077,
-                    "accounts db",
-                    "it is group/world-accessible — restrict it to 0600",
-                );
-                file
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("creating {}", path.display()));
-            }
+    /// [`Db::open`] of one that is there, making none: `None` when there is none.
+    pub fn open_existing(path: &Path) -> Result<Option<Self>> {
+        let (parent, name) = split(path)?;
+        let dir = match vk_fs::Dir::open(parent) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("opening {}", parent.display())),
         };
+        let at = std::sync::Arc::new(dir).hold(name);
+        match at.open_with(vk_fs::Open::new().read().write()) {
+            Ok(file) => Self::open_file(at, file).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("opening {}", at.display())),
+        }
+    }
+
+    /// [`Db::open`] of a name in a directory already open.
+    pub fn open_at(at: vk_fs::Held) -> Result<Self> {
+        let path = at.display();
+        let how = vk_fs::Open::new().read().write();
+        // `create_new` rather than `create`: creation is the one moment the mode is honoured,
+        // and the one moment a planted symlink can be rejected outright.
+        let file = match at.open_with(how.create_new(0o600)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => at
+                .open_with(how)
+                .with_context(|| format!("opening {path}"))?,
+            Err(e) => return Err(e).with_context(|| format!("creating {path}")),
+        };
+        Self::open_file(at, file)
+    }
+
+    /// The database in `file`, open at `at`.
+    fn open_file(at: vk_fs::Held, file: std::fs::File) -> Result<Self> {
+        let path = at.display();
+        crate::warn_if_dir_mode(
+            at.dir(),
+            0o022,
+            "the directory holding the accounts db",
+            "it is writable by others, who could replace the db in it",
+        );
+        // The mode judged off the descriptor, so the file described is the file opened.
+        crate::warn_if_file_mode(
+            &file,
+            &at.dir().shown().join(at.name()),
+            0o077,
+            "accounts db",
+            "it is group/world-accessible — restrict it to 0600",
+        );
         // redb holds an exclusive `flock` for the life of the process, so a second opener
         // — another `serve`, or the `accounts` CLI beside a running one — fails here. Say
         // which, rather than leaving the caller with redb's bare "database already open".
@@ -392,13 +407,17 @@ impl Db {
             .and_then(|backend| Database::builder().create_with_backend(backend))
             .with_context(|| {
                 format!(
-                    "opening the accounts db at {}: only one process may hold it — stop the \
+                    "opening the accounts db at {path}: only one process may hold it — stop the \
                  running vk-registry, or, for `vk-registry accounts`, ask it over its \
-                 admin socket instead",
-                    path.display()
+                 admin socket instead"
                 )
             })?;
-        Self::init(db, Some(path.to_path_buf()))
+        Self::init(db, Some(at))
+    }
+
+    /// The name `name` beside the database's file; `None` for an in-memory one.
+    pub(crate) fn beside(&self, name: &str) -> Option<vk_fs::Held> {
+        Some(self.at.as_ref()?.dir().hold(name.as_ref()))
     }
 
     /// In-memory store, for tests. `pub(crate)` since `browse`'s pages read a caption out
@@ -411,7 +430,7 @@ impl Db {
         Self::init(db, None)
     }
 
-    fn init(db: Database, path: Option<PathBuf>) -> Result<Self> {
+    fn init(db: Database, at: Option<vk_fs::Held>) -> Result<Self> {
         let txn = db
             .begin_write()
             .context("starting the accounts db's first write")?;
@@ -428,7 +447,7 @@ impl Db {
         txn.commit().context("initializing the accounts db")?;
         Ok(Db {
             db: std::sync::RwLock::new(Some(db)),
-            path,
+            at,
         })
     }
 
@@ -2276,6 +2295,24 @@ mod tests {
         );
     }
 
+    /// The db handed over is opened again where it was, not in a directory put at its path
+    /// since.
+    #[test]
+    fn a_db_is_taken_back_from_the_directory_it_was_opened_in() -> Result<()> {
+        let base = crate::testtmp::root().join("accounts-taken-back");
+        let (dir, moved) = (base.join("accounts"), base.join("moved"));
+        let db = Db::open(&dir.join("accounts.db"))?;
+        db.set_repo_caption("team/app", "kept")?;
+        db.hand_over()?;
+        std::fs::rename(&dir, &moved)?;
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("accounts.db"), b"decoy")?;
+        db.take_back()?;
+        assert_eq!(db.repo_caption("team/app")?.as_deref(), Some("kept"));
+        assert_eq!(std::fs::read(dir.join("accounts.db"))?, b"decoy");
+        Ok(())
+    }
+
     /// The on-disk path — the one every deployment takes — creating its file `0600`
     /// inside a `0700` directory it makes itself, and persisting across a reopen.
     #[test]
@@ -2322,9 +2359,18 @@ mod tests {
             std::fs::write(&planted, b"")?;
             std::os::unix::fs::symlink(&planted, &linked)?;
             assert!(Db::open(&linked).is_err(), "a symlinked db must be refused");
+            assert!(Db::open_existing(&linked).is_err());
+
+            // nor is one made where only an existing one is asked for
+            std::fs::remove_file(&owned)?;
+            assert!(Db::open_existing(&owned)?.is_none());
+            assert!(!owned.exists());
+            let missing = dir.join("missing").join("accounts.db");
+            assert!(Db::open_existing(&missing)?.is_none());
+            assert!(!dir.join("missing").exists());
         }
 
-        let db = Db::open(&path)?;
+        let db = Db::open_existing(&path)?.expect("it is there");
         let user = db.get_user(&user_id)?.expect("the user survived a reopen");
         assert_eq!(user.email, Some("a@example.com".to_string()));
 
