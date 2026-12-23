@@ -762,7 +762,7 @@ pub struct Executor {
     /// Let a job a fleet hub placed build an image from a context of its own: `vk-agent build
     /// [-f FILE] [--target STAGE] [--build-arg NAME=VALUE]… --as NAME CONTEXT`, sent over the
     /// guest's host command channel, built on the host as a `dockerfile:` image is, and
-    /// published to the job's pipeline namespace as `pipeline/build/<NAME>`. Offered only to a
+    /// published to the job's pipeline namespace as `pipeline/<NAME>`. Offered only to a
     /// job whose start names a pipeline namespace and carries a registry token. Unset: on,
     /// unless a guest registry proxy lends this node's credential (`[registry] proxy_guests`
     /// without `guest_credential = "job"`), which reaches every pipeline's images; `true`
@@ -1123,7 +1123,7 @@ pub struct Registry {
     /// The root of the `ci-pipeline` namespace's path on this registry, as the hub's config
     /// gives that path: one or more leading components, `"ci-pipeline"` by default. A job's
     /// image naming a repository under it directly is refused, whatever the job, so a job
-    /// reaches pipeline images through `pipeline/build/` alone.
+    /// reaches pipeline images through `pipeline/` alone.
     #[serde(default)]
     pub pipeline_root: Option<String>,
     /// A runtime bearer token for reaching the registry on a job's behalf, overriding the

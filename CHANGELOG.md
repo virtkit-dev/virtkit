@@ -22,6 +22,13 @@ All notable changes to virtkit will be documented in this file.
 - **`vk snapshot --offline` powers a bundle VM off and saves its disks** as a new bundle, Linux
   guests with vk-agent included.
 
+### Changed
+
+- **Images built by `vk-agent build` are named `pipeline/NAME`**, no longer
+  `pipeline/build/NAME`, which a job now refuses. Jobs passing on the reference the command
+  prints need no change. Upgrade the nodes of a fleet together: one of an earlier release finds
+  no image published by this one, nor the reverse.
+
 ### Fixed
 
 - **`vk-agent build --as` refuses `tags`, `manifests` and `blobs` before building.** The registry

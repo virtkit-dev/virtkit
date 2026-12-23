@@ -17,7 +17,7 @@ use vk_core::guest_build::{CONTEXT, DOCKERFILE};
 
 use crate::config::Config;
 use crate::jobctx::JobCtx;
-use crate::pipeline::BuildRef;
+use crate::pipeline::PipelineRef;
 
 /// `vk build` as a VM's `vk-agent build` sends it, its context on stdin.
 #[derive(clap::Parser, Debug)]
@@ -41,8 +41,8 @@ enum BuildCmd {
         /// A build argument, NAME=VALUE (repeatable)
         #[arg(long = "build-arg", value_name = "NAME=VALUE")]
         build_arg: Vec<String>,
-        /// The image's name in the pipeline: one repository name component
-        #[arg(long = "as", value_name = "NAME")]
+        /// The image's name in the pipeline: pipeline/NAME, or NAME alone
+        #[arg(long = "as", value_name = "pipeline/NAME")]
         name: String,
     },
 }
@@ -50,7 +50,7 @@ enum BuildCmd {
 /// What a VM's `vk-agent build` asked for ([`request`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct BuildRequest {
-    /// Its name under `pipeline/build/`.
+    /// Its name under `pipeline/`.
     pub name: String,
     pub target: Option<String>,
     pub build_args: Vec<(String, String)>,
@@ -76,12 +76,13 @@ pub fn request(argv: &[String]) -> Result<BuildRequest, ExitCode> {
             return Err(ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2)));
         }
     };
-    if !crate::pipeline::valid_name(&name) {
+    let Some(name) = crate::pipeline::name_given(&name).map(str::to_string) else {
         return Err(refuse(format!(
-            "invalid image name {name:?} for --as: want one repository name component \
-             (lowercase letters, digits, `.`, `_`, `-`) other than `tags`, `manifests`, `blobs`"
+            "invalid image name {name:?} for --as: want pipeline/NAME, NAME being one repository \
+             name component (lowercase letters, digits, `.`, `_`, `-`) other than `tags`, \
+             `manifests`, `blobs`"
         )));
-    }
+    };
     if let Some(stage) = target.as_deref().filter(|s| !stage_ok(s)) {
         return Err(refuse(format!(
             "invalid --target {stage:?}: not a stage name"
@@ -379,7 +380,7 @@ fn build_and_publish(
     input: impl Read,
     reaper: Option<Reaper<'_>>,
     build: impl FnOnce(crate::vm::ImageSources, &Path) -> Result<()>,
-) -> Result<BuildRef> {
+) -> Result<PipelineRef> {
     let job = vk_fs::open_dir_nofollow(&ctx.job_dir)?;
     let contexts = match vk_fs::create_dir_in(job.as_fd(), OsStr::new(CONTEXTS), 0o700) {
         Ok(fd) => fd,
@@ -417,7 +418,7 @@ fn build_and_publish(
         build_contexts: Vec::new(),
         build_args: req.build_args.clone(),
         stage: req.target.clone(),
-        label: format!("{}{}", crate::pipeline::BUILD_REF, req.name),
+        label: format!("{}{}", crate::pipeline::PIPELINE_REF, req.name),
         service: None,
     };
     vk_fs::create_dir_in(root.fd.as_fd(), OsStr::new(BUNDLE), 0o700)?;
@@ -1083,12 +1084,18 @@ mod tests {
                 ],
             }
         );
-        let req = request(&argv(&["vk", "build", "--as", "r"])).unwrap();
-        assert_eq!((req.target, req.build_args), (None, vec![]));
+        for name in ["r", "pipeline/r"] {
+            let req = request(&argv(&["vk", "build", "--as", name])).unwrap();
+            assert_eq!(req.name, "r");
+            assert_eq!((req.target, req.build_args), (None, vec![]));
+        }
         for bad in [
             &["vk", "build"][..],
             &["vk", "build", "--as", "Runner"],
             &["vk", "build", "--as", "a/b"],
+            &["vk", "build", "--as", "pipeline/"],
+            &["vk", "build", "--as", "pipeline/a/b"],
+            &["vk", "build", "--as", "pipeline/r:job-7"],
             &["vk", "build", "--as", "../x"],
             &["vk", "build", "--as", ""],
             &["vk", "build", "--as", "r", "./ctx"],
@@ -1257,7 +1264,7 @@ mod tests {
             );
             assert_eq!(sources.stage.as_deref(), Some("t"));
             assert_eq!(sources.build_args, vec![("A".into(), "1".into())]);
-            assert_eq!(sources.label, "pipeline/build/runner");
+            assert_eq!(sources.label, "pipeline/runner");
             assert!(!ctx.job_dir.join("guest-build/1").exists());
             std::fs::write(bundle.join("boot.kind"), "generic-disk")?;
             std::fs::write(bundle.join("runner.ext4"), vec![1u8; 4096])?;
@@ -1265,12 +1272,12 @@ mod tests {
         })
         .unwrap();
         let digest = std::fs::read_to_string(
-            store.join("repos/ci-pipeline/gl/42/7/builds/runner/tags/job-11"),
+            store.join("repos/ci-pipeline/gl/42/7/images/runner/tags/job-11"),
         )
         .unwrap();
         assert_eq!(
             image.to_string(),
-            format!("pipeline/build/runner:job-11@{digest}")
+            format!("pipeline/runner:job-11@{digest}")
         );
         assert_eq!(
             vk_fs::dir_names(

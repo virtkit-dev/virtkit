@@ -701,7 +701,7 @@ EOF
 
 # A job builds an image from a context it made (`vk-agent build`) and later jobs of its
 # pipeline boot it, by the full reference passed on as a dotenv variable and as
-# pipeline/build/<name>. Refused: a second build of the name in the job, a symlink in a
+# pipeline/<name>. Refused: a second build of the name in the job, a symlink in a
 # context, a symlinked Dockerfile, a reference written straight into the pipeline namespace,
 # and the image from another pipeline by either form.
 sc_pipeline_build() {
@@ -716,7 +716,7 @@ build:
     - mkdir -p ctx bad
     - echo "pipeline-marker-\$CI_PIPELINE_ID" > ctx/marker.txt
     - printf 'FROM %s\nCOPY marker.txt /pipeline-marker.txt\n' "$JOB_IMAGE" > runner.Dockerfile
-    - ref=\$(vk-agent build -f runner.Dockerfile --as runner ctx)
+    - ref=\$(vk-agent build -f runner.Dockerfile --as pipeline/runner ctx)
     - echo "built=\$ref"
     - echo "RUNNER_IMAGE=\$ref" > build.env
     - rc=0; vk-agent build -f runner.Dockerfile --as runner ctx || rc=\$?; echo "again-rc=\$rc"
@@ -737,21 +737,21 @@ use-current:
   stage: test
   needs: [build]
   variables:
-    MICROVM_IMAGE: pipeline/build/runner
+    MICROVM_IMAGE: pipeline/runner
   script: [cat /pipeline-marker.txt]
 direct:
   stage: build
   variables:
-    MICROVM_IMAGE: 127.0.0.1:$REG_PORT/ci-pipeline/e2e/$GL_PROJECT_ID/1/builds/runner:current
+    MICROVM_IMAGE: 127.0.0.1:$REG_PORT/ci-pipeline/e2e/$GL_PROJECT_ID/1/images/runner:current
   script: [echo never-marker]
   allow_failure: true
 EOF
   } | push_scenario pipeline_build) || return 1
   wait_pipeline "$p1" success || return 1
   b=$(job "$p1" build)
-  ref=$(grep -oE "${LINE}built=pipeline/build/runner:job-$b@sha256:[0-9a-f]{64}\$" \
+  ref=$(grep -oE "${LINE}built=pipeline/runner:job-$b@sha256:[0-9a-f]{64}\$" \
     "$RUN/jobs/$b.log" | sed 's/.*built=//')
-  [ -n "$ref" ] || bad "job $b's trace lacks a line 'built=pipeline/build/runner:job-$b@sha256:…'"
+  [ -n "$ref" ] || bad "job $b's trace lacks a line 'built=pipeline/runner:job-$b@sha256:…'"
   for want in "again-rc=2" "symlink-rc=[1-9][0-9]*" "link-rc=[1-9][0-9]*"; do
     grep -qE "${LINE}${want}\$" "$RUN/jobs/$b.log" || bad "job $b's trace lacks a line '$want'"
   done
@@ -777,7 +777,7 @@ full:
   script: [echo never-marker]
 current:
   variables:
-    MICROVM_IMAGE: pipeline/build/runner
+    MICROVM_IMAGE: pipeline/runner
   script: [echo never-marker]
 EOF
   } | push_scenario pipeline_build -second) || return 1
@@ -788,7 +788,7 @@ EOF
   trace_lacks "$j" never-marker
   j=$(job "$p2" current)
   job_field_is "$j" .status failed
-  trace_has "$j" "image pipeline/build/runner is not in this pipeline"
+  trace_has "$j" "image pipeline/runner is not in this pipeline"
   trace_lacks "$j" never-marker
   SC_DETAIL="built in $p1 ($ref), refused in $p2"
 }
@@ -841,7 +841,7 @@ use:
   stage: test
   needs: [build]
   variables:
-    MICROVM_IMAGE: pipeline/build/stamp
+    MICROVM_IMAGE: pipeline/stamp
   script:
     - echo "stamp=\$(cat /build-stamp)"
 EOF

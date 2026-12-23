@@ -114,8 +114,8 @@ pub struct JobRegistry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_repo: Option<String>,
     /// The prefix of the job's pipeline namespace (`ci-pipeline`), when one selects it: an
-    /// absolute path on the registry. The node resolves the job's `pipeline/build/<name>`
-    /// images to `<prefix>/builds/<name>`.
+    /// absolute path on the registry. The node resolves the job's `pipeline/<name>`
+    /// images to `<prefix>/images/<name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline_prefix: Option<String>,
     /// The job's areas: on its guest registry proxy, `job/<alias>` stands for the area's

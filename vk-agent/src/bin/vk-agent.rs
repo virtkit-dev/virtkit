@@ -258,7 +258,7 @@ enum Commands {
     /// .dockerignore excludes, and the Dockerfile go to the host over its command channel
     /// (--socket, default /run/vk/host.sock), which builds them as a `dockerfile:` image and
     /// publishes the image in the job's pipeline. The build's output goes to stderr; stdout is
-    /// one line, `pipeline/build/NAME:job-<id>@sha256:…`, for a later job's MICROVM_IMAGE.
+    /// one line, `pipeline/NAME:job-<id>@sha256:…`, for a later job's MICROVM_IMAGE.
     /// The context holds regular files and directories only.
     #[command(arg_required_else_help = true)]
     Build {
@@ -271,8 +271,8 @@ enum Commands {
         /// A build argument, NAME=VALUE (repeatable)
         #[arg(long = "build-arg", value_name = "NAME=VALUE")]
         build_arg: Vec<String>,
-        /// The image's name in the pipeline: pipeline/build/NAME
-        #[arg(long = "as", value_name = "NAME")]
+        /// The image's name in the pipeline: pipeline/NAME, or NAME alone
+        #[arg(long = "as", value_name = "pipeline/NAME")]
         name: String,
         /// The build context directory
         context: PathBuf,
