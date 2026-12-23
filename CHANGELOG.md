@@ -13,6 +13,10 @@ All notable changes to virtkit will be documented in this file.
   downgrade, run `vk-registry unfold --all` until it exits 0. While a file is folded, a registry
   refuses an update from its hub to such a release. See
   [docs/artifact-folding.md](docs/artifact-folding.md).
+- **The registry can fold published files by itself.** With `[artifacts.fold]` in its
+  configuration, it folds each file 48 hours after its publication, or after the time you set with
+  `after`. It works in the background and leaves room for uploads. Run a gc regularly: only a gc
+  frees the space. Remove the section before a downgrade, and before you run `vk-registry unfold`.
 
 ### Changed
 

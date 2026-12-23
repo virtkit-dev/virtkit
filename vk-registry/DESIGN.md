@@ -52,6 +52,7 @@ Repository names and tags are metadata over that shared blob pool.
   uploads/<id>                  in-progress upload, or a request body being staged
   uploads/owners/<id>           repository that opened the upload
   flat/<prefix, / as +>/        a flat store bound with [[flat]] (see "Flat stores")
+  .fold-tried                   artifact store: files not folded, and why (see "Background folding")
   accounts/accounts.db          account data when accounts mode is enabled
                                 (for the default store, see "The default store")
 ```
@@ -143,8 +144,9 @@ releases 0.43.0 to 0.141.x refuse the key itself, so they cannot serve a sharded
 would misread. An
 update from the hub refuses a release older than 0.142.0 to a registry whose stores are
 sharded, as a node does for a sharded `vk` cache store. It also refuses a release older than
-0.144.0 to a registry whose artifact store has [folded files](#folds). Only the running binary
-itself is taken whatever its version, as it replaces nothing. The registry checks the release again
+0.144.0 to a registry whose artifact store has [folded files](#folds), or whose configuration has an
+`[artifacts.fold]` section. Only the running binary itself is taken whatever its version, as it
+replaces nothing. The registry checks the release again
 against its config file just before the release starts, once nothing is served any more,
 and takes everything back on a refusal; restarting during a trial, it checks the release
 against the stores its config names then, and rolls back one that cannot read them.
@@ -1229,6 +1231,9 @@ the image store:
 [artifacts]
 root = "/srv/vk-registry/artifacts"   # required; neither the image store's root, nor in it, nor holding it
 cap = "2T"                            # required; uploads past it are refused
+
+[artifacts.fold]                      # optional: fold published files as they age
+after = "48h"                         # default
 ```
 
 The artifact store uses the image store's layout (blobs, `repos/<name>/tags/`) and gc.
@@ -1629,7 +1634,7 @@ that file. There is then no file left to unfold. A gc of this release removes su
 |---|---|
 | size of a file that is folded | over 1 MiB, at most 256 MiB |
 | the child that takes a file apart | 4 GiB of address space, 10 minutes of elapsed time and of CPU time |
-| all the work on one file that a command asks for, waits included | 1 hour |
+| all the work on one file, waits included | 1 hour |
 
 The memory of the child that takes a file apart sets the largest size. A file of 256 MiB that holds
 488 MiB of content took 4.0 GiB of address space as one gzip stream, and 1.8 GiB as a ZIP of members
@@ -1655,6 +1660,70 @@ the next files would need room too. `unfold` goes on, because a smaller file may
 
 `unfold --all` finds the folds by listing their tags, and fails if it cannot read an entry. It lists
 the tags again at the end, and succeeds only if no fold is left.
+
+### Background folding
+
+With `[artifacts.fold]`, a thread of the registry folds the files of the current trees once they are
+`after` old. The thread starts once the registry serves. It makes a pass every hour, or every
+`after` if that is shorter, but waits at least 10 seconds between two passes.
+
+A file's age counts from the time of its file object's blob. A commit sets that time, unless the
+directory already had the same entry for the file, with the same provenance set. So the age starts
+over when the file is named at another path, or by another job. It also starts over when the file is
+uploaded again, because its object is written again. A read, a gc, a lease and a fold do not change
+that time.
+
+An idle pass reads one tag per publication directory. For each directory, the process remembers the
+record it had and when its next file is due. A pass walks a directory again only if the record has
+changed or if that file is due. The process also remembers the files that need no other look. If a
+pass walks any directory, it lists the folds once. A directory that cannot be read is logged once
+and skipped.
+
+The tries that did not lead to a fold are recorded in `.fold-tried`, for the next process: the file
+object, the reason, the time and the number of tries.
+
+- A try is written before its child starts, so a file that takes the registry down is not tried for
+  ever.
+- A file that can never be folded is not tried again.
+- A file that is too slow, or whose child is killed or never ended, is tried three times.
+- A file that is not worth folding is tried again once another file of its directory is folded,
+  within the same three tries.
+- A plain restart during a fold counts as a try, because it looks the same as a crash. An update
+  does not count as a try.
+- Tries are forgotten 30 days after the last one, except for the files that can never be folded. A
+  file that is not worth folding gets its three tries back, but still waits for another file of its
+  directory.
+- `.fold-tried` holds 20,000 entries at most. It also holds what background work added since the
+  last gc.
+- If `.fold-tried` is damaged or cannot be read, the registry logs this and forgets the tries. It
+  also forgets them if a release that folds in another way wrote the file.
+
+A pass ends when a child is killed, or when the host has no memory, process or descriptor for a
+child. A host in trouble then costs one file a try per pass, not every file. The files with the
+fewest tries go first, and among them the oldest. So a file whose child is killed each time holds
+back no other file.
+
+Background work leaves room for others, and counts that room as uploads do. Under the cap, it leaves
+a tenth of the cap. On the disk, it leaves three things: what is reserved, the free space that the
+rebuilt copies always leave, and all the space that these copies may still take. Without the third,
+background work could fill the disk until folded files cannot be served. Between two gcs, background
+work adds a tenth of the cap at most. It evicts no copy that was asked for within the last hour.
+
+A file that finds no room is put off: from then on, it comes after the files that were not put off,
+and after those that were put off earlier.
+The pass goes on with the files of at most half its size. Each file refused halves this limit again,
+so a lack of room costs a few children, whatever the number of files. The limit
+stays for the next passes, until a gc has run or the store holds less. If the disk or the room for
+the copies was too small, the limit also ends after a day. For background work, the
+store is counted again only after a gc, before anything more is added.
+
+A pass also ends when the work on one file takes more than an hour, because the readers that kept
+this work waiting would keep the next files waiting too.
+
+A pass and a run of the command exclude each other. A run first takes its slot. A pass that sees the
+slot taken stops its child and ends. A pass also ends when the registry becomes read-only, is
+displaced or hands over. A fold that is cut short in this way does not count as a try. The pass
+counts as a write to the store until it has recorded that, so a hand-over waits for it.
 
 ### Reading a folded file
 

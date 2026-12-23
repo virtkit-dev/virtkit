@@ -128,3 +128,22 @@ pub fn publish_folded(image: &Path, artifacts: &Path) -> Vec<u8> {
     assert!(gone.status.success() && !gone.stdout.is_empty());
     bytes
 }
+
+/// A directory on a disk with several GiB free: without them, the registry folds nothing by itself.
+/// A `/tmp` in memory may have less.
+pub fn roomy_dir() -> &'static Path {
+    let dir = Path::new("/var/tmp");
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: an all-zero `statvfs` is valid.
+    let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` ends with a zero byte, and `fs` is valid for writes.
+    assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut fs) }, 0);
+    let free = fs.f_bavail as u64 * fs.f_frsize as u64;
+    assert!(
+        free > 6 << 30,
+        "this test needs 6 GiB free in {}, which has {} MiB",
+        dir.display(),
+        free >> 20
+    );
+    dir
+}

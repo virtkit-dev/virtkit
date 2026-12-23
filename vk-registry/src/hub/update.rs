@@ -26,7 +26,7 @@
 //! when it opens its hub link: a confirmed release goes on running from `releases/`, and the
 //! next update still replaces the installed path.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, TryLockError};
 
 use anyhow::{Context, Result, bail};
@@ -41,6 +41,7 @@ use super::state::Persisted;
 use super::{Link, Replaced, Standing};
 use crate::artifacts::folds::{FOLDS_SINCE, may_have_folds};
 use crate::cachehome::ServerDir;
+use crate::config::Stores;
 use crate::handover::{self, Shape};
 
 /// A store `serve` is about to open: its configured path, and the directory it opened there or
@@ -162,34 +163,42 @@ pub(super) fn put_on_trial(enrollment: KeptIn) {
 /// The image store and the artifact store the config file names now: the release handed over to
 /// reads the file again, which may have been changed since `serve` read it. With no config
 /// file, the paths of those served.
-fn configured(link: &Link) -> Result<(PathBuf, Option<PathBuf>), String> {
+fn configured(link: &Link) -> Result<Stores, String> {
     match &link.ctx.config {
         Some(source) => source
             .stores()
             .map_err(|e| format!("reading {} again: {e:#}", source.file.display())),
         None => {
             let store = &link.state.store;
-            Ok((
-                store.root.shown().to_path_buf(),
-                store.artifacts().map(|a| a.root().to_path_buf()),
-            ))
+            let artifacts = store.artifacts();
+            Ok(Stores {
+                image: store.root.shown().to_path_buf(),
+                artifacts: artifacts.map(|a| a.root().to_path_buf()),
+                folds: artifacts.is_some_and(|a| a.fold_after.is_some()),
+            })
         }
     }
 }
 
 /// Whether the release `version`, hashing to `sha256`, reads the stores now at the paths
-/// [`configured`].
-fn reads_configured(
-    (root, artifacts): &(PathBuf, Option<PathBuf>),
-    version: &str,
-    sha256: &str,
-) -> Result<(), String> {
+/// [`configured`], and knows the `[artifacts.fold]` section if the configuration has one.
+fn reads_configured(configured: &Stores, version: &str, sha256: &str) -> Result<(), String> {
+    if configured.folds {
+        let section = "the [artifacts.fold] section of the configuration";
+        trial::check_floor("vk-registry", version, sha256, FOLDS_SINCE, section).map_err(|e| {
+            format!(
+                "{e}: remove the section and restart the registry. Then run `vk-registry unfold \
+                 --all`"
+            )
+        })?;
+    }
     let of = |root: &Path, folds| {
         let shards = crate::layout::needs_sharded_reader(root);
         Holds { shards, folds }
     };
-    let artifacts = artifacts.as_deref();
-    let roots = std::iter::once((root.as_path(), of(root, false)))
+    let root = configured.image.as_path();
+    let artifacts = configured.artifacts.as_deref();
+    let roots = std::iter::once((root, of(root, false)))
         .chain(artifacts.map(|r| (r, of(r, may_have_folds_at(r)))));
     reads_stores(roots, version, sha256)
 }
@@ -199,7 +208,7 @@ fn reads_configured(
 /// takes the `dirs` handed over.
 pub(super) fn takes_over(link: &Link, version: &str, sha256: &str, dirs: bool) -> Result<()> {
     let configured = configured(link).map_err(anyhow::Error::msg)?;
-    let (root, served) = (&configured.0, &link.state.store.root);
+    let (root, served) = (&configured.image, &link.state.store.root);
     let handed = dirs && served.shown() == root;
     if !handed && !matches!(served.names(root), Named::Here) {
         bail!(
@@ -241,7 +250,12 @@ fn reads_stores<'a>(
                 FOLDS_SINCE,
                 &format!("the store with folded files at {root}"),
             )
-            .map_err(|e| format!("{e}: run `vk-registry unfold --all` first"))?;
+            .map_err(|e| {
+                format!(
+                    "{e}: if the configuration has an [artifacts.fold] section, remove the section \
+                     and restart the registry. Then run `vk-registry unfold --all`"
+                )
+            })?;
         }
     }
     Ok(())
@@ -563,6 +577,7 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
 
     use super::*;
 

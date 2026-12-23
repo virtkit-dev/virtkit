@@ -3,6 +3,7 @@
 //! which runs the engine. Each call works on one file and may be stopped at any point. What a
 //! stopped call has stored is reused by the next call, or freed by a gc.
 
+pub(crate) mod background;
 pub mod run;
 
 use std::collections::HashSet;
@@ -28,7 +29,7 @@ use super::rebuild::copies::{NoRoom, Room, is_full};
 use super::rebuild::decompose::{self, Sizes};
 use super::rebuild::worker::{Failed, Limits, OverLimit, Stopped, TooLong, Until};
 use super::rebuild::{self, sound_blob};
-use super::{Artifacts, BLOCK, durable};
+use super::{Artifacts, BLOCK, NoSpare, durable};
 use crate::digest_hex;
 
 /// The size class at which leaves are cut. The class does not depend on the length of the file, so
@@ -87,6 +88,8 @@ pub enum Left {
     // Temporary reasons.
     Busy,
     Full,
+    /// Folding the file in the background would take room that is kept for others.
+    NoSpare(NoSpare),
     /// The disk has too little free space for a temporary file.
     NoRoom,
     /// Readers need the room that is kept for the temporary copies of files.
@@ -117,6 +120,7 @@ impl Left {
             | Left::NotWorth(_) => false,
             Left::Busy
             | Left::Full
+            | Left::NoSpare(_)
             | Left::NoRoom
             | Left::Readers
             | Left::HandingOver
@@ -143,6 +147,7 @@ impl std::fmt::Display for Left {
             Left::NotWorth(_) => "folding the file would not save enough space",
             Left::Busy => "the store is busy",
             Left::Full => "the store has too little room left under its cap",
+            Left::NoSpare(why) => return why.fmt(f),
             Left::NoRoom => "there is too little disk space to work on the file now",
             Left::Readers => "readers need all the room for temporary files now",
             Left::HandingOver => "the registry is restarting",
@@ -163,6 +168,7 @@ fn refused(r: FoldRefused) -> anyhow::Error {
     let left = match r {
         FoldRefused::Busy => Left::Busy,
         FoldRefused::Full => Left::Full,
+        FoldRefused::NoSpare(why) => Left::NoSpare(why),
         FoldRefused::HandingOver => Left::HandingOver,
         FoldRefused::Revoked => Left::Revoked,
         FoldRefused::Small => Left::Small,
@@ -283,6 +289,19 @@ fn plan(apart: &Apart, info: &FileInfo, until: &Until<'_>) -> Result<(Span, Vec<
     Ok((span, blobs))
 }
 
+/// For whom a file is folded.
+enum For<'a> {
+    /// Somebody asked for the fold.
+    Asker,
+    /// Somebody asked what the fold would change: nothing is stored. The set holds the hex digests
+    /// of the blobs that the folds planned before this one would have stored. This fold adds the
+    /// digests of its own blobs to the set.
+    Plan(&'a mut HashSet<String>),
+    /// Nobody asked for the fold: it leaves others more room. The function is called right before
+    /// the first child starts.
+    Background(&'a mut dyn FnMut() -> Result<()>),
+}
+
 impl Artifacts {
     /// Fold the file object `file`. Returns what changed, or why the file was left as it was. The
     /// fold is published only after the file has been rebuilt from the stored blobs and checked.
@@ -292,7 +311,23 @@ impl Artifacts {
         file: &str,
         until: &Until<'_>,
     ) -> Result<std::result::Result<Gain, Left>> {
-        self.told(until, |until| self.try_fold(file, until, None))
+        self.told(until, |until| self.try_fold(file, until, For::Asker))
+    }
+
+    /// [`Artifacts::fold_file`] as background work, with nobody waiting for the fold. The fold
+    /// leaves a margin of the store's cap and of the disk to others. Background folds add a limited
+    /// amount between two gcs, and evict no rebuilt file that was asked for recently. `begins` is
+    /// called right before the first child starts. If `begins` fails, no child starts. `begins` is
+    /// not called for a file that is refused before a child is needed.
+    pub fn fold_in_background(
+        &self,
+        file: &str,
+        until: &Until<'_>,
+        begins: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<std::result::Result<Gain, Left>> {
+        self.told(until, |until| {
+            self.try_fold(file, until, For::Background(begins))
+        })
     }
 
     /// What [`Artifacts::fold_file`] would change, without storing any blob. `planned` holds the
@@ -304,7 +339,9 @@ impl Artifacts {
         until: &Until<'_>,
         planned: &mut HashSet<String>,
     ) -> Result<std::result::Result<Gain, Left>> {
-        self.told(until, |until| self.try_fold(file, until, Some(planned)))
+        self.told(until, |until| {
+            self.try_fold(file, until, For::Plan(planned))
+        })
     }
 
     /// Remove the fold of the file object `file`, whether the file is revoked or not. If a gc freed
@@ -363,13 +400,7 @@ impl Artifacts {
         }))
     }
 
-    /// [`Artifacts::fold_file`] if `planned` is `None`, otherwise [`Artifacts::plan_fold`].
-    fn try_fold(
-        &self,
-        file: &str,
-        until: &Until<'_>,
-        planned: Option<&mut HashSet<String>>,
-    ) -> Result<Gain> {
+    fn try_fold(&self, file: &str, until: &Until<'_>, whom: For<'_>) -> Result<Gain> {
         self.may_fold(file)?;
         let change = self.change_fold(file)?;
         let mut change = change.context("the file is missing from the store, or damaged")?;
@@ -378,7 +409,13 @@ impl Artifacts {
         if self.settle_fold(file)? {
             return Err(Left::Folded.into());
         }
-        let apart = self.take_apart(&change, until)?;
+        let (planned, begins) = match whom {
+            For::Asker => (None, None),
+            For::Plan(planned) => (Some(planned), None),
+            For::Background(begins) => (None, Some(begins)),
+        };
+        change.background = begins.is_some();
+        let apart = self.take_apart(&change, until, begins)?;
         let (span, blobs) = plan(&apart, change.info(), until)?;
         let spans = vec![span];
 
@@ -411,7 +448,7 @@ impl Artifacts {
             return Ok(gain);
         }
 
-        change.reserve(need).map_err(refused)?;
+        change.reserve(need)?.map_err(refused)?;
         for b in lacks {
             until.left()?;
             let stored = change.put(&b.read(&apart.file)?)?.map_err(refused)?;
@@ -477,9 +514,18 @@ impl Artifacts {
     }
 
     /// Have a child take the file of `change` apart, and check that the bytes sent to the child are
-    /// those of that file.
-    fn take_apart(&self, change: &FoldChange<'_>, until: &Until<'_>) -> Result<Apart> {
+    /// those of that file. `begins` is called right before the child starts. If `begins` fails, the
+    /// child does not start.
+    fn take_apart(
+        &self,
+        change: &FoldChange<'_>,
+        until: &Until<'_>,
+        begins: Option<&mut dyn FnMut() -> Result<()>>,
+    ) -> Result<Apart> {
         let turn = self.copies.turn(until)?;
+        if let Some(begins) = begins {
+            begins()?;
+        }
         let mut chunks = change.chunks().iter();
         let mut whole = Some(Sha256::new());
         let mut next = || -> Result<Option<Vec<u8>>> {
@@ -502,7 +548,7 @@ impl Artifacts {
         };
         let mut made = None;
         let mut open = |sizes: Sizes| -> Result<File> {
-            let room = turn.room(sizes.total(), self.store.root.as_ref())?;
+            let room = turn.room(sizes.total(), self.store.root.as_ref(), change.background)?;
             let file = rebuild::private_file(&self.store)?;
             let to = file.try_clone()?;
             made = Some((file, room));
@@ -621,7 +667,7 @@ impl Artifacts {
             }
         }
         // Reserved before the rebuild, so that a full store is reported at once.
-        change.reserve(need).map_err(refused)?;
+        change.reserve(need)?.map_err(refused)?;
         let object = ObjectRef {
             media_type: MANIFEST.into(),
             digest: file.into(),
@@ -636,7 +682,7 @@ impl Artifacts {
         };
         let (to, _room) = {
             let turn = self.copies.turn(until)?;
-            let room = turn.room(fold.info.size, self.store.root.as_ref())?;
+            let room = turn.room(fold.info.size, self.store.root.as_ref(), false)?;
             let to = rebuild::private_file(&self.store)?;
             let limits = *turn.limits();
             turn.bounded(&limits, until, |until| {
@@ -886,6 +932,54 @@ mod tests {
         let absent = format!("sha256:{}", "0".repeat(64));
         assert!(a.fold_file(&absent, &patiently()).is_err());
         assert_eq!(unfold_it(&a, &absent), Ok(None));
+    }
+
+    /// A background fold calls `begins` once, before any child starts, and only if a child is
+    /// needed. Without room to spare, the background fold is refused and stores nothing. A fold of
+    /// the same file that somebody asked for succeeds with the same room.
+    #[test]
+    fn a_fold_in_the_background_leaves_room() {
+        let mut a = open("folding-background");
+        let file = published_as(&a, "dir", &a_zip(18), CHUNK);
+        let plain = published_as(&a, "plain", &words(19, 100_000), CHUNK);
+        let begun = Cell::new(0);
+        let fold = |a: &Artifacts, file: &str| {
+            let mut begins = || {
+                begun.set(begun.get() + 1);
+                Ok(())
+            };
+            a.fold_in_background(file, &patiently(), &mut begins)
+                .unwrap()
+        };
+        assert_eq!((fold(&a, &plain), begun.get()), (Err(Left::Format), 0));
+        // No child starts when `begins` fails: a child would crash, and give another error.
+        a.copies.taker = program("crash");
+        let mut refuses = || Err(anyhow!("not now"));
+        let e = a.fold_in_background(&file, &patiently(), &mut refuses);
+        assert_eq!(e.unwrap_err().to_string(), "not now");
+        assert_eq!(a.copies.taken(), (0, 0, 0));
+        assert!(matches!(fold(&a, &file), Err(Left::Unfit(_))));
+        assert_eq!(begun.get(), 1);
+        a.copies.taker = program("decompose");
+
+        let before = blobs(&a);
+        let used = a.usage().used;
+        let cap = std::mem::replace(&mut a.cap, used + (used >> 3));
+        let left = fold(&a, &file).unwrap_err();
+        assert_eq!(left, Left::NoSpare(NoSpare::TooMuch));
+        a.cap = 10 << 20;
+        a.usage().used = 9 << 20;
+        let left = fold(&a, &file).unwrap_err();
+        assert_eq!(left, Left::NoSpare(NoSpare::Cap));
+        assert!(left.may_pass());
+        assert_eq!(blobs(&a), before);
+        assert_eq!(fold_it(&a, &file).unwrap(), {
+            assert_eq!(unfold_it(&a, &file), Ok(Some(0)));
+            a.cap = cap;
+            gc(&a);
+            fold(&a, &file).unwrap()
+        });
+        assert_eq!(a.usage().reserved, 0);
     }
 
     /// Leaves at least as long as the smallest blob are cut separately. The shorter leaves between
@@ -1290,7 +1384,7 @@ mod tests {
         // The disk has space, but the readers' copies take all the room that copies may take.
         free(None);
         let turn = a.copies.turn(&patiently()).unwrap();
-        let held = turn.room(64 << 20, a.store.root.as_ref()).unwrap();
+        let held = turn.room(64 << 20, a.store.root.as_ref(), false).unwrap();
         drop(turn);
         assert_eq!(fold_it(&a, &file), Err(Left::Readers));
         assert!(Left::Readers.may_pass());

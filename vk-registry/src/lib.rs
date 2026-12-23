@@ -5529,6 +5529,7 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
     }
     if let Some(f) = &folder {
         f.serving();
+        f.fold_as_they_age(displaced_check(&state))?;
     }
     // Handed over, not configured: the socket goes once this release serves, so an update
     // that does not take over leaves the old registry's.
@@ -5649,13 +5650,14 @@ fn serve_imports(
 /// Serve the fold socket of the artifact store, if there is an artifact store. The socket is taken
 /// over from the registry that this release updates. If there is no socket to take over, a new one
 /// is bound, which fails while another registry still serves the old one. A failure is only a
-/// warning.
+/// warning: the [`fold_socket::Folder`] returned folds files as they age even without a socket.
 fn serve_folds(
     state: &Arc<ServerState>,
     taken: &mut handover::Taken,
 ) -> Option<Arc<fold_socket::Folder>> {
     use std::os::fd::AsFd;
     let a = state.store.artifacts()?;
+    let folder = Arc::new(fold_socket::Folder::new(state.store.clone()));
     let at = a.store().root.hold(fold_socket::SOCKET_NAME.as_ref());
     let bound = match taken.sockets.take_unix_at(handover::FOLD_SOCKET, &at) {
         Some(Ok(listener)) => Ok(listener),
@@ -5673,14 +5675,13 @@ fn serve_folds(
                 "vk-registry: warning: `vk-registry fold` and `unfold` will not work while this \
                  registry runs: cannot serve the fold socket: {e:#}"
             );
-            return None;
+            return Some(folder);
         }
     };
     let passing = &state.handover.passing;
     if let Err(e) = passing.add_unix_at(handover::FOLD_SOCKET, listener.as_fd(), &at) {
         eprintln!("vk-registry: cannot hand the fold socket over to a later release: {e:#}");
     }
-    let folder = Arc::new(fold_socket::Folder::new(state.store.clone()));
     tokio::spawn(fold_socket::serve(
         listener,
         folder.clone(),

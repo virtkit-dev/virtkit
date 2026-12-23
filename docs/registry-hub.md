@@ -498,8 +498,8 @@ signed releases and this one is not. The registry:
    binary — the one `serve` last started from outside `<root>/hub/` — is not in a directory
    its user can write; whatever `allow_downgrade` says, a registry whose image or artifact
    store is sharded refuses a release older than 0.142.0, which would find none of its blobs, and
-   a registry whose artifact store has [folded files](artifact-folding.md) refuses a release older
-   than 0.144.0, which cannot read them;
+   a registry whose artifact store has [folded files](artifact-folding.md), or whose configuration
+   has an `[artifacts.fold]` section, refuses a release older than 0.144.0, which can read neither;
 2. downloads it from `/v1/registry/releases/<sha256>` under its own signature, checks its
    digest and size, and its `--version`;
 3. keeps the running binary under `<root>/hub/releases/`, waits for a gc under way, records a

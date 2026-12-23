@@ -2713,7 +2713,8 @@ mod tests {
             reason.contains(&format!("the sharded store at {}", artifacts.display())),
             "{reason}"
         );
-        // A release that reads shards but no folds is refused only while a file is folded.
+        // A release that reads shards but no folds is refused only while a file is folded, or if
+        // the configuration has the section that it does not know.
         let folds = artifacts.join("repos/folds").join("ab".repeat(32));
         std::fs::create_dir_all(folds.join("tags")).unwrap();
         let reason = refusal_of(&link, "0.143.0");
@@ -2726,6 +2727,20 @@ mod tests {
             "{reason}"
         );
         std::fs::remove_dir_all(&folds).unwrap();
+        let folding = self::link("update-folding", settings.clone());
+        let spec = crate::artifacts::ArtifactsSpec {
+            root: folding.state.store.root.shown().with_extension("artifacts"),
+            cap: 1 << 30,
+            fold_after: Some(Duration::from_secs(3600)),
+            ..Default::default()
+        };
+        let opened =
+            crate::artifacts::Artifacts::open(&spec, folding.state.store.root.shown()).unwrap();
+        (folding.state.store.bind_artifacts(Arc::new(opened))).unwrap();
+        let section = "which the [artifacts.fold] section of the configuration needs";
+        let reason = refusal_of(&folding, "0.143.0");
+        assert!(reason.contains(section), "{reason}");
+        assert!(!refusal_of(&folding, crate::artifacts::folds::FOLDS_SINCE).contains("predates"));
         // Serving only an unsharded store, but its config file naming that sharded store now,
         // which the release would serve.
         let unsharded = crate::layout::NewUnsharded::set();
@@ -2756,6 +2771,13 @@ mod tests {
             reason.contains(&format!("the sharded store at {}", artifacts.display())),
             "{reason}"
         );
+        // The section counts once the file has it, even if the registry was not restarted since.
+        let mut body = std::fs::read_to_string(&config).unwrap();
+        assert!(!refusal_of(&link, "0.143.0").contains(section));
+        body.push_str("[artifacts.fold]\n");
+        std::fs::write(&config, body).unwrap();
+        let reason = refusal_of(&link, "0.143.0");
+        assert!(reason.contains(section), "{reason}");
         // A config file that cannot be read again refuses too.
         std::fs::remove_file(&config).unwrap();
         assert!(refusal(&link).contains("reading"), "{}", refusal(&link));

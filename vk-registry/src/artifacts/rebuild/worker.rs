@@ -42,8 +42,6 @@ const LAST_WORDS: Duration = Duration::from_secs(30);
 /// The most bytes kept of a child's error message.
 const MAX_SAID: usize = 2048;
 
-const NOT_STARTED: &str = "cannot start a process to take a file apart or to rebuild it";
-
 /// What the work on a file, to rebuild it or to take it apart, may use, and what each of its
 /// children may use.
 #[derive(Clone, Copy, Debug)]
@@ -181,6 +179,28 @@ impl std::error::Error for Failed {}
 /// The error [`Failed`] that says `why`, for a child that nothing killed.
 pub(crate) fn unfit(why: String) -> anyhow::Error {
     Failed { killed: false, why }.into()
+}
+
+/// The error of a child that could not be started.
+#[derive(Debug)]
+struct NotStarted;
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot start a process to take a file apart or to rebuild it")
+    }
+}
+
+impl std::error::Error for NotStarted {}
+
+/// Whether `e` says that a child could not be started, or that the host lacks memory, processes or
+/// descriptors. Any other file would then fail as well.
+pub(crate) fn is_short(e: &anyhow::Error) -> bool {
+    let short = |e: &std::io::Error| {
+        let lacks = [libc::ENOMEM, libc::EAGAIN, libc::EMFILE, libc::ENFILE];
+        e.raw_os_error().is_some_and(|n| lacks.contains(&n))
+    };
+    e.is::<NotStarted>() || e.chain().any(|c| c.downcast_ref().is_some_and(short))
 }
 
 /// When the work on a file must end, even unfinished: at `deadline`, or once `stop` returns true.
@@ -457,7 +477,7 @@ fn wait_for(fds: &mut [libc::pollfd], left: Duration) -> Result<()> {
 /// Start a child. Returns the child and the registry's end of the socket.
 fn start(program: &Program, limits: &Limits, until: &Until<'_>) -> Result<(Worker, UnixStream)> {
     until.left()?;
-    let (ours, theirs) = UnixStream::pair().context(NOT_STARTED)?;
+    let (ours, theirs) = UnixStream::pair().context(NotStarted)?;
     let mut cmd = Command::new(&program.exe);
     cmd.arg0("vk-registry")
         .args(&program.args)
@@ -472,7 +492,7 @@ fn start(program: &Program, limits: &Limits, until: &Until<'_>) -> Result<(Worke
     let parent = std::process::id();
     // SAFETY: `confine` makes system calls only, all async-signal-safe.
     unsafe { cmd.pre_exec(move || confine(&limits, parent)) };
-    let child = spawn(cmd, until).context(NOT_STARTED)?;
+    let child = spawn(cmd, until).context(NotStarted)?;
     Ok((child, ours))
 }
 

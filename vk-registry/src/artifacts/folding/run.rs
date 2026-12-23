@@ -1,14 +1,14 @@
 //! Folding or unfolding many files: the work that `vk-registry fold` and `unfold` ask for, whether
 //! the running registry or the command itself does it.
 
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::super::dirs::{CURRENT, Directory, Resolved, child_dirs};
+use super::super::dirs::{CURRENT, Directory, Resolved, child_dirs, subdirs};
 use super::super::folds::{fold_named, tag_at};
 use super::super::objects::{Kind, MANIFEST, ObjectRef, fold};
 use super::super::rebuild::worker::Until;
@@ -18,7 +18,7 @@ use crate::human_bytes;
 use crate::local::end;
 
 /// The most time that one file may take, including the waits for a turn and for a gc.
-const PER_FILE: Duration = Duration::from_secs(3600);
+pub(super) const PER_FILE: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +53,18 @@ impl Params {
         }
         Ok(())
     }
+}
+
+/// Refuse to unfold files while the registry folds files by itself: it would fold them again.
+pub(crate) fn allowed(a: &Artifacts, params: &Params) -> Result<()> {
+    if params.op == Op::Unfold && a.fold_after.is_some() {
+        bail!(
+            "unfold is refused while the configuration has an [artifacts.fold] section, because \
+             the registry would fold the files again: remove the [artifacts.fold] section, \
+             restart the registry if it is running, then run unfold again"
+        );
+    }
+    Ok(())
 }
 
 /// What became of one file.
@@ -169,6 +181,22 @@ impl Artifacts {
         Ok(())
     }
 
+    /// When each file object that has a fold was folded, by the hex digest of the file object. This
+    /// is the time of the fold's tag, and the tag is not read. If the tag cannot be looked at, the
+    /// file object counts as folded long ago.
+    pub(super) fn folded_at(&self) -> Result<HashMap<String, SystemTime>> {
+        let mut folds = HashMap::new();
+        let at = self.store.root.at("repos").join(fold::REPOSITORIES);
+        for hex in subdirs(&at)? {
+            match at.clone().join(&hex).join("tags").join(CURRENT).stat() {
+                Ok(tag) => folds.insert(hex, tag.modified()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => folds.insert(hex, SystemTime::UNIX_EPOCH),
+            };
+        }
+        Ok(folds)
+    }
+
     /// Returns two lists. The first has the file objects that have a fold, even if the fold is
     /// damaged or nothing names the file any more. The second has the tags that are among the folds
     /// but are not folds. An entry that cannot be read is an error, and is never skipped.
@@ -223,6 +251,7 @@ pub(crate) fn run(
     emit: &dyn Fn(&Value),
 ) -> Result<Value> {
     params.check()?;
+    allowed(a, params)?;
     let every_fold = params.op == Op::Unfold && params.all;
     let files = if every_fold {
         let (folds, others) = a.folds()?;
@@ -732,6 +761,22 @@ pub(crate) mod tests {
             (&end["status"], &end["summary"]["failed"]),
             (&json!("incomplete"), &json!(1))
         );
+    }
+
+    /// While files are folded as they age, every unfold is refused, and a fold still works.
+    #[test]
+    fn no_file_is_unfolded_while_files_are_folded_as_they_age() {
+        let mut a = open("runs-aging");
+        publish(&a, "x", &[("a", &a_zip(30))]);
+        a.fold_after = Some(Duration::from_secs(1));
+        assert_eq!(ran(&a, Op::Fold, &[]).1["summary"]["done"], 1);
+        for targets in [&[][..], &["release:x/a"], &["release:x/"]] {
+            let e = run(&a, &params(Op::Unfold, targets), &|| None, &|_| {}).unwrap_err();
+            assert!(e.to_string().contains("[artifacts.fold]"), "{e:#}");
+        }
+        assert_eq!(a.folds().unwrap().0.len(), 1);
+        a.fold_after = None;
+        assert_eq!(ran(&a, Op::Unfold, &[]).1["summary"]["done"], 1);
     }
 
     /// A run that cannot continue says whether to run the command again, or what to do first.

@@ -322,6 +322,9 @@ enum Cmd {
     ///
     /// Before you install an older release, run `unfold --all` until it exits 0.
     ///
+    /// This command is refused while the configuration has an `[artifacts.fold]` section, because
+    /// the registry would fold the files again: remove the section and restart the registry first.
+    ///
     /// The store needs free room for the full size of every file whose compressed form a gc has
     /// freed. The disk also needs free space for a temporary copy of one file, plus 1 GiB. A gc
     /// frees the decompressed form once its grace period has passed: until then, the store holds
@@ -826,20 +829,9 @@ async fn start(cli: Cli) -> ExitCode {
 
 /// `--min-age`: seconds, or a number of `s`, `m`, `h` or `d`.
 fn parse_age(s: &str) -> Result<u64, String> {
-    let (n, unit) = match s.char_indices().last() {
-        Some((i, c)) if c.is_ascii_alphabetic() => (&s[..i], c),
-        _ => (s, 's'),
-    };
-    let unit = match unit {
-        's' => 1,
-        'm' => 60,
-        'h' => 3600,
-        'd' => 86_400,
-        _ => return Err(format!("{s:?}: a duration such as 90s, 30m, 12h or 1d")),
-    };
-    n.parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(unit))
+    let seconds = s.parse::<u64>().ok();
+    seconds
+        .or_else(|| vk_registry::config::parse_duration(s).map(|d| d.as_secs()))
         .ok_or_else(|| format!("{s:?}: a duration such as 90s, 30m, 12h or 1d"))
 }
 

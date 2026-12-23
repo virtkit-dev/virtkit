@@ -33,6 +33,8 @@ struct Site {
     dir: PathBuf,
     dist: std::net::SocketAddr,
     registry: Option<Child>,
+    /// The file objects of [`files`].
+    objects: Vec<String>,
 }
 
 impl Drop for Site {
@@ -44,12 +46,17 @@ impl Drop for Site {
 
 impl Site {
     fn new(tag: &str) -> Site {
-        let dir = std::env::temp_dir().join(format!("vk-registry-{tag}-{}", std::process::id()));
+        Site::new_in(&std::env::temp_dir(), tag)
+    }
+
+    fn new_in(parent: &std::path::Path, tag: &str) -> Site {
+        let dir = parent.join(format!("vk-registry-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let files = files();
         let files: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, &b[..])).collect();
-        folded::publish(&dir.join("image"), &dir.join("artifacts"), &files);
+        let (_, objects) = folded::publish(&dir.join("image"), &dir.join("artifacts"), &files);
+        let hex = |o: &str| o.strip_prefix("sha256:").unwrap().to_string();
         let ports = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         let [addr, dist] = ports.map(|l| l.local_addr().unwrap());
         let config = format!(
@@ -64,6 +71,7 @@ impl Site {
             dir,
             dist,
             registry: None,
+            objects: objects.iter().map(|o| hex(&o.digest)).collect(),
         }
     }
 
@@ -203,6 +211,77 @@ fn a_running_registry_folds_and_unfolds() {
     assert_eq!(site.run("fold", &["product"]).0, 2);
     assert_eq!(site.run("fold", &[]).0, 2);
     assert_eq!(site.run("fold", &["--all", "product:top/"]).0, 2);
+}
+
+/// With `[artifacts.fold]`, the registry folds by itself the files that are old enough, and no
+/// others. While the section is there, neither the registry nor a command working alone unfolds a
+/// file.
+#[test]
+fn a_registry_folds_files_as_they_age() {
+    let mut site = Site::new_in(folded::roomy_dir(), "fold-aging");
+    let config = site.dir.join("config.toml");
+    let without = std::fs::read_to_string(&config).unwrap();
+    let with = format!("{without}[artifacts.fold]\nafter = \"1h\"\n");
+    // With this age, the registry looks for files to fold every 10 seconds.
+    let short = format!("{without}[artifacts.fold]\nafter = \"1s\"\n");
+    let files = files();
+    let dated = |site: &Site, n: usize| {
+        let blob = site.blob(&site.objects[n]).unwrap();
+        std::fs::metadata(blob).unwrap().modified().unwrap()
+    };
+    // Neither file is old enough yet.
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(86_400);
+    for n in 0..2 {
+        let blob = std::fs::File::options()
+            .write(true)
+            .open(site.blob(&site.objects[n]).unwrap());
+        blob.unwrap().set_modified(ahead).unwrap();
+    }
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    let first = std::fs::File::options()
+        .write(true)
+        .open(site.blob(&site.objects[0]).unwrap());
+    first.unwrap().set_modified(old).unwrap();
+
+    std::fs::write(&config, &short).unwrap();
+    site.start();
+    let read_at = dated(&site, 0);
+    let fold = |n: usize| {
+        let folds = site.dir.join("artifacts/repos/folds");
+        folds.join(&site.objects[n]).join("tags/current")
+    };
+    let patience = Instant::now() + Duration::from_secs(120);
+    while !fold(0).exists() {
+        assert!(Instant::now() < patience, "nothing is folded");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (status, said) = site.run("unfold", &["--all"]);
+    assert_eq!(status, 1, "{said}");
+    assert!(
+        said.contains("remove the [artifacts.fold] section"),
+        "{said}"
+    );
+    assert!(!fold(1).exists());
+    site.gc();
+    assert!(!site.has_chunk(&files[0].1) && site.has_chunk(&files[1].1));
+    for (name, bytes) in &files {
+        assert!(site.get(name) == *bytes, "{name}");
+    }
+    // The reads, the gc and the fold did not reset the file's age.
+    assert_eq!(dated(&site, 0), read_at);
+    site.stop();
+
+    std::fs::write(&config, &with).unwrap();
+    let (status, said) = site.run("unfold", &["--all"]);
+    assert_eq!(status, 1, "{said}");
+    assert!(
+        said.contains("remove the [artifacts.fold] section"),
+        "{said}"
+    );
+    std::fs::write(&config, &without).unwrap();
+    let (status, said) = site.run("unfold", &["--all"]);
+    assert_eq!(status, 0, "{said}");
+    assert!(site.has_chunk(&files[0].1));
 }
 
 /// If whoever reads the output leaves, the command ends without an error message and leaves the
