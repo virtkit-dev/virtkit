@@ -366,6 +366,50 @@ pub fn installed_after<L: Ledger>(
     (exe.is_file() && !release && recorded != Some(exe.as_path())).then_some(exe)
 }
 
+/// Whether this process was started on trial, and its trial has not ended: a release, with
+/// `alarm(2)` armed, by whatever executed it or by [`on_start`]. The state the trial is in is
+/// not read, and may be gone.
+pub fn started_on_trial() -> bool {
+    crate::update::alarm_armed() && running_path().is_some_and(|(exe, _)| named_as_release(&exe))
+}
+
+/// Where the release this process runs is kept.
+pub enum KeptIn {
+    /// This hub directory, wherever it was moved.
+    Dir(Dir),
+    /// None: the release was removed.
+    Removed,
+    /// It could not be told, as while the directory is moved.
+    Unknown,
+}
+
+/// The hub directory that keeps the release this process runs, found by the running file and
+/// not by what a peer's configuration names.
+pub fn kept_in() -> KeptIn {
+    let find = |exe: &Path| -> Option<Dir> {
+        let dir = Dir::open(exe.parent()?.parent()?).ok()?;
+        let releases = Arc::new(dir.dir(Path::new(RELEASES)).ok()?);
+        running_is_at(&releases.hold(exe.file_name()?)).then_some(dir)
+    };
+    match running_path() {
+        Some((_, true)) => KeptIn::Removed,
+        Some((exe, false)) => find(&exe).map_or(KeptIn::Unknown, KeptIn::Dir),
+        None => KeptIn::Unknown,
+    }
+}
+
+/// The path of the binary this process runs, as the kernel follows it when a directory above
+/// it is renamed, and whether that file was removed.
+fn running_path() -> Option<(PathBuf, bool)> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let exe = std::env::current_exe().ok()?;
+    let bytes = exe.as_os_str().as_bytes();
+    Some(match bytes.strip_suffix(b" (deleted)") {
+        Some(was) => (std::ffi::OsString::from_vec(was.to_vec()).into(), true),
+        None => (exe, false),
+    })
+}
+
 /// Whether a hub directory, any of them, keeps `exe` as a release. An operator may install a
 /// binary at such a path too: a hub directory is told by the peer's state in it. One that
 /// cannot be looked at is taken as one.
@@ -717,10 +761,19 @@ pub fn failed<K: Keeper>(
 
 /// Return the recorded trial if this binary is its release, wherever it runs.
 pub fn on_trial<K: Keeper>(keeper: &K) -> Option<Trial> {
-    keeper.trial().filter(|t| {
-        keeper.dir().is_ok_and(|dir| running_release(&dir, t))
-            || own_sha256().as_deref() == Some(t.sha256.as_str())
+    keeper.trial().filter(|t| match keeper.dir() {
+        Ok(dir) => runs(&dir, t),
+        Err(_) => runs_digest(t),
     })
+}
+
+/// Whether this binary is the release of `trial`, recorded in `dir`, wherever it runs.
+pub fn runs(dir: &Dir, trial: &Trial) -> bool {
+    running_release(dir, trial) || runs_digest(trial)
+}
+
+fn runs_digest(trial: &Trial) -> bool {
+    own_sha256().as_deref() == Some(trial.sha256.as_str())
 }
 
 /// The release on trial reached the hub: record that it passed, install it over the installed

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
-use vk_fs::{Dir, Held, Named};
+use vk_fs::{Dir, Held};
 use vk_hub_proto::registry::{
     ALLOW_FLAT, ALLOW_GC, ALLOW_READ_ONLY, Command, DeleteKind, DeleteRun, DesiredState,
     FlatSetting, GcPolicy, GcRun, Heartbeat, Inventory, MAX_DELETE_BYTES, MAX_DELETE_NAMES,
@@ -54,6 +54,10 @@ const CA_FILE: &str = "ca.pem";
 /// How often a registry not enrolled looks for an enrollment `join` made meanwhile, and a
 /// scheduled gc checks whether it is due.
 const POLL: Duration = Duration::from_secs(60);
+
+/// How often a registry on trial looks at the enrollment the trial is recorded in: well within
+/// the time its alarm leaves past the deadline.
+const TRIAL_POLL: Duration = Duration::from_secs(10);
 
 /// How often the store is counted again for the hub.
 const USAGE_EVERY: Duration = Duration::from_secs(600);
@@ -242,21 +246,6 @@ pub async fn join(
 /// Directory prefix for enrollments moved aside by `join --replace`.
 const REPLACED: &str = "hub.replaced-";
 
-/// Whether `exe` runs from an enrollment moved aside from `place`. A confirmed release
-/// or one still on trial can run there.
-fn in_replaced(exe: &Path, place: &ServerDir) -> bool {
-    let Ok(place) = place.hold() else {
-        return false;
-    };
-    exe.ancestors().skip(1).any(|dir| {
-        dir.file_name()
-            .is_some_and(|n| n.as_encoded_bytes().starts_with(REPLACED.as_bytes()))
-            && dir
-                .parent()
-                .is_some_and(|beside| matches!(place.dir().names(beside), Named::Here))
-    })
-}
-
 /// Whether the directory `opened` is the one at `place`.
 fn is_at(opened: &Dir, place: &ServerDir) -> Result<bool> {
     // Holding the directory open prevents inode reuse.
@@ -295,18 +284,23 @@ const CHANGE_LOCK: &str = ".hub.lock";
 /// [`ServerDir::adopted`] keeps it in: outside the enrollment, which is replaced, and the same
 /// whether `serve` has moved it out of the default store or not. Held from the look at the
 /// enrollment to the last change of it by `join`, until the new one is written or the previous
-/// one back, by `leave`, and by `serve` as it moves one out of the store.
+/// one back, by `leave`, and by `serve` as it moves one out of the store or confirms the
+/// release on trial in one.
 ///
 /// Waited for if `wait`, which is said, as `join` holds it while its hub answers, 30 s at most;
 /// else fails with [`crate::layout::Busy`].
+///
+/// Order: after [`update::confirm`]'s lock on the trial, never waited for with that one held,
+/// and before a link's own.
 pub(crate) fn lock_change(dir: &Dir, wait: bool) -> Result<vk_fs::LockFile> {
     use crate::layout::{Access, Busy, flock};
     let lock = |wait| flock(dir, CHANGE_LOCK, Access::Exclusive, wait);
     match lock(false) {
         Err(e) if e.is::<Busy>() && wait => {
             eprintln!(
-                "vk-registry: waiting for the `join` or `leave` under way to be done with the \
-                 enrollment in {}; a `join` waits for its hub 30 s at most",
+                "vk-registry: waiting for the `join` or `leave` under way, or an update being \
+                 confirmed, to be done with the enrollment in {}; a `join` waits for its hub 30 s \
+                 at most",
                 dir.shown().display()
             );
             lock(true)
@@ -515,11 +509,17 @@ pub fn start(state: Arc<ServerState>, ctx: Facts) -> Result<()> {
     restore_prefix_windows(&dir, &state, &ctx);
     restore_flat(&dir, &state, &ctx)?;
     restore_token_keys(&dir, &state, &ctx);
+    // Whatever becomes of the link, which may open on another enrollment or on none.
+    let root = state.store.root.clone();
+    tokio::spawn(async move {
+        while update::outlive_enrollment(&root) {
+            tokio::time::sleep(TRIAL_POLL).await;
+        }
+    });
     tokio::spawn(async move {
         let mut waiting_said = false;
         let link = loop {
-            // Looked up each time: the default store keeps an enrollment an older release left
-            // in it there only while it is there, so not while `join --replace` has it aside.
+            // Looked up again each time, as it can change (`outlive_enrollment`).
             match open(&state_dir(&state.store.root), &state, &ctx) {
                 Ok(Some(link)) => break Arc::new(link),
                 Ok(None) => {}
@@ -561,6 +561,32 @@ fn restore_read_only(dir: &ServerDir, state: &ServerState, settings: &HubSetting
 fn open_dir(dir: &ServerDir) -> Result<Dir> {
     dir.open()
         .map_err(|e| anyhow::Error::new(e).context(format!("opening {}", dir.path().display())))
+}
+
+/// What became of an enrollment open since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// It is where the registry's enrollment is.
+    InPlace,
+    /// Neither it nor another is there, or that could not be looked at: as while a
+    /// `join --replace` makes the next one, which may yet put this one back.
+    Unknown,
+    /// Removed, or another enrollment is in its place.
+    Over,
+}
+
+/// How the enrollment open as `opened` stands, whose place is `place`.
+fn standing(place: &ServerDir, opened: &Dir) -> Standing {
+    if opened.stat().is_ok_and(|st| st.nlink == 0) {
+        return Standing::Over;
+    }
+    let there = open_dir(place).and_then(|dir| Ok((dir.same(opened)?, dir)));
+    match there {
+        Ok((true, _)) => Standing::InPlace,
+        // `join` writes it last.
+        Ok((false, dir)) if read_enrollment(&dir).is_ok() => Standing::Over,
+        _ => Standing::Unknown,
+    }
 }
 
 /// The enrollment, and what its hub last asked when the state on disk is that hub's; `None`
@@ -768,6 +794,13 @@ fn open(dir: &ServerDir, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option
         Err(e) => return Err(e),
     };
     changed |= persisted.adopt_issuer(&enrollment.hub, &enrollment.registry_id);
+    // Left by a restart while a `join --replace` had the enrollment aside, or by one that could
+    // not save the trial's end: its release does not run, and nothing else would end it. One
+    // that passed is installed by the next start.
+    if (persisted.trial.as_ref()).is_some_and(|t| !t.passed() && !vk_peer::trial::runs(&dir, t)) {
+        persisted.trial = None;
+        changed = true;
+    }
     changed |= persisted.fail_interrupted();
     if let Ok(exe) = std::env::current_exe()
         && let Some(installed) =
@@ -1867,7 +1900,7 @@ mod tests {
     }
 
     /// Make an enrollment in the hub directory `dir`.
-    fn enrolled_at(dir: &Path) {
+    pub(super) fn enrolled_at(dir: &Path) {
         vk_peer::net::create_dir(dir).unwrap();
         Identity::load_or_create(dir).unwrap();
         let enrollment = Enrollment {
@@ -3272,11 +3305,176 @@ mod tests {
         assert!(update.message.unwrap().contains("was replaced"));
         assert_eq!(files(&hub), before);
 
-        // A trial lost for another reason keeps its alarm to end the release.
-        // No other test arms an alarm or runs a release on trial.
+        // A trial lost for another reason keeps its alarm to end the release. Other tests that
+        // arm an alarm or run a release on trial do so in a process of their own.
         vk_peer::update::alarm(Some(1 << 40), 0);
         update::confirm(&link);
         assert!(vk_peer::update::alarm(None, 0));
+    }
+
+    /// The deadline of a release on trial goes with the enrollment the trial is recorded in,
+    /// removed or replaced, whether its link was open by then or not; it stays while a
+    /// `join --replace` makes the next one and once that put this one back.
+    #[test]
+    fn a_trial_ends_with_its_enrollment() {
+        // Alone: the alarm is the process's.
+        if vk_testchild::rerun_alone("hub::tests::a_trial_ends_with_its_enrollment") {
+            return;
+        }
+        // SAFETY: `alarm` takes a count and touches no memory.
+        let arm = |secs| unsafe { libc::alarm(secs) };
+        for (removed, linked) in [(false, true), (false, false), (true, false)] {
+            let root = enrolled(&format!("trial-over-{removed}-{linked}"));
+            let hub = dir(&root);
+            let link = open_link(&root, HubSettings::default());
+            let trial = state::Trial {
+                command: "c".into(),
+                version: "9.9.9".into(),
+                // The binary running, as the release on trial is.
+                sha256: vk_peer::update::own_sha256().unwrap(),
+                exe: root.join("absent-exe"),
+                exe_id: (0, 0),
+                next: root.join("absent-next"),
+                previous: "1".repeat(64),
+                attempts: 1,
+                deadline: 1 << 40,
+                confirmed: false,
+            };
+            link.update(|p| p.trial = Some(trial)).unwrap();
+            update::put_on_trial(vk_peer::trial::KeptIn::Dir(link.dir.open().unwrap()));
+            arm(3600);
+            let still = |when: &str| {
+                assert!(update::outlive_enrollment(&link.state.store.root), "{when}");
+                assert_ne!(arm(3600), 0, "disarmed {when}");
+            };
+            still("in place");
+            let aside = moved_aside(&root);
+            let aside = aside.dir().shown().join(aside.name());
+            still("moved aside");
+            vk_peer::net::create_dir(&hub).unwrap();
+            still("while the next one is made");
+            std::fs::remove_dir(&hub).unwrap();
+            std::fs::rename(&aside, &hub).unwrap();
+            still("put back");
+            if removed {
+                assert!(leave(&root).unwrap());
+            } else {
+                std::fs::rename(&hub, &aside).unwrap();
+                enrolled_at(&hub);
+            }
+            if linked {
+                update::confirm(&link);
+                assert!(link.persisted().trial.is_none());
+            } else {
+                assert!(!update::outlive_enrollment(&link.state.store.root));
+            }
+            assert_eq!(arm(0), 0, "still armed");
+            assert!(!update::outlive_enrollment(&link.state.store.root));
+            assert!(!hub.join("state.json").exists());
+        }
+    }
+
+    /// A release that reaches the hub while a `join --replace` has its enrollment aside is
+    /// neither installed nor failed, and keeps its deadline: it is confirmed once the
+    /// enrollment is back.
+    #[test]
+    fn a_release_is_confirmed_once_its_enrollment_is_back() {
+        // Alone: the alarm is the process's.
+        if vk_testchild::rerun_alone(
+            "hub::tests::a_release_is_confirmed_once_its_enrollment_is_back",
+        ) {
+            return;
+        }
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `alarm` takes a count and touches no memory.
+        let arm = |secs| unsafe { libc::alarm(secs) };
+        let root = enrolled("trial-put-back");
+        let hub = dir(&root);
+        let link = open_link(&root, HubSettings::default());
+        let exe = root.join("vk-registry");
+        std::fs::write(&exe, b"installed").unwrap();
+        let meta = std::fs::metadata(&exe).unwrap();
+        // The binary running, as the release on trial is.
+        let sha256 = vk_peer::update::own_sha256().unwrap();
+        let next = hub.join("releases").join(&sha256);
+        std::fs::create_dir(hub.join("releases")).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &next).unwrap();
+        link.update(|p| {
+            p.journal("u", update_command("u").op, u64::MAX, Outcome::Accepted, 0);
+            p.trial = Some(state::Trial {
+                command: "u".into(),
+                version: "9.9.9".into(),
+                sha256: sha256.clone(),
+                exe: exe.clone(),
+                exe_id: (meta.dev(), meta.ino()),
+                next,
+                previous: "1".repeat(64),
+                attempts: 1,
+                deadline: 1 << 40,
+                confirmed: false,
+            });
+        })
+        .unwrap();
+        update::put_on_trial(vk_peer::trial::KeptIn::Dir(link.dir.open().unwrap()));
+        arm(3600);
+        let undecided = |when: &str| {
+            update::confirm(&link);
+            assert_ne!(arm(3600), 0, "disarmed {when}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"installed", "{when}");
+            assert!(
+                link.persisted().trial.as_ref().is_some_and(|t| !t.passed()),
+                "{when}"
+            );
+            assert!(link.persisted().update_under_way(), "{when}");
+        };
+        let place = home(&root).hold().unwrap();
+        let aside = moved_aside(&root);
+        undecided("moved aside");
+        vk_peer::net::create_dir(&hub).unwrap();
+        undecided("while the next one is made");
+        put_back(&place, &Dir::open(&hub).unwrap(), &aside).unwrap();
+        update::confirm(&link);
+        assert_eq!(arm(0), 0, "still armed");
+        assert_eq!(vk_peer::update::hash_file(&exe).unwrap(), sha256);
+        assert!(link.persisted().trial.is_none());
+        assert_eq!(*link.persisted().outcome("u").unwrap(), Outcome::Done);
+    }
+
+    /// A release is not confirmed while a `join` is at work on its enrollment, and its trial
+    /// waits for that.
+    #[test]
+    fn a_release_is_not_confirmed_as_its_enrollment_is_changed() {
+        // Alone: the trial is the process's.
+        if vk_testchild::rerun_alone(
+            "hub::tests::a_release_is_not_confirmed_as_its_enrollment_is_changed",
+        ) {
+            return;
+        }
+        let root = enrolled("trial-moved");
+        let link = open_link(&root, HubSettings::default());
+        link.update(|p| {
+            p.trial = Some(state::Trial {
+                command: "u".into(),
+                version: "9.9.9".into(),
+                // The binary running, as the release on trial is.
+                sha256: vk_peer::update::own_sha256().unwrap(),
+                exe: root.join("absent-exe"),
+                exe_id: (0, 0),
+                next: root.join("absent-next"),
+                previous: "1".repeat(64),
+                attempts: 1,
+                deadline: 1 << 40,
+                confirmed: false,
+            });
+        })
+        .unwrap();
+        let joining = lock_change(&Dir::open(&root).unwrap(), false).unwrap();
+        update::confirm(&link);
+        assert!(link.persisted().trial.as_ref().is_some_and(|t| !t.passed()));
+        assert!(is_at(&link.opened, &home(&root)).unwrap());
+        drop(joining);
+        update::confirm(&link);
+        assert!(!link.persisted().trial.as_ref().is_some_and(|t| !t.passed()));
     }
 
     /// `join --replace` moves aside no enrollment but the one it found.
@@ -3294,6 +3492,37 @@ mod tests {
             "{refused}"
         );
         assert!(is_at(&there, &home(&root)).unwrap());
+    }
+
+    /// A trial found recorded by a registry that runs another binary, as one restarted while a
+    /// `join --replace` had the enrollment aside, is failed, so that the hub may update again;
+    /// one confirmed is left for the next start to install.
+    #[test]
+    fn a_trial_no_start_took_up_is_ended_unless_confirmed() {
+        for confirmed in [false, true] {
+            let root = enrolled(&format!("trial-left-{confirmed}"));
+            let link = open_link(&root, HubSettings::default());
+            link.update(|p| {
+                p.journal("u", update_command("u").op, u64::MAX, Outcome::Accepted, 0);
+                p.trial = Some(state::Trial {
+                    command: "u".into(),
+                    version: "9.9.9".into(),
+                    sha256: "0".repeat(64),
+                    exe: root.join("absent-exe"),
+                    exe_id: (0, 0),
+                    next: root.join("absent-next"),
+                    previous: "1".repeat(64),
+                    attempts: 1,
+                    deadline: 1 << 40,
+                    confirmed,
+                });
+            })
+            .unwrap();
+            drop(link);
+            let link = open_link(&root, HubSettings::default());
+            assert_eq!(link.persisted().trial.is_some(), confirmed);
+            assert_eq!(link.persisted().update_under_way(), confirmed);
+        }
     }
 
     /// Startup skips a trial an older release left in another enrollment.
@@ -3327,22 +3556,6 @@ mod tests {
         assert_eq!(files(&hub), before);
         let link = open_link(&root, HubSettings::default());
         assert!(link.persisted().trial.is_none());
-    }
-
-    /// A release that runs from an enrollment moved aside is not the installed binary.
-    #[test]
-    fn a_release_moved_aside_with_its_enrollment_is_not_installed() {
-        let root = enrolled("moved-exe");
-        let hub = home(&root);
-        let aside = moved_aside(&root);
-        let beside = std::fs::canonicalize(aside.dir().shown()).unwrap();
-        let aside = beside.join(aside.name());
-        assert!(in_replaced(
-            &aside.join("releases").join("0".repeat(64)),
-            &hub
-        ));
-        assert!(!in_replaced(&beside.join("vk-registry"), &hub));
-        assert!(!in_replaced(Path::new("/usr/bin/vk-registry"), &hub));
     }
 
     #[test]

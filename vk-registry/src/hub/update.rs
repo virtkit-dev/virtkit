@@ -27,18 +27,18 @@
 //! next update still replaces the installed path.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, TryLockError};
 
 use anyhow::{Context, Result, bail};
 use vk_fs::{Dir, Named};
 use vk_hub_proto::registry::{Command, Operation};
 use vk_hub_proto::{Outcome, UpdatePhase, UpdateProgress};
-use vk_peer::trial::{self, Asked, Keeper, TRIAL_WINDOW, Trial};
+use vk_peer::trial::{self, Asked, Keeper, KeptIn, TRIAL_WINDOW, Trial};
 
 pub use vk_peer::trial::Start;
 
-use super::Link;
 use super::state::Persisted;
+use super::{Link, Replaced, Standing};
 use crate::cachehome::ServerDir;
 use crate::handover::{self, Shape};
 
@@ -66,7 +66,18 @@ impl StoreRoot<'_> {
 ///
 /// Ignore trials from another enrollment. Older releases could write them into the
 /// new enrollment after `join --replace`.
+///
+/// When this process is the release on trial and runs on, note the enrollment it is on trial
+/// in, by its running file: the state just read, or none, may not be there to be read again.
 pub fn on_start(image: StoreRoot<'_>, artifacts: Option<StoreRoot<'_>>, now: u64) -> Start {
+    let start = take_part(image, artifacts, now);
+    if matches!(start, Start::Run) && trial::started_on_trial() {
+        put_on_trial(trial::kept_in());
+    }
+    start
+}
+
+fn take_part(image: StoreRoot<'_>, artifacts: Option<StoreRoot<'_>>, now: u64) -> Start {
     // No store yet: no trial, but for the default one's, kept outside it.
     let place = match image.open {
         Some(dir) => super::state_dir(dir),
@@ -98,6 +109,27 @@ pub fn on_start(image: StoreRoot<'_>, artifacts: Option<StoreRoot<'_>>, now: u64
     trial::on_start_admitting::<Persisted>(&dir, now, |t| {
         reads_stores(stores(), &t.version, &t.sha256)
     })
+}
+
+/// The enrollment this process, a release, is on trial in. Until the trial ends, `alarm(2)`
+/// ends the process past the deadline:
+///
+/// | the enrollment ([`Standing`])           | the hub is reached    | meanwhile          |
+/// |-----------------------------------------|-----------------------|--------------------|
+/// | in place                                | confirmed, installed  | the deadline holds |
+/// | cannot be told, or a `join` is at work  | asked again later     | the deadline holds |
+/// | over: removed, or another took its place | failed, not installed | no deadline        |
+///
+/// Only an enrollment that is over ends the deadline without a confirmation: a
+/// `join --replace` that fails puts one moved aside back, with its trial. A trial once
+/// confirmed is installed, whatever became of its enrollment since.
+///
+/// One a process, as its alarm is. [`confirm`] holds it throughout, so that no enrollment is
+/// found over while its release is installed.
+static ON_TRIAL: Mutex<Option<KeptIn>> = Mutex::new(None);
+
+pub(super) fn put_on_trial(enrollment: KeptIn) {
+    *ON_TRIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(enrollment);
 }
 
 /// The image store and the artifact store the config file names now: the release handed over to
@@ -194,32 +226,43 @@ impl Keeper for Link {
 }
 
 /// The release on trial reached the hub: record that it passed, install it over the installed
-/// binary and report the update done ([`trial::confirm`]). If replacement interrupts an
-/// unconfirmed trial, only the original link can report failure. The release keeps
-/// serving without a deadline or installation. The next start runs the installed binary.
+/// binary and report the update done ([`trial::confirm`]), or not yet, or fail the update, by
+/// where its enrollment stands ([`ON_TRIAL`]). Only the link opened on the enrollment replaced
+/// can report that failure. The release then serves on until the next start, which runs the
+/// installed binary.
 pub(super) fn confirm(link: &Link) {
-    if link.trial().is_none() {
-        // If the trial vanished for another reason, such as a failure to parse the state,
-        // leave the alarm armed so the supervisor can restart the installed binary.
-        if std::env::current_exe().is_ok_and(|exe| super::in_replaced(&exe, &link.dir))
-            && vk_peer::update::alarm(None, 0)
-        {
-            eprintln!(
-                "vk-registry: hub: the enrollment this release was on trial in was replaced: \
-                 it serves on, not installed"
-            );
-        }
-        return;
-    }
+    let on_trial = ON_TRIAL.lock().unwrap_or_else(|e| e.into_inner());
+    settle(link);
+    drop(on_trial);
+    outlive_enrollment(&link.state.store.root);
+}
+
+fn settle(link: &Link) {
+    // One recorded no more, as in a state that did not parse, leaves the deadline as it is, for
+    // the supervisor to start the installed binary.
     let Some(trial) = trial::on_trial(link) else {
         return;
     };
-    // Finish a confirmed trial even if its directory moved.
-    let e = match link.in_place() {
-        Err(e) if !trial.passed() => e,
-        _ => return trial::confirm(link),
-    };
-    let why = format!("the release is not installed: {e:#}");
+    // So that it is not moved aside between the look at it and the confirmation. A lock that
+    // cannot be taken otherwise does not keep a release from being confirmed.
+    let kept = ServerDir::adopted(&link.state.store.root, super::HUB_DIR);
+    let change =
+        (kept.hold().map_err(Into::into)).and_then(|at| super::lock_change(at.dir(), false));
+    if !trial.passed() && (change.as_ref()).is_err_and(|e| e.is::<crate::layout::Busy>()) {
+        // The session asks again at each heartbeat.
+        return;
+    }
+    match super::standing(&link.dir, &link.opened) {
+        _ if trial.passed() => return trial::confirm(link),
+        Standing::InPlace => return trial::confirm(link),
+        // The session asks again at each heartbeat.
+        Standing::Unknown => return,
+        Standing::Over => {}
+    }
+    let why = format!(
+        "the release is not installed: {}",
+        Replaced(link.path.clone())
+    );
     eprintln!("vk-registry: hub: {why}");
     match trial::failed(link, &trial.command, &trial.version, &trial.sha256, &why) {
         Ok(()) => {
@@ -227,6 +270,57 @@ pub(super) fn confirm(link: &Link) {
         }
         Err(e) => eprintln!("vk-registry: hub: {e:#}"),
     }
+}
+
+/// Let a release on trial serve on past its deadline once the enrollment it is on trial in,
+/// that of the store open on `root`, is over ([`ON_TRIAL`]): nothing is left to roll back, and
+/// the installed binary runs from the next start. Whether the release is on trial still.
+///
+/// Where the enrollment belongs is looked up each time: the default store keeps one an older
+/// release left in it there only while it is there, so not while it is moved aside.
+pub(super) fn outlive_enrollment(root: &Arc<Dir>) -> bool {
+    let mut on_trial = match ON_TRIAL.try_lock() {
+        Ok(on_trial) => on_trial,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        // Being confirmed.
+        Err(TryLockError::WouldBlock) => return true,
+    };
+    let Some(enrollment) = &mut *on_trial else {
+        return false;
+    };
+    // The trial ended.
+    if !vk_peer::update::alarm_armed() {
+        *on_trial = None;
+        return false;
+    }
+    let place = &super::state_dir(root);
+    if matches!(enrollment, KeptIn::Unknown) {
+        *enrollment = trial::kept_in();
+    }
+    let over = match enrollment {
+        KeptIn::Dir(dir) => super::standing(place, dir) == Standing::Over,
+        // Removed before it was opened: with its enrollment, unless the one there has had
+        // releases, which one made since has not.
+        KeptIn::Removed => {
+            let releases =
+                super::open_dir(place).and_then(|dir| Ok(dir.dir(Path::new(trial::RELEASES))?));
+            releases.is_err_and(|e| vk_peer::net::is_not_found(&e))
+        }
+        KeptIn::Unknown => false,
+    };
+    if !over {
+        return true;
+    }
+    vk_peer::update::alarm(None, 0);
+    eprintln!(
+        "vk-registry: hub: release {} on trial is not installed: the enrollment in {} was \
+         replaced or removed; it serves until the registry is restarted, which starts the \
+         installed binary",
+        env!("CARGO_PKG_VERSION"),
+        place.path().display()
+    );
+    *on_trial = None;
+    false
 }
 
 /// Whether the registry takes `command`, an update: `Ok` with its first outcome, `Err` with
@@ -668,5 +762,128 @@ mod tests {
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::Done);
         assert_eq!(*p.outcome("c").unwrap(), Outcome::Done);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The release running keeps, from its start, the enrollment it is on trial in, and outlives
+    /// it past the trial's deadline: also where the enrollment went before its state was read,
+    /// was moved by `serve` meanwhile, was replaced, or was aside at the start of a `serve` that
+    /// could not move it.
+    #[test]
+    fn a_release_started_on_trial_outlives_its_enrollment() {
+        const NAME: &str = "hub::update::tests::a_release_started_on_trial_outlives_its_enrollment";
+        const RELEASE: &str = "VK_TEST_TRIAL_RELEASE";
+        const CASE: &str = "VK_TEST_TRIAL_CASE";
+        if let Some(root) = vk_testchild::child_marker(RELEASE) {
+            return release_on_trial(Path::new(&root), &std::env::var(CASE).unwrap());
+        }
+        // Alone: a copy of the binary is run, which no other child may hold open to write.
+        if vk_testchild::rerun_alone(NAME) {
+            return;
+        }
+        for case in [
+            "removed",
+            "gone",
+            "anew",
+            "replaced",
+            "aside",
+            "adopted",
+            "unadopted",
+        ] {
+            let (root, dir) = temp(&format!("outlived-{case}"));
+            let next = dir.join(trial::RELEASES).join("2".repeat(64));
+            std::fs::copy(std::env::current_exe().unwrap(), &next).unwrap();
+            let p = Persisted {
+                trial: Some(Trial {
+                    next: next.clone(),
+                    ..trial(&dir, 1)
+                }),
+                ..Persisted::default()
+            };
+            p.save(&Dir::open(&dir).unwrap()).unwrap();
+            let mut release = std::process::Command::new(&next);
+            release.args(["--exact", NAME, "--nocapture"]);
+            let output = vk_testchild::mark_child(&mut release, NAME)
+                .env(RELEASE, &root)
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            vk_testchild::ran_alone(NAME, &output);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// [`a_release_started_on_trial_outlives_its_enrollment`], in the release.
+    fn release_on_trial(root: &Path, case: &str) {
+        // SAFETY: `alarm` takes a count and touches no memory.
+        let arm = |secs| unsafe { libc::alarm(secs) };
+        let hub = super::super::dir(root);
+        let aside = root.join("hub.replaced-1");
+        let replace = || {
+            std::fs::rename(&hub, &aside).unwrap();
+            super::super::tests::enrolled_at(&hub);
+        };
+        // The binary that executed it armed the deadline.
+        arm(3600);
+        match case {
+            "gone" => std::fs::remove_dir_all(&hub).unwrap(),
+            "anew" => {
+                std::fs::remove_dir_all(&hub).unwrap();
+                super::super::tests::enrolled_at(&hub);
+            }
+            "replaced" => replace(),
+            "aside" => std::fs::rename(&hub, &aside).unwrap(),
+            _ => {}
+        }
+        // `serve` moves the state of the default store alone.
+        let store = match case {
+            "adopted" | "unadopted" => {
+                let store = crate::cachehome::cache_base().unwrap().join("registry");
+                std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+                std::fs::rename(root, &store).unwrap();
+                store
+            }
+            _ => root.to_path_buf(),
+        };
+        let (hub, aside) = (store.join("hub"), store.join("hub.replaced-1"));
+        if case == "unadopted" {
+            std::fs::rename(&hub, &aside).unwrap();
+        }
+        assert!(matches!(on_start(&store, None, 1), Start::Run));
+        assert_ne!(arm(3600), 0, "no deadline");
+        let opened = Arc::new(Dir::open(&store).unwrap());
+        crate::cachehome::adopt_server_state(&opened, None);
+        let place = super::super::state_dir(&opened);
+        let still = || {
+            assert!(outlive_enrollment(&opened));
+            assert_ne!(arm(3600), 0, "disarmed");
+        };
+        match case {
+            "removed" => {
+                still();
+                std::fs::remove_dir_all(&hub).unwrap();
+            }
+            "aside" => {
+                still();
+                super::super::tests::enrolled_at(&hub);
+            }
+            "adopted" => {
+                assert!(!store.join("hub").exists() && place.path().is_dir());
+                still();
+                std::fs::rename(place.path(), place.path().with_file_name("hub.replaced-1"))
+                    .unwrap();
+                still();
+                super::super::tests::enrolled_at(&place.path());
+            }
+            "unadopted" => {
+                still();
+                std::fs::rename(&aside, &hub).unwrap();
+                still();
+                std::fs::rename(&hub, &aside).unwrap();
+                super::super::tests::enrolled_at(&hub);
+            }
+            _ => {}
+        }
+        assert!(!outlive_enrollment(&opened));
+        assert_eq!(arm(0), 0, "still armed");
     }
 }

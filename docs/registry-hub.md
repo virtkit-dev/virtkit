@@ -362,7 +362,8 @@ old enrollment moved aside and put back if the new one fails. A `join` or `leave
 another under way on the store. A `serve` running unenrolled
 picks up a first enrollment within a minute, and one started later connects at start; after
 `--replace`, restart `serve`. Until then the original link stays with its hub, fails any
-pending update and refuses further updates. It saves state in the directory moved aside
+pending update and refuses further updates; a release on trial is not confirmed while
+`--replace` is at work, and is once a new enrollment that failed put the old one back. It saves state in the directory moved aside
 beside `hub/`. Remove `hub.replaced-<time>` only after the restart.
 
 `vk-registry leave` deletes `hub/`. For the default store this directory normally lives

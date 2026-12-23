@@ -54,6 +54,12 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **A `vk-registry join --replace` during an update's trial decides that update only once it
+  is done.** Meanwhile the hub could have the release confirmed, or the update failed with
+  the deadline to reach the hub dropped, though a failed `join` puts the enrollment back.
+  Now the release waits, and is confirmed if its enrollment is back; it serves on past its
+  deadline, not installed, if the enrollment was replaced or removed. An update a restart
+  interrupted there no longer has the registry refuse every other one.
 - **A `vk-registry join` or `leave` waits for another under way.** Of two `join --replace` at
   once, the second could report success for an enrollment lost once the hub refused the first.
 - **`vk-registry accounts` never makes an accounts database.** Run as a registry starting for

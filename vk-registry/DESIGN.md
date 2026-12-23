@@ -113,7 +113,11 @@ config names another store or the hand-over is from or to a release that knows n
 thing; one that cannot take a directory it was handed does not start. The registry does not
 start a release that would look for its trial elsewhere, its config naming another image
 store by then, and an update whose enrollment was replaced meanwhile fails, leaving the new
-one alone. The hint naming the `migrate-layout` command to run goes by path.
+one alone; a release already on trial, its enrollment replaced or removed, serves on past its
+deadline, uninstalled, until the next start. While neither can be told, as a `join --replace`
+that may yet put the enrollment back is under way, the release is not confirmed and its
+deadline holds. The hint naming the `migrate-layout` command to
+run goes by path.
 
 `serve` ends, with an error naming the path, once the path of either store names another
 directory than the one it serves, or none, for its supervisor to start it again on what is

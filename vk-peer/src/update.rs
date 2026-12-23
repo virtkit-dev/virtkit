@@ -108,6 +108,18 @@ pub fn alarm(deadline: Option<u64>, now: u64) -> bool {
     arm(alarm_secs(deadline, now)) != 0
 }
 
+/// Whether `alarm(2)` is armed: across an exec too, by the binary that executed this one.
+pub fn alarm_armed() -> bool {
+    // SAFETY: a zeroed itimerval is valid, and getitimer only fills it.
+    let left = unsafe {
+        let mut left: libc::itimerval = std::mem::zeroed();
+        // `alarm` sets this timer. A failure leaves `left` zeroed.
+        libc::getitimer(libc::ITIMER_REAL, &mut left);
+        left.it_value
+    };
+    left.tv_sec != 0 || left.tv_usec != 0
+}
+
 /// Arm `alarm(2)` for `secs`, 0 disarming it. An ignored or blocked SIGALRM is inherited across
 /// exec, and would leave no deadline at all, so a non-zero `secs` resets SIGALRM to its default
 /// action, losing any handler of the caller's, and unblocks it in this thread, whose mask an
