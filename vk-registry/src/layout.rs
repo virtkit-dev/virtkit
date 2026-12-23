@@ -199,6 +199,14 @@ pub fn needs_sharded_reader(root: &Path) -> bool {
     }
 }
 
+/// [`needs_sharded_reader`] of the store open on `root`.
+pub(crate) fn needs_sharded_reader_in(root: &Dir) -> bool {
+    match root.at(LAYOUT_FILE).stat() {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Whether a store laid out as `layout` is sharded; an error for one no handle may open.
 pub(crate) fn opens_sharded(root: &Path, layout: Layout) -> Result<bool> {
     match layout {

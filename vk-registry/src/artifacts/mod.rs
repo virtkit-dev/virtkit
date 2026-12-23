@@ -258,6 +258,19 @@ impl Artifacts {
         Self::open_apart(spec, image.shown(), Some(image))
     }
 
+    /// [`Artifacts::open_beside`] on `root`, the directory opened of the artifact store.
+    pub(crate) fn open_in(
+        spec: &ArtifactsSpec,
+        image: &vk_fs::Dir,
+        root: std::sync::Arc<vk_fs::Dir>,
+    ) -> Result<Self> {
+        // Before anything is made in it, by path too, as [`Artifacts::open_beside`]: the
+        // same configuration is refused whether the store is there yet or not.
+        check_roots(image.shown(), &spec.root)?;
+        check_dirs(image, &root)?;
+        Self::over(spec, Store::new_in(root)?)
+    }
+
     fn open_apart(
         spec: &ArtifactsSpec,
         image_root: &Path,
@@ -1031,6 +1044,32 @@ mod tests {
         // Moved into the other since both were opened.
         std::fs::rename(dir.join("elsewhere"), dir.join("moved/in/elsewhere")).unwrap();
         assert!(check_dirs(&held, &elsewhere).is_err());
+    }
+
+    /// An artifact root configured inside the image store is refused though it is a symlink out
+    /// of it, on the directory opened as by path.
+    #[test]
+    fn a_root_configured_in_the_image_store_is_refused_as_opened() {
+        let dir = tmp("configured-inside");
+        let image = Store::new(dir.join("image")).unwrap();
+        std::fs::create_dir(dir.join("apart")).unwrap();
+        let spec = ArtifactsSpec {
+            root: dir.join("image/artifacts"),
+            cap: 1 << 20,
+            ..Default::default()
+        };
+        std::os::unix::fs::symlink(dir.join("apart"), &spec.root).unwrap();
+        let root = std::sync::Arc::new(vk_fs::Dir::open(&spec.root).unwrap());
+        for refused in [
+            Artifacts::open_beside(&spec, &image.root),
+            Artifacts::open_in(&spec, &image.root, root),
+        ] {
+            let Err(e) = refused else {
+                panic!("opened inside the image store")
+            };
+            assert!(format!("{e:#}").contains("overlaps"), "{e:#}");
+        }
+        assert_eq!(std::fs::read_dir(dir.join("apart")).unwrap().count(), 0);
     }
 
     /// A shard removed and made again, by an operator or another process, is not the one whose

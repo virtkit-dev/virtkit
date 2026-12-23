@@ -44,7 +44,7 @@ use crate::cachehome::ServerDir;
 use crate::config::{GcPrefix, HubSettings};
 use crate::{PrefixWindow, ServerState};
 pub use state::Persisted;
-pub use update::{Start, on_start};
+pub use update::{Start, StoreRoot, on_start};
 
 const HUB_DIR: &str = "hub";
 const ENROLLMENT_FILE: &str = "enrollment.json";
@@ -124,7 +124,8 @@ pub(crate) fn check_dir(root: Option<&Arc<Dir>>, path: &Path) -> Result<()> {
     }
 }
 
-/// [`state_dir`] by path, for an update's trial, which goes from one process to the next.
+/// [`state_dir`] by path.
+#[cfg(test)]
 fn dir(root: &Path) -> PathBuf {
     crate::cachehome::server_dir(root, HUB_DIR)
 }
@@ -416,9 +417,9 @@ pub struct Facts {
 pub(crate) struct Link {
     /// Enrollment path. `vk-registry leave` removes it and `join --replace` replaces it.
     dir: ServerDir,
-    /// The link saves state only in this directory, even after a rename.
+    /// The link keeps its state and releases only in this directory, even after a rename.
     opened: Dir,
-    /// The operator's path of it, which an update's trial goes by.
+    /// The operator's path of it, for messages.
     path: PathBuf,
     /// Whether the link has logged this replacement.
     replaced_said: AtomicBool,
@@ -716,7 +717,7 @@ fn open(dir: &ServerDir, state: &Arc<ServerState>, ctx: &Facts) -> Result<Option
     changed |= persisted.fail_interrupted();
     if let Ok(exe) = std::env::current_exe()
         && let Some(installed) =
-            vk_peer::trial::installed_after::<Persisted>(persisted.installed.as_deref(), exe, &path)
+            vk_peer::trial::installed_after::<Persisted>(persisted.installed.as_deref(), exe, &dir)
     {
         persisted.installed = Some(installed);
         changed = true;
@@ -2560,7 +2561,7 @@ mod tests {
             vk_peer::handoff::ENV
         );
         let sha = vk_hub_proto::to_hex(&<sha2::Sha256 as sha2::Digest>::digest(release.as_bytes()));
-        let releases = vk_peer::trial::releases_dir(&dir(&root));
+        let releases = dir(&root).join(vk_peer::trial::RELEASES);
         vk_peer::net::create_dir(&releases).unwrap();
         vk_fs::write_executable(&releases.join(&sha), release.as_bytes(), 0o700).unwrap();
         let exe = root.with_extension("exe");
@@ -3020,7 +3021,12 @@ mod tests {
         });
         p.save(&Dir::open(&hub).unwrap()).unwrap();
         let before = files(&hub);
-        assert!(matches!(on_start(&root, None, 1), Start::Run));
+        let opened = Arc::new(Dir::open(&root).unwrap());
+        let store = update::StoreRoot {
+            path: &root,
+            open: Some(&opened),
+        };
+        assert!(matches!(on_start(store, None, 1), Start::Run));
         assert_eq!(files(&hub), before);
         let link = open_link(&root, HubSettings::default());
         assert!(link.persisted().trial.is_none());

@@ -104,10 +104,11 @@ told by the directory it is and not by a path. The accounts db, its socket, the 
 socket and what `hub/` holds are opened below that directory too when kept in the store, and
 `serve` moves the default store's state out of the directory it goes on to serve. The
 artifact store checks, on the directories opened, that neither store is in the other, and
-syncs the directories its root is in by going up from it. An update's trial and hand-over
-(`hub/releases/`, the check that a release reads the store, the identity of a Unix socket
-handed over) and the hint naming the `migrate-layout` command to run still go by the root's
-path.
+syncs the directories its root is in by going up from it. An update's trial is
+the one in the `hub/` of the store `serve` opened, which it does first, its releases and
+state there wherever that store is moved; a release must read both the stores open and those
+at their paths. The identity of a Unix socket handed over and the hint naming the
+`migrate-layout` command to run still go by path.
 
 `store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
 image or `[artifacts]` store is refused before either is opened, and again as opened, and

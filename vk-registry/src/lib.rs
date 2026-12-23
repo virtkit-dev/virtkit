@@ -4744,11 +4744,32 @@ pub async fn serve(addr: SocketAddr, root: PathBuf) -> Result<()> {
 /// Run the registry from a full [`ServerConfig`] (relay upstreams, listen address,
 /// store root).
 pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
+    // Opened once: the stores whose state is read here are the ones served. One not there yet
+    // is made when the state is built.
+    let open = |path: &Path, given: Option<Arc<vk_fs::Dir>>| match given {
+        Some(dir) => Ok(Some(dir)),
+        None => match vk_fs::Dir::open(path) {
+            Ok(dir) => Ok(Some(Arc::new(dir))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("opening {}", path.display())),
+        },
+    };
+    let root = open(&cfg.root, cfg.root_dir.take());
+    let artifacts = match &cfg.artifacts {
+        Some(a) => open(&a.root, cfg.artifacts_dir.take()),
+        None => Ok(None),
+    };
     // A registry its hub is updating: the release on trial, or the binary it replaces taking
     // its turn, before anything is bound.
     if let hub::Start::Exec(binary, deadline) = hub::on_start(
-        &cfg.root,
-        cfg.artifacts.as_ref().map(|a| a.root.as_path()),
+        hub::StoreRoot {
+            path: &cfg.root,
+            open: root.as_ref().ok().and_then(Option::as_ref),
+        },
+        cfg.artifacts.as_ref().map(|a| hub::StoreRoot {
+            path: &a.root,
+            open: artifacts.as_ref().ok().and_then(Option::as_ref),
+        }),
         vk_peer::now_secs(),
     ) {
         // What a hand-over passed this process goes on to that binary: the sockets, named
@@ -4759,15 +4780,8 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
             .collect();
         return Err(vk_peer::update::exec_with(&binary, deadline, &env));
     }
-    // Opened once: the store whose state is adopted is the one served. One not there yet is
-    // made when the state is built.
-    if cfg.root_dir.is_none() {
-        cfg.root_dir = match vk_fs::Dir::open(&cfg.root) {
-            Ok(dir) => Some(Arc::new(dir)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("opening {}", cfg.root.display())),
-        };
-    }
+    cfg.root_dir = root?;
+    cfg.artifacts_dir = artifacts?;
     // Not in a hand-over, when the registry handing over may still use the state where it is.
     if let Some(root) = &cfg.root_dir
         && std::env::var_os(vk_peer::handoff::ENV).is_none()

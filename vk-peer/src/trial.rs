@@ -27,15 +27,17 @@
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+use vk_fs::{Dir, Held};
 use vk_hub_proto::{Outcome, UpdatePhase, UpdateProgress};
 
 use crate::release_key::Policy;
-use crate::update::{Binary, Download, keep_previous, own_sha256, running_is};
+use crate::update::{Binary, Download, keep_previous_in, own_sha256, running_is_at};
 
 /// How many times a release on trial may be started before the previous binary takes the peer
 /// back.
@@ -50,9 +52,34 @@ const MAX_RELEASE: u64 = 1 << 30;
 /// How long a download may take in all.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Where a peer keeps its releases, under its hub directory `dir`.
-pub fn releases_dir(dir: &Path) -> PathBuf {
-    dir.join("releases")
+/// The directory a peer keeps its releases in, below its hub directory.
+pub const RELEASES: &str = "releases";
+
+/// The release of `trial` below the hub directory `dir`: by its name there, wherever `dir` is
+/// now, as [`Trial::next`] is a path.
+fn release_of(dir: &Dir, trial: &Trial) -> Result<Held> {
+    let name = trial
+        .next
+        .file_name()
+        .with_context(|| format!("{} names no release", trial.next.display()))?;
+    let releases = dir
+        .dir(Path::new(RELEASES))
+        .with_context(|| format!("opening {}", dir.at(RELEASES)))?;
+    Ok(Arc::new(releases).hold(name))
+}
+
+/// Whether this process runs the release of `trial`.
+fn running_release(dir: &Dir, trial: &Trial) -> bool {
+    release_of(dir, trial).is_ok_and(|next| running_is_at(&next))
+}
+
+/// The directory of releases below `dir`, made private to this user if missing.
+fn make_releases(dir: &Dir) -> Result<Arc<Dir>> {
+    let releases = (dir.dir_or_create(Path::new(RELEASES), 0o700))
+        .with_context(|| format!("creating {}", dir.at(RELEASES)))?
+        .into_dir();
+    crate::net::check_private_dir(&releases)?;
+    Ok(Arc::new(releases))
 }
 
 /// An update between its download and its end.
@@ -121,13 +148,14 @@ pub trait Ledger: Sized {
     const SUBCOMMAND: &'static str;
     /// The config table its update settings are in, `allow_downgrade` among them.
     const SETTINGS: &'static str = "[hub]";
-    /// The file the state is in, in the hub directory, there from the start of a trial.
+    /// The file the state is in, in the hub directory, which a trial is recorded in from its
+    /// start.
     const STATE_FILE: &'static str;
 
     /// The state in `dir`, empty when there is none.
-    fn load(dir: &Path) -> Result<Self>;
+    fn load(dir: &Dir) -> Result<Self>;
     /// Write it whole into `dir`.
-    fn save(&self, dir: &Path) -> Result<()>;
+    fn save(&self, dir: &Dir) -> Result<()>;
     /// The trial under way, if any.
     fn trial(&mut self) -> &mut Option<Trial>;
     /// The update in progress, or the last one's end.
@@ -140,8 +168,8 @@ pub trait Ledger: Sized {
 /// Holds a running peer's [`Ledger`].
 pub trait Keeper {
     type Ledger: Ledger;
-    /// The hub directory.
-    fn dir(&self) -> &Path;
+    /// The hub directory, opened.
+    fn dir(&self) -> std::io::Result<Dir>;
     /// The trial recorded now.
     fn trial(&self) -> Option<Trial>;
     /// Change the state with `f` and save it. A failed save leaves memory unchanged,
@@ -185,20 +213,26 @@ pub fn signalled() -> bool {
 /// The release on trial arms its own deadline. A state that cannot be read or written is
 /// logged and the peer runs: what the hub asked must never stop it.
 pub fn on_start<L: Ledger>(dir: &Path, now: u64) -> Start {
-    on_start_admitting::<L>(dir, now, |_| Ok(()))
+    match Dir::open(dir) {
+        Ok(dir) => on_start_admitting::<L>(&dir, now, |_| Ok(())),
+        // No hub directory, no trial.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Start::Run,
+        Err(e) => {
+            let e = anyhow::Error::new(e).context(format!("opening {}", dir.display()));
+            L::log(Event::Unreadable(&e));
+            Start::Run
+        }
+    }
 }
 
-/// [`on_start`], where a release this binary would run or install must pass `admits` as the
-/// peer is now, which may have changed since the update was accepted: one refused is rolled
-/// back, confirmed or not.
+/// [`on_start`] on an open hub directory, where a release this binary would run or install must
+/// pass `admits` as the peer is now, which may have changed since the update was accepted: one
+/// refused is rolled back, confirmed or not.
 pub fn on_start_admitting<L: Ledger>(
-    dir: &Path,
+    dir: &Dir,
     now: u64,
     admits: impl Fn(&Trial) -> Result<(), String>,
 ) -> Start {
-    if !dir.is_dir() {
-        return Start::Run;
-    }
     let mut p = match L::load(dir) {
         Ok(p) => p,
         Err(e) => {
@@ -215,15 +249,12 @@ pub fn on_start_admitting<L: Ledger>(
         return Start::Run;
     };
     // The release itself is running already: nothing is left to refuse.
-    let refused = if running_is(&trial.next) {
-        None
-    } else {
-        admits(&trial).err()
-    };
+    let running = running_release(dir, &trial);
+    let refused = if running { None } else { admits(&trial).err() };
     if trial.passed() && refused.is_none() {
         return finish_install(dir, &mut p, &trial);
     }
-    if running_is(&trial.next) {
+    if running {
         crate::update::alarm(Some(trial.deadline), now);
         return Start::Run;
     }
@@ -240,7 +271,9 @@ pub fn on_start_admitting<L: Ledger>(
     };
     let next = match failed {
         Some(why) => Err(why),
-        None => Binary::open(&trial.next, Some(&trial.sha256)).map_err(|e| format!("{e:#}")),
+        None => release_of(dir, &trial)
+            .and_then(|next| Binary::open_at(&next, Some(&trial.sha256)))
+            .map_err(|e| format!("{e:#}")),
     };
     match next {
         Ok(binary) => {
@@ -278,8 +311,8 @@ pub fn on_start_admitting<L: Ledger>(
 /// Install `trial`'s release, confirmed by the hub but not installed before the peer stopped,
 /// and end the update; then run the release, if this is another binary. An end that could not
 /// be saved leaves the trial to the release, which ends it on its next start or confirmation.
-fn finish_install<L: Ledger>(dir: &Path, p: &mut L, trial: &Trial) -> Start {
-    let installed = install(trial);
+fn finish_install<L: Ledger>(dir: &Dir, p: &mut L, trial: &Trial) -> Start {
+    let installed = install(dir, trial);
     match &installed {
         Ok(()) => end(p, trial, UpdatePhase::Done, Outcome::Done, None),
         Err(e) => end(
@@ -327,41 +360,47 @@ fn finish_install<L: Ledger>(dir: &Path, p: &mut L, trial: &Trial) -> Start {
 pub fn installed_after<L: Ledger>(
     recorded: Option<&Path>,
     exe: PathBuf,
-    dir: &Path,
+    dir: &Dir,
 ) -> Option<PathBuf> {
-    // Told before the file is looked at: a release moved meanwhile, its state not found where
-    // it was, is not found either.
-    let release = is_release::<L>(&exe) || crate::update::under(&exe, dir);
-    (!release && exe.is_file() && recorded != Some(exe.as_path())).then_some(exe)
+    let release = is_release::<L>(&exe) || crate::update::under_dir(&exe, dir);
+    (exe.is_file() && !release && recorded != Some(exe.as_path())).then_some(exe)
 }
 
-/// Whether a hub directory, any of them, keeps `exe` as a release: at `releases/<sha256>`,
-/// with the peer's state beside `releases`. An operator may install a binary at such a path
-/// too, with no such state. A state that cannot be looked at is taken as there.
+/// Whether a hub directory, any of them, keeps `exe` as a release. An operator may install a
+/// binary at such a path too: a hub directory is told by the peer's state in it. One that
+/// cannot be looked at is taken as one.
 fn is_release<L: Ledger>(exe: &Path) -> bool {
-    let named = (exe.file_name().and_then(|n| n.to_str())).is_some_and(vk_hub_proto::valid_sha256);
-    let releases = exe.parent().filter(|dir| dir.ends_with("releases"));
-    let hub = releases.and_then(Path::parent);
-    named
-        && hub.is_some_and(|hub| {
-            !matches!(std::fs::symlink_metadata(hub.join(L::STATE_FILE)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    named_as_release(exe)
+        && exe.parent().and_then(Path::parent).is_none_or(|hub| {
+            // Opened first, so that one moved meanwhile is not taken as without a state.
+            let state = Dir::open(hub).map(|hub| hub.at(L::STATE_FILE).stat());
+            !matches!(state, Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound)
         })
+}
+
+/// Whether `exe` is named as a hub directory names a release: `releases/<sha256>`.
+fn named_as_release(exe: &Path) -> bool {
+    let name = exe.file_name().and_then(|n| n.to_str());
+    name.is_some_and(vk_hub_proto::valid_sha256)
+        && (exe.parent()).is_some_and(|dir| dir.file_name() == Some(RELEASES.as_ref()))
 }
 
 /// Keep only the releases named in `keep` under `dir`: the one installed and the one before
 /// it, or after a rollback the one running.
-fn prune(dir: &Path, keep: &[&str]) {
-    let Ok(entries) = std::fs::read_dir(releases_dir(dir)) else {
+fn prune(dir: &Dir, keep: &[&str]) {
+    let Ok(releases) = dir.dir(Path::new(RELEASES)) else {
+        return;
+    };
+    let Ok(entries) = releases.entries() else {
         return;
     };
     for entry in entries.flatten() {
         if !keep
             .iter()
-            .any(|k| entry.file_name().as_encoded_bytes() == k.as_bytes())
+            .any(|k| entry.name().as_encoded_bytes() == k.as_bytes())
         {
             // Best effort: a release left over costs only space, and the next prune retries.
-            let _ = std::fs::remove_file(entry.path());
+            let _ = releases.at(entry.name()).unlink();
         }
     }
 }
@@ -385,8 +424,9 @@ fn end<L: Ledger>(
     p.set_outcome(&trial.command, outcome);
 }
 
-/// Install the release over `trial.exe`, unless another binary replaced it meanwhile.
-fn install(trial: &Trial) -> Result<()> {
+/// Install `trial`'s release, below `dir`, over `trial.exe`, unless another binary replaced it
+/// meanwhile.
+fn install(dir: &Dir, trial: &Trial) -> Result<()> {
     let meta = std::fs::metadata(&trial.exe)
         .with_context(|| format!("reading {}", trial.exe.display()))?;
     if crate::update::hash_file(&trial.exe).ok().as_deref() == Some(trial.sha256.as_str()) {
@@ -400,12 +440,13 @@ fn install(trial: &Trial) -> Result<()> {
         ));
     }
     let mode = (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777) | 0o100;
-    crate::update::copy_published(&trial.next, &trial.exe, mode, Some(&trial.sha256))
+    let next = release_of(dir, trial)?;
+    crate::update::copy_from(&next, &trial.exe, mode, Some(&trial.sha256))
 }
 
 /// Whether the peer may install over the installed binary `installed`: recorded, a file
 /// outside `dir`, in a directory this user can write, since the release is renamed into it.
-fn can_replace<L: Ledger>(installed: Option<&Path>, dir: &Path) -> Result<(), String> {
+fn can_replace<L: Ledger>(installed: Option<&Path>, dir: &Dir) -> Result<(), String> {
     let (program, peer) = (L::PROGRAM, L::PEER);
     let exe = installed.ok_or_else(|| {
         format!(
@@ -416,7 +457,7 @@ fn can_replace<L: Ledger>(installed: Option<&Path>, dir: &Path) -> Result<(), St
     if !exe.is_file() {
         return Err(format!("{} is gone", exe.display()));
     }
-    if is_release::<L>(exe) || crate::update::under(exe, dir) {
+    if is_release::<L>(exe) || crate::update::under_dir(exe, dir) {
         return Err(format!(
             "{} is inside the {peer}'s hub directory; run {program} from its installed path",
             exe.display()
@@ -520,7 +561,7 @@ pub fn check<L: Ledger>(
     allow_downgrade: bool,
     policy: &Policy,
     installed: Option<&Path>,
-    dir: &Path,
+    dir: &Dir,
 ) -> Result<Outcome, String> {
     if !vk_hub_proto::valid_sha256(asked.sha256) {
         return Err(format!("{:?} is not a sha256", asked.sha256));
@@ -544,18 +585,20 @@ pub fn check<L: Ledger>(
 /// peer's program, and keep the running binary beside it. Return command `command`'s trial
 /// over `installed`, at its first start with no deadline yet, and the release opened to execute.
 pub async fn stage<L: Ledger>(
-    dir: &Path,
+    dir: &Dir,
     fetch: &Download<'_>,
     command: &str,
     version: &str,
     installed: Option<PathBuf>,
 ) -> Result<(Trial, Binary)> {
-    let releases = releases_dir(dir);
-    crate::net::create_dir(&releases)?;
-    crate::update::sweep_partial(&releases);
-    let next = releases.join(fetch.sha256);
-    if !next.is_file() {
-        tokio::time::timeout(DOWNLOAD_TIMEOUT, crate::update::download(fetch, &next))
+    let releases = make_releases(dir)?;
+    crate::update::sweep_partial_in(&releases);
+    let next = releases.hold(fetch.sha256.as_ref());
+    if !next
+        .is_file()
+        .with_context(|| format!("looking at {}", next.display()))?
+    {
+        tokio::time::timeout(DOWNLOAD_TIMEOUT, crate::update::download_at(fetch, &next))
             .await
             .map_err(|_| anyhow!("the download took longer than {DOWNLOAD_TIMEOUT:?}"))??;
     }
@@ -565,7 +608,7 @@ pub async fn stage<L: Ledger>(
         version.to_string(),
     );
     tokio::task::spawn_blocking(move || {
-        check_release::<L>(&releases, next, sha256, command, version, installed)
+        check_release::<L>(&next, sha256, command, version, installed)
     })
     .await
     .context("checking the release")?
@@ -574,7 +617,7 @@ pub async fn stage<L: Ledger>(
 /// Blocking [`stage`] for a local release at `from`. Copy into `dir`'s releases,
 /// replacing any existing copy and verifying `sha256`, instead of downloading.
 pub fn stage_file<L: Ledger>(
-    dir: &Path,
+    dir: &Dir,
     from: &Path,
     sha256: &str,
     command: &str,
@@ -584,15 +627,13 @@ pub fn stage_file<L: Ledger>(
     if !vk_hub_proto::valid_sha256(sha256) {
         return Err(anyhow!("{sha256:?} is not a sha256"));
     }
-    let releases = releases_dir(dir);
-    crate::net::create_dir(&releases)?;
-    crate::update::sweep_partial(&releases);
-    let next = releases.join(sha256);
+    let releases = make_releases(dir)?;
+    crate::update::sweep_partial_in(&releases);
+    let next = releases.hold(sha256.as_ref());
     // Copied every time: checking a copy already there costs a full hash, as much as copying.
-    crate::update::copy_published(from, &next, 0o700, Some(sha256))?;
+    crate::update::copy_published_at(from, &next, 0o700, Some(sha256))?;
     check_release::<L>(
-        &releases,
-        next,
+        &next,
         sha256.to_string(),
         command.to_string(),
         version.to_string(),
@@ -600,21 +641,20 @@ pub fn stage_file<L: Ledger>(
     )
 }
 
-/// Command `command`'s trial of `next`, the release staged in `releases`, over `installed`,
-/// and `next` opened to execute: once it hashes to `sha256` and says it is `version` of the
-/// program, and the running binary is kept beside it.
+/// Command `command`'s trial of `next`, the release staged, over `installed`, and `next` opened
+/// to execute: once it hashes to `sha256` and says it is `version` of the program, and the
+/// running binary is kept beside it.
 fn check_release<L: Ledger>(
-    releases: &Path,
-    next: PathBuf,
+    next: &Held,
     sha256: String,
     command: String,
     version: String,
     installed: Option<PathBuf>,
 ) -> Result<(Trial, Binary)> {
-    let binary = Binary::open(&next, Some(&sha256))?;
+    let binary = Binary::open_at(next, Some(&sha256))?;
     vk_selfupdate::smoke_test_file(L::PROGRAM, binary.file(), binary.path(), &version)?;
     let own = own_sha256().context("reading the running binary")?;
-    keep_previous(releases, &own)?;
+    keep_previous_in(next.dir(), &own)?;
     let exe = installed.with_context(|| format!("the installed {} is not known", L::PROGRAM))?;
     let meta = std::fs::metadata(&exe).with_context(|| format!("reading {}", exe.display()))?;
     let trial = Trial {
@@ -623,7 +663,7 @@ fn check_release<L: Ledger>(
         sha256,
         exe,
         exe_id: (meta.dev(), meta.ino()),
-        next,
+        next: next.dir().shown().join(next.name()),
         previous: own,
         attempts: 1,
         deadline: 0,
@@ -659,29 +699,37 @@ pub fn failed<K: Keeper>(
         p.trial().take_if(|t| t.command == command)
     })?;
     if let Some(trial) = undone {
-        prune(keeper.dir(), &[&trial.previous]);
+        // Best effort: the next update prunes what is left.
+        if let Ok(dir) = keeper.dir() {
+            prune(&dir, &[&trial.previous]);
+        }
     }
     Ok(())
 }
 
 /// Return the recorded trial if this binary is its release, wherever it runs.
 pub fn on_trial<K: Keeper>(keeper: &K) -> Option<Trial> {
-    keeper
-        .trial()
-        .filter(|t| running_is(&t.next) || own_sha256().as_deref() == Some(t.sha256.as_str()))
+    keeper.trial().filter(|t| {
+        keeper.dir().is_ok_and(|dir| running_release(&dir, t))
+            || own_sha256().as_deref() == Some(t.sha256.as_str())
+    })
 }
 
 /// The release on trial reached the hub: record that it passed, install it over the installed
 /// binary and report the update done. Only the trial's release confirms ([`on_trial`]). Retry
 /// installation and completion if a confirmed trial's end could not be saved.
 pub fn confirm<K: Keeper>(keeper: &K) {
-    if let Some(trial) = on_trial(keeper) {
-        finish(keeper, &trial);
+    let Some(trial) = on_trial(keeper) else {
+        return;
+    };
+    match keeper.dir().context("opening the hub directory") {
+        Ok(dir) => finish(keeper, &dir, &trial),
+        Err(e) => K::Ledger::log(Event::ConfirmFailed(&e)),
     }
 }
 
 /// [`confirm`] `trial`, which this binary runs.
-fn finish<K: Keeper>(keeper: &K, trial: &Trial) {
+fn finish<K: Keeper>(keeper: &K, dir: &Dir, trial: &Trial) {
     // Confirmed before it is installed: a peer stopped in between installs it on its next
     // start, rather than taking the installed binary for the previous one.
     if !trial.passed()
@@ -691,7 +739,7 @@ fn finish<K: Keeper>(keeper: &K, trial: &Trial) {
         return;
     }
     crate::update::alarm(None, 0);
-    let installed = install(trial);
+    let installed = install(dir, trial);
     let result = keeper.change(|p| match &installed {
         Ok(()) => end(p, trial, UpdatePhase::Done, Outcome::Done, None),
         Err(e) => end(
@@ -706,7 +754,7 @@ fn finish<K: Keeper>(keeper: &K, trial: &Trial) {
     });
     match (installed, result) {
         (Ok(()), Ok(())) => {
-            prune(keeper.dir(), &[&trial.sha256, &trial.previous]);
+            prune(dir, &[&trial.sha256, &trial.previous]);
             K::Ledger::log(Event::Installed {
                 version: &trial.version,
                 path: &trial.exe,
@@ -747,21 +795,20 @@ mod tests {
         const SUBCOMMAND: &'static str = "run";
         const STATE_FILE: &'static str = "state.json";
 
-        fn load(dir: &Path) -> Result<Self> {
-            match std::fs::read(dir.join("state.json")) {
+        fn load(dir: &Dir) -> Result<Self> {
+            match dir.at("state.json").read() {
                 Ok(b) => Ok(serde_json::from_slice(&b)?),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Fake::default()),
                 Err(e) => Err(e.into()),
             }
         }
-        fn save(&self, dir: &Path) -> Result<()> {
-            if dir.join("fail-saves").exists() {
+        fn save(&self, dir: &Dir) -> Result<()> {
+            use std::os::fd::AsFd;
+            if dir.at("fail-saves").exists()? {
                 return Err(anyhow!("the disk is full"));
             }
-            Ok(std::fs::write(
-                dir.join("state.json"),
-                serde_json::to_vec(self)?,
-            )?)
+            let bytes = serde_json::to_vec(self)?;
+            vk_fs::write_atomic_durable_in(dir.as_fd(), "state.json".as_ref(), &bytes, 0o600)
         }
         fn trial(&mut self) -> &mut Option<Trial> {
             &mut self.trial
@@ -801,8 +848,8 @@ mod tests {
 
     impl Keeper for Kept {
         type Ledger = Fake;
-        fn dir(&self) -> &Path {
-            &self.dir
+        fn dir(&self) -> std::io::Result<Dir> {
+            Dir::open(&self.dir)
         }
         fn trial(&self) -> Option<Trial> {
             self.state.lock().unwrap().trial.clone()
@@ -819,10 +866,18 @@ mod tests {
             let mut p = self.state.lock().unwrap();
             let mut next = p.clone();
             let out = f(&mut next);
-            next.save(&self.dir)?;
+            next.save(&open(&self.dir))?;
             *p = next;
             Ok(out)
         }
+    }
+
+    fn open(dir: &Path) -> Dir {
+        Dir::open(dir).unwrap()
+    }
+
+    fn releases_dir(dir: &Path) -> PathBuf {
+        dir.join(RELEASES)
     }
 
     fn temp(tag: &str) -> PathBuf {
@@ -859,7 +914,7 @@ mod tests {
         let sha256 = crate::update::hash_file(&from).unwrap();
         let next = releases.join(&sha256);
         let refused = |sha256: &str| {
-            stage_file::<Fake>(&dir, &from, sha256, "c1", "9.9.9", None)
+            stage_file::<Fake>(&open(&dir), &from, sha256, "c1", "9.9.9", None)
                 .err()
                 .expect("refused")
         };
@@ -930,12 +985,12 @@ mod tests {
                 trial: Some(trial("c", &dir, attempts, deadline)),
                 ..Fake::default()
             };
-            p.save(&dir).unwrap();
+            p.save(&open(&dir)).unwrap();
             for release in ["0", "1", "2"] {
                 std::fs::write(releases_dir(&dir).join(release.repeat(64)), b"r").unwrap();
             }
             assert!(matches!(on_start::<Fake>(&dir, 1), Start::Run), "{tag}");
-            let p = Fake::load(&dir).unwrap();
+            let p = Fake::load(&open(&dir)).unwrap();
             assert!(p.trial.is_none(), "{tag}");
             assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
             assert!(matches!(p.outcome("c"), Some(Outcome::Failed { .. })));
@@ -964,12 +1019,12 @@ mod tests {
             }),
             ..Fake::default()
         };
-        p.save(&dir).unwrap();
+        p.save(&open(&dir)).unwrap();
         let Start::Exec(binary, deadline) = on_start::<Fake>(&dir, 1) else {
             panic!("the release is not started again");
         };
         assert_eq!((binary.path(), deadline), (next.as_path(), Some(LATER)));
-        assert_eq!(Fake::load(&dir).unwrap().trial.unwrap().attempts, 2);
+        assert_eq!(Fake::load(&open(&dir)).unwrap().trial.unwrap().attempts, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -993,11 +1048,11 @@ mod tests {
                 }),
                 ..Fake::default()
             };
-            p.save(&dir).unwrap();
+            p.save(&open(&dir)).unwrap();
             let refuse = |t: &Trial| Err(format!("{} cannot read the store", t.version));
-            let started = on_start_admitting::<Fake>(&dir, 1, refuse);
+            let started = on_start_admitting::<Fake>(&open(&dir), 1, refuse);
             assert!(matches!(started, Start::Run), "{confirmed}");
-            let p = Fake::load(&dir).unwrap();
+            let p = Fake::load(&open(&dir)).unwrap();
             assert!(p.trial.is_none(), "{confirmed}");
             assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
             let Some(Outcome::Failed { message }) = p.outcome("c") else {
@@ -1022,9 +1077,9 @@ mod tests {
             }),
             ..Fake::default()
         };
-        p.save(&dir).unwrap();
+        p.save(&open(&dir)).unwrap();
         assert!(matches!(on_start::<Fake>(&dir, 1), Start::Run));
-        let p = Fake::load(&dir).unwrap();
+        let p = Fake::load(&open(&dir)).unwrap();
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1051,13 +1106,13 @@ mod tests {
             }),
             ..Fake::default()
         };
-        p.save(&dir).unwrap();
+        p.save(&open(&dir)).unwrap();
         let Start::Exec(binary, deadline) = on_start::<Fake>(&dir, 1) else {
             panic!("the installed release is not run");
         };
         assert_eq!((binary.path(), deadline), (exe.as_path(), None));
         assert_eq!(crate::update::hash_file(&exe).unwrap(), sha);
-        let p = Fake::load(&dir).unwrap();
+        let p = Fake::load(&open(&dir)).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::Done);
         assert_eq!(p.outcome("c"), Some(&Outcome::Done));
@@ -1082,10 +1137,10 @@ mod tests {
             }),
             ..Fake::default()
         };
-        p.save(&dir).unwrap();
+        p.save(&open(&dir)).unwrap();
         assert!(matches!(on_start::<Fake>(&dir, 1), Start::Run));
         assert_eq!(std::fs::read(&exe).unwrap(), b"someone else's");
-        let p = Fake::load(&dir).unwrap();
+        let p = Fake::load(&open(&dir)).unwrap();
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::Failed);
         assert!(matches!(p.outcome("c"), Some(Outcome::Failed { .. })));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1120,7 +1175,7 @@ mod tests {
         failed(&keeper, "other", "9.9.9", &"0".repeat(64), "no").unwrap();
         assert!(keeper.trial().is_some());
         failed(&keeper, "c", "9.9.9", &"0".repeat(64), "exec failed").unwrap();
-        let p = Fake::load(&dir).unwrap();
+        let p = Fake::load(&open(&dir)).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::Failed);
         assert!(matches!(p.outcome("c"), Some(Outcome::Failed { .. })));
@@ -1164,7 +1219,7 @@ mod tests {
             },
         );
         confirm(&keeper);
-        let p = Fake::load(&dir).unwrap();
+        let p = Fake::load(&open(&dir)).unwrap();
         assert!(p.trial.is_none());
         assert!(matches!(p.outcome("c"), Some(Outcome::Failed { .. })));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1183,46 +1238,49 @@ mod tests {
             std::fs::write(f, b"bin").unwrap();
         }
         assert_eq!(
-            installed_after::<Fake>(None, installed.clone(), &dir),
+            installed_after::<Fake>(None, installed.clone(), &open(&dir)),
             Some(installed.clone())
         );
         assert_eq!(
-            installed_after::<Fake>(Some(&installed), installed.clone(), &dir),
+            installed_after::<Fake>(Some(&installed), installed.clone(), &open(&dir)),
             None
         );
         assert_eq!(
-            installed_after::<Fake>(Some(&installed), release.clone(), &dir),
+            installed_after::<Fake>(Some(&installed), release.clone(), &open(&dir)),
             None
         );
         assert_eq!(
-            installed_after::<Fake>(None, root.join("absent"), &dir),
+            installed_after::<Fake>(None, root.join("absent"), &open(&dir)),
             None
         );
-
         // Nor is one run from an enrollment moved aside, wherever another is made.
         let aside = root.join("elsewhere/hub.replaced-1");
+        std::fs::create_dir_all(releases_dir(&aside)).unwrap();
         let moved = releases_dir(&aside).join("0".repeat(64));
+        std::fs::write(&moved, b"bin").unwrap();
+        Fake::default().save(&open(&aside)).unwrap();
+        assert_eq!(
+            installed_after::<Fake>(None, moved.clone(), &open(&dir)),
+            None
+        );
+        assert!(can_replace::<Fake>(Some(&moved), &open(&dir)).is_err());
+
         // One an operator installed at such a path is the installed one, whatever was before.
         let own = releases_dir(&root.join("opt")).join("0".repeat(64));
-        for f in [&moved, &own] {
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, b"bin").unwrap();
-        }
-        Fake::default().save(&aside).unwrap();
-        assert_eq!(installed_after::<Fake>(None, moved.clone(), &dir), None);
-        assert!(can_replace::<Fake>(Some(&moved), &dir).is_err());
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, b"bin").unwrap();
         for before in [None, Some(installed.as_path())] {
             assert_eq!(
-                installed_after::<Fake>(before, own.clone(), &dir),
+                installed_after::<Fake>(before, own.clone(), &open(&dir)),
                 Some(own.clone())
             );
         }
-        can_replace::<Fake>(Some(&own), &dir).unwrap();
+        can_replace::<Fake>(Some(&own), &open(&dir)).unwrap();
 
-        let unknown = can_replace::<Fake>(None, &dir).unwrap_err();
+        let unknown = can_replace::<Fake>(None, &open(&dir)).unwrap_err();
         assert!(unknown.contains("restart vk-fake run"), "{unknown}");
-        assert!(can_replace::<Fake>(Some(&release), &dir).is_err());
-        can_replace::<Fake>(Some(&installed), &dir).unwrap();
+        assert!(can_replace::<Fake>(Some(&release), &open(&dir)).is_err());
+        can_replace::<Fake>(Some(&installed), &open(&dir)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1265,13 +1323,13 @@ mod tests {
         );
         // The confirmation is saved, the end not.
         keeper.saves.store(1, Ordering::SeqCst);
-        finish(&keeper, &t);
+        finish(&keeper, &open(&dir), &t);
         let kept = keeper.trial().unwrap();
         assert!(kept.confirmed);
         assert_eq!(crate::update::hash_file(&t.exe).unwrap(), t.sha256);
         keeper.saves.store(usize::MAX, Ordering::SeqCst);
-        finish(&keeper, &kept);
-        let p = Fake::load(&dir).unwrap();
+        finish(&keeper, &open(&dir), &kept);
+        let p = Fake::load(&open(&dir)).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::Done);
         assert_eq!(p.outcome("c"), Some(&Outcome::Done));
@@ -1291,7 +1349,7 @@ mod tests {
             },
         );
         keeper.saves.store(0, Ordering::SeqCst);
-        finish(&keeper, &t);
+        finish(&keeper, &open(&dir), &t);
         assert!(!keeper.trial().unwrap().confirmed);
         assert_eq!(std::fs::read(&t.exe).unwrap(), b"previous");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1322,13 +1380,13 @@ mod tests {
             trial: Some(resaved),
             ..Fake::default()
         };
-        p.save(&dir).unwrap();
+        p.save(&open(&dir)).unwrap();
         let Start::Exec(binary, None) = on_start::<Fake>(&dir, now) else {
             panic!("the passed release is not installed and run");
         };
         assert_eq!(binary.path(), t.exe.as_path());
         assert_eq!(crate::update::hash_file(&t.exe).unwrap(), t.sha256);
-        let p = Fake::load(&dir).unwrap();
+        let p = Fake::load(&open(&dir)).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::Done);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1347,17 +1405,17 @@ mod tests {
             trial: Some(t.clone()),
             ..Fake::default()
         };
-        p.save(&dir).unwrap();
+        p.save(&open(&dir)).unwrap();
         std::fs::write(dir.join("fail-saves"), b"").unwrap();
         let Start::Exec(binary, None) = on_start::<Fake>(&dir, 1) else {
             panic!("the installed release is not run");
         };
         assert_eq!(binary.path(), t.exe.as_path());
         assert_eq!(crate::update::hash_file(&t.exe).unwrap(), t.sha256);
-        assert!(Fake::load(&dir).unwrap().trial.is_some());
+        assert!(Fake::load(&open(&dir)).unwrap().trial.is_some());
         std::fs::remove_file(dir.join("fail-saves")).unwrap();
         assert!(matches!(on_start::<Fake>(&dir, 1), Start::Exec(_, None)));
-        let p = Fake::load(&dir).unwrap();
+        let p = Fake::load(&open(&dir)).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.outcome("c"), Some(&Outcome::Done));
         let _ = std::fs::remove_dir_all(&dir);

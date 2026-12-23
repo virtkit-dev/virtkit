@@ -36,6 +36,7 @@
 //! The state is a file of its own, `update/state.json`, read before the database is opened: the
 //! previous binary decides whether to hand over before anything else.
 
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -133,22 +134,21 @@ pub struct Requested {
 
 impl State {
     fn load_from(dir: &Path) -> Result<Self> {
-        let path = dir.join(STATE_FILE);
-        match vk_peer::net::read_nofollow(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("parsing {}", path.display())),
-            Err(e) if vk_peer::net::is_not_found(&e) => Ok(State::default()),
-            Err(e) => Err(e),
+        match vk_fs::Dir::open(dir) {
+            Ok(dir) => Ledger::load(&dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+            Err(e) => Err(e).with_context(|| format!("opening {}", dir.display())),
         }
     }
 
     fn save_to(&self, dir: &Path) -> Result<()> {
         vk_peer::net::create_dir(dir)?;
-        let path = dir.join(STATE_FILE);
-        let bytes = serde_json::to_vec_pretty(self).context("encoding the update state")?;
-        vk_fs::write_atomic_durable(&path, &bytes, 0o600)
-            .with_context(|| format!("writing {}", path.display()))
+        self.save(&open_dir(dir)?)
     }
+}
+
+fn open_dir(dir: &Path) -> Result<vk_fs::Dir> {
+    vk_fs::Dir::open(dir).with_context(|| format!("opening {}", dir.display()))
 }
 
 impl Ledger for State {
@@ -158,12 +158,19 @@ impl Ledger for State {
     const SETTINGS: &'static str = "[update]";
     const STATE_FILE: &'static str = STATE_FILE;
 
-    fn load(dir: &Path) -> Result<Self> {
-        Self::load_from(dir)
+    fn load(dir: &vk_fs::Dir) -> Result<Self> {
+        let at = dir.at(STATE_FILE);
+        match vk_peer::net::read_at(&at) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("parsing {at}")),
+            Err(e) if vk_peer::net::is_not_found(&e) => Ok(State::default()),
+            Err(e) => Err(e),
+        }
     }
 
-    fn save(&self, dir: &Path) -> Result<()> {
-        self.save_to(dir)
+    fn save(&self, dir: &vk_fs::Dir) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).context("encoding the update state")?;
+        vk_fs::write_atomic_durable_in(dir.as_fd(), STATE_FILE.as_ref(), &bytes, 0o600)
+            .with_context(|| format!("writing {}", dir.at(STATE_FILE)))
     }
 
     fn trial(&mut self) -> &mut Option<Trial> {
@@ -334,8 +341,8 @@ pub struct SelfUpdate {
 impl Keeper for SelfUpdate {
     type Ledger = State;
 
-    fn dir(&self) -> &Path {
-        &self.dir
+    fn dir(&self) -> std::io::Result<vk_fs::Dir> {
+        vk_fs::Dir::open(&self.dir)
     }
 
     fn trial(&self) -> Option<Trial> {
@@ -403,8 +410,11 @@ impl SelfUpdate {
             )?;
         }
         if let Ok(exe) = std::fs::read_link("/proc/self/exe")
-            && let Some(installed) =
-                trial::installed_after::<State>(update.state().installed.as_deref(), exe, dir)
+            && let Some(installed) = trial::installed_after::<State>(
+                update.state().installed.as_deref(),
+                exe,
+                &open_dir(dir)?,
+            )
         {
             update.change(|s| s.installed = Some(installed))?;
         }
@@ -494,7 +504,7 @@ pub fn check_policy(hub: &Hub, release: &Release) -> Result<()> {
         update.config.allow_downgrade,
         &update.config.policy,
         update.state().installed.as_deref(),
-        &update.dir,
+        &open_dir(&update.dir)?,
     )
     .map_err(|why| anyhow!("{why}"))?;
     if outcome == Outcome::Done {
@@ -779,7 +789,7 @@ fn begin(
         let from = crate::releases::path(hub.releases_dir()?, &release.sha256);
         let installed = update.state().installed.clone();
         let (trial, binary) = trial::stage_file::<State>(
-            &update.dir,
+            &open_dir(&update.dir)?,
             &from,
             &release.sha256,
             &id,

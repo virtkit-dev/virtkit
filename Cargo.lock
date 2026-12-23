@@ -4363,6 +4363,7 @@ dependencies = [
  "vk-fs",
  "vk-hub-proto",
  "vk-selfupdate",
+ "vk-testchild",
  "vk-tls",
 ]
 

@@ -39,18 +39,48 @@ pub use vk_peer::trial::Start;
 
 use super::Link;
 use super::state::Persisted;
+use crate::cachehome::ServerDir;
 use crate::handover::{self, Shape};
 
+/// A store `serve` is about to open: its configured path, and the directory it opened there or
+/// was handed, `None` when there is none yet.
+#[derive(Clone, Copy)]
+pub struct StoreRoot<'a> {
+    pub path: &'a Path,
+    pub open: Option<&'a Arc<Dir>>,
+}
+
+impl StoreRoot<'_> {
+    /// Whether it may be sharded: as open, which a release handed the directory serves, or at
+    /// its path, which one that takes none opens.
+    fn sharded(&self) -> bool {
+        self.open
+            .is_some_and(|d| crate::layout::needs_sharded_reader_in(d))
+            || crate::layout::needs_sharded_reader(self.path)
+    }
+}
+
 /// The previous binary's part in a trial, run by `serve` before anything else
-/// ([`trial::on_start`]). The release must still read the stores the configuration names
-/// now, the image store at `root` and the artifact store at `artifacts`, or it is rolled back.
+/// ([`trial::on_start`]), on what the image store it is about to serve keeps for its hub. The
+/// release must still read both stores, or it is rolled back.
 ///
 /// Ignore trials from another enrollment. Older releases could write them into the
 /// new enrollment after `join --replace`.
-pub fn on_start(root: &Path, artifacts: Option<&Path>, now: u64) -> Start {
-    let dir = super::dir(root);
-    if let Ok(dir) = Dir::open(&dir)
-        && let (Ok(enrollment), Ok(p)) = (super::read_enrollment(&dir), Persisted::load_state(&dir))
+pub fn on_start(image: StoreRoot<'_>, artifacts: Option<StoreRoot<'_>>, now: u64) -> Start {
+    // No store yet: no trial, but for the default one's, kept outside it.
+    let place = match image.open {
+        Some(dir) => super::state_dir(dir),
+        None => ServerDir::Outside(crate::cachehome::server_dir(image.path, super::HUB_DIR)),
+    };
+    let dir = match super::open_dir(&place) {
+        Ok(dir) => dir,
+        Err(e) if vk_peer::net::is_not_found(&e) => return Start::Run,
+        Err(e) => {
+            eprintln!("vk-registry: hub: {e:#}");
+            return Start::Run;
+        }
+    };
+    if let (Ok(enrollment), Ok(p)) = (super::read_enrollment(&dir), Persisted::load_state(&dir))
         && p.trial.is_some()
         && p.issuer
             .is_some_and(|(hub, id)| hub != enrollment.hub || id != enrollment.registry_id)
@@ -58,40 +88,47 @@ pub fn on_start(root: &Path, artifacts: Option<&Path>, now: u64) -> Start {
         eprintln!("vk-registry: hub: an update of the enrollment replaced is dropped");
         return Start::Run;
     }
-    let roots = || std::iter::once(root).chain(artifacts).map(|r| (r, false));
+    let stores = || {
+        std::iter::once(image)
+            .chain(artifacts)
+            .map(|s| (s.path, s.sharded()))
+    };
     trial::on_start_admitting::<Persisted>(&dir, now, |t| {
-        reads_stores(roots(), &t.version, &t.sha256)
+        reads_stores(stores(), &t.version, &t.sha256)
     })
 }
 
 /// Whether the release `version`, hashing to `sha256`, reads the stores the config file names
 /// now: the release it is handed over to reads the file again, which may have been changed
-/// since `serve` read it.
+/// since `serve` read it. With no config file, the stores now at the paths of those served.
 fn reads_configured(link: &Link, version: &str, sha256: &str) -> Result<(), String> {
-    let Some(source) = &link.ctx.config else {
-        return Ok(());
+    let (root, artifacts) = match &link.ctx.config {
+        Some(source) => source
+            .stores()
+            .map_err(|e| format!("reading {} again: {e:#}", source.file.display()))?,
+        None => {
+            let store = &link.state.store;
+            (
+                store.root.shown().to_path_buf(),
+                store.artifacts().map(|a| a.root().to_path_buf()),
+            )
+        }
     };
-    let (root, artifacts) = source
-        .stores()
-        .map_err(|e| format!("reading {} again: {e:#}", source.file.display()))?;
     let roots = std::iter::once(&root)
         .chain(&artifacts)
-        .map(|r| (r.as_path(), false));
+        .map(|r| (r.as_path(), crate::layout::needs_sharded_reader(r)));
     reads_stores(roots, version, sha256)
 }
 
 /// Whether the release `version`, hashing to `sha256`, reads the stores at `roots`, each with
-/// whether this registry serves it sharded: one that is, or may be, needs a release of
+/// whether it is, or may be, sharded: such a one needs a release of
 /// [`crate::layout::SHARDED_SINCE`] or later.
 fn reads_stores<'a>(
     roots: impl IntoIterator<Item = (&'a Path, bool)>,
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
-    let sharded = roots
-        .into_iter()
-        .find(|(root, open)| *open || crate::layout::needs_sharded_reader(root));
-    match sharded {
+    match roots.into_iter().find(|(_, sharded)| *sharded) {
         Some((root, _)) => trial::check_floor(
             "vk-registry",
             version,
@@ -106,8 +143,8 @@ fn reads_stores<'a>(
 impl Keeper for Link {
     type Ledger = Persisted;
 
-    fn dir(&self) -> &Path {
-        &self.path
+    fn dir(&self) -> std::io::Result<Dir> {
+        self.opened.try_clone()
     }
 
     fn trial(&self) -> Option<Trial> {
@@ -193,7 +230,7 @@ pub(super) fn accept(link: &Link, command: &Command) -> Result<Outcome, String> 
         link.ctx.settings.allow_downgrade,
         &link.policy,
         link.persisted().installed.as_deref(),
-        &link.path,
+        &link.opened,
     )?;
     if outcome == Outcome::Accepted {
         link.in_place().map_err(|e| format!("{e:#}"))?;
@@ -259,7 +296,7 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
     let installed = link.persisted().installed.clone();
     link.in_place()?;
     let staged =
-        trial::stage::<Persisted>(&link.path, &fetch, &command.id, version, installed).await;
+        trial::stage::<Persisted>(&link.opened, &fetch, &command.id, version, installed).await;
     // Report replacement first because it can explain a staging failure.
     link.in_place()?;
     let (trial, binary) = staged?;
@@ -343,6 +380,23 @@ mod tests {
 
     use super::*;
 
+    /// [`super::on_start`] as `serve` runs it on the stores at `root` and `artifacts`.
+    fn on_start(root: &Path, artifacts: Option<&Path>, now: u64) -> Start {
+        let open = |p: &Path| Dir::open(p).ok().map(Arc::new);
+        let (image, artifact) = (open(root), artifacts.and_then(open));
+        super::on_start(
+            StoreRoot {
+                path: root,
+                open: image.as_ref(),
+            },
+            artifacts.map(|path| StoreRoot {
+                path,
+                open: artifact.as_ref(),
+            }),
+            now,
+        )
+    }
+
     /// A distant deadline distinct from the passed marker.
     const LATER: u64 = 1 << 40;
 
@@ -351,7 +405,7 @@ mod tests {
             std::env::temp_dir().join(format!("vk-registry-trial-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = super::super::dir(&root);
-        std::fs::create_dir_all(trial::releases_dir(&dir)).unwrap();
+        std::fs::create_dir_all(dir.join(trial::RELEASES)).unwrap();
         (root, dir)
     }
 
@@ -401,7 +455,7 @@ mod tests {
     #[test]
     fn a_trial_restarted_beside_a_sharded_store_is_rolled_back() {
         let (root, dir) = temp("sharded");
-        let next = trial::releases_dir(&dir).join("2".repeat(64));
+        let next = dir.join(trial::RELEASES).join("2".repeat(64));
         std::fs::write(&next, b"release").unwrap();
         let mut p = Persisted::default();
         p.journal("c", update(), u64::MAX, Outcome::Accepted, 0);
@@ -434,6 +488,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&artifacts);
     }
 
+    /// A trial is the one of the store opened, wherever it was moved since: its state, its
+    /// release and its layout are looked at there, and the store at its path now is untouched.
+    /// That one's layout refuses a release all the same, as a release that takes no directory
+    /// opens it.
+    #[test]
+    fn a_trial_is_of_the_store_opened_whatever_its_path_names() {
+        for sharded in [false, true] {
+            let (root, dir) = temp(if sharded { "moved-sharded" } else { "moved" });
+            let next = dir.join(trial::RELEASES).join("2".repeat(64));
+            std::fs::write(&next, b"release").unwrap();
+            let mut p = Persisted::default();
+            p.journal("c", update(), u64::MAX, Outcome::Accepted, 0);
+            p.trial = Some(Trial {
+                version: "0.141.0".into(),
+                sha256: vk_peer::update::hash_file(&next).unwrap(),
+                next,
+                ..trial(&dir, 1)
+            });
+            p.save(&Dir::open(&dir).unwrap()).unwrap();
+            let open = Arc::new(Dir::open(&root).unwrap());
+            let moved = root.with_extension("moved");
+            let _ = std::fs::remove_dir_all(&moved);
+            std::fs::rename(&root, &moved).unwrap();
+            // Another store there, its own trial past its attempts.
+            let decoy = root.join(super::super::HUB_DIR);
+            std::fs::create_dir_all(decoy.join(trial::RELEASES)).unwrap();
+            std::fs::write(decoy.join(trial::RELEASES).join("2".repeat(64)), b"decoy").unwrap();
+            let other = Persisted {
+                trial: Some(trial(&decoy, trial::MAX_ATTEMPTS)),
+                ..Persisted::default()
+            };
+            other.save(&Dir::open(&decoy).unwrap()).unwrap();
+            if sharded {
+                std::fs::write(root.join(crate::layout::LAYOUT_FILE), b"sharded-v1\n").unwrap();
+            }
+            let before = std::fs::read(decoy.join("state.json")).unwrap();
+
+            let started = super::on_start(
+                StoreRoot {
+                    path: &root,
+                    open: Some(&open),
+                },
+                None,
+                1,
+            );
+            let state = moved.join(super::super::HUB_DIR);
+            let p = Persisted::load(&Dir::open(&state).unwrap()).unwrap();
+            let release = state.join(trial::RELEASES).join("2".repeat(64));
+            if sharded {
+                assert!(matches!(started, Start::Run));
+                assert!(p.trial.is_none());
+                assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
+                assert!(!release.exists());
+            } else {
+                let Start::Exec(binary, _) = started else {
+                    panic!("the release is not started");
+                };
+                use std::os::unix::fs::FileExt;
+                let mut body = [0; 7];
+                binary.file().read_exact_at(&mut body, 0).unwrap();
+                assert_eq!(&body, b"release");
+                assert_eq!(p.trial.unwrap().attempts, 2);
+                assert_eq!(std::fs::read(&release).unwrap(), b"release");
+            }
+            assert_eq!(std::fs::read(decoy.join("state.json")).unwrap(), before);
+            assert_eq!(
+                std::fs::read(decoy.join(trial::RELEASES).join("2".repeat(64))).unwrap(),
+                b"decoy"
+            );
+            for dir in [&root, &moved] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
     #[test]
     fn a_state_that_cannot_be_read_does_not_stop_serve() {
         let (root, dir) = temp("corrupt");
@@ -449,7 +578,7 @@ mod tests {
         let (root, dir) = temp("confirmed");
         let exe = root.join("vk-registry");
         std::fs::write(&exe, b"previous").unwrap();
-        let next = trial::releases_dir(&dir).join("2".repeat(64));
+        let next = dir.join(trial::RELEASES).join("2".repeat(64));
         std::fs::write(&next, b"release").unwrap();
         let sha = vk_peer::update::hash_file(&next).unwrap();
         let meta = std::fs::metadata(&exe).unwrap();

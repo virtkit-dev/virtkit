@@ -12,7 +12,7 @@
 //! unknown commands as recorded.
 
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -105,17 +105,12 @@ impl Ledger for Persisted {
     const SUBCOMMAND: &'static str = "serve";
     const STATE_FILE: &'static str = STATE_FILE;
 
-    fn load(dir: &Path) -> Result<Self> {
-        match Dir::open(dir) {
-            Ok(dir) => Persisted::load(&dir),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Persisted::default()),
-            Err(e) => Err(e).with_context(|| format!("opening {}", dir.display())),
-        }
+    fn load(dir: &Dir) -> Result<Self> {
+        Persisted::load(dir)
     }
 
-    fn save(&self, dir: &Path) -> Result<()> {
-        let dir = Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
-        Persisted::save(self, &dir)
+    fn save(&self, dir: &Dir) -> Result<()> {
+        Persisted::save(self, dir)
     }
 
     fn trial(&mut self) -> &mut Option<Trial> {
@@ -445,6 +440,8 @@ fn write(dir: &Dir, name: &str, value: &impl Serialize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn opened(dir: &Path) -> Dir {

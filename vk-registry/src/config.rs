@@ -69,6 +69,8 @@ pub struct ServerConfig {
     /// The image store's root, already open and checked: served in place of whatever `root`
     /// names by then, which only says where it is ([`ServerConfig::local_in`]).
     pub root_dir: Option<Arc<vk_fs::Dir>>,
+    /// The same of the artifact store's root, `[artifacts] root`.
+    pub artifacts_dir: Option<Arc<vk_fs::Dir>>,
     pub upstreams: Vec<UpstreamSpec>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -1016,6 +1018,7 @@ impl ServerConfig {
             addr,
             root,
             root_dir: None,
+            artifacts_dir: None,
             upstreams: Vec::new(),
             tls_cert: None,
             tls_key: None,
@@ -1504,6 +1507,7 @@ impl ServerConfig {
             addr,
             root,
             root_dir: None,
+            artifacts_dir: None,
             upstreams,
             tls_cert: f.tls_cert,
             tls_key: f.tls_key,
@@ -1848,7 +1852,7 @@ impl ServerConfig {
         // before as it is.
         if self.require_sharded {
             let roots = std::iter::once((&self.root, self.root_dir.as_ref()))
-                .chain(self.artifacts.iter().map(|a| (&a.root, None)));
+                .chain((self.artifacts.iter()).map(|a| (&a.root, self.artifacts_dir.as_ref())));
             for (root, open) in roots {
                 let opened = match open {
                     Some(dir) => dir.try_clone(),
@@ -1886,8 +1890,11 @@ impl ServerConfig {
             store.bind_flat(self.flat, crate::flat::Use::Serve)?;
         }
         if let Some(spec) = &self.artifacts {
-            let artifacts = crate::artifacts::Artifacts::open_beside(spec, &store.root)
-                .context("opening the [artifacts] store")?;
+            let artifacts = match self.artifacts_dir {
+                Some(dir) => crate::artifacts::Artifacts::open_in(spec, &store.root, dir),
+                None => crate::artifacts::Artifacts::open_beside(spec, &store.root),
+            }
+            .context("opening the [artifacts] store")?;
             if self.require_sharded && !artifacts.is_sharded() {
                 return Err(unsharded(artifacts.root()));
             }

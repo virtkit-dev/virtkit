@@ -33,6 +33,7 @@
 //! `<state_dir>/hub/`: a confirmed release goes on running from `releases/`, and the next
 //! update still replaces the installed path.
 
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +41,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use vk_fs::Dir;
 use vk_hub_proto::gitlab::{Command, Operation, RunnerFailure};
 use vk_hub_proto::{CommandAck, Outcome, UpdatePhase, UpdateProgress};
 use vk_peer::trial::{self, Asked, Event, Keeper, Ledger, TRIAL_WINDOW, Trial};
@@ -92,6 +94,10 @@ pub struct Persisted {
     pub installed: Option<PathBuf>,
 }
 
+fn open_dir(dir: &Path) -> Result<Dir> {
+    Dir::open(dir).with_context(|| format!("opening {}", dir.display()))
+}
+
 impl Ledger for Persisted {
     const PROGRAM: &'static str = "vk-gitlab";
     const PEER: &'static str = "relay";
@@ -99,11 +105,10 @@ impl Ledger for Persisted {
     const STATE_FILE: &'static str = STATE_FILE;
 
     /// The state in `dir`, empty when there is none.
-    fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join(STATE_FILE);
-        match vk_peer::net::read_nofollow(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("parsing {}", path.display())),
+    fn load(dir: &Dir) -> Result<Self> {
+        let at = dir.at(STATE_FILE);
+        match vk_peer::net::read_at(&at) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("parsing {at}")),
             Err(e) if vk_peer::net::is_not_found(&e) => Ok(Persisted::default()),
             Err(e) => Err(e),
         }
@@ -111,11 +116,10 @@ impl Ledger for Persisted {
 
     /// Write it whole, private, and its directory synced: a trial confirmed must be found so
     /// after a crash, before the release is installed.
-    fn save(&self, dir: &Path) -> Result<()> {
-        let path = dir.join(STATE_FILE);
+    fn save(&self, dir: &Dir) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self).context("encoding the update state")?;
-        vk_fs::write_atomic_durable(&path, &bytes, 0o600)
-            .with_context(|| format!("writing {}", path.display()))
+        vk_fs::write_atomic_durable_in(dir.as_fd(), STATE_FILE.as_ref(), &bytes, 0o600)
+            .with_context(|| format!("writing {}", dir.at(STATE_FILE)))
     }
 
     fn trial(&mut self) -> &mut Option<Trial> {
@@ -371,6 +375,7 @@ impl Updater {
     /// The state in `dir`, made current for `relay`'s enrollment and this start, and saved if
     /// that changed it.
     fn load(dir: &Path, relay: &Relay, runners: &Runners) -> Result<Persisted> {
+        let dir = &open_dir(dir)?;
         let mut persisted = Persisted::load(dir)?;
         let mut changed = persisted.adopt_issuer(&relay.enrollment.hub, &relay.enrollment.relay_id);
         changed |= persisted.fail_interrupted(|id, op| interrupted(runners, id, op));
@@ -412,7 +417,7 @@ impl Updater {
             let mut p = self.persisted();
             let mut next = p.clone();
             let out = f(&mut next);
-            next.save(&self.dir)?;
+            next.save(&open_dir(&self.dir)?)?;
             *p = next;
             out
         };
@@ -619,7 +624,7 @@ impl Updater {
             self.hub.allow_downgrade,
             &self.policy,
             installed.as_deref(),
-            &self.dir,
+            &open_dir(&self.dir).map_err(|e| format!("{e:#}"))?,
         )
     }
 
@@ -670,8 +675,9 @@ impl Updater {
             mode: 0o700,
         };
         let installed = self.persisted().installed.clone();
+        let dir = open_dir(&self.dir)?;
         let (trial, binary) =
-            trial::stage::<Persisted>(&self.dir, &fetch, &command.id, version, installed).await?;
+            trial::stage::<Persisted>(&dir, &fetch, &command.id, version, installed).await?;
         if self.stopping() {
             return Err(anyhow!("the relay is stopping"));
         }
@@ -754,8 +760,8 @@ impl Updater {
 impl Keeper for Updater {
     type Ledger = Persisted;
 
-    fn dir(&self) -> &Path {
-        &self.dir
+    fn dir(&self) -> std::io::Result<Dir> {
+        Dir::open(&self.dir)
     }
 
     fn trial(&self) -> Option<Trial> {
@@ -971,9 +977,9 @@ mod tests {
         let mut p = Persisted::default();
         p.journal("c", update(), u64::MAX, Outcome::Accepted, 0);
         p.trial = Some(trial_of("c", &dir, trial::MAX_ATTEMPTS, LATER));
-        p.save(&dir).unwrap();
+        p.save(&open_dir(&dir).unwrap()).unwrap();
         assert!(matches!(on_start(&root, 1), Start::Run));
-        let p = Persisted::load(&dir).unwrap();
+        let p = Persisted::load(&open_dir(&dir).unwrap()).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
         assert!(matches!(

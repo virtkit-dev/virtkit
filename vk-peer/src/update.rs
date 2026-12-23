@@ -1,13 +1,14 @@
 //! Trial self-update helpers: download a release from the hub under the peer's signature,
 //! publish by rename, and replace the running process with `alarm(2)` armed to end hangs.
 
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
+use vk_fs::{Dir, Held};
 
 use crate::identity::Identity;
 
@@ -31,6 +32,16 @@ impl Binary {
     pub fn open(path: &Path, sha256: Option<&str>) -> Result<Self> {
         let file =
             std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Binary::of(path.to_path_buf(), file, sha256)
+    }
+
+    /// [`Binary::open`] of the file `at` names.
+    pub fn open_at(at: &Held, sha256: Option<&str>) -> Result<Self> {
+        let file = (at.open()).with_context(|| format!("opening {}", at.display()))?;
+        Binary::of(at.dir().shown().join(at.name()), file, sha256)
+    }
+
+    fn of(path: PathBuf, file: std::fs::File, sha256: Option<&str>) -> Result<Self> {
         if let Some(want) = sha256 {
             let got =
                 hash_reader(&file, None).with_context(|| format!("reading {}", path.display()))?;
@@ -38,10 +49,7 @@ impl Binary {
                 bail!("{} hashes to {got}, not {want}", path.display());
             }
         }
-        Ok(Binary {
-            path: path.to_path_buf(),
-            file,
-        })
+        Ok(Binary { path, file })
     }
 
     /// Where it was opened from.
@@ -62,6 +70,36 @@ pub fn under(path: &Path, dir: &Path) -> bool {
         // What cannot be resolved is not taken as outside.
         _ => true,
     }
+}
+
+/// [`under`], for an open directory, wherever it is now.
+pub fn under_dir(path: &Path, dir: &Dir) -> bool {
+    let inside = || -> std::io::Result<bool> {
+        let real = std::fs::canonicalize(path)?;
+        let mut up = real.parent().map(Dir::open).transpose()?;
+        while let Some(d) = up {
+            if d.same(dir)? {
+                return Ok(true);
+            }
+            up = d.above()?;
+        }
+        Ok(false)
+    };
+    // What cannot be resolved is not taken as outside.
+    inside().unwrap_or(true)
+}
+
+/// `path`, its directory opened now.
+fn held(path: &Path) -> Result<Held> {
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} names no file", path.display()))?;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    Ok(Arc::new(dir).hold(name))
 }
 
 /// Arm `alarm(2)` for [`ALARM_MARGIN`] past the trial deadline `deadline`, or disarm it.
@@ -239,6 +277,14 @@ pub fn running_is(path: &Path) -> bool {
     }
 }
 
+/// [`running_is`], for a file below an open directory.
+pub fn running_is_at(at: &Held) -> bool {
+    match (std::fs::metadata("/proc/self/exe"), at.stat()) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev, b.ino),
+        _ => false,
+    }
+}
+
 static OWN_SHA256: OnceLock<Option<String>> = OnceLock::new();
 
 /// The sha256 of the running binary, hex, read once: a few hundred megabytes, so a peer reads
@@ -329,31 +375,34 @@ const BACKOFF: Backoff = Backoff {
 /// size already received ends the download. The whole file is checked against its sha256. Any
 /// other answer is final. Callers must bound the whole transfer.
 pub async fn download(fetch: &Download<'_>, dest: &Path) -> Result<()> {
+    download_at(fetch, &held(dest)?).await
+}
+
+/// [`download`], published at `dest` in the directory it holds.
+pub async fn download_at(fetch: &Download<'_>, dest: &Held) -> Result<()> {
     download_with(fetch, dest, &BACKOFF).await
 }
 
-async fn download_with(fetch: &Download<'_>, dest: &Path, backoff: &Backoff) -> Result<()> {
+async fn download_with(fetch: &Download<'_>, dest: &Held, backoff: &Backoff) -> Result<()> {
     let digest = vk_hub_proto::from_hex_lower::<{ vk_hub_proto::SHA256_LEN }>(fetch.sha256)
         .with_context(|| format!("the sha256 {:?} is not valid", fetch.sha256))?;
     if fetch.mode & !0o777 != 0 {
         bail!("mode {:o} is more than permission bits", fetch.mode);
     }
-    let dir = dest.parent().context("the download has no directory")?;
-    let tmp = dir.join(format!(".{}.{}.tmp", fetch.sha256, std::process::id()));
+    let tmp = format!(".{}.{}.tmp", fetch.sha256, std::process::id());
+    let tmp = dest.dir().hold(tmp.as_ref());
     let outcome = download_into(fetch, &digest, &tmp, backoff)
         .await
         .and_then(|()| {
-            std::fs::rename(&tmp, dest)
+            tmp.rename(dest)
                 .with_context(|| format!("publishing {}", dest.display()))?;
-            if let Ok(d) = std::fs::File::open(dir) {
-                // Best effort, as vk-selfupdate's publish: the rename has happened.
-                let _ = d.sync_all();
-            }
+            // Best effort, as vk-selfupdate's publish: the rename has happened.
+            let _ = dest.dir().sync();
             Ok(())
         });
     if outcome.is_err() {
         // Best-effort cleanup preserves the download error; the caller's sweep handles leftovers.
-        let _ = std::fs::remove_file(&tmp);
+        let _ = tmp.unlink();
     }
     outcome
 }
@@ -397,14 +446,11 @@ impl Partial {
 async fn download_into(
     fetch: &Download<'_>,
     digest: &[u8; vk_hub_proto::SHA256_LEN],
-    tmp: &Path,
+    tmp: &Held,
     backoff: &Backoff,
 ) -> Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(tmp)
+    let file = tmp
+        .create_new(0o600)
         .with_context(|| format!("creating {}", tmp.display()))?;
     let mut partial = Partial {
         file,
@@ -456,7 +502,7 @@ async fn download_into(
 async fn attempt(
     fetch: &Download<'_>,
     digest: &[u8; vk_hub_proto::SHA256_LEN],
-    tmp: &Path,
+    tmp: &Held,
     partial: &mut Partial,
 ) -> Result<(), Failed> {
     use http_body_util::BodyExt;
@@ -653,61 +699,85 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// Copy the running binary to `<releases>/<sha256>`, unless it is there already: the
+/// Copy the running binary to `sha256` in `releases`, unless it is there already: the
 /// previous release, kept to go back to.
 pub fn keep_previous(releases: &Path, sha256: &str) -> Result<()> {
-    let dest = releases.join(sha256);
-    if dest.is_file() && hash_file(&dest).ok().as_deref() == Some(sha256) {
+    let dir = Dir::open(releases).with_context(|| format!("opening {}", releases.display()))?;
+    keep_previous_in(&Arc::new(dir), sha256)
+}
+
+/// [`keep_previous`] in a directory already open.
+pub fn keep_previous_in(releases: &Arc<Dir>, sha256: &str) -> Result<()> {
+    let dest = releases.hold(sha256.as_ref());
+    let there = || Some(hash_reader(dest.open().ok()?, None).ok()? == sha256);
+    if there() == Some(true) {
         return Ok(());
     }
-    copy_published(Path::new("/proc/self/exe"), &dest, 0o700, Some(sha256))
+    copy_published_at(Path::new("/proc/self/exe"), &dest, 0o700, Some(sha256))
 }
 
 /// Copy `from` to `to` through a private staging file beside it — named afresh, so nothing
 /// a crash left can stand in the way — flushed, with `mode`, and published by rename, once
 /// what was copied hashes to `sha256` when given.
 pub fn copy_published(from: &Path, to: &Path, mode: u32, sha256: Option<&str>) -> Result<()> {
-    let dir = to
-        .parent()
-        .with_context(|| format!("{} has no directory", to.display()))?;
+    copy_published_at(from, &held(to)?, mode, sha256)
+}
+
+/// [`copy_published`], to `to` in the directory it holds.
+pub fn copy_published_at(from: &Path, to: &Held, mode: u32, sha256: Option<&str>) -> Result<()> {
     let src = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
-    let (tmp, mut out) = staging(dir, to)?;
+    copy_open(src, &from.display(), to, mode, sha256)
+}
+
+/// [`copy_published`] of the file `from` names, where it is, to `to`, a path elsewhere.
+pub fn copy_from(from: &Held, to: &Path, mode: u32, sha256: Option<&str>) -> Result<()> {
+    let src = (from.open()).with_context(|| format!("opening {}", from.display()))?;
+    copy_open(src, &from.display(), &held(to)?, mode, sha256)
+}
+
+fn copy_open(
+    src: std::fs::File,
+    from: &dyn std::fmt::Display,
+    to: &Held,
+    mode: u32,
+    sha256: Option<&str>,
+) -> Result<()> {
+    let (tmp, mut out) = staging(to)?;
     let copied = (|| {
         let got = hash_reader(src, Some(&mut out))
-            .with_context(|| format!("copying {} to {}", from.display(), tmp.display()))?;
+            .with_context(|| format!("copying {from} to {}", tmp.display()))?;
         if let Some(want) = sha256
             && got != want
         {
-            bail!("{} hashes to {got}, not {want}", from.display());
+            bail!("{from} hashes to {got}, not {want}");
         }
         out.set_permissions(std::fs::Permissions::from_mode(mode))
             .with_context(|| format!("setting the mode on {}", tmp.display()))?;
         out.sync_all()
             .with_context(|| format!("flushing {}", tmp.display()))?;
-        vk_selfupdate::publish(&tmp, to, dir)
+        tmp.rename(to)
+            .with_context(|| format!("installing {} as {}", tmp.display(), to.display()))?;
+        // Best effort, as vk-selfupdate's publish: the rename has happened.
+        let _ = to.dir().sync();
+        Ok(())
     })();
     if copied.is_err() {
         // Best effort: the error is what matters.
-        let _ = std::fs::remove_file(&tmp);
+        let _ = tmp.unlink();
     }
     copied
 }
 
 /// A new private file beside `to` to stage it in, `.<name>.<random>.tmp`.
-fn staging(dir: &Path, to: &Path) -> Result<(PathBuf, std::fs::File)> {
+fn staging(to: &Held) -> Result<(Held, std::fs::File)> {
     for _ in 0..8 {
         let mut random = [0u8; 8];
         crate::fill_random(&mut random)?;
         let mut name = std::ffi::OsString::from(".");
-        name.push(to.file_name().unwrap_or_default());
+        name.push(to.name());
         name.push(format!(".{}.tmp", vk_hub_proto::to_hex(&random)));
-        let tmp = dir.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
+        let tmp = to.dir().hold(&name);
+        match tmp.create_new(0o600) {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
@@ -744,13 +814,20 @@ pub fn sweep_staging(to: &Path) {
 /// Remove interrupted [`download`] files: all dot-named entries in `dir`.
 /// Requires a directory with no other dot-named entries or other peer downloading into it.
 pub fn sweep_partial(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    if let Ok(dir) = Dir::open(dir) {
+        sweep_partial_in(&dir);
+    }
+}
+
+/// [`sweep_partial`] of an open directory.
+pub fn sweep_partial_in(dir: &Dir) {
+    let Ok(entries) = dir.entries() else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+        if entry.name().as_encoded_bytes().starts_with(b".") {
             // Best effort: a leftover costs space, not correctness.
-            let _ = std::fs::remove_file(entry.path());
+            let _ = dir.at(entry.name()).unlink();
         }
     }
 }
@@ -941,7 +1018,7 @@ mod tests {
                 mode: 0o600,
             };
             let dest = self.dir.join("release");
-            let got = download_with(&fetch, &dest, backoff).await;
+            let got = download_with(&fetch, &held(&dest)?, backoff).await;
             // Published, or nothing left behind.
             let left: Vec<_> = std::fs::read_dir(&self.dir)
                 .unwrap()
