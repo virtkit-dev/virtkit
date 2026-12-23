@@ -8,6 +8,8 @@ All notable changes to virtkit will be documented in this file.
 
 - **`ADD <url>` sends a `User-Agent`, `virtkit/<version>`.** Without one, sites such as
   fedorapeople.org returned an HTML page instead of the file.
+- **`vk exec` delivers the end of a command's output** when the client is slow or a signal
+  killed the command. Guests need this release's agent.
 - Updated the packet parser behind VM networking for two flaws in functions vk does not call
   (RUSTSEC-2026-0720, RUSTSEC-2026-0721).
 

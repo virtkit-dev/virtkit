@@ -405,6 +405,67 @@ async fn exec_ends_when_a_leftover_process_holds_the_pipes() {
     assert_eq!(stdout, b"bye\n");
 }
 
+/// What a command wrote before a signal killed it reaches the client, on pipes and on a pty.
+/// It is killed blocked on a full pipe or pty, the client having read nothing yet.
+#[tokio::test]
+async fn a_killed_commands_output_is_delivered() {
+    /// The bytes `pid` has written, by complete writes.
+    fn written(pid: i32) -> usize {
+        let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+        let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+        count.unwrap().parse().unwrap()
+    }
+
+    if !std::path::Path::new("/proc/self/io").exists() {
+        eprintln!("skipping a_killed_commands_output_is_delivered: no /proc/<pid>/io");
+        return;
+    }
+    let addr = start_server("exec-killed").await;
+    let tty = Tty {
+        term: None,
+        rows: 24,
+        cols: 80,
+        modes: vec![],
+    };
+    for (tag, tty) in [("pipes", None), ("pty", Some(tty))] {
+        let pid_file = scratch().join(format!("exec-killed-{tag}.pid"));
+        let script = r#"echo $$ >"$1"; exec dd if=/dev/zero bs=4096"#;
+        let args = [pid_file.to_str().unwrap()];
+        let (mut stream, _sink) = start_exec_args(&addr, script, &args, tty).await;
+
+        let (mut received, mut wrote) = (0, 0);
+        let ended = timeout(DEADLINE, async {
+            // Once it has written more than the shell, `dd` is blocked when it writes no more.
+            let pid = loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+                let Ok(pid) = pid.trim().parse() else {
+                    continue;
+                };
+                let before = std::mem::replace(&mut wrote, written(pid));
+                if wrote == before && wrote > 4096 {
+                    break pid;
+                }
+            };
+            // SAFETY: `kill` takes an integer PID and signal, with no pointer arguments.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            // time for the agent to handle it before the client reads
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            loop {
+                match stream.next().await.unwrap().unwrap() {
+                    Message::Data { msg, .. } => received += msg.len(),
+                    Message::ExecDone(result) => return result,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ended.signal, Some(libc::SIGKILL), "{tag}");
+        assert!(received + 16 >= wrote, "{tag}: {received} of {wrote} bytes");
+    }
+}
+
 /// `CmdConnect` end to end at the protocol level: dial an echo server through the
 /// agent and get bytes back framed as an exec session's Stdout would be.
 #[tokio::test]
