@@ -4744,21 +4744,37 @@ pub async fn serve(addr: SocketAddr, root: PathBuf) -> Result<()> {
 /// Run the registry from a full [`ServerConfig`] (relay upstreams, listen address,
 /// store root).
 pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
+    // Before this process opens anything of its own. What a registry handing over to this
+    // release serves is served on, whatever its path names by now.
+    let mut handed = vk_peer::handoff_dirs::Inherited::from_env();
+    // Not by path instead: another store may be there, and the update's trial is in the one
+    // handed over. The registry handing over, or its supervisor, starts the previous binary.
+    if !handed.problems.is_empty() {
+        bail!(
+            "the stores handed over cannot be served: {}",
+            handed.problems.join("; ")
+        );
+    }
     // Opened once: the stores whose state is read here are the ones served. One not there yet
     // is made when the state is built.
-    let open = |path: &Path, given: Option<Arc<vk_fs::Dir>>| match given {
-        Some(dir) => Ok(Some(dir)),
-        None => match vk_fs::Dir::open(path) {
+    let mut open = |name: &str, path: &Path, given: Option<Arc<vk_fs::Dir>>| {
+        if given.is_some() {
+            return Ok(given);
+        }
+        let taken = (handed.take(name, path))
+            .with_context(|| format!("taking {} as handed over", path.display()))?;
+        match taken.map_or_else(|| vk_fs::Dir::open(path), Ok) {
             Ok(dir) => Ok(Some(Arc::new(dir))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("opening {}", path.display())),
-        },
+        }
     };
-    let root = open(&cfg.root, cfg.root_dir.take());
+    let root = open(handover::IMAGE_DIR, &cfg.root, cfg.root_dir.take());
     let artifacts = match &cfg.artifacts {
-        Some(a) => open(&a.root, cfg.artifacts_dir.take()),
+        Some(a) => open(handover::ARTIFACTS_DIR, &a.root, cfg.artifacts_dir.take()),
         None => Ok(None),
     };
+    drop(handed);
     // A registry its hub is updating: the release on trial, or the binary it replaces taking
     // its turn, before anything is bound.
     if let hub::Start::Exec(binary, deadline) = hub::on_start(
@@ -4773,12 +4789,24 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
         vk_peer::now_secs(),
     ) {
         // What a hand-over passed this process goes on to that binary: the sockets, named
-        // again, and the descriptors the `VK_REGISTRY_*` variables name, still open.
+        // again, and the descriptors the `VK_REGISTRY_*` variables name, still open. So do the
+        // stores as opened here, handed over or not, to a binary that takes them.
+        let mut dirs = vk_peer::handoff_dirs::Passing::default();
+        if handover::takes(binary.file())?.dirs {
+            for (name, dir) in [
+                (handover::IMAGE_DIR, root),
+                (handover::ARTIFACTS_DIR, artifacts),
+            ] {
+                if let Ok(Some(dir)) = dir {
+                    dirs.add(name, dir)?;
+                }
+            }
+        }
         let env: Vec<_> = std::env::var_os(vk_peer::handoff::ENV)
             .map(|v| (vk_peer::handoff::ENV.into(), v))
             .into_iter()
             .collect();
-        return Err(vk_peer::update::exec_with(&binary, deadline, &env));
+        return Err(handover::exec_with_dirs(&binary, deadline, env, &dirs));
     }
     cfg.root_dir = root?;
     cfg.artifacts_dir = artifacts?;
@@ -4875,6 +4903,11 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
             state.handover.passing.add(name, listener.as_fd())?;
         }
     }
+    let dirs = &mut state.handover.dirs;
+    dirs.add(handover::IMAGE_DIR, state.store.root.clone())?;
+    if let Some(a) = state.store.artifacts() {
+        dirs.add(handover::ARTIFACTS_DIR, a.store().root.clone())?;
+    }
     // A release started beside the registry it updates accepts nothing until told to serve.
     if taken.overlapping() {
         state.handover.gate.close();
@@ -4888,7 +4921,19 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
         // stopped. Refusing to start over a socket path — a read-only directory, a file
         // somebody left at the name, another process listening there — would let the
         // convenience take the service down, which is the one thing it must not do.
-        let bound = match taken.sockets.take_unix(handover::ADMIN_SOCKET, &path) {
+        let at = match beside_db {
+            true => Ok(db.beside(config::ADMIN_SOCKET)),
+            false => state.store.configured(&path, false),
+        };
+        let (at, unreachable) = match at {
+            Ok(at) => (at, None),
+            Err(e) => (None, Some(e)),
+        };
+        let handed = match &at {
+            Some(at) => taken.sockets.take_unix_at(handover::ADMIN_SOCKET, at),
+            None => taken.sockets.take_unix(handover::ADMIN_SOCKET, &path),
+        };
+        let bound = match handed {
             Some(Ok(listener)) => Ok(listener),
             other => {
                 if let Some(Err(e)) = other {
@@ -4901,9 +4946,11 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
                         "none was handed over, and the registry this release updates holds its path"
                     ))
                 } else {
-                    match db.beside(config::ADMIN_SOCKET).filter(|_| beside_db) {
-                        Some(at) => admin::bind_at(&at, admin::SOCKET),
-                        None => admin::bind(&path),
+                    match (&at, unreachable) {
+                        (Some(at), _) => admin::bind_at(at, admin::SOCKET),
+                        (None, Some(e)) => Err(anyhow::Error::from(e)
+                            .context(format!("opening the directory of {}", path.display()))),
+                        (None, None) => admin::bind(&path),
                     }
                 }
             }
@@ -4916,12 +4963,12 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
                      needs no downtime",
                     path.display()
                 );
-                if let Err(e) =
-                    state
-                        .handover
-                        .passing
-                        .add_unix(handover::ADMIN_SOCKET, listener.as_fd(), &path)
-                {
+                let (passing, fd) = (&state.handover.passing, listener.as_fd());
+                let added = match &at {
+                    Some(at) => passing.add_unix_at(handover::ADMIN_SOCKET, fd, at),
+                    None => passing.add_unix(handover::ADMIN_SOCKET, fd, &path),
+                };
+                if let Err(e) = added {
                     eprintln!("vk-registry: the admin socket is not handed to releases: {e:#}");
                 }
                 tokio::spawn(admin::serve_admin(
@@ -4985,10 +5032,10 @@ fn serve_imports(
         return (None, None);
     };
     let at = a.store().root.hold(import_socket::SOCKET_NAME.as_ref());
-    // For the hand-over, which identifies the socket file by path, and for messages.
+    // For messages.
     let path = import_socket::socket_path(a.root());
     if from.dirs.is_empty() {
-        return match taken.sockets.take_unix(handover::IMPORT_SOCKET, &path) {
+        return match taken.sockets.take_unix_at(handover::IMPORT_SOCKET, &at) {
             Some(Ok(listener)) => {
                 drop(listener);
                 (None, Some(at))
@@ -5008,7 +5055,7 @@ fn serve_imports(
             return (None, None);
         }
     };
-    let bound = match taken.sockets.take_unix(handover::IMPORT_SOCKET, &path) {
+    let bound = match taken.sockets.take_unix_at(handover::IMPORT_SOCKET, &at) {
         Some(Ok(listener)) => Ok(listener),
         other => {
             if let Some(Err(e)) = other {
@@ -5034,7 +5081,7 @@ fn serve_imports(
                 state
                     .handover
                     .passing
-                    .add_unix(handover::IMPORT_SOCKET, listener.as_fd(), &path)
+                    .add_unix_at(handover::IMPORT_SOCKET, listener.as_fd(), &at)
             {
                 eprintln!("vk-registry: the import socket is not handed to releases: {e:#}");
             }

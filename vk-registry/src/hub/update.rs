@@ -26,11 +26,11 @@
 //! when it opens its hub link: a confirmed release goes on running from `releases/`, and the
 //! next update still replaces the installed path.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use vk_fs::Dir;
+use anyhow::{Context, Result, bail};
+use vk_fs::{Dir, Named};
 use vk_hub_proto::registry::{Command, Operation};
 use vk_hub_proto::{Outcome, UpdatePhase, UpdateProgress};
 use vk_peer::trial::{self, Asked, Keeper, TRIAL_WINDOW, Trial};
@@ -72,7 +72,9 @@ pub fn on_start(image: StoreRoot<'_>, artifacts: Option<StoreRoot<'_>>, now: u64
         Some(dir) => super::state_dir(dir),
         None => ServerDir::Outside(crate::cachehome::server_dir(image.path, super::HUB_DIR)),
     };
-    let dir = match super::open_dir(&place) {
+    // Private to this user, as the link requires: the release it names is run.
+    let private = |dir: Dir| vk_peer::net::check_private_dir(&dir).map(|()| dir);
+    let dir = match super::open_dir(&place).and_then(private) {
         Ok(dir) => dir,
         Err(e) if vk_peer::net::is_not_found(&e) => return Start::Run,
         Err(e) => {
@@ -98,26 +100,61 @@ pub fn on_start(image: StoreRoot<'_>, artifacts: Option<StoreRoot<'_>>, now: u64
     })
 }
 
-/// Whether the release `version`, hashing to `sha256`, reads the stores the config file names
-/// now: the release it is handed over to reads the file again, which may have been changed
-/// since `serve` read it. With no config file, the stores now at the paths of those served.
-fn reads_configured(link: &Link, version: &str, sha256: &str) -> Result<(), String> {
-    let (root, artifacts) = match &link.ctx.config {
+/// The image store and the artifact store the config file names now: the release handed over to
+/// reads the file again, which may have been changed since `serve` read it. With no config
+/// file, the paths of those served.
+fn configured(link: &Link) -> Result<(PathBuf, Option<PathBuf>), String> {
+    match &link.ctx.config {
         Some(source) => source
             .stores()
-            .map_err(|e| format!("reading {} again: {e:#}", source.file.display()))?,
+            .map_err(|e| format!("reading {} again: {e:#}", source.file.display())),
         None => {
             let store = &link.state.store;
-            (
+            Ok((
                 store.root.shown().to_path_buf(),
                 store.artifacts().map(|a| a.root().to_path_buf()),
-            )
+            ))
         }
-    };
-    let roots = std::iter::once(&root)
-        .chain(&artifacts)
+    }
+}
+
+/// Whether the release `version`, hashing to `sha256`, reads the stores now at the paths
+/// [`configured`].
+fn reads_configured(
+    (root, artifacts): &(PathBuf, Option<PathBuf>),
+    version: &str,
+    sha256: &str,
+) -> Result<(), String> {
+    let roots = std::iter::once(root)
+        .chain(artifacts)
         .map(|r| (r.as_path(), crate::layout::needs_sharded_reader(r)));
     reads_stores(roots, version, sha256)
+}
+
+/// Last before the release starts: whether it reads the stores [`configured`], and finds its
+/// trial, which is beside the image store served. It opens that store by its path, unless it
+/// takes the `dirs` handed over.
+pub(super) fn takes_over(link: &Link, version: &str, sha256: &str, dirs: bool) -> Result<()> {
+    let configured = configured(link).map_err(anyhow::Error::msg)?;
+    let (root, served) = (&configured.0, &link.state.store.root);
+    let handed = dirs && served.shown() == root;
+    if !handed && !matches!(served.names(root), Named::Here) {
+        bail!(
+            "{}, the image store configured now, is not the one served, which holds the \
+             release's trial",
+            root.display()
+        );
+    }
+    // As the release looks for it: the default store's is elsewhere, while its path names it.
+    link.in_place()?;
+    let place = super::state_dir(served);
+    if !super::open_dir(&place)?.same(&link.opened)? {
+        bail!(
+            "the release would look for its trial in {}, which does not hold it",
+            place.path().display()
+        );
+    }
+    reads_configured(&configured, version, sha256).map_err(anyhow::Error::msg)
 }
 
 /// Whether the release `version`, hashing to `sha256`, reads the stores at `roots`, each with
@@ -218,7 +255,7 @@ pub(super) fn accept(link: &Link, command: &Command) -> Result<Outcome, String> 
     let roots = std::iter::once((store.root.shown(), store.is_sharded()))
         .chain(store.artifacts().map(|a| (a.root(), a.is_sharded())));
     reads_stores(roots, version, sha256)?;
-    reads_configured(link, version, sha256)?;
+    reads_configured(&configured(link)?, version, sha256)?;
     let outcome = trial::check::<Persisted>(
         &Asked {
             version,
@@ -302,9 +339,10 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
     let (trial, binary) = staged?;
     // Off the runtime: it reads the whole release.
     let file = binary.file().try_clone().context("reading the release")?;
-    let shape = tokio::task::spawn_blocking(move || Shape::of(&file))
+    let takes = tokio::task::spawn_blocking(move || handover::takes(&file))
         .await
         .context("reading the release")??;
+    let shape = Shape::of(takes);
     // Held across the hand-over: a gc under way finishes first, and none starts after.
     let _gc = link.gc_running.lock().await;
     // Start the window after gc: collection can take longer than the window.
@@ -321,10 +359,10 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
     let state = &link.state;
     // Last before the release starts, which reads the config file as it is then: it may have
     // changed since the update was accepted. A refusal undoes the trial ([`failed`]).
-    let still_reads = || reads_configured(link, version, sha256).map_err(anyhow::Error::msg);
+    let still_taken = || takes_over(link, version, sha256, takes.dirs);
     let e = match shape {
         Shape::Plain => {
-            still_reads()?;
+            still_taken()?;
             eprintln!("vk-registry: hub: executing vk-registry {version} on trial");
             handover::exec_plain(&binary, deadline)
         }
@@ -347,7 +385,7 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
                     }
                 };
             // Once nothing is served here any more, so no edit of the config goes unseen.
-            if let Err(e) = still_reads() {
+            if let Err(e) = still_taken() {
                 handover::take_back_handed(state, handed).await;
                 return Err(e);
             }
@@ -358,13 +396,13 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
                      process"
                 );
                 let drain = link.ctx.settings.update_drain();
-                handover::overlap(state, &binary, deadline, handed, drain).await
+                handover::overlap(state, &binary, deadline, handed, takes.dirs, drain).await
             } else {
                 eprintln!(
                     "vk-registry: hub: executing vk-registry {version} on trial, with the \
                      listening sockets"
                 );
-                handover::exec(state, &binary, deadline, handed).await
+                handover::exec(state, &binary, deadline, handed, takes.dirs).await
             };
             link.take_back();
             e
@@ -375,8 +413,7 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::*;
 
@@ -406,6 +443,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = super::super::dir(&root);
         std::fs::create_dir_all(dir.join(trial::RELEASES)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         (root, dir)
     }
 
@@ -568,6 +606,30 @@ mod tests {
         let (root, dir) = temp("corrupt");
         std::fs::write(dir.join("state.json"), b"{ not json").unwrap();
         assert!(matches!(on_start(&root, None, 1), Start::Run));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A hub directory others can enter starts no release: `serve` runs on, and refuses it as it
+    /// opens its link.
+    #[test]
+    fn a_trial_others_could_have_written_is_not_run() {
+        let (root, dir) = temp("open");
+        let next = dir.join(trial::RELEASES).join("2".repeat(64));
+        std::fs::write(&next, b"release").unwrap();
+        let p = Persisted {
+            trial: Some(Trial {
+                sha256: vk_peer::update::hash_file(&next).unwrap(),
+                next,
+                ..trial(&dir, 1)
+            }),
+            ..Persisted::default()
+        };
+        p.save(&Dir::open(&dir).unwrap()).unwrap();
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o755);
+        assert!(matches!(on_start(&root, None, 1), Start::Run));
+        mode(0o700);
+        assert!(matches!(on_start(&root, None, 1), Start::Exec(..)));
         let _ = std::fs::remove_dir_all(&root);
     }
 

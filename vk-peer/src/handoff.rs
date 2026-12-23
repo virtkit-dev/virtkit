@@ -45,7 +45,7 @@ const MAX_SOCKETS: usize = 16;
 
 /// Whether `name` may name a socket in [`ENV`]: 1 to 32 ASCII lowercase letters, digits and
 /// `-`.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
         && name
             .bytes()
@@ -91,6 +91,14 @@ impl Passing {
         }
         let file = socket_file(path)?;
         self.push(name, socket, Some(file))
+    }
+
+    /// [`Passing::add_unix`] of a socket serving at `at`, in the directory it holds.
+    pub fn add_unix_at(&self, name: &str, socket: BorrowedFd<'_>, at: &vk_fs::Held) -> Result<()> {
+        if listening(socket.as_raw_fd()).context("handing a Unix socket over")? != libc::AF_UNIX {
+            bail!("the {name} socket is not a Unix socket");
+        }
+        self.push(name, socket, Some(socket_file_at(at)?))
     }
 
     fn push(&self, name: &str, socket: BorrowedFd<'_>, file: Option<FileId>) -> Result<()> {
@@ -303,20 +311,33 @@ impl Inherited {
     /// The Unix socket handed over as `name`, if the socket file at `path` is the one it was
     /// handed over with: as [`Inherited::take_tcp`].
     pub fn take_unix(&mut self, name: &str, path: &Path) -> Option<Result<UnixListener>> {
+        self.take_file(name, || socket_file(path), &path.display())
+    }
+
+    /// [`Inherited::take_unix`] of the socket file at `at`, in the directory it holds.
+    pub fn take_unix_at(&mut self, name: &str, at: &vk_fs::Held) -> Option<Result<UnixListener>> {
+        self.take_file(name, || socket_file_at(at), &at.display())
+    }
+
+    fn take_file(
+        &mut self,
+        name: &str,
+        file: impl FnOnce() -> Result<FileId>,
+        shown: &dyn std::fmt::Display,
+    ) -> Option<Result<UnixListener>> {
         let taken = self.take(name)?;
         if taken.family != libc::AF_UNIX {
             return Some(Err(anyhow!("it is not a Unix socket")));
         }
         let listener = UnixListener::from(taken.fd);
-        Some(match (taken.file, socket_file(path)) {
+        Some(match (taken.file, file()) {
             (None, _) => Err(anyhow!("its entry names no socket file")),
             (Some(want), Ok(got)) if got == want => listener
                 .set_nonblocking(true)
                 .context("making it non-blocking")
                 .map(|()| listener),
             (Some(_), Ok(_)) => Err(anyhow!(
-                "{} is another socket than the one handed over",
-                path.display()
+                "{shown} is another socket than the one handed over"
             )),
             (Some(_), Err(e)) => Err(e),
         })
@@ -337,6 +358,15 @@ fn socket_file(path: &Path) -> Result<FileId> {
         bail!("{} is not a socket", path.display());
     }
     Ok((meta.dev(), meta.ino()))
+}
+
+/// [`socket_file`] of the one at `at`.
+fn socket_file_at(at: &vk_fs::Held) -> Result<FileId> {
+    let st = at.stat().with_context(|| format!("reading {at}"))?;
+    if st.mode & libc::S_IFMT != libc::S_IFSOCK {
+        bail!("{at} is not a socket");
+    }
+    Ok((st.dev, st.ino))
 }
 
 fn is_tcp(family: libc::c_int) -> bool {
@@ -382,7 +412,7 @@ fn listening(fd: RawFd) -> Result<libc::c_int> {
 
 /// Whether `fd` was inherited: not close-on-exec, as std and tokio open every descriptor and
 /// as the previous binary cleared it on what it handed over.
-fn inherited(fd: RawFd) -> Result<()> {
+pub(crate) fn inherited(fd: RawFd) -> Result<()> {
     // SAFETY: F_GETFD reads a descriptor's flags and touches no memory.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 {
@@ -394,7 +424,7 @@ fn inherited(fd: RawFd) -> Result<()> {
     Ok(())
 }
 
-fn set_cloexec(fd: RawFd, on: bool) -> Result<()> {
+pub(crate) fn set_cloexec(fd: RawFd, on: bool) -> Result<()> {
     // SAFETY: F_GETFD and F_SETFD read and set a descriptor's flags and touch no memory.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 {

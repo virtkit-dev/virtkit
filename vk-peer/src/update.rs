@@ -149,8 +149,9 @@ pub fn exec(binary: &Binary, alarm_at: Option<u64>) -> anyhow::Error {
 }
 
 /// [`exec`], with `env` set in the release's environment over what this process has. What
-/// [`crate::handoff::ENV`] names is never passed on unless `env` sets it: those descriptors
-/// are this process's, close-on-exec, unless it hands them over.
+/// [`crate::handoff::ENV`] and [`crate::handoff_dirs::ENV`] name is never passed on unless
+/// `env` sets it: those descriptors are this process's, close-on-exec, unless it hands them
+/// over.
 pub fn exec_with(
     binary: &Binary,
     alarm_at: Option<u64>,
@@ -201,14 +202,15 @@ pub fn exec_with(
     anyhow!(e).context(format!("executing {shown}"))
 }
 
-/// Overlay `env` on `inherited` for the release, dropping [`crate::handoff::ENV`] unless
-/// `env` explicitly sets it.
+/// Overlay `env` on `inherited` for the release, dropping [`crate::handoff::ENV`] and
+/// [`crate::handoff_dirs::ENV`] unless `env` explicitly sets them.
 fn release_env<'a>(
     inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> + 'a,
     env: &'a [(std::ffi::OsString, std::ffi::OsString)],
 ) -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> + 'a {
     inherited
-        .filter(|(k, _)| k != crate::handoff::ENV && env.iter().all(|(set, _)| set != k))
+        .filter(|(k, _)| k != crate::handoff::ENV && k != crate::handoff_dirs::ENV)
+        .filter(|(k, _)| env.iter().all(|(set, _)| set != k))
         .chain(env.iter().cloned())
 }
 
@@ -217,7 +219,8 @@ fn release_env<'a>(
 /// Like [`exec_with`], it runs the open file, which must be an ELF binary; `/proc` must
 /// be mounted. Descriptors in `keep` retain their numbers and stay open, as do other
 /// descriptors without close-on-exec. `alarm(2)` is armed for the trial deadline
-/// `alarm_at`. What [`crate::handoff::ENV`] names is passed on only if `env` sets it.
+/// `alarm_at`. As [`exec_with`], it passes on what was handed to this process only if `env`
+/// names it.
 pub fn spawn_with(
     binary: &Binary,
     alarm_at: Option<u64>,
@@ -726,13 +729,20 @@ pub fn copy_published(from: &Path, to: &Path, mode: u32, sha256: Option<&str>) -
 /// [`copy_published`], to `to` in the directory it holds.
 pub fn copy_published_at(from: &Path, to: &Held, mode: u32, sha256: Option<&str>) -> Result<()> {
     let src = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
-    copy_open(src, &from.display(), to, mode, sha256)
+    copy_open(src, &from.display(), to, mode, sha256, &|| Ok(()))
 }
 
-/// [`copy_published`] of the file `from` names, where it is, to `to`, a path elsewhere.
-pub fn copy_from(from: &Held, to: &Path, mode: u32, sha256: Option<&str>) -> Result<()> {
+/// [`copy_published`] of the file `from` names, where it is, to `to`, a path elsewhere, unless
+/// `last`, asked just before the rename, refuses.
+pub fn copy_from(
+    from: &Held,
+    to: &Path,
+    mode: u32,
+    sha256: Option<&str>,
+    last: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let src = (from.open()).with_context(|| format!("opening {}", from.display()))?;
-    copy_open(src, &from.display(), &held(to)?, mode, sha256)
+    copy_open(src, &from.display(), &held(to)?, mode, sha256, last)
 }
 
 fn copy_open(
@@ -741,6 +751,7 @@ fn copy_open(
     to: &Held,
     mode: u32,
     sha256: Option<&str>,
+    last: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let (tmp, mut out) = staging(to)?;
     let copied = (|| {
@@ -755,6 +766,7 @@ fn copy_open(
             .with_context(|| format!("setting the mode on {}", tmp.display()))?;
         out.sync_all()
             .with_context(|| format!("flushing {}", tmp.display()))?;
+        last()?;
         tmp.rename(to)
             .with_context(|| format!("installing {} as {}", tmp.display(), to.display()))?;
         // Best effort, as vk-selfupdate's publish: the rename has happened.
@@ -1275,6 +1287,7 @@ mod tests {
             vec![
                 kv("PATH", "/bin"),
                 kv(crate::handoff::ENV, "a=5"),
+                kv(crate::handoff_dirs::ENV, "a=5:1:2:2f"),
                 kv("X", "1"),
             ]
         };

@@ -5,6 +5,7 @@
 //! exchange peer-specific messages after the handshake.
 
 pub mod handoff;
+pub mod handoff_dirs;
 pub mod host;
 pub mod identity;
 pub mod net;

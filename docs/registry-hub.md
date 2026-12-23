@@ -516,8 +516,10 @@ PKCE verifiers, so they travel through a memory file the release inherits, never
 request this process can no longer serve meanwhile — a lock change, an accounts lookup — is
 answered 503 with `Retry-After: 1` and `Connection: close`, which the release answers on the
 next connection. Artifact uploads get the same response. The registry waits up to 30 seconds
-for active artifact writes to finish, then aborts the update if any remain. What happens
-next depends on how `serve` runs.
+for active artifact writes to finish, then aborts the update if any remain. The directories
+its stores are open on pass too, so a release that takes them serves the same stores,
+whatever their paths name by the time it starts. What happens next depends on how `serve`
+runs.
 
 - **Under systemd** (`$NOTIFY_SOCKET` set: `install-service`'s units have `NotifyAccess=main`),
   the release starts beside the registry, takes the sockets and handed state, reports ready,

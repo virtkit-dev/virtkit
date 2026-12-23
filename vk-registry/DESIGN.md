@@ -107,8 +107,13 @@ artifact store checks, on the directories opened, that neither store is in the o
 syncs the directories its root is in by going up from it. An update's trial is
 the one in the `hub/` of the store `serve` opened, which it does first, its releases and
 state there wherever that store is moved; a release must read both the stores open and those
-at their paths. The identity of a Unix socket handed over and the hint naming the
-`migrate-layout` command to run still go by path.
+at their paths. The registry hands those directories to the release with its sockets, and
+the release serves them whatever their paths name by then, going by path only where its
+config names another store or the hand-over is from or to a release that knows no such
+thing; one that cannot take a directory it was handed does not start. The registry does not
+start a release that would look for its trial elsewhere, its config naming another image
+store by then, and an update whose enrollment was replaced meanwhile fails, leaving the new
+one alone. The hint naming the `migrate-layout` command to run goes by path.
 
 `store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
 image or `[artifacts]` store is refused before either is opened, and again as opened, and

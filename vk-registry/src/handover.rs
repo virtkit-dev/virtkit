@@ -7,7 +7,9 @@
 //! accounts db for the release to open. The caller transfers the hub link: its session
 //! closes, and only the release saves its state from then on. These resources have one
 //! owner at a time; the store needs no hand-over because it supports concurrent processes.
-//! [`vk_peer::handoff`] transfers both the registry and accounts admin listening sockets.
+//! [`vk_peer::handoff`] transfers both the registry and accounts admin listening sockets, and
+//! [`vk_peer::handoff_dirs`] the directories the stores are open on, which the release serves
+//! whatever their paths name by then; one from before that opens them by path.
 //!
 //! Two shapes, by what the registry runs under ([`Shape`]):
 //!
@@ -38,6 +40,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use vk_peer::handoff::{Gate, Inherited, Passing};
+use vk_peer::handoff_dirs;
 use vk_peer::update::Binary;
 
 use crate::{Authenticator, ServerState, lock};
@@ -56,6 +59,12 @@ pub const ADMIN_SOCKET: &str = "admin";
 
 /// The import socket, as [`vk_peer::handoff`] names it.
 pub const IMPORT_SOCKET: &str = "import";
+
+/// The image store's directory, as [`vk_peer::handoff_dirs`] names it.
+pub const IMAGE_DIR: &str = "image";
+
+/// The artifact store's directory, as [`vk_peer::handoff_dirs`] names it.
+pub const ARTIFACTS_DIR: &str = "artifacts";
 
 /// The variable naming the memory file [`Carried`] is read from.
 const CARRIED_ENV: &str = "VK_REGISTRY_CARRIED_FD";
@@ -91,11 +100,13 @@ const NOTIFY_WAIT: Duration = Duration::from_secs(10);
 /// executed in its place. Ends with [`FORMAT`], as a test checks.
 const OVERLAP_MARKER: &[u8] = b"vk-registry-overlap-format-1";
 
-/// The listeners a registry serves through, to hand over: one per process.
+/// The listeners a registry serves through and the directories its stores are open on, to hand
+/// over: one per process.
 #[derive(Default)]
 pub struct Handover {
     pub gate: Gate,
     pub passing: Passing,
+    pub dirs: handoff_dirs::Passing,
 }
 
 /// What one process hands the next. No `Debug`, for the owner tokens and PKCE verifiers.
@@ -354,11 +365,10 @@ pub enum Shape {
 }
 
 impl Shape {
-    /// The shape for `release`: by what it takes part in, and whether a service manager can
-    /// be told it is the main process.
-    pub fn of(release: &std::fs::File) -> Result<Shape> {
-        let (overlap, handoff) = markers(release)?;
-        Ok(Shape::from(overlap, handoff, vk_peer::notify::available()))
+    /// The shape for a release that names `takes`: by what it takes part in, and whether a
+    /// service manager can be told it is the main process.
+    pub fn of(takes: Takes) -> Shape {
+        Shape::from(takes.overlap, takes.sockets, vk_peer::notify::available())
     }
 
     fn from(overlap: bool, handoff: bool, manager: bool) -> Shape {
@@ -370,15 +380,35 @@ impl Shape {
     }
 }
 
-/// Whether `release` names [`OVERLAP_MARKER`], and [`vk_peer::handoff::ENV`]: whether it takes
-/// part in an overlap, and takes sockets handed over. Every vk-registry that names the latter reads
-/// [`Carried`] too: the two came in one release.
-fn markers(release: &std::fs::File) -> Result<(bool, bool)> {
+/// What a release takes of a hand-over, by the markers its file names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Takes {
+    /// [`OVERLAP_MARKER`]: it takes part in an overlap.
+    overlap: bool,
+    /// [`vk_peer::handoff::ENV`]: it takes sockets handed over. Every vk-registry that names it
+    /// reads [`Carried`] too: the two came in one release.
+    sockets: bool,
+    /// [`handoff_dirs::ENV`]: it takes the directories the stores are open on. Another opens
+    /// them by path.
+    pub dirs: bool,
+}
+
+/// What `release` takes.
+pub fn takes(release: &std::fs::File) -> Result<Takes> {
     use std::os::unix::fs::FileExt;
-    let handoff = vk_peer::handoff::ENV.as_bytes();
+    let markers = [
+        OVERLAP_MARKER,
+        vk_peer::handoff::ENV.as_bytes(),
+        handoff_dirs::ENV.as_bytes(),
+    ];
     // A marker split across two reads is found in the tail kept from the first.
-    let tail = OVERLAP_MARKER.len().max(handoff.len()) - 1;
-    let (mut overlap, mut takes) = (false, false);
+    let tail = markers.iter().map(|m| m.len()).max().unwrap_or(1) - 1;
+    let mut found = [false; 3];
+    let taken = |[overlap, sockets, dirs]: [bool; 3]| Takes {
+        overlap,
+        sockets,
+        dirs,
+    };
     let mut buf = vec![0u8; 1 << 20];
     let (mut kept, mut offset) = (0, 0u64);
     loop {
@@ -386,16 +416,15 @@ fn markers(release: &std::fs::File) -> Result<(bool, bool)> {
             .read_at(&mut buf[kept..], offset)
             .context("reading the release")?;
         if n == 0 {
-            return Ok((overlap, takes));
+            return Ok(taken(found));
         }
         offset += u64::try_from(n).unwrap_or(u64::MAX);
         let window = &buf[..kept + n];
-        overlap |= window
-            .windows(OVERLAP_MARKER.len())
-            .any(|w| w == OVERLAP_MARKER);
-        takes |= window.windows(handoff.len()).any(|w| w == handoff);
-        if overlap && takes {
-            return Ok((true, true));
+        for (found, marker) in found.iter_mut().zip(markers) {
+            *found = *found || window.windows(marker.len()).any(|w| w == marker);
+        }
+        if found == [true; 3] {
+            return Ok(taken(found));
         }
         kept = tail.min(window.len());
         let start = window.len() - kept;
@@ -592,13 +621,15 @@ pub async fn drain(state: &ServerState) {
     }
 }
 
-/// Execute `binary` in place of the registry with its sockets and what it `handed`:
-/// [`Shape::Exec`], after [`drain`]. Returns only on failure, having taken everything back.
+/// Execute `binary` in place of the registry with its sockets, what it `handed` and, when
+/// `dirs`, the directories of its stores: [`Shape::Exec`], after [`drain`]. Returns only on
+/// failure, having taken everything back.
 pub async fn exec(
     state: &Arc<ServerState>,
     binary: &Binary,
     deadline: u64,
     handed: Handed,
+    dirs: bool,
 ) -> anyhow::Error {
     let carried = handed.file.as_raw_fd();
     let e = match state.handover.passing.prepare() {
@@ -606,7 +637,9 @@ pub async fn exec(
             Ok(()) => {
                 let mut env = fd_env(Some(carried), None);
                 env.push(prepared.env());
-                let e = vk_peer::update::exec_with(binary, Some(deadline), &env);
+                let none = handoff_dirs::Passing::default();
+                let dirs = if dirs { &state.handover.dirs } else { &none };
+                let e = exec_with_dirs(binary, Some(deadline), env, dirs);
                 // The file is dropped with `handed` below, so one left inheritable reaches no
                 // child.
                 if let Err(e) = set_cloexec(carried, true) {
@@ -622,8 +655,31 @@ pub async fn exec(
     e
 }
 
-/// Start `binary` beside the registry with its sockets and what it `handed`, and hand over to
-/// it once it is prepared: [`Shape::Overlap`]. Then finish the requests open, for at most
+/// [`vk_peer::update::exec_with`], handing over `dirs`, if any, beside what `env` names.
+/// Returns only on failure.
+pub fn exec_with_dirs(
+    binary: &Binary,
+    deadline: Option<u64>,
+    mut env: Vec<(OsString, OsString)>,
+    dirs: &handoff_dirs::Passing,
+) -> anyhow::Error {
+    if dirs.is_empty() {
+        return vk_peer::update::exec_with(binary, deadline, &env);
+    }
+    match dirs
+        .env()
+        .and_then(|named| Ok((named, dirs.inheritable()?)))
+    {
+        Ok((named, _inheritable)) => {
+            env.push(named);
+            vk_peer::update::exec_with(binary, deadline, &env)
+        }
+        Err(e) => e.context("handing the stores' directories over"),
+    }
+}
+
+/// Start `binary` beside the registry with its sockets, what it `handed` and, when `dirs`, the
+/// directories of its stores, and hand over to it once it is prepared: [`Shape::Overlap`]. Then finish the requests open, for at most
 /// `drain`, name the release the unit's main process and exit; or exit with a failure if the
 /// release ends first. Returns only when the release did not take over, having taken
 /// everything back.
@@ -632,13 +688,14 @@ pub async fn overlap(
     binary: &Binary,
     deadline: u64,
     handed: Handed,
+    dirs: bool,
     drain: Duration,
 ) -> anyhow::Error {
     let Started {
         mut child,
         ready,
         mut go,
-    } = match start(state, binary, deadline, &handed.file) {
+    } = match start(state, binary, deadline, &handed.file, dirs) {
         Ok(started) => started,
         Err(e) => {
             take_back_handed(state, handed).await;
@@ -800,6 +857,7 @@ fn start(
     binary: &Binary,
     deadline: u64,
     carried: &std::fs::File,
+    dirs: bool,
 ) -> Result<Started> {
     let (ready, ready_child) = pipe()?;
     let (go_child, go) = pipe()?;
@@ -811,7 +869,12 @@ fn start(
     );
     let mut env = fd_env(Some(fds.0), Some((fds.1, fds.2)));
     env.push(prepared.env());
-    let child = vk_peer::update::spawn_with(binary, Some(deadline), &env, &[fds.0, fds.1, fds.2])?;
+    let mut keep = vec![fds.0, fds.1, fds.2];
+    if dirs {
+        env.push(state.handover.dirs.env()?);
+        keep.extend(state.handover.dirs.fds());
+    }
+    let child = vk_peer::update::spawn_with(binary, Some(deadline), &env, &keep)?;
     drop(prepared);
     // The child holds its ends now: its exit closes them, which `wait_prepared` sees.
     drop((ready_child, go_child));
@@ -915,14 +978,25 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 100]);
         std::fs::write(&path, &bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        assert_eq!(markers(&file).unwrap(), (true, false));
+        let mut want = Takes {
+            overlap: true,
+            ..Takes::default()
+        };
+        assert_eq!(takes(&file).unwrap(), want);
         bytes.extend_from_slice(vk_peer::handoff::ENV.as_bytes());
         std::fs::write(&path, &bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        assert_eq!(markers(&file).unwrap(), (true, true));
+        want.sockets = true;
+        assert_eq!(takes(&file).unwrap(), want);
+        bytes.resize((2 << 20) - 5, 0);
+        bytes.extend_from_slice(handoff_dirs::ENV.as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        want.dirs = true;
+        assert_eq!(takes(&file).unwrap(), want);
         std::fs::write(&path, b"nothing").unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        assert_eq!(markers(&file).unwrap(), (false, false));
+        assert_eq!(takes(&file).unwrap(), Takes::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

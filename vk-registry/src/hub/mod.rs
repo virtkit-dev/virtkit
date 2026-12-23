@@ -2521,6 +2521,43 @@ mod tests {
         assert!(refusal(&link).contains("reading"), "{}", refusal(&link));
     }
 
+    /// The release must find its trial, in the store served: a config naming another image store
+    /// by the time it starts refuses it, as does the store's path naming another when the
+    /// release opens it by that.
+    #[test]
+    fn a_release_is_not_started_where_it_would_not_find_its_trial() {
+        let unsharded = crate::layout::NewUnsharded::set();
+        let (root, other) = (enrolled("trial-served"), enrolled("trial-other"));
+        let state = server_state(&root);
+        drop(unsharded);
+        let config = root.with_extension("toml");
+        let ctx = Facts {
+            config: Some(crate::config::Source {
+                file: config.clone(),
+                root: None,
+            }),
+            ..facts(HubSettings::default(), Vec::new())
+        };
+        let link = open(&home(&root), &state, &ctx).unwrap().unwrap();
+        let takes_over = |configured: &Path, dirs| {
+            let body = format!("root = {:?}\n", configured.display().to_string());
+            std::fs::write(&config, body).unwrap();
+            update::takes_over(&link, "9.9.9", "0", dirs).map_err(|e| format!("{e:#}"))
+        };
+        for dirs in [true, false] {
+            takes_over(&root, dirs).unwrap();
+            let e = takes_over(&other, dirs).unwrap_err();
+            assert!(e.contains("is not the one served"), "{e}");
+        }
+        let moved = root.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::rename(&other, &root).unwrap();
+        // The directory is handed over; the path is not what the release serves.
+        takes_over(&root, true).unwrap();
+        assert!(takes_over(&root, false).is_err());
+    }
+
     /// A config file changed to name a sharded store between the update's acceptance and the
     /// hand-over keeps the release from starting: the registry takes everything back and serves
     /// on, the trial undone.

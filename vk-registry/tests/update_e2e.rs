@@ -779,6 +779,139 @@ async fn an_update_elsewhere_executes_the_release_refusing_no_connection() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A store moved away, and another made at its path, between the hand-over and the release's
+/// start: the release serves the one handed over, in either shape, the update recorded there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_serves_the_stores_handed_over_whatever_their_paths_name() {
+    for beside in [false, true] {
+        let manager_dir = temp_dir("update-e2e-moved-manager");
+        let notify_path = manager_dir.join("notify");
+        let _manager = UnixDatagram::bind(&notify_path).unwrap();
+        let Setup {
+            dir,
+            sha,
+            addr,
+            go,
+            mut seen,
+            served,
+            log,
+            mut registry,
+            _group,
+            ..
+        } = setup("update-e2e-moved", beside.then_some(notify_path.as_path())).await;
+        let shown = |what: &str| {
+            format!(
+                "{what}, beside: {beside}; the registry logged:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            )
+        };
+        macro_rules! wait {
+            ($secs:expr, $what:expr, $fut:expr) => {
+                tokio::time::timeout(Duration::from_secs($secs), $fut)
+                    .await
+                    .unwrap_or_else(|_| panic!("{}", shown($what)))
+            };
+        }
+        let first = wait!(60, "no session", next_session(&mut seen));
+        let digest = put_blob(&addr, b"handed over").await;
+
+        // The config a pipe from here on: who opens it waits until it is written. The registry
+        // reads it before it says it starts the release, and the release after.
+        let config = dir.join("config.toml");
+        let text = std::fs::read(&config).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        // Each read has a pipe of its own, so none reads two copies: the next is in place
+        // before the end of one is told.
+        let next = dir.join("config.next");
+        let place = {
+            let config = config.clone();
+            move || {
+                let name = std::ffi::CString::new(next.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: NUL-terminated and outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+                std::fs::rename(&next, &config).unwrap();
+            }
+        };
+        place();
+        let writer = {
+            let (dir, log) = (dir.clone(), log.clone());
+            std::thread::spawn(move || {
+                loop {
+                    use std::io::Write;
+                    let mut pipe = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&config)
+                        .unwrap();
+                    let starting = std::fs::read_to_string(&log).unwrap().contains("on trial");
+                    if starting {
+                        // Read by the release: a file again for whoever comes next.
+                        std::fs::remove_file(&config).unwrap();
+                        std::fs::write(&config, &text).unwrap();
+                        for store in ["store", "artifacts"] {
+                            let at = dir.join(store);
+                            std::fs::rename(&at, dir.join(format!("{store}.moved"))).unwrap();
+                            std::fs::create_dir(&at).unwrap();
+                            std::fs::write(at.join("decoy"), b"decoy").unwrap();
+                        }
+                    } else {
+                        place();
+                    }
+                    pipe.write_all(&text).unwrap();
+                    drop(pipe);
+                    if starting {
+                        return;
+                    }
+                }
+            })
+        };
+        go.notify_waiters();
+        let accepted = wait!(60, "the update not acked", ack(&mut seen));
+        assert_eq!(accepted.outcome, Outcome::Accepted, "{}", shown("refused"));
+        wait!(
+            120,
+            "no session from the release",
+            session_after(&mut seen, &first)
+        );
+        writer.join().unwrap();
+        let done = wait!(60, "no ack of the update done", async {
+            loop {
+                let a = ack(&mut seen).await;
+                if a.outcome != Outcome::Accepted {
+                    return a;
+                }
+            }
+        });
+        assert_eq!(done.outcome, Outcome::Done, "{}", shown("not done"));
+
+        let mut s = TcpStream::connect(&addr).await.unwrap();
+        s.write_all(
+            format!("GET /v2/r/blobs/{digest} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (head, mut body) = response_head(&mut s).await;
+        s.read_to_end(&mut body).await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{}", shown(&head));
+        assert!(body.ends_with(b"handed over"), "{}", shown("another blob"));
+        let kept = dir.join("store.moved/hub/releases");
+        assert!(kept.join(&sha).exists(), "{}", shown("no release kept"));
+        for store in ["store", "artifacts"] {
+            let left: Vec<_> = std::fs::read_dir(dir.join(store))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(left, ["decoy"], "{}", shown(store));
+        }
+        let _ = registry.kill();
+        registry.wait().unwrap();
+        served.abort();
+        drop(_group);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&manager_dir);
+    }
+}
+
 /// A release that cannot take over — here, one that cannot read the config the registry was
 /// started with, changed since — leaves the registry serving as it was: the same process, its
 /// locks still held by their owners, no connection refused, and the update reported failed.

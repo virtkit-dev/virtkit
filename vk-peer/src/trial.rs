@@ -427,21 +427,29 @@ fn end<L: Ledger>(
 /// Install `trial`'s release, below `dir`, over `trial.exe`, unless another binary replaced it
 /// meanwhile.
 fn install(dir: &Dir, trial: &Trial) -> Result<()> {
-    let meta = std::fs::metadata(&trial.exe)
-        .with_context(|| format!("reading {}", trial.exe.display()))?;
+    let read = || {
+        std::fs::metadata(&trial.exe).with_context(|| format!("reading {}", trial.exe.display()))
+    };
+    let meta = read()?;
     if crate::update::hash_file(&trial.exe).ok().as_deref() == Some(trial.sha256.as_str()) {
         return Ok(());
     }
-    if trial.exe_id != (meta.dev(), meta.ino()) {
-        return Err(anyhow!(
+    let unreplaced = |meta: &std::fs::Metadata| {
+        if trial.exe_id == (meta.dev(), meta.ino()) {
+            return Ok(());
+        }
+        Err(anyhow!(
             "{} was replaced by another binary during the trial; the release is not installed \
              over it",
             trial.exe.display()
-        ));
-    }
+        ))
+    };
+    unreplaced(&meta)?;
     let mode = (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777) | 0o100;
     let next = release_of(dir, trial)?;
-    crate::update::copy_from(&next, &trial.exe, mode, Some(&trial.sha256))
+    // Again once copied, which takes a while.
+    let last = || unreplaced(&read()?);
+    crate::update::copy_from(&next, &trial.exe, mode, Some(&trial.sha256), &last)
 }
 
 /// Whether the peer may install over the installed binary `installed`: recorded, a file
