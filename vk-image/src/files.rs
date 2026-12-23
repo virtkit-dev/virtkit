@@ -202,14 +202,13 @@ pub fn get(rg: &Registry, reference: &str, dest: Dest) -> Result<Option<(RawFile
     Ok(Some((file, dest)))
 }
 
-/// Fetch the file whose sha256 is `sha256` to `dest`, replacing what is there: `false` when
-/// the registry has none.
-pub fn fetch(rg: &Registry, sha256: &str, dest: &Path) -> Result<bool> {
+/// Fetch the file whose sha256 is `sha256` to `dest`, replacing what is there, and return the
+/// file written: `None` when the registry has none.
+pub fn fetch(rg: &Registry, sha256: &str, dest: &Path) -> Result<Option<std::fs::File>> {
     let Some(file) = locate(rg, BY_DIGEST, sha256)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    crate::registry::pull_raw_file(rg, BY_DIGEST, sha256, &file, dest, true)?;
-    Ok(true)
+    crate::registry::pull_raw_file(rg, BY_DIGEST, sha256, &file, dest, true).map(Some)
 }
 
 /// Whether the registry holds the file whose sha256 is `sha256`. Asking counts as a use,
@@ -305,9 +304,15 @@ mod tests {
             assert_eq!(std::fs::read(&out).unwrap(), b"an install medium");
         }
         let fetched = dir.join("fetched");
-        assert!(fetch(&rg, &sha256, &fetched).unwrap());
+        let file = fetch(&rg, &sha256, &fetched).unwrap().unwrap();
+        let ino = |meta: std::fs::Metadata| std::os::unix::fs::MetadataExt::ino(&meta);
+        assert_eq!(
+            ino(file.metadata().unwrap()),
+            ino(std::fs::metadata(&fetched).unwrap())
+        );
         assert_eq!(std::fs::read(&fetched).unwrap(), b"an install medium");
-        assert!(!fetch(&rg, &"0".repeat(64), &dir.join("none")).unwrap());
+        let none = fetch(&rg, &"0".repeat(64), &dir.join("none")).unwrap();
+        assert!(none.is_none());
         assert!(
             get(&rg, "iso/absent", Dest::File(&dir.join("none")))
                 .unwrap()

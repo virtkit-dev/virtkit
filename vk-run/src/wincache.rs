@@ -67,23 +67,96 @@ fn tag(key: &str) -> String {
 }
 
 /// The disk of the layer whose directory is `dir`, built here or pulled.
-pub fn layer_disk(dir: &Path) -> PathBuf {
-    let pulled = dir.join(PULLED_DISK);
-    if pulled.exists() {
-        pulled
-    } else {
-        dir.join(BUILT_DISK)
+pub fn layer_disk(dir: &Path) -> Result<PathBuf> {
+    let pulled = has(dir, PULLED_DISK)?;
+    // Looked at all the same: the disk is opened by its path.
+    if !pulled {
+        has(dir, BUILT_DISK)?;
     }
+    Ok(dir.join(if pulled { PULLED_DISK } else { BUILT_DISK }))
 }
 
 /// The password the layer in `dir` recorded, if it recorded one.
 pub fn password(dir: &Path) -> Result<Option<String>> {
-    let path = dir.join(PASSWORD);
-    match std::fs::read_to_string(&path) {
-        Ok(p) => Ok(Some(p.trim().to_string()).filter(|p| !p.is_empty())),
+    let recorded = read(dir, PASSWORD)?;
+    Ok((recorded.map(|p| p.trim().to_string())).filter(|p| !p.is_empty()))
+}
+
+/// The cache entry `dir`, open; `None` if there is none. What reads an entry follows links only
+/// where a sweep does ([`part`]): one in place of the directory of its kind is followed, one in
+/// place of the entry, or in it, is an error.
+pub fn open_entry(dir: &Path) -> Result<Option<Dir>> {
+    let (kind, key) = kind_and_key(dir)?;
+    match Dir::open(kind).and_then(|kind| kind.dir(key.as_ref())) {
+        Ok(entry) => Ok(Some(entry)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        Err(e) => Err(e).with_context(|| format!("opening {}", dir.display())),
     }
+}
+
+/// Whether the cache entry `dir` is there and has the file `name`.
+pub fn has(dir: &Path, name: impl AsRef<OsStr>) -> Result<bool> {
+    let Some(entry) = open_entry(dir)? else {
+        return Ok(false);
+    };
+    let at = entry.at(name.as_ref());
+    match at.stat() {
+        Ok(st) if st.is_file() => Ok(true),
+        Ok(st) if st.is_symlink() => {
+            bail!("{at} is a symbolic link, which is not followed here")
+        }
+        Ok(_) => bail!("{at} is not a file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("looking at {at}")),
+    }
+}
+
+/// The file `name` of the cache entry `dir`, if it is there and has one.
+pub fn read(dir: &Path, name: &str) -> Result<Option<String>> {
+    match open_entry(dir)? {
+        Some(entry) => read_in(&entry, name),
+        None => Ok(None),
+    }
+}
+
+fn read_in(dir: &Dir, name: &str) -> Result<Option<String>> {
+    let at = dir.at(name);
+    match at.read_to_string() {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {at}")),
+    }
+}
+
+/// The record `name` in the directory `dir` of the cache, if there is one: links are followed as
+/// in an entry's place, to `dir` and not below.
+pub fn read_record(dir: &Path, name: &str) -> Result<Option<String>> {
+    match Dir::open(dir) {
+        Ok(dir) => read_in(&dir, name),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("opening {}", dir.display())),
+    }
+}
+
+/// Write the record `name` in the directory `dir` of the cache ([`replace`]), made if missing.
+pub fn write_record(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let dir = Dir::create_all(dir, 0o777).with_context(|| format!("creating {}", dir.display()))?;
+    replace(&dir, name, bytes)
+}
+
+/// A file of the cache entry `dir` whose name does not start with a dot, if it has one.
+pub fn any_file(dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(entry) = open_entry(dir)? else {
+        return Ok(None);
+    };
+    let listing = || format!("listing {}", dir.display());
+    for file in entry.entries().with_context(listing)? {
+        let file = file.with_context(listing)?;
+        if file.kind() == Kind::File && !file.name().as_encoded_bytes().starts_with(b".") {
+            return Ok(Some(dir.join(file.name())));
+        }
+    }
+    Ok(None)
 }
 
 /// Record `password` in the unpublished layer directory `dir`, readable only by its owner.
@@ -99,7 +172,8 @@ pub fn write_new(dir: &Dir, name: &str, mode: u32, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("writing {at}"))
 }
 
-/// Put `bytes` in the file `name` of the published entry `entry`, whole or not at all.
+/// Put `bytes` in the file `name` of the published entry `entry`, or of another directory of the
+/// cache, whole or not at all.
 pub fn replace(entry: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
     replace_from(entry, name, bytes, || scratch_name(name.as_ref(), true))
 }
@@ -235,8 +309,7 @@ pub fn push(
         let (data, zero) = q.own_extents()?;
         (data, zero, q.virtual_size())
     };
-    let parent_layers = match parent.and_then(|dir| std::fs::read_to_string(dir.join(DIGEST)).ok())
-    {
+    let parent_layers = match parent.and_then(|dir| read(dir, DIGEST).ok().flatten()) {
         // Best effort: a parent the registry cannot give back now makes a whole-disk push,
         // not a failed one.
         Some(digest) => crate::registry::fetch_bundle(rg, CACHE_REPO, digest.trim())
@@ -394,14 +467,13 @@ impl Refs {
     fn reference_under(&self, kinds: &[KindId], disk: &Path) -> Result<()> {
         walk_chain(kinds, disk, &mut Vec::new(), |entry| {
             self.reference(entry)?;
-            match std::fs::metadata(entry) {
-                Ok(_) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            if open_entry(entry)?.is_none() {
+                bail!(
                     "{} is gone from the Windows build cache; build again",
                     entry.display()
-                ),
-                Err(e) => Err(e).with_context(|| format!("looking at {}", entry.display())),
+                );
             }
+            Ok(())
         })
     }
 
@@ -483,11 +555,13 @@ fn walk_chain(
     let mut visited = std::collections::HashSet::new();
     let mut next = Some(disk.to_path_buf());
     while let Some(disk) = next.take() {
-        if let Some(entry) = place_of(kinds, &disk)?
-            && !entries.contains(&entry)
-        {
-            enter(&entry)?;
-            entries.push(entry);
+        if let Some((entry, name)) = place_of(kinds, &disk)? {
+            if !entries.contains(&entry) {
+                enter(&entry)?;
+                entries.push(entry.clone());
+            }
+            // Opened by its path below, and by a VM later: not through a link.
+            has(&entry, &name)?;
         }
         let meta = look(&disk)?
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
@@ -500,16 +574,17 @@ fn walk_chain(
     Ok(())
 }
 
-/// The entry of one of `kinds` that `disk` lies in, named as the cache names it. A link to it
-/// from outside the cache is followed, link by link.
-fn place_of(kinds: &[KindId], disk: &Path) -> Result<Option<PathBuf>> {
+/// The entry of one of `kinds` that `disk` lies in, as the cache names it, and the disk's name
+/// there. A link to it from outside the cache is followed, link by link: one met in an entry is
+/// for [`has`] to refuse.
+fn place_of(kinds: &[KindId], disk: &Path) -> Result<Option<(PathBuf, OsString)>> {
     /// As many as the kernel follows.
     const LINKS: usize = 40;
     let looking = || format!("looking at {}", disk.display());
     let mut at = std::path::absolute(disk).with_context(looking)?;
     for _ in 0..=LINKS {
-        if let Some(entry) = entry_of(kinds, &at)? {
-            return Ok(Some(entry));
+        if let (Some(entry), Some(name)) = (entry_of(kinds, &at)?, at.file_name()) {
+            return Ok(Some((entry, name.to_os_string())));
         }
         match std::fs::read_link(&at) {
             Ok(to) => at = at.parent().unwrap_or(Path::new("/")).join(to),
@@ -1218,10 +1293,10 @@ fn sweep_entries(
     }
     let mut kept = std::collections::HashSet::new();
     for dir in &standing {
-        let disk = layer_disk(dir);
         let mut chain = Vec::new();
-        match walk_chain(&ids, &disk, &mut chain, |_| Ok(())) {
-            Ok(()) => {}
+        let disk = layer_disk(dir);
+        match disk.and_then(|disk| walk_chain(&ids, &disk, &mut chain, |_| Ok(()))) {
+            Ok(_) => {}
             // What it stands on is gone already: nothing under it is left to keep.
             Err(e) if crate::cachelock::is_not_found(&e) => {
                 // An entry a concurrent sweep took is no news.
@@ -1282,7 +1357,8 @@ fn still_the_cache(root: &Dir, kinds: &[Listed]) -> Result<()> {
 /// The backing chain including `dir`. A missing disk ends the chain. Other errors yield `None`.
 fn chain_of(kinds: &[KindId], dir: &Path) -> Option<Vec<PathBuf>> {
     let mut chain = Vec::new();
-    match walk_chain(kinds, &layer_disk(dir), &mut chain, |_| Ok(())) {
+    let disk = layer_disk(dir);
+    match disk.and_then(|disk| walk_chain(kinds, &disk, &mut chain, |_| Ok(()))) {
         Err(e) if !crate::cachelock::is_not_found(&e) => None,
         _ => Some(chain),
     }
@@ -1528,7 +1604,8 @@ fn stands_on(root: &Dir, of: &Dir, key: &str) -> Result<Option<PathBuf>> {
                 continue;
             }
             let mut chain = Vec::new();
-            match walk_chain(&ids, &layer_disk(&over), &mut chain, |_| Ok(())) {
+            let disk = layer_disk(&over);
+            match disk.and_then(|disk| walk_chain(&ids, &disk, &mut chain, |_| Ok(()))) {
                 // Whatever the state of its disk.
                 _ if chain.contains(&dir) => return Ok(Some(over)),
                 // One whose disk is gone ends the chain there.
@@ -1919,8 +1996,11 @@ mod tests {
         held.publish(&scratch, &Refs::default()).unwrap();
         assert_eq!(meta["password"], "pa");
         assert_eq!(password(&pulled).unwrap().as_deref(), Some("pa"));
-        assert!(layer_disk(&pulled).ends_with(PULLED_DISK));
-        assert_eq!(contents(&layer_disk(&pulled), tmp), contents(&step, tmp));
+        assert!(layer_disk(&pulled).unwrap().ends_with(PULLED_DISK));
+        assert_eq!(
+            contents(&layer_disk(&pulled).unwrap(), tmp),
+            contents(&step, tmp)
+        );
         if over_http {
             let chunks = host_b.join("registry").join("chunks");
             let mut found = 0;
@@ -1933,7 +2013,7 @@ mod tests {
         let next_dir = host_b.join("layers").join(key(3));
         std::fs::create_dir_all(&next_dir).unwrap();
         let next = next_dir.join(BUILT_DISK);
-        crate::qcow2::create_overlay(&next, &layer_disk(&pulled)).unwrap();
+        crate::qcow2::create_overlay(&next, &layer_disk(&pulled).unwrap()).unwrap();
         write(&next, 0x44, 2 << 20, 128 << 10);
         push(
             rg,
@@ -1949,7 +2029,10 @@ mod tests {
         let meta = pull(rg, &held_c, &key(3), None, &scratch).unwrap().unwrap();
         held_c.publish(&scratch, &Refs::default()).unwrap();
         assert_eq!(meta["password"], "pb");
-        assert_eq!(contents(&layer_disk(&again), tmp), contents(&next, tmp));
+        assert_eq!(
+            contents(&layer_disk(&again).unwrap(), tmp),
+            contents(&next, tmp)
+        );
 
         // A layer the registry does not have.
         let none = held.scratch(LAYERS, &key(9)).unwrap();
@@ -2631,6 +2714,45 @@ mod tests {
         gc(&root, IDLE);
         assert!(!step.exists() && !install.exists());
         assert!(root.join("layers").is_symlink() && tmp.join("a").exists());
+    }
+
+    /// What reads a layer follows a link in place of the directory of its kind, as a sweep does,
+    /// and none below it: to an entry, or to its disk or records.
+    #[test]
+    fn a_link_below_a_kind_is_not_read_through() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-linked-entry");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        std::fs::rename(root.join("layers"), tmp.join("a")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("a"), root.join("layers")).unwrap();
+        std::fs::write(step.join(PASSWORD), "p").unwrap();
+        let disk = step.join(BUILT_DISK);
+        let chain = |disk: &Path| Refs::default().reference_chain(&root, disk);
+        chain(&disk).unwrap();
+        assert_eq!(layer_disk(&step).unwrap(), disk);
+        assert_eq!(password(&step).unwrap().as_deref(), Some("p"));
+
+        let elsewhere = tmp.join("elsewhere");
+        let refused = |e: anyhow::Error| {
+            assert!(format!("{e:#}").contains("symbolic link"), "{e:#}");
+        };
+        for (entry, linked) in [
+            (&step, &step),
+            (&step, &disk),
+            (&install, &install),
+            (&install, &install.join(BUILT_DISK)),
+        ] {
+            std::fs::rename(linked, &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, linked).unwrap();
+            refused(chain(&disk).unwrap_err());
+            refused(layer_disk(entry).unwrap_err());
+            std::fs::remove_file(linked).unwrap();
+            std::fs::rename(&elsewhere, linked).unwrap();
+        }
+        let recorded = step.join(PASSWORD);
+        std::fs::rename(&recorded, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &recorded).unwrap();
+        refused(password(&step).unwrap_err());
     }
 
     /// A disk outside the cache that leads to a layer by a link, or names one as its backing,

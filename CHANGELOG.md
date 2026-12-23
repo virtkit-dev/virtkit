@@ -39,6 +39,8 @@ All notable changes to virtkit will be documented in this file.
 - **A cache of pulled chunks below which a directory is a symbolic link is refused**, by
   pulls and by cleanups, for service images and Windows layers alike; the link may still be
   the cache's root, or that of a part of the Windows cache.
+- **A Windows build refuses a symbolic link in place of a cached layer, install or medium**, or
+  of a file of one, as the sweep of that cache does. A part of the cache can still be a link.
 - **Artifact uploads can deduplicate better between builds.** `vk-agent artifact put` cuts
   most files into smaller chunks than before, so a small change in a rebuilt file can cost
   less to upload and store. Against a registry older than this release it cuts files as

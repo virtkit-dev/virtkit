@@ -304,7 +304,7 @@ fn ensure(
         layer.disk = base.disk;
     } else {
         let dir = cache.join("layers").join(&layer.key);
-        if !dir.join("complete").exists()
+        if !crate::wincache::has(&dir, "complete")?
             && !pull_step(rg, cache, &layer.key, &pending.digest, refs)?
         {
             return Err(PullFailed::new(&layer.key, "could not be pulled").into());
@@ -312,7 +312,7 @@ fn ensure(
         if crate::wincache::password(&dir)?.is_some_and(|p| p != layer.password) {
             return Err(PullFailed::new(&layer.key, "this host has another install of it").into());
         }
-        layer.disk = crate::wincache::layer_disk(&dir);
+        layer.disk = crate::wincache::layer_disk(&dir)?;
     }
     refs.reference_chain(cache, &layer.disk)?;
     layer.pending = None;
@@ -937,16 +937,15 @@ fn activate_step(
 /// Look for the step on `layer` locally and, when pulls are enabled, in the shared cache.
 fn has_step(layer: &Layer, material: &str, steps: &Steps) -> bool {
     let key = step_key(layer, material);
-    steps
-        .cache
-        .join("layers")
-        .join(&key)
-        .join("complete")
-        .exists()
-        || steps.pull
-            && steps
-                .registry
-                .is_some_and(|rg| matches!(remote_step(rg, &key), Lookup::Found(_)))
+    let here = crate::wincache::has(&steps.cache.join("layers").join(&key), "complete");
+    // One that cannot be read cannot be built on, here or in the registry.
+    let Ok(here) = here else {
+        return false;
+    };
+    here || steps.pull
+        && steps
+            .registry
+            .is_some_and(|rg| matches!(remote_step(rg, &key), Lookup::Found(_)))
 }
 
 /// Which of `body`'s instructions makes a stage's last layer: its last `RUN` or `COPY`, or
@@ -964,8 +963,9 @@ fn last_step(body: &[Instruction]) -> usize {
 
 /// The evaluation a step recorded in its layer directory `dir`; none if it recorded none.
 fn read_evaluation(dir: &Path) -> crate::wineval::Evaluation {
-    std::fs::read_to_string(dir.join(EVALUATION))
+    crate::wincache::read(dir, EVALUATION)
         .ok()
+        .flatten()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
@@ -999,12 +999,12 @@ fn bundle_layer(
     // Each referenced before it is looked at, so a sweep cannot take it between the two.
     layer.disk = if refs
         .reference(&step)
-        .map(|()| step.join("complete").exists())?
+        .and_then(|()| crate::wincache::has(&step, "complete"))?
     {
-        crate::wincache::layer_disk(&step)
+        crate::wincache::layer_disk(&step)?
     } else if let Some(disk) = refs
         .reference(&settled)
-        .map(|()| crate::winiso::cached_base(&cache.join("winiso"), &layer.key))?
+        .and_then(|()| crate::winiso::cached_base(&cache.join("winiso"), &layer.key))?
     {
         disk
     } else if let Some(rg) = registry
@@ -1018,7 +1018,7 @@ fn bundle_layer(
         }
         && pull_step(rg, cache, &layer.key, &remote.digest, refs)?
     {
-        crate::wincache::layer_disk(&step)
+        crate::wincache::layer_disk(&step)?
     } else {
         bail!(
             "its layer {} is gone from the build cache; build it again",
@@ -1516,7 +1516,7 @@ fn step(
     let dir = steps.cache.join("layers").join(&key);
     // Referenced before it is looked at, so a sweep cannot take it between the two.
     steps.refs.reference(&dir)?;
-    let mut cached = dir.join("complete").exists();
+    let mut cached = crate::wincache::has(&dir, "complete")?;
     // In the registry only: pulled when a step builds on it or a bundle boots it.
     let mut remote = None;
     // Held while this host makes the layer, so the others wait for its push.
@@ -1532,7 +1532,7 @@ fn step(
             remote = Some(found);
         } else {
             _lock = crate::wincache::lock(rg, &key, "layer");
-            cached = dir.join("complete").exists();
+            cached = crate::wincache::has(&dir, "complete")?;
             // Check for a push during the lock wait, unless the first lookup failed.
             if !cached
                 && steps.pull
@@ -1576,14 +1576,14 @@ fn step(
         // A disk built on this host, not pulled, is pushed. A concurrent build here that
         // placed its own first may push the same layer too, which is harmless.
         if let Some(rg) = steps.registry
-            && dir.join(crate::wincache::BUILT_DISK).exists()
+            && crate::wincache::has(&dir, crate::wincache::BUILT_DISK)?
         {
             push_step(rg, &key, &dir, layer);
         }
     }
     // A layer records the password its install was given, which need not be the one of the
     // layer this host has under it: either may have come from another host.
-    let mut evaluated = dir.join(EVALUATION).exists();
+    let mut evaluated = crate::wincache::has(&dir, EVALUATION)?;
     if let Some(remote) = remote {
         layer.disk = dir.join(crate::wincache::PULLED_DISK);
         layer.pending = Some(Pending {
@@ -1593,7 +1593,7 @@ fn step(
         layer.password = remote.password;
         evaluated |= !remote.meta["evaluation"].is_null();
     } else {
-        layer.disk = crate::wincache::layer_disk(&dir);
+        layer.disk = crate::wincache::layer_disk(&dir)?;
         // A cached layer's disk may stand on entries this build has not referenced yet.
         steps.refs.reference_chain(steps.cache, &layer.disk)?;
         layer.pending = None;
@@ -1619,7 +1619,8 @@ fn step(
 /// Boot the cached `layer` without a network to query Windows' licensing and record the answer
 /// in its directory `dir`. Later builds reuse it: the answer is a date.
 fn evaluate_cached(layer: &Layer, dir: &Path, steps: &Steps) -> Result<()> {
-    let entry = vk_fs::Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    let entry = crate::wincache::open_entry(dir)?
+        .with_context(|| format!("{} is gone from the Windows build cache", dir.display()))?;
     let scratch = steps.refs.scratch(dir)?;
     let work = scratch.make_dir("run")?;
     let disk = scratch.path().join(crate::wincache::BUILT_DISK);
@@ -1732,8 +1733,9 @@ fn pull_step(
 fn push_step(rg: &crate::config::Registry, key: &str, dir: &Path, parent: &Layer) {
     // A layer Windows did not answer for has no evaluation; one that does not parse is pushed
     // without it too, and the host that pulls it asks Windows again (`evaluate_cached`).
-    let evaluation = std::fs::read_to_string(dir.join(EVALUATION))
+    let evaluation = crate::wincache::read(dir, EVALUATION)
         .ok()
+        .flatten()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
     let meta = serde_json::json!({
         "password": parent.password,
@@ -2816,6 +2818,14 @@ mod tests {
         // A build that does not pull layers cannot build on it.
         steps.pull = false;
         assert!(!has_step(&parent, &material, &steps));
+        // Nor on one here through a link.
+        let here = cache.join("layers").join(&key);
+        std::fs::create_dir_all(&here).unwrap();
+        std::os::unix::fs::symlink(&raw, here.join("complete")).unwrap();
+        assert!(!has_step(&parent, &material, &steps));
+        std::fs::remove_file(here.join("complete")).unwrap();
+        std::fs::write(here.join("complete"), b"").unwrap();
+        assert!(has_step(&parent, &material, &steps));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3129,7 +3139,7 @@ mod tests {
         ensure(&mut layer, &cache, Some(&rg), &refs).unwrap();
         let settled = cache.join("winiso").join("settled").join(&base);
         assert!(settled.join("base.json").is_file());
-        assert_eq!(layer.disk, crate::wincache::layer_disk(&settled));
+        assert_eq!(layer.disk, crate::wincache::layer_disk(&settled).unwrap());
         assert_eq!(layer.password, "pb");
 
         // Already here, from another install, whose password the build has not been using.
@@ -3202,7 +3212,7 @@ mod tests {
         record_for(&key);
         let loaded = bundle_layer(&bundle, &cache, Some(&rg), &Refs::default()).unwrap();
         let step = cache.join("layers").join(&key);
-        assert_eq!(loaded.disk, crate::wincache::layer_disk(&step));
+        assert_eq!(loaded.disk, crate::wincache::layer_disk(&step).unwrap());
         assert!(!loaded.disk.ends_with(crate::wincache::BUILT_DISK));
         assert_eq!(loaded.password, "theirs");
         let written: serde_json::Value =

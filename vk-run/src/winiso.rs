@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::build::hex;
 use crate::qga::Client;
 use crate::vmm::Disk;
-use crate::wincache::{BUILT_DISK, Discarded, Lookup, Scratch, write_new};
+use crate::wincache::{BUILT_DISK, Discarded, Lookup, Scratch, has, write_new};
 
 /// The image scheme of a Windows install stage.
 pub const SCHEME: &str = "winiso:";
@@ -135,6 +135,9 @@ const SETUP_STARTED_BYTES: u64 = 256 << 20;
 /// How often the settle boot runs its script, restarts included, before giving up.
 const SETTLE_ATTEMPTS: u32 = 6;
 
+/// The directory of the digest stamps ([`Pinned::verify`]) in the cache of media.
+const VERIFIED: &str = "verified";
+
 /// A file named with the digest it must have: `<path>@sha256:<hex>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pinned {
@@ -162,22 +165,11 @@ impl Pinned {
     }
 
     /// Check the file's digest, remembering a match (by path, size, mtime, inode and ctime)
-    /// under `cache` so an 8 GB ISO is hashed once.
+    /// under `cache` so an 8 GB ISO is hashed once. What opens it next does so by its path, so
+    /// the file checked has to be there still.
     fn verify(&self, cache: &Path) -> Result<()> {
-        let stamp = self.stamp(cache)?;
-        if stamp.exists() {
-            return Ok(());
-        }
-        eprintln!("virtkit: winiso: checking {}", self.path.display());
-        let got = sha256_file(&self.path)?;
-        if got != self.sha256 {
-            bail!(
-                "{}: sha256 is {got}, the Dockerfile pins {}",
-                self.path.display(),
-                self.sha256
-            );
-        }
-        self.remember_verified(cache)
+        let file = self.open_verified(cache)?;
+        self.is_still(&file)
     }
 
     /// Verify the open, read-only file so replacing its path cannot redirect the reader.
@@ -187,8 +179,7 @@ impl Pinned {
         let meta = file
             .metadata()
             .with_context(|| format!("{}", self.path.display()))?;
-        let stamp = self.stamp_of(cache, &meta);
-        if !stamp.exists() {
+        if !self.is_verified(cache, &meta)? {
             eprintln!("virtkit: winiso: checking {}", self.path.display());
             let got = sha256_of(&mut file, &self.path)?;
             if got != self.sha256 {
@@ -198,26 +189,20 @@ impl Pinned {
                     self.sha256
                 );
             }
-            if let Some(dir) = stamp.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(&stamp, &self.sha256)?;
+            self.remember(cache, &meta)?;
         }
         Ok(file)
     }
 
-    /// [`Pinned::verify`]'s digest stamp for the file's current metadata.
-    fn stamp(&self, cache: &Path) -> Result<PathBuf> {
-        let meta =
-            std::fs::metadata(&self.path).with_context(|| format!("{}", self.path.display()))?;
-        Ok(self.stamp_of(cache, &meta))
+    fn metadata(&self) -> Result<std::fs::Metadata> {
+        std::fs::metadata(&self.path).with_context(|| format!("{}", self.path.display()))
     }
 
-    /// The digest stamp for the file's metadata `meta`.
-    fn stamp_of(&self, cache: &Path, meta: &std::fs::Metadata) -> PathBuf {
+    /// The name of the digest stamp for the file's metadata `meta`.
+    fn stamp(&self, meta: &std::fs::Metadata) -> String {
         // The inode and change time too: a stamp names this very file, which nothing can
         // replace keeping both, so a stamp for another file at the same path is no stamp.
-        cache.join("verified").join(hex(&Sha256::digest(
+        hex(&Sha256::digest(
             format!(
                 "{}\0{}\0{}\0{}\0{}\0{}",
                 self.path.display(),
@@ -228,16 +213,27 @@ impl Pinned {
                 self.sha256
             )
             .as_bytes(),
-        )))
+        ))
     }
 
-    /// Record a digest match checked by the caller.
-    fn remember_verified(&self, cache: &Path) -> Result<()> {
-        let stamp = self.stamp(cache)?;
-        if let Some(dir) = stamp.parent() {
-            std::fs::create_dir_all(dir)?;
+    /// Whether the file with the metadata `meta` was found to match its digest before.
+    fn is_verified(&self, cache: &Path, meta: &std::fs::Metadata) -> Result<bool> {
+        let stamp = crate::wincache::read_record(&cache.join(VERIFIED), &self.stamp(meta))?;
+        Ok(stamp.is_some())
+    }
+
+    /// Record that the file with the metadata `meta` matches its digest.
+    fn remember(&self, cache: &Path, meta: &std::fs::Metadata) -> Result<()> {
+        let digest = self.sha256.as_bytes();
+        crate::wincache::write_record(&cache.join(VERIFIED), &self.stamp(meta), digest)
+    }
+
+    /// That `file` is what the path names.
+    fn is_still(&self, file: &std::fs::File) -> Result<()> {
+        let (there, meta) = (self.metadata()?, file.metadata()?);
+        if (there.dev(), there.ino()) != (meta.dev(), meta.ino()) {
+            bail!("{} was replaced meanwhile", self.path.display());
         }
-        std::fs::write(&stamp, &self.sha256)?;
         Ok(())
     }
 
@@ -264,31 +260,28 @@ impl Pinned {
             path: dir.join(name),
             sha256: self.sha256.clone(),
         };
-        if local.path.exists() {
+        if has(&dir, name)? {
             return Ok(local);
         }
         // The same bytes, fetched under another name: linked rather than fetched again. Only
         // a fetch, which checks the digest, publishes a file there; its staging files are
-        // dotfiles. A link that fails (another filesystem, or a concurrent build's link
-        // already there) falls back to a fetch.
-        let fetched = std::fs::read_dir(&dir).ok().and_then(|entries| {
-            entries.filter_map(|e| e.ok()).find_map(|e| {
-                let path = e.path();
-                (!e.file_name().as_encoded_bytes().starts_with(b".") && path.is_file())
-                    .then_some(path)
-            })
-        });
-        if let Some(other) = fetched
-            && std::fs::hard_link(&other, &local.path).is_ok()
-        {
-            // The link changed the inode's ctime: restamp both names.
-            local.remember_verified(cache)?;
-            Pinned {
-                path: other,
+        // dotfiles. One that has another digest all the same, or a link that fails (another
+        // filesystem, or a concurrent build's link already there), falls back to a fetch.
+        if let Some(path) = crate::wincache::any_file(&dir)? {
+            let other = Pinned {
+                path,
                 sha256: self.sha256.clone(),
+            };
+            if let Ok(file) = other.open_verified(cache)
+                && std::fs::hard_link(&other.path, &local.path).is_ok()
+            {
+                local.is_still(&file)?;
+                // The link changed the inode's ctime: restamp both names.
+                let meta = file.metadata()?;
+                local.remember(cache, &meta)?;
+                other.remember(cache, &meta)?;
+                return Ok(local);
             }
-            .remember_verified(cache)?;
-            return Ok(local);
         }
         let rg = match registry {
             Ok(rg) => rg,
@@ -301,18 +294,18 @@ impl Pinned {
             self.sha256
         );
         std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-        if !crate::files::fetch(rg, &self.sha256, &local.path)
+        let Some(file) = crate::files::fetch(rg, &self.sha256, &local.path)
             .with_context(|| self.path.display().to_string())?
-        {
+        else {
             bail!(
                 "{}: no such file, nor in the build cache: put it there with \
                  `vk registry put {}`",
                 self.path.display(),
                 self.path.display()
             );
-        }
+        };
         // The fetch checked the digest as the bytes came in.
-        local.remember_verified(cache)?;
+        local.remember(cache, &file.metadata()?)?;
         Ok(local)
     }
 
@@ -842,10 +835,8 @@ pub struct Base {
 /// The base layer `key` recorded in its directory `dir`, if `dir` holds one.
 pub fn read_base(dir: &Path, key: &str) -> Result<Option<Base>> {
     let path = dir.join("base.json");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    let Some(text) = crate::wincache::read(dir, "base.json")? else {
+        return Ok(None);
     };
     let password = serde_json::from_str::<serde_json::Value>(&text)
         .with_context(|| format!("parsing {}", path.display()))?["password"]
@@ -853,7 +844,7 @@ pub fn read_base(dir: &Path, key: &str) -> Result<Option<Base>> {
         .with_context(|| format!("{}: no password", path.display()))?
         .to_string();
     Ok(Some(Base {
-        disk: crate::wincache::layer_disk(dir),
+        disk: crate::wincache::layer_disk(dir)?,
         password,
         key: key.to_string(),
         pending: None,
@@ -868,11 +859,10 @@ fn write_base_record(tmp: &vk_fs::Dir, record: &serde_json::Value) -> Result<()>
 }
 
 /// The disk of the base layer `key` if `cache` holds it.
-pub fn cached_base(cache: &Path, key: &str) -> Option<PathBuf> {
+pub fn cached_base(cache: &Path, key: &str) -> Result<Option<PathBuf>> {
     let dir = cache.join("settled").join(key);
-    dir.join("base.json")
-        .is_file()
-        .then(|| crate::wincache::layer_disk(&dir))
+    let there = has(&dir, "base.json")?;
+    there.then(|| crate::wincache::layer_disk(&dir)).transpose()
 }
 
 /// The virtio-win directory of the Windows `edition` names, if vk knows it.
@@ -909,24 +899,19 @@ fn keys(first: &str, reinstalls: u32) -> (String, String) {
     (install, base)
 }
 
-/// How many times `--reinstall` re-keyed an install, as counted in the file `path` (none
-/// when it is absent).
-fn reinstalls(path: &Path) -> u32 {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|n| n.trim().parse().ok())
-        .unwrap_or(0)
+/// The directory of the counts of [`reinstalls`] in the cache of installs.
+const REINSTALLS: &str = "reinstalls";
+
+/// How many times `--reinstall` re-keyed the install first keyed `first`, as counted in `cache`.
+fn reinstalls(cache: &Path, first: &str) -> Result<u32> {
+    let count = crate::wincache::read_record(&cache.join(REINSTALLS), first)?;
+    Ok(count.and_then(|n| n.trim().parse().ok()).unwrap_or(0))
 }
 
-/// Count one more reinstall in the file `path`.
-fn count_reinstall(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(
-        path.parent()
-            .context("a reinstall count with no directory")?,
-    )?;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, (reinstalls(path) + 1).to_string())?;
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+/// Count one more reinstall of `first` in `cache`.
+fn count_reinstall(cache: &Path, first: &str) -> Result<()> {
+    let count = (reinstalls(cache, first)? + 1).to_string();
+    crate::wincache::write_record(&cache.join(REINSTALLS), first, count.as_bytes())
 }
 
 /// Where a build's install media come from: their cache `dir`, its entries keyed by the
@@ -976,13 +961,12 @@ pub fn base(
     refs: &crate::wincache::Refs,
 ) -> Result<Base> {
     let first = install_key(&source.media_key(), disk_size);
-    let count = cache.join("reinstalls").join(&first);
     if reinstall {
         // Unlocked: concurrent `--reinstall`s may count once and share the new install, which
         // is harmless; counted before the install, so every build from now on uses the new keys.
-        count_reinstall(&count)?;
+        count_reinstall(cache, &first)?;
     }
-    let (install_key, key) = keys(&first, reinstalls(&count));
+    let (install_key, key) = keys(&first, reinstalls(cache, &first)?);
     let dir = cache.join("settled").join(&key);
     // Referenced before it is looked at, so a sweep cannot take it between the two; what it
     // stands on, before its disk is read.
@@ -1058,8 +1042,8 @@ pub fn base(
     if base.disk.ends_with(crate::wincache::BUILT_DISK) {
         let path = dir.join("base.json");
         let record: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?,
+            &crate::wincache::read(&dir, "base.json")?
+                .with_context(|| format!("{} is gone", path.display()))?,
         )
         .with_context(|| format!("parsing {}", path.display()))?;
         if let Err(e) = crate::wincache::push(rg, &key, &base.disk, None, record) {
@@ -1114,7 +1098,7 @@ pub fn pull_base(
     refs: &crate::wincache::Refs,
 ) -> Result<()> {
     let dir = cache.join("settled").join(key);
-    if dir.join("base.json").is_file() {
+    if has(&dir, "base.json")? {
         return Ok(());
     }
     let root = cache.parent().unwrap_or(cache);
@@ -1160,10 +1144,9 @@ fn make_base(
         .context("a Windows install cache with no parent")?;
 
     let install_dir = cache.join("install").join(install_key);
-    let installed_disk = install_dir.join("disk.qcow2");
     // Referenced before it is looked at, so a sweep cannot take it between the two.
     refs.reference(&install_dir)?;
-    if !install_dir.join("installed").exists() {
+    if !has(&install_dir, "installed")? {
         let media = self::media(source, media, refs)?;
         let scratch = refs.scratch(&install_dir)?;
         if let Err(e) = install(&scratch, &media, disk_size, cpus, mem) {
@@ -1177,6 +1160,7 @@ fn make_base(
         scratch.publish()?;
     }
 
+    let installed_disk = crate::wincache::layer_disk(&install_dir)?;
     // To tell it from an install made there once this attempt has let go of it.
     let installed = std::fs::File::open(&install_dir)
         .with_context(|| format!("opening {}", install_dir.display()))?;
@@ -1289,9 +1273,16 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     }
     // Server 2008 R2 needs the original ISO even with a cached answer CD.
     // Server 2003 boots from the remastered CD alone.
+    let file = |name: &str| -> Result<PathBuf> {
+        let path = dir.join(name);
+        if !has(&dir, name)? {
+            bail!("{} is gone from the Windows build cache", path.display());
+        }
+        Ok(path)
+    };
     let built = |iso: &Pinned| -> Result<Medium> {
         Ok(if source.nt5() {
-            let path = dir.join("install.iso");
+            let path = file("install.iso")?;
             Medium::Nt5Cd(
                 std::fs::File::open(&path)
                     .with_context(|| format!("opening {}", path.display()))?,
@@ -1300,13 +1291,13 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
             let iso = iso.local_or_fetched(cache, registry, from.approved)?;
             Medium::Cds {
                 iso: iso.open_verified(cache)?,
-                answer: dir.join("answer.iso"),
+                answer: file("answer.iso")?,
             }
         } else {
-            Medium::Disk(dir.join("media.img"))
+            Medium::Disk(file("media.img")?)
         })
     };
-    if dir.join("complete").exists() {
+    if has(&dir, "complete")? {
         return built(&source.iso);
     }
     let source = &Source {
@@ -2108,6 +2099,18 @@ mod tests {
         pinned.verify(&dir.join("cache")).unwrap();
         let bad = Pinned::parse(&format!("f@sha256:{DIGEST}"), &dir).unwrap();
         assert!(bad.verify(&dir.join("cache")).is_err());
+        // The file checked is told from one put in its place.
+        let file = pinned.open_verified(&dir.join("cache")).unwrap();
+        pinned.is_still(&file).unwrap();
+        std::fs::write(dir.join("g"), b"abc").unwrap();
+        std::fs::rename(dir.join("g"), dir.join("f")).unwrap();
+        assert!(pinned.is_still(&file).is_err());
+        // A link in place of a stamp says nothing.
+        let stamp = bad.stamp(&bad.metadata().unwrap());
+        let stamp = dir.join("cache").join(VERIFIED).join(stamp);
+        std::os::unix::fs::symlink(dir.join("f"), stamp).unwrap();
+        assert!(bad.verify(&dir.join("cache")).is_err());
+        assert!(bad.open_verified(&dir.join("cache")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2692,11 +2695,18 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("vk-winiso-reinstall-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let count = dir.join("reinstalls").join(&first);
-        assert_eq!(reinstalls(&count), 0);
-        count_reinstall(&count).unwrap();
-        count_reinstall(&count).unwrap();
-        assert_eq!(reinstalls(&count), 2);
+        assert_eq!(reinstalls(&dir, &first).unwrap(), 0);
+        count_reinstall(&dir, &first).unwrap();
+        count_reinstall(&dir, &first).unwrap();
+        assert_eq!(reinstalls(&dir, &first).unwrap(), 2);
+        // The directory of the counts may be a link, but not a count.
+        let counts = dir.join(REINSTALLS);
+        std::fs::rename(&counts, dir.join("away")).unwrap();
+        std::os::unix::fs::symlink(dir.join("away"), &counts).unwrap();
+        assert_eq!(reinstalls(&dir, &first).unwrap(), 2);
+        std::fs::rename(counts.join(&first), dir.join("count")).unwrap();
+        std::os::unix::fs::symlink(dir.join("count"), counts.join(&first)).unwrap();
+        assert!(reinstalls(&dir, &first).is_err() && count_reinstall(&dir, &first).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2745,7 +2755,9 @@ mod tests {
         );
         assert_eq!(std::fs::read(&local.path).unwrap(), b"an install medium");
         assert!(
-            local.stamp(&cache).unwrap().exists(),
+            local
+                .is_verified(&cache, &local.metadata().unwrap())
+                .unwrap(),
             "not remembered as verified"
         );
         // Fetched once: the registry is not asked again.
@@ -2769,7 +2781,22 @@ mod tests {
             cache.join("iso").join(&sha256).join("renamed.iso")
         );
         assert_eq!(std::fs::read(&renamed.path).unwrap(), b"an install medium");
-        assert!(renamed.stamp(&cache).unwrap().exists());
+        let meta = renamed.metadata().unwrap();
+        assert!(renamed.is_verified(&cache, &meta).unwrap());
+        // Other bytes than those of its digest are not taken for them, whatever their directory.
+        let wrong = Pinned {
+            path: dir.join("context/wrong.iso"),
+            sha256: "ef".repeat(32),
+        };
+        let there = cache.join("iso").join(&wrong.sha256);
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(there.join("other.iso"), b"other bytes").unwrap();
+        assert!(
+            wrong
+                .local_or_fetched(&cache, Err(NO_REGISTRY), None)
+                .is_err()
+        );
+        assert!(!there.join("wrong.iso").exists());
         // A file in its place is used as it is.
         assert_eq!(
             Pinned {
@@ -2948,7 +2975,9 @@ mod tests {
         // A medium another build made from those digests.
         let made = cache.join("media").join(source.media_dir_key());
         std::fs::create_dir_all(&made).unwrap();
-        std::fs::write(made.join("complete"), b"").unwrap();
+        for file in ["media.img", "complete"] {
+            std::fs::write(made.join(file), b"").unwrap();
+        }
         let refs = crate::wincache::Refs::default();
         fn with<'a>(cache: &'a Path, approved: Option<&'a [String]>) -> MediaSource<'a> {
             MediaSource {
@@ -3194,7 +3223,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vk-winiso-media-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = dir.join("winiso");
-        let (iso, drivers) = ("11".repeat(32), "22".repeat(32));
+        let (iso, drivers) = ("11".repeat(32), hex(&Sha256::digest(b"drivers")));
         // The ISO fetched under its own name; the drivers under another one.
         let fetched = cache.join("iso").join(&iso);
         let linked = cache.join("iso").join(&drivers);

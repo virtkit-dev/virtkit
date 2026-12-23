@@ -277,8 +277,10 @@ are many, and keeps the chain of every other one. If listing layers, settled bas
 and skips that cache. A dangling symlink can hide a layer on an unmounted disk. An empty mount
 point looks like an empty cache, so link to a directory inside the mount when storing part of
 the cache on another disk. Only `layers`, `winiso`, a directory in `winiso`, `registry`,
-`scopes` and a scope's own directory can be such links. A symlink in place of a layer or an
-install counts as a failure to list it. When the `registry` links of a host's cache and its
+`scopes` and a scope's own directory can be such links, and one may lead through further links
+outside the cache, which are the operator's. A symlink in place of a layer or an
+install counts as a failure to list it, and one there, or in place of a file of one, fails a
+build that would read through it. When the `registry` links of a host's cache and its
 scopes lead to one directory, its chunks go once no layer of any of them reads them, and none
 goes while one of these caches cannot be read. Caches under different roots must not share one:
 neither knows of the other's layers. A build references each entry before it reads it,

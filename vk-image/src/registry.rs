@@ -1235,7 +1235,8 @@ fn is_manifest_unknown(e: &OciDistributionError) -> bool {
 /// Fetch `file`, the raw file [`raw_file`] found tagged `<name>:<tag>`, to `dest`, checked
 /// against its digest. Written to a staging file beside `dest`, fsynced, then published:
 /// unless `replace`, a `dest` that exists is refused rather than replaced, with
-/// [`std::io::ErrorKind::AlreadyExists`] in the chain.
+/// [`std::io::ErrorKind::AlreadyExists`] in the chain. Returns the file checked, whatever is at
+/// `dest` by then.
 pub fn pull_raw_file(
     rg: &Registry,
     name: &str,
@@ -1243,8 +1244,10 @@ pub fn pull_raw_file(
     file: &RawFile,
     dest: &Path,
     replace: bool,
-) -> Result<()> {
+) -> Result<std::fs::File> {
+    let mut written = None;
     vk_fs::write_atomic_streamed(dest, 0o644, replace, |out| {
+        written = Some(out.try_clone()?);
         if let Some(root) = rg.local_root() {
             let store = vk_registry::Store::open(&root)?
                 .with_context(|| format!("no store at {}", root.display()))?;
@@ -1293,7 +1296,8 @@ pub fn pull_raw_file(
                 pull_blob_into(&client, &image, &layer, out, file.size).await
             })
         }
-    })
+    })?;
+    written.context("nothing was written")
 }
 
 /// Push `ext4` as a new bundle tagged `<name>:<tag>`, reusing `parent_layers` for every
