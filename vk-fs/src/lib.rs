@@ -26,8 +26,9 @@
 //! that directory; [`create_dir_in`] and [`create_file_in`] create entries only at unused names.
 //!
 //! [`Dir`] carries the third rule through a whole store or cache: a directory pinned by its
-//! descriptor, every name below it reached one `O_NOFOLLOW` component at a time, with
-//! `std::fs`-shaped operations on those names ([`At`], [`Held`]).
+//! descriptor, every name below it reached without following a link, with `std::fs`-shaped
+//! operations on those names ([`At`], [`Held`]). [`open_beneath`] is the one call it resolves
+//! a name with where the kernel can, for callers with restrictions of their own.
 //!
 //! [`entry_in`] exposes the fourth to callers walking a path, links included: it says whether
 //! an entry could have been put there, or swapped since, by another user.
@@ -40,9 +41,11 @@
 //! the very directory its caller opened, a link always as itself, nothing past a mount and
 //! nothing another user owns.
 
+mod beneath;
 pub mod dir;
 mod lockfile;
 
+pub use beneath::open_beneath;
 #[cfg(any(test, feature = "test-util"))]
 pub use dir::Hooks;
 pub use dir::{

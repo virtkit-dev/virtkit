@@ -1,10 +1,16 @@
 //! A directory pinned by its descriptor, and the names below it.
 //!
 //! [`Dir`] is a directory resolved once: whatever its path names later, every operation of
-//! the handle lands in the directory it opened. Names below it are reached one component at a
-//! time from that descriptor, each opened `O_NOFOLLOW`, so no operation leaves it through a
-//! symlink, `..` or an absolute name — a link anywhere below the pin is refused, at a middle
-//! component as at the leaf, and the error names it ([`is_refused_link`]).
+//! the handle lands in the directory it opened. Names below it are reached from that
+//! descriptor, no link followed, so no operation leaves it through a symlink, `..` or an
+//! absolute name — a link anywhere below the pin is refused, at a middle component as at the
+//! leaf, and the error names it ([`is_refused_link`]).
+//!
+//! A name's parent is resolved in one `openat2(2)` where the kernel can, and otherwise by a
+//! walk that opens each component `O_NOFOLLOW`. The walk is the contract: whatever the one call
+//! fails with, the walk is tried and its answer returned. The one difference is that the call
+//! needs a descriptor fewer, so it succeeds where the walk, holding a directory while it opens
+//! the next, would run out of them (`EMFILE`).
 //!
 //! What a descriptor does not give is a stable namespace below the root: a name resolved
 //! twice may bind two different things if someone who may write the directory renames in
@@ -24,16 +30,26 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
+
+use crate::beneath;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use hooks::Hooks;
 
 /// The points at which a [`Dir`] runs a test's [`Hooks`].
 pub mod hook {
-    /// Before each directory component of a name is opened, the base's own descriptor
-    /// excluded.
+    /// Once for each directory component of a name, the base's own descriptor excluded: before
+    /// each is opened when they are walked, and all of them before the one call that resolves
+    /// the name whole. Not again if that call fails and the name is then walked.
     pub const COMPONENT: &str = "vk-fs.component";
+    /// Before each attempt to resolve a name's directories in one call, after
+    /// [`COMPONENT`]'s: an error the hook returns stands for that attempt's.
+    pub const ONE_CALL: &str = "vk-fs.one-call";
+    /// Before a name of several directories is walked: the call that would have resolved it
+    /// failed, or is not made here.
+    pub const WALK: &str = "vk-fs.walk";
     /// After the parent of a leaf has been resolved, before the operation on the leaf. A
     /// two-name operation runs it once per name, after both parents are resolved, one the names
     /// share being resolved once.
@@ -181,7 +197,7 @@ impl Dir {
     /// The directory at `rel` below this one.
     pub fn dir(&self, rel: &Path) -> io::Result<Dir> {
         let names = split(rel)?;
-        let fd = self.walk(&names)?.into_owned()?;
+        let fd = self.resolve(&names)?.into_owned()?;
         Ok(self.child(fd, self.shown.join(rel)))
     }
 
@@ -381,11 +397,50 @@ impl Dir {
         }
     }
 
-    /// The directory at `names` below this one, one `O_NOFOLLOW` component at a time.
-    fn walk<'a>(&'a self, names: &[CString]) -> io::Result<Fd<'a>> {
+    /// The directory at `names` below this one, no link followed: in one call where the kernel
+    /// can, else walked.
+    fn resolve<'a>(&'a self, names: &[CString]) -> io::Result<Fd<'a>> {
+        // A single component is one call either way.
+        if names.len() < 2 {
+            return self.walk(names, true);
+        }
+        let call = one_call();
+        if call {
+            for _ in names {
+                self.fire(hook::COMPONENT)?;
+            }
+            match self.resolve_in_one(names) {
+                Ok(fd) => return Ok(Fd::Owned(fd)),
+                Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                    NO_OPENAT2.store(true, Ordering::Relaxed);
+                }
+                // Of this call only: a seccomp filter may answer anything, and the walk names
+                // the link refused.
+                Err(_) => {}
+            }
+        }
+        self.fire(hook::WALK)?;
+        self.walk(names, !call)
+    }
+
+    fn resolve_in_one(&self, names: &[CString]) -> io::Result<OwnedFd> {
+        let names: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+        let rel = CString::new(names.join(&b'/'))?;
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        beneath::retried(|| {
+            self.fire(hook::ONE_CALL)?;
+            beneath::openat2(self.fd.as_fd(), &rel, flags, 0)
+        })
+    }
+
+    /// The directory at `names` below this one, one `O_NOFOLLOW` component at a time, `fire`
+    /// running the [`hook::COMPONENT`] hooks before each.
+    fn walk<'a>(&'a self, names: &[CString], fire: bool) -> io::Result<Fd<'a>> {
         let mut cur = Fd::Base(self.fd.as_fd());
         for (i, name) in names.iter().enumerate() {
-            self.fire(hook::COMPONENT)?;
+            if fire {
+                self.fire(hook::COMPONENT)?;
+            }
             match super::openat_dir_raw(cur.as_fd(), name) {
                 Ok(fd) => cur = Fd::Owned(fd),
                 Err(e) => return Err(self.explain(cur.as_fd(), name, &names[..=i], e)),
@@ -419,6 +474,31 @@ impl Dir {
         }
     }
 }
+
+/// Set for the whole process once a call answered that the kernel has no `openat2`.
+static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
+
+/// Whether names are resolved in one call.
+fn one_call() -> bool {
+    !walk_forced() && !NO_OPENAT2.load(Ordering::Relaxed)
+}
+
+/// Whether a test run asked for the walk alone, with [`RESOLVE_VAR`].
+#[cfg(any(test, feature = "test-util"))]
+fn walk_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var_os(RESOLVE_VAR).is_some_and(|v| v == "walk"))
+}
+
+#[cfg(not(any(test, feature = "test-util")))]
+#[inline(always)]
+fn walk_forced() -> bool {
+    false
+}
+
+/// `walk` in this environment variable runs a test process without `openat2`.
+#[cfg(any(test, feature = "test-util"))]
+const RESOLVE_VAR: &str = "VK_FS_TEST_RESOLVE";
 
 impl AsFd for Dir {
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -652,7 +732,7 @@ impl<'a> At<'a> {
     /// The name's parent, resolved from the base, and the name in it.
     fn located(&self) -> io::Result<(Fd<'a>, CString)> {
         let (up, leaf) = self.names()?;
-        Ok((self.base.walk(&up)?, leaf))
+        Ok((self.base.resolve(&up)?, leaf))
     }
 
     /// The names of the directories from the base to the parent, and the name in it.
@@ -768,10 +848,10 @@ impl<'a> At<'a> {
     fn pair<'b>(&self, to: &At<'b>) -> io::Result<Pair<'a, 'b>> {
         let ((from_up, from), (to_up, dest)) = (self.names()?, to.names()?);
         let pair = Pair {
-            from_dir: self.base.walk(&from_up)?,
+            from_dir: self.base.resolve(&from_up)?,
             to_dir: match std::ptr::eq(self.base, to.base) && from_up == to_up {
                 true => None,
-                false => Some(to.base.walk(&to_up)?),
+                false => Some(to.base.resolve(&to_up)?),
             },
             from,
             to: dest,
@@ -896,7 +976,7 @@ impl<'a> At<'a> {
     }
 
     fn explain(&self, parent: &Fd<'_>, leaf: &CStr, e: io::Error) -> io::Error {
-        // Only the leaf can be a link here: the walk refused any on the way.
+        // Only the leaf can be a link here: any on the way was refused.
         match e.raw_os_error() {
             Some(libc::ELOOP | libc::ENOTDIR) => {
                 match fstatat(parent.as_fd(), leaf, libc::AT_SYMLINK_NOFOLLOW) {
@@ -1434,6 +1514,7 @@ mod hooks {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, symlink};
+    use std::sync::atomic::AtomicUsize;
     use vk_testtmp::Scratch;
 
     /// `tmp/root` holding `sub/file` ("inside"), and `tmp/outside` holding `secret`
@@ -2222,5 +2303,267 @@ mod tests {
         unsafe { libc::umount2(to.as_ptr(), libc::MNT_DETACH) };
         assert!(one.same(&other).unwrap());
         assert!(!one.same_mount(&other).unwrap());
+    }
+
+    /// How many times `COMPONENT`, `ONE_CALL` and `WALK` ran since last asked, the attempts of
+    /// `ONE_CALL` answered with `answers` in turn, and by the kernel after them.
+    fn counted(
+        hooks: &Hooks,
+        answers: &[libc::c_int],
+    ) -> impl Fn() -> (usize, usize, usize) + use<> {
+        let counter = |point: &str, answers: Vec<libc::c_int>| {
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&count);
+            let mut answers = answers.into_iter();
+            hooks.on(point, move || {
+                seen.fetch_add(1, Ordering::Relaxed);
+                match answers.next() {
+                    Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+                    None => Ok(()),
+                }
+            });
+            count
+        };
+        let components = counter(hook::COMPONENT, Vec::new());
+        let calls = counter(hook::ONE_CALL, answers.to_vec());
+        let walks = counter(hook::WALK, Vec::new());
+        move || {
+            let taken = |n: &AtomicUsize| n.swap(0, Ordering::Relaxed);
+            (taken(&components), taken(&calls), taken(&walks))
+        }
+    }
+
+    /// Whether the test `name` ran in a process of its own, where no other test's names decide
+    /// whether this process still asks for `openat2`. `false` in that process.
+    fn ran_alone(name: &str) -> bool {
+        vk_testchild::rerun_alone(&format!("dir::tests::{name}"))
+    }
+
+    /// `root/a/b/file` ("deep"), beside what [`tree`] makes, opened with fresh hooks.
+    fn deep_tree(name: &str) -> (Scratch, PathBuf, Dir, Hooks) {
+        let (tmp, root, _) = tree(name);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/file"), b"deep").unwrap();
+        let hooks = Hooks::new();
+        let dir = Dir::open(&root).unwrap().with_hooks(hooks.clone());
+        (tmp, root, dir, hooks)
+    }
+
+    /// The rest of this module once more, without `openat2`.
+    #[test]
+    fn every_test_here_passes_with_the_walk_alone() {
+        if walk_forced() {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["dir::tests::", "--skip", "with_the_walk_alone"])
+            .env(RESOLVE_VAR, "walk")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(!stdout.contains(" 0 passed"), "{stdout}");
+    }
+
+    /// Resolved by the call itself, not by the walk after it failed; and the directory opened
+    /// is the same descriptor either way.
+    #[test]
+    fn a_deep_name_takes_one_call_and_a_short_one_none() {
+        if ran_alone("a_deep_name_takes_one_call_and_a_short_one_none")
+            || !(walk_forced() || beneath::kernel_has_it())
+        {
+            return;
+        }
+        let (_tmp, _root, dir, hooks) = deep_tree("dir-one-call");
+        let counts = counted(&hooks, &[]);
+        let deep = match walk_forced() {
+            true => (2, 0, 1),
+            false => (2, 1, 0),
+        };
+        assert_eq!(dir.at("a/b/file").read().unwrap(), b"deep");
+        assert_eq!(counts(), deep);
+        assert_eq!(dir.at("sub/file").read().unwrap(), b"inside");
+        assert_eq!(counts(), (1, 0, 0));
+        dir.at("a/b/file").rename(&dir.at("a/b/moved")).unwrap();
+        assert_eq!(counts(), deep, "one parent, shared");
+        let b = dir.dir(Path::new("a/b")).unwrap();
+        assert_eq!(counts(), deep);
+        // SAFETY: the descriptor is live.
+        let (status, own) = unsafe {
+            (
+                libc::fcntl(b.as_raw_fd(), libc::F_GETFL),
+                libc::fcntl(b.as_raw_fd(), libc::F_GETFD),
+            )
+        };
+        let asked = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        assert_eq!((status & asked, own), (asked, libc::FD_CLOEXEC));
+    }
+
+    /// Whatever one call fails with, the walk answers for that call: the names found, the link
+    /// refused, what is absent. The next name is asked for in one call again. The kernel is not
+    /// asked, so this holds with any.
+    #[test]
+    fn a_failed_call_is_walked_and_the_next_one_made() {
+        if walk_forced() || ran_alone("a_failed_call_is_walked_and_the_next_one_made") {
+            return;
+        }
+        let (_tmp, root, dir, hooks) = deep_tree("dir-call-fails");
+        symlink("a", root.join("link")).unwrap();
+        let spent = [libc::EAGAIN; beneath::ATTEMPTS];
+        let cases: [&[libc::c_int]; 4] = [
+            &spent,
+            &[libc::EPERM],
+            &[libc::EINVAL],
+            &[libc::EAGAIN, libc::EACCES],
+        ];
+        for answers in cases {
+            let ask = |rel: &str| {
+                for point in [hook::COMPONENT, hook::ONE_CALL, hook::WALK] {
+                    hooks.clear(point);
+                }
+                let counts = counted(&hooks, answers);
+                let read = dir.at(rel).read();
+                assert_eq!(counts(), (2, answers.len(), 1), "{answers:?}");
+                read
+            };
+            assert_eq!(ask("a/b/file").unwrap(), b"deep", "{answers:?}");
+            assert_refused(ask("link/b/file"), &root.join("link"));
+            let absent = ask("a/none/file").unwrap_err();
+            assert_eq!(absent.raw_os_error(), Some(libc::ENOENT), "{answers:?}");
+            let through_a_file = ask("sub/file/x").unwrap_err();
+            assert_eq!(through_a_file.raw_os_error(), Some(libc::ENOTDIR));
+        }
+    }
+
+    /// Where there is no `openat2` it is asked for once in the process, by any directory.
+    #[test]
+    fn a_kernel_without_the_call_is_asked_once() {
+        if walk_forced() || ran_alone("a_kernel_without_the_call_is_asked_once") {
+            return;
+        }
+        let (_tmp, root, dir, hooks) = deep_tree("dir-no-call");
+        let counts = counted(&hooks, &[libc::ENOSYS]);
+        assert_eq!(dir.at("a/b/file").read().unwrap(), b"deep");
+        assert_eq!(counts(), (2, 1, 1));
+        assert_eq!(dir.at("a/b/file").read().unwrap(), b"deep");
+        assert_eq!(counts(), (2, 0, 1));
+        let hooks = Hooks::new();
+        let counts = counted(&hooks, &[]);
+        let other = Dir::open(&root).unwrap().with_hooks(hooks);
+        assert_eq!(other.at("a/b/file").read().unwrap(), b"deep");
+        assert_eq!(counts(), (2, 0, 1));
+    }
+
+    /// A name longer than the kernel takes in one path is a name all the same.
+    #[test]
+    fn a_name_longer_than_a_path_is_resolved() {
+        let (_tmp, root, _) = tree("dir-long");
+        let dir = Dir::open(&root).unwrap();
+        let rel: PathBuf = std::iter::repeat_n("d".repeat(250), 20).collect();
+        assert!(rel.as_os_str().len() > libc::PATH_MAX as usize);
+        let end = dir.dir_or_create(&rel, 0o755).unwrap().into_dir();
+        assert!(dir.dir(&rel).unwrap().same(&end).unwrap());
+        dir.at(rel.join("f"))
+            .open_with(Open::new().create_new(0o600))
+            .unwrap();
+        assert!(end.at("f").is_file().unwrap());
+    }
+
+    /// A directory below on a filesystem of its own is reached like any other.
+    #[test]
+    fn a_mount_below_is_crossed() {
+        let below = Dir::open(Path::new("/")).unwrap();
+        let there = Dir::open(Path::new("/proc/sys")).unwrap();
+        let reached = below.dir(Path::new("proc/sys")).unwrap();
+        assert!(reached.same(&there).unwrap());
+    }
+
+    /// [`deep_tree`] with `root/link` leading to `outside`, which holds a `b/file` of its own
+    /// ("secret").
+    fn tree_with_a_way_out(name: &str) -> (Scratch, PathBuf, Dir, Hooks) {
+        let (tmp, root, dir, hooks) = deep_tree(name);
+        let out = tmp.join("outside");
+        std::fs::create_dir(out.join("b")).unwrap();
+        std::fs::write(out.join("b/file"), b"secret").unwrap();
+        symlink(&out, root.join("link")).unwrap();
+        (tmp, root, dir, hooks)
+    }
+
+    /// A component exchanged with a link at each point of a resolution: refused when it is a
+    /// link by the time it is opened, and of no effect once it was opened.
+    #[test]
+    fn a_component_exchanged_at_any_point_never_leads_out() {
+        if ran_alone("a_component_exchanged_at_any_point_never_leads_out")
+            || !(walk_forced() || beneath::kernel_has_it())
+        {
+            return;
+        }
+        // The points at which `a` and the link are exchanged, each with which time it is
+        // reached, and whether the name is then read or `a` refused.
+        let refused_first = (&[(hook::COMPONENT, 1)][..], false);
+        let resolved = (&[(hook::PARENT, 1)][..], true);
+        let cases = match walk_forced() {
+            // Between the two components `a` is already open.
+            true => vec![refused_first, (&[(hook::COMPONENT, 2)], true), resolved],
+            false => vec![
+                refused_first,
+                (&[(hook::COMPONENT, 2)], false),
+                (&[(hook::ONE_CALL, 1)], false),
+                // The call meets the link, and the walk after it the directory.
+                (&[(hook::ONE_CALL, 1), (hook::WALK, 1)], true),
+                resolved,
+            ],
+        };
+        for (i, (points, read)) in cases.into_iter().enumerate() {
+            let (_tmp, root, dir, hooks) = tree_with_a_way_out(&format!("dir-exchange-{i}"));
+            let done = Arc::new(AtomicUsize::new(0));
+            for &(point, nth) in points {
+                let (done, root, mut reached) = (Arc::clone(&done), root.clone(), 0);
+                hooks.on(point, move || {
+                    reached += 1;
+                    if reached == nth {
+                        done.fetch_add(1, Ordering::Relaxed);
+                        let dir = Dir::open(&root)?;
+                        dir.at("a").exchange(&dir.at("link"))?;
+                    }
+                    Ok(())
+                });
+            }
+            let got = dir.at("a/b/file").read();
+            assert_eq!(done.load(Ordering::Relaxed), points.len(), "{points:?}");
+            match read {
+                true => assert_eq!(got.unwrap(), b"deep", "{points:?}"),
+                false => assert_refused(got, &root.join("a")),
+            }
+        }
+    }
+
+    /// The same without a point chosen: exchanges running beside the resolutions, wherever they
+    /// fall.
+    #[test]
+    fn a_component_exchanged_for_a_link_never_leads_out() {
+        let (_tmp, _root, dir, _) = tree_with_a_way_out("dir-race");
+        let (a, link) = (dir.at("a"), dir.at("link"));
+        std::thread::scope(|s| {
+            let swapping = s.spawn(|| {
+                for _ in 0..20_000 {
+                    a.exchange(&link).unwrap();
+                }
+            });
+            loop {
+                let last = swapping.is_finished();
+                match dir.at("a/b/file").read() {
+                    Ok(read) => assert_eq!(read, b"deep"),
+                    // `ENOTDIR` for a link gone again when it was looked at.
+                    Err(e) => assert!(
+                        is_refused_link(&e) || e.raw_os_error() == Some(libc::ENOTDIR),
+                        "{e}"
+                    ),
+                }
+                if last {
+                    break;
+                }
+            }
+        });
     }
 }

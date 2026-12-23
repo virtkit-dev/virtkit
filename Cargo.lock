@@ -4123,6 +4123,7 @@ version = "0.141.2"
 dependencies = [
  "anyhow",
  "libc",
+ "vk-testchild",
  "vk-testtmp",
 ]
 

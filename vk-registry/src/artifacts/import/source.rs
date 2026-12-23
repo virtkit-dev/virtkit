@@ -4,7 +4,7 @@
 
 use std::ffi::CString;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -106,38 +106,13 @@ impl Anchor {
         } else {
             rel.join("/")
         };
-        openat2(self.fd.as_raw_fd(), &path, flags)
-    }
-}
-
-/// `openat2(2)` of `path` below `dir`, resolved beneath it with no symlink, magic link or
-/// mount crossing.
-fn openat2(dir: RawFd, path: &str, flags: i32) -> std::io::Result<OwnedFd> {
-    let c = CString::new(path).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    // SAFETY: a zeroed `open_how` is a valid value, every field then set.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = u64::try_from(flags | libc::O_CLOEXEC).unwrap_or(0);
-    how.resolve = libc::RESOLVE_BENEATH
-        | libc::RESOLVE_NO_SYMLINKS
-        | libc::RESOLVE_NO_MAGICLINKS
-        | libc::RESOLVE_NO_XDEV;
-    // SAFETY: `c` is NUL-terminated and `how` a valid `open_how` of the size passed; the
-    // call returns a new descriptor or -1.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir,
-            c.as_ptr(),
-            &how as *const libc::open_how,
-            std::mem::size_of::<libc::open_how>(),
+        vk_fs::open_beneath(
+            self.fd.as_fd(),
+            Path::new(&path),
+            flags,
+            libc::RESOLVE_NO_XDEV,
         )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
     }
-    let fd = RawFd::try_from(fd).map_err(|_| std::io::Error::from_raw_os_error(libc::EBADF))?;
-    // SAFETY: just opened, owned by nothing else.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 fn fstat(fd: RawFd) -> std::io::Result<Stat> {

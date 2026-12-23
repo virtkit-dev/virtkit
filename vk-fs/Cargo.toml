@@ -17,4 +17,5 @@ libc.workspace = true
 test-util = []
 
 [dev-dependencies]
+vk-testchild = { path = "../vk-testchild" }
 vk-testtmp = { path = "../vk-testtmp" }
