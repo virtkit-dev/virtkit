@@ -85,10 +85,10 @@ enum ArtifactCmd {
     /// CHANGES are `add NAME SOURCE`, `replace NAME SOURCE`, `link NAME TARGET` and
     /// `remove NAME`, in any number: all land, or none, but where a newer pipeline already
     /// set an ordered path, which skips changes and says so. NAME is relative to DIR. SOURCE is
-    /// a file or directory of the pipeline (`pipeline/<path>`), of an export (`export:<id>/<path>`), of
-    /// what a handoff ticket in VK_HANDOFF hands over (`handoff:<path>`), or of a
-    /// delegated path (`delegated:<path>`). A job handed a delegation presents it: it then
-    /// publishes what the delegation covers as its parent pipeline.
+    /// a file or directory of the pipeline (`pipeline/<path>`), of an export
+    /// (`export:<id>/<path>`) or of a delegated path (`delegated:<path>`). A job handed a
+    /// delegation presents it: it then publishes what the delegation covers as its parent
+    /// pipeline.
     #[command(arg_required_else_help = true)]
     Publish {
         /// The publication directory, <root>:<top>/<path>
@@ -119,24 +119,6 @@ enum ArtifactCmd {
         revoke: bool,
         /// The directory, or with --revoke the URL
         source: String,
-    },
-    /// Issue a ticket handing an export to the branch this pipeline pushes to, and print it
-    ///
-    /// Only the job a handoff rule of the hub names issues one, on a ref the rule takes
-    /// handoffs from. Pass the ticket to the push
-    /// (`git push -o ci.variable=VK_HANDOFF=<ticket>`): the publisher jobs of the pipeline
-    /// that push starts then read and publish the export as `handoff:<path>`. The ticket is a
-    /// secret until then: capture it into a variable, and keep it out of the job's log.
-    #[command(arg_required_else_help = true)]
-    Handoff {
-        /// The commit the push starts from: the branch's head before it
-        #[arg(long, value_name = "SHA")]
-        base: String,
-        /// The branch the push moves [default: the one the hub's rules have this job hand to]
-        #[arg(long, value_name = "BRANCH")]
-        target: Option<String>,
-        /// The export, export:<id>
-        export: String,
     },
     /// Removed: use `vk-agent cp`, `ls` and `rm`
     #[command(name = "put", aliases = ["get", "ls", "rm"], hide = true, disable_help_flag = true)]
@@ -255,7 +237,30 @@ enum Commands {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// Seal, publish and hand over the files of this CI job's pipeline
+    /// Share files with the pipeline that a push starts, and print a share token
+    ///
+    /// The files are shared as they are now. Push this pipeline's commit to the protected branch
+    /// and pass the token to the push: `git push -o ci.variable=VK_SHARE_TOKEN=<token>`. The jobs
+    /// of the pipeline this push starts find the files at the same `pipeline/<path>`. They can
+    /// read and publish the files, but cannot change them. No other pipeline can receive the
+    /// files. The first `vk-agent` command of the new pipeline must run within 3 days.
+    ///
+    /// The hub needs a handoff rule that names this job as `issuer` and accepts its branch. The
+    /// token is a secret: capture it into a variable, and keep it out of the job's log.
+    ///
+    /// In the new pipeline, `vk-agent` sends VK_SHARE_TOKEN with each command on the pipeline's
+    /// files. If the files cannot be received, for example because the share has expired, these
+    /// commands fail. Run them with `env -u VK_SHARE_TOKEN` to do without the shared files.
+    #[command(arg_required_else_help = true)]
+    Share {
+        /// The protected branch to push to [default: the only branch the hub's rules allow]
+        #[arg(long, value_name = "BRANCH")]
+        to: Option<String>,
+        /// The files and directories to share, pipeline/<path>
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Seal, publish and delegate the files of this CI job's pipeline
     #[command(subcommand, arg_required_else_help = true)]
     Artifact(ArtifactCmd),
     /// Build an image on the VM's host from a context here and print its reference
@@ -592,8 +597,11 @@ fn main() {
             std::process::exit(service_exec(cli_args.socket, argv, tty));
         }
     }
-    if let Commands::Cp { .. } | Commands::Ls { .. } | Commands::Rm { .. } | Commands::Artifact(_) =
-        cli_args.command
+    if let Commands::Cp { .. }
+    | Commands::Ls { .. }
+    | Commands::Rm { .. }
+    | Commands::Share { .. }
+    | Commands::Artifact(_) = cli_args.command
     {
         std::process::exit(pipeline_files(cli_args.command));
     }
@@ -804,6 +812,13 @@ fn pipeline_files(cmd: Commands) -> i32 {
                 artifacts.rm(&parsed(&paths)?, recursive).await?;
                 return Ok(());
             }
+            Commands::Share { to, paths } => {
+                println!(
+                    "{}",
+                    artifacts.share(&parsed(&paths)?, to.as_deref()).await?
+                );
+                return Ok(());
+            }
             Commands::Artifact(cmd) => cmd,
             _ => unreachable!("not a command on the pipeline's files"),
         };
@@ -886,16 +901,6 @@ fn pipeline_files(cmd: Commands) -> i32 {
                 let minted = artifacts.url(&source, ttl).await?;
                 let env = std::env::var("VK_ARTIFACT_ORIGIN").ok();
                 println!("{}", minted.printed(origin.as_deref(), env.as_deref()));
-            }
-            ArtifactCmd::Handoff {
-                base,
-                target,
-                export,
-            } => {
-                let ticket = artifacts
-                    .hand_off(&export, target.as_deref(), &base)
-                    .await?;
-                println!("{ticket}");
             }
         }
         anyhow::Ok(())
@@ -1263,6 +1268,7 @@ async fn async_main(socket: SocketAddr, command: Commands) {
         | Commands::Cp { .. }
         | Commands::Ls { .. }
         | Commands::Rm { .. }
+        | Commands::Share { .. }
         | Commands::Artifact(_) => unreachable!(),
     }
 }

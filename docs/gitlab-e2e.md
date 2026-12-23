@@ -24,9 +24,8 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   and `vk-gitlab` default to the ones beside it, and `--vk-hub`, `--vk-registry` and
   `--vk-gitlab` override each. Without a `vk-registry` the `cache`, `registry`,
   `pipeline_build`, `pipeline_capture`, `build_cache`, `pipeline_artifacts`,
-  `child_pipeline_artifacts` and `artifact_handoff` scenarios are skipped. With
-  `E2E_TOKENS=0`, only `cache` runs among these. GitLab boots with the `vk` on `PATH`, else
-  `--vk` (`--vk-boot`).
+  `child_pipeline_artifacts` and `share` scenarios are skipped. With `E2E_TOKENS=0`, only
+  `cache` runs among these. GitLab boots with the `vk` on `PATH`, else `--vk` (`--vk-boot`).
 - **Scenarios.** `basic`, `scripts` (before/after_script), `variables` (masked, file),
   `exit_codes` (`allow_failure: exit_codes`), `artifacts` (upload, exclude, dependency
   download), `cache` (miss then hit across two pipelines), `registry` (a job's token through
@@ -54,12 +53,13 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   the handle passed to a child pipeline, whose job writes `delegated:` there and is refused
   the rest of the space and a forged handle; a later job of the parent reads it, and again
   what the child of the bridge retried wrote there with the same handle),
-  `artifact_handoff` (an integration branch seals its build. Its `push-commits` job passes
-  the ticket to the protected branch with `git push -o ci.variable=VK_HANDOFF=…`.
-  The resulting pipeline publishes from `handoff:` to a directory that accepts only
-  promoted content. Its own copy fails, even when sealed. The build job cannot issue
-  tickets. The issuer cannot use its own commit as the base or target another branch.
-  An API pipeline on the same branch cannot reuse the ticket. The scenario masks the
+  `share` (an integration branch builds an ISO. Its `push-commits` job shares the ISO and
+  passes the token to the protected branch with `git push -o ci.variable=VK_SHARE_TOKEN=…`. The
+  pipeline this push starts finds the ISO at the same path and publishes it to a directory that
+  accepts only promoted content. That pipeline cannot change the ISO, nor publish a copy of it
+  to that directory. The build job cannot share files, and `push-commits` cannot share them with
+  another branch. A pipeline started by the API on the same branch does not receive the ISO.
+  The scenario masks the
   temporary project access token used for the push and revokes it afterwards. Where
   GitLab supports the setting, the project requires at least the Maintainer role to
   set pipeline variables),

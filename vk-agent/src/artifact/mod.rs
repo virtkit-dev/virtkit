@@ -1,5 +1,6 @@
-//! `vk-agent cp`, `ls`, `rm` and `artifact`: a CI job's files in its pipeline's space on the
-//! registry, through the guest's registry proxy. `cp` uploads with `put` and downloads with `get`.
+//! `vk-agent cp`, `ls`, `rm`, `share` and `artifact`: a CI job's files in its pipeline's space
+//! on the registry, through the guest's registry proxy. `cp` uploads with `put` and downloads with
+//! `get`.
 //! `put` cuts a file into content-defined chunks (FastCDC, at a size
 //! class chosen by its length), asks which chunks the pipeline's staging and the bases it
 //! names lack, uploads only those, in packs where the registry takes them, completes the file
@@ -39,17 +40,16 @@ pub const DELEGATION_VAR: &str = "VK_ARTIFACT_DELEGATION";
 /// The request header a delegation's handle goes in.
 const DELEGATION_HEADER: &str = "x-vk-delegation";
 
-/// The variable a pipeline is handed a handoff ticket in: the push that started it set it
-/// (`git push -o ci.variable=VK_HANDOFF=…`).
-pub const HANDOFF_VAR: &str = "VK_HANDOFF";
+/// The variable that holds the token of the share this pipeline receives. The push that started
+/// the pipeline set it (`git push -o ci.variable=VK_SHARE_TOKEN=…`).
+pub const SHARE_VAR: &str = "VK_SHARE_TOKEN";
 
-/// The header a ticket is presented in.
-const HANDOFF_HEADER: &str = "x-vk-handoff";
+/// The request header that carries the share token.
+const SHARE_HEADER: &str = "x-vk-share";
 
 /// The directory of the API a job's own space is, and the one a delegation's path is in.
 const SPACE: &str = "space";
 const DELEGATED: &str = "delegated";
-const HANDOFF: &str = "handoff";
 
 /// The most chunks one probe names; the registry takes up to four times that.
 const PROBE_CHUNKS: usize = 1 << 16;
@@ -95,11 +95,10 @@ const DEFAULT_REGISTRY: &str = "http://registry.vk";
 
 /// A path of the artifact store, as the API names it: `space/<path>` in the job's space,
 /// `delegated/<path>` in the space of the pipeline that handed this one a delegation,
-/// `handoff/<path>` in the export a handoff ticket hands over, `export:<id>/<path>` in an
-/// export, or `<root>:<top>/<path>` in a publication root.
+/// `export:<id>/<path>` in an export, or `<root>:<top>/<path>` in a publication root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// `space`, `delegated`, `handoff`, `export:<id>` or `<root>:<top>`.
+    /// `space`, `delegated`, `export:<id>` or `<root>:<top>`.
     dir: String,
     /// The names below it.
     names: Vec<String>,
@@ -114,17 +113,14 @@ impl Target {
     }
 
     /// `arg` as the command line gives it: `pipeline/<path>` for a path of the job's pipeline,
-    /// `delegated:<path>` for a path a delegation reaches, `handoff:<path>` for one of what a
-    /// handoff ticket hands over, else `export:<id>/<path>` or `<root>:<top>/<path>`.
+    /// `delegated:<path>` for a path a delegation reaches, else `export:<id>/<path>` or
+    /// `<root>:<top>/<path>`.
     pub fn parse(arg: &str) -> Result<Target> {
         if !Target::named(arg) {
             bail!("{arg:?}: name a file of the pipeline {PIPELINE}/<path>");
         }
-        let prefixed = [("delegated:", DELEGATED), ("handoff:", HANDOFF)]
-            .into_iter()
-            .find_map(|(prefix, dir)| Some((dir, arg.strip_prefix(prefix)?)));
-        let (dir, path) = match prefixed {
-            Some(found) => found,
+        let (dir, path) = match arg.strip_prefix("delegated:") {
+            Some(path) => (DELEGATED, path),
             None => match arg.split_once('/').unwrap_or((arg, "")) {
                 (PIPELINE, path) => (SPACE, path),
                 (dir, path) => {
@@ -158,23 +154,17 @@ impl Target {
         self.dir == DELEGATED
     }
 
-    /// Whether it is a path of what a handoff ticket hands over.
-    pub fn handed(&self) -> bool {
-        self.dir == HANDOFF
-    }
-
     /// Whether it is a path of an export.
     pub fn exported(&self) -> bool {
         self.dir.starts_with("export:")
     }
 
-    /// As a batch names it for a source: `space:<path>`, `delegated:<path>`,
-    /// `handoff:<path>` or `export:<id>/<path>`; nothing for a publication path, which is
-    /// no source.
+    /// As a batch names it for a source: `space:<path>`, `delegated:<path>` or
+    /// `export:<id>/<path>`; nothing for a publication path, which is no source.
     fn source(&self) -> Option<String> {
         let path = self.space_path();
         match &self.dir {
-            d if d == SPACE || d == DELEGATED || d == HANDOFF => Some(format!("{d}:{path}")),
+            d if d == SPACE || d == DELEGATED => Some(format!("{d}:{path}")),
             d if self.exported() => Some(format!("{d}/{path}")),
             _ => None,
         }
@@ -229,7 +219,7 @@ impl Target {
 
 impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (self.in_space(), self.delegated() || self.handed()) {
+        match (self.in_space(), self.delegated()) {
             (true, _) => write!(f, "{PIPELINE}/{}", self.space_path()),
             (_, true) => write!(f, "{}:{}", self.dir, self.space_path()),
             _ => write!(f, "{}", self.api()),
@@ -704,8 +694,6 @@ pub struct Artifacts {
     /// The delegation the job was handed ([`DELEGATION_VAR`]), which a view presents
     /// ([`Artifacts::through`]).
     delegation: Option<String>,
-    /// The handoff ticket the job's pipeline was handed ([`HANDOFF_VAR`]), likewise.
-    handoff: Option<String>,
     /// Whether this is such a view already.
     view: bool,
     /// The directory its batches change: [`SPACE`], or [`DELEGATED`] for the view
@@ -724,8 +712,6 @@ struct Needs {
     delegated: bool,
     /// An `export:` path: the parent pipeline's through a delegation, when the job has one.
     export: bool,
-    /// A `handoff:` path: with the ticket, or not at all.
-    handoff: bool,
 }
 
 impl Needs {
@@ -734,7 +720,6 @@ impl Needs {
         for t in targets {
             needs.delegated |= t.delegated();
             needs.export |= t.exported();
-            needs.handoff |= t.handed();
         }
         needs
     }
@@ -796,8 +781,8 @@ impl Artifacts {
         if let Some(handle) = std::env::var(DELEGATION_VAR).ok().filter(|v| !v.is_empty()) {
             artifacts = artifacts.with_delegation(&handle)?;
         }
-        if let Some(ticket) = std::env::var(HANDOFF_VAR).ok().filter(|v| !v.is_empty()) {
-            artifacts = artifacts.with_handoff(&ticket)?;
+        if let Some(token) = std::env::var(SHARE_VAR).ok().filter(|v| !v.is_empty()) {
+            artifacts = artifacts.with_share(&token)?;
         }
         Ok(artifacts)
     }
@@ -807,7 +792,6 @@ impl Artifacts {
         Ok(Artifacts {
             client: Arc::new(Client::new(base)?),
             delegation: None,
-            handoff: None,
             view: false,
             writes: SPACE,
             any_cut: AtomicU8::new(UNASKED),
@@ -825,18 +809,19 @@ impl Artifacts {
         Ok(self)
     }
 
-    /// With the handoff ticket `ticket`, presented for `handoff:` paths.
-    pub fn with_handoff(mut self, ticket: &str) -> Result<Artifacts> {
-        if ticket.bytes().any(|b| !b.is_ascii_graphic()) {
-            bail!("{HANDOFF_VAR} does not hold a handoff ticket");
+    /// Send the share token `token` with every request. At the first one, the registry adds the
+    /// shared files to the space of the job's pipeline.
+    pub fn with_share(mut self, token: &str) -> Result<Artifacts> {
+        if token.bytes().any(|b| !b.is_ascii_graphic()) {
+            bail!("{SHARE_VAR} does not hold a share token");
         }
-        self.handoff = Some(ticket.to_string());
+        let client = Arc::get_mut(&mut self.client).context("a client in use already")?;
+        client.share = Some(token.to_string());
         Ok(self)
     }
 
     /// Select a view for `targets`. A `delegated:` path requires a delegation and directs
     /// space writes to the parent pipeline. An `export:` path uses a delegation if present.
-    /// Only `handoff:` paths require the ticket.
     fn through<'t>(&self, targets: impl IntoIterator<Item = &'t Target>) -> Result<Option<Self>> {
         self.presenting(Needs::of(targets))
     }
@@ -853,20 +838,12 @@ impl Artifacts {
             Some(handle) if needs.delegated || needs.export => Some(handle.as_str()),
             _ => None,
         };
-        let ticket = match &self.handoff {
-            None if needs.handoff => bail!(
-                "a handoff: path needs the ticket the push handed its pipeline, in {HANDOFF_VAR}"
-            ),
-            Some(ticket) if needs.handoff => Some(ticket.as_str()),
-            _ => None,
-        };
-        if delegation.is_none() && ticket.is_none() {
+        let Some(delegation) = delegation else {
             return Ok(None);
-        }
+        };
         Ok(Some(Artifacts {
-            client: Arc::new(self.client.presenting(delegation, ticket)),
+            client: Arc::new(self.client.presenting(delegation)),
             delegation: None,
-            handoff: None,
             view: true,
             writes: match needs.delegated {
                 true => DELEGATED,
@@ -993,7 +970,7 @@ impl Artifacts {
     /// delegation to read the parent's exports and publish as the parent where delegated.
     pub async fn publish(&self, dir: &str, changes: &[Change]) -> Result<Published> {
         let to = Target::parse(dir)?;
-        if to.in_space() || to.delegated() || to.handed() || to.exported() {
+        if to.in_space() || to.delegated() || to.exported() {
             bail!("{dir:?}: publish takes a publication directory, <root>:<top>/<path>");
         }
         let mut needs = Needs {
@@ -1006,8 +983,8 @@ impl Artifacts {
                 let t = Target::parse(arg)?;
                 (t.source()).with_context(|| {
                     format!(
-                        "{arg:?}: a source is pipeline/<path>, export:<id>/<path>, \
-                         handoff:<path> or delegated:<path>"
+                        "{arg:?}: a source is pipeline/<path>, export:<id>/<path> or \
+                         delegated:<path>"
                     )
                 })
             };
@@ -1015,7 +992,6 @@ impl Artifacts {
                 Change::Add { path, from } | Change::Replace { path, from } => {
                     let t = Target::parse(from)?;
                     needs.delegated |= t.delegated();
-                    needs.handoff |= t.handed();
                     let op = match change {
                         Change::Add { .. } => "add",
                         _ => "replace",
@@ -1130,29 +1106,32 @@ impl Artifacts {
         Ok(a.json()["revoked"].as_u64().unwrap_or(0))
     }
 
-    /// A ticket handing `export` (`export:<id>`), of this pipeline, to the branch `target`
-    /// that a push starting from the commit `base` moves: what the push passes that branch's
-    /// pipeline as [`HANDOFF_VAR`]. With no `target`, to the one branch the hub's rules have
-    /// this job hand to.
-    pub async fn hand_off(&self, export: &str, target: Option<&str>, base: &str) -> Result<String> {
-        let export = export.trim_end_matches('/');
-        let mut ask = serde_json::json!({ "export": export, "base": base });
+    /// Share `paths`, as they are now, with the pipeline that a push of this commit to the
+    /// branch `target` starts. Return the token to pass with the push as [`SHARE_VAR`]. `target`
+    /// may be `None` if the hub's rules let this job share with one branch only.
+    pub async fn share(&self, paths: &[Target], target: Option<&str>) -> Result<String> {
+        if let Some(t) = paths.iter().find(|t| !t.in_space() || t.names.is_empty()) {
+            bail!("{t}: share takes a path below {PIPELINE}/, not {PIPELINE}/ itself");
+        }
+        let paths: Vec<String> = paths.iter().map(Target::space_path).collect();
+        let mut ask = serde_json::json!({ "paths": paths });
         if let Some(target) = target {
             ask["target"] = target.into();
         }
-        // Never sent again once it may have landed: each one that lands issues a ticket
-        // nobody holds, which some pipeline could redeem until it expires.
+        // Never retry a request that may have succeeded: a retry would make a second share.
+        // Nobody could use the first one, whose token was lost, but it would keep its export
+        // until it expires.
         let a = self
             .client
-            .post_json("/artifacts/handoffs", &ask, Retry::Refused)
+            .post_json("/artifacts/shares", &ask, Retry::Refused)
             .await
             .context(UNSEEN)?;
         if a.status != StatusCode::CREATED {
-            return Err(refused("issuing a handoff ticket", &a));
+            return Err(refused("sharing files", &a));
         }
-        match a.json()["ticket"].as_str() {
-            Some(ticket) => Ok(ticket.to_string()),
-            None => bail!("the registry's answer names no ticket"),
+        match a.json()["token"].as_str() {
+            Some(token) => Ok(token.to_string()),
+            None => bail!("the registry's answer contains no share token"),
         }
     }
 
@@ -1164,7 +1143,6 @@ impl Artifacts {
         Ok(Artifacts {
             client: Arc::new(client),
             delegation: None,
-            handoff: None,
             view: false,
             writes: SPACE,
             any_cut: AtomicU8::new(UNASKED),
@@ -1196,7 +1174,6 @@ impl Artifacts {
         let needs = Needs {
             delegated: to.delegated(),
             export: false,
-            handoff: bases.iter().any(Target::handed),
         };
         if let Some(view) = self.presenting(needs)? {
             return Box::pin(view.put(sources, dest, bases)).await;

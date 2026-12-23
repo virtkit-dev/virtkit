@@ -75,9 +75,9 @@ pub struct Client {
     /// pipeline's in the roots the delegation names, its own job's elsewhere. What it uploads
     /// stays its own job's pipeline's until a batch puts it there.
     pub(crate) delegation: Option<String>,
-    /// A handoff ticket, sent with every request: the job then reads and publishes what the
-    /// ticket hands over.
-    pub(crate) handoff: Option<String>,
+    /// The share token, sent with every request. At the first request that carries it, the
+    /// registry gives the shared files to the pipeline.
+    pub(crate) share: Option<String>,
     idle: Mutex<Vec<SendRequest<Full<Bytes>>>>,
 }
 
@@ -130,19 +130,19 @@ impl Client {
             root: root.to_string(),
             bearer: None,
             delegation: None,
-            handoff: None,
+            share: None,
             idle: Mutex::default(),
         })
     }
 
-    /// A client of the same proxy, presenting `delegation` and `handoff` with every request.
-    pub(crate) fn presenting(&self, delegation: Option<&str>, handoff: Option<&str>) -> Client {
+    /// A client of the same proxy that also sends `delegation` with every request.
+    pub(crate) fn presenting(&self, delegation: &str) -> Client {
         Client {
             authority: self.authority.clone(),
             root: self.root.clone(),
             bearer: self.bearer.clone(),
-            delegation: delegation.map(str::to_string),
-            handoff: handoff.map(str::to_string),
+            delegation: Some(delegation.to_string()),
+            share: self.share.clone(),
             idle: Mutex::default(),
         }
     }
@@ -208,8 +208,8 @@ impl Client {
         if let Some(handle) = &self.delegation {
             b = b.header(super::DELEGATION_HEADER, handle);
         }
-        if let Some(ticket) = &self.handoff {
-            b = b.header(super::HANDOFF_HEADER, ticket);
+        if let Some(token) = &self.share {
+            b = b.header(super::SHARE_HEADER, token);
         }
         if let Some(token) = &self.bearer {
             b = b.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));

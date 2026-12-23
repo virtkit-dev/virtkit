@@ -91,7 +91,7 @@ pub fn run(s: &Seed) -> Result<u8> {
         ci: &ci,
         grants: &grants,
         delegation: None,
-        handoff: None,
+        receiving: None,
     };
     let dir = Directory::Publish {
         root: s.root.into(),

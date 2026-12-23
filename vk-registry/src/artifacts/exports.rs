@@ -10,9 +10,10 @@
 use anyhow::{Context, Result};
 use vk_hub_proto::token::CiClaims;
 
-use super::dirs::{Directory, names};
+use super::dirs::{Directory, Txn, names};
+use super::edit::{self, Node};
 use super::files::Staging;
-use super::objects::{DirOwner, Kind, ObjectRef, Retention, Usage};
+use super::objects::{DirOwner, Kind, ObjectRef, Retention, TreeTotals, Usage};
 use super::{Artifacts, WriteRefused};
 
 /// How long an export lasts when its sealer does not say.
@@ -51,6 +52,15 @@ pub struct Export {
     /// The job that sealed it.
     pub sealer: CiClaims,
     pub expires: u64,
+}
+
+/// Which part of a space to seal in an export.
+#[derive(Clone, Copy)]
+enum Chosen<'a> {
+    /// The content of this directory.
+    Dir(&'a str),
+    /// These paths, kept at the place they have in the space.
+    Paths(&'a [String]),
 }
 
 /// Why nothing was sealed.
@@ -97,6 +107,22 @@ impl Artifacts {
         Ok(sealed)
     }
 
+    /// Seal `paths` of the space of job `ci`'s pipeline in an export that lasts [`EXPORT_TTL`].
+    /// The export holds these paths alone, at the place they have in the space. `paths` must be
+    /// sorted by their names.
+    pub(super) fn seal_paths(
+        &self,
+        ci: &CiClaims,
+        paths: &[String],
+    ) -> Result<std::result::Result<Sealed, Refused>> {
+        let seal = || self.seal_chosen(ci, Chosen::Paths(paths), None, vk_peer::now_secs);
+        let sealed = seal()?;
+        if matches!(sealed, Err(Refused::Full)) && self.recount_if_stale() {
+            return seal();
+        }
+        Ok(sealed)
+    }
+
     /// [`Artifacts::seal`] at the time `clock` tells once the export's locks are held.
     pub(super) fn seal_at(
         &self,
@@ -105,10 +131,22 @@ impl Artifacts {
         ttl: Option<u64>,
         clock: impl FnOnce() -> u64,
     ) -> Result<std::result::Result<Sealed, Refused>> {
-        let invalid = |why: String| Ok(Err(Refused::Invalid(why)));
         if !names(path).is_ok_and(|n| !n.iter().any(|n| n == "..")) {
-            return invalid(format!("{path:?} is not a path of the space"));
+            return Ok(Err(Refused::Invalid(format!(
+                "{path:?} is not a path of the space"
+            ))));
         }
+        self.seal_chosen(ci, Chosen::Dir(path), ttl, clock)
+    }
+
+    fn seal_chosen(
+        &self,
+        ci: &CiClaims,
+        chosen: Chosen<'_>,
+        ttl: Option<u64>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<std::result::Result<Sealed, Refused>> {
+        let invalid = |why: String| Ok(Err(Refused::Invalid(why)));
         let ttl = match ttl {
             None => EXPORT_TTL,
             Some(0) => return invalid("ttl: at least a second".into()),
@@ -168,15 +206,19 @@ impl Artifacts {
             pipeline: owner.pipeline,
         };
         let space = self.current(&space)?.map(|(_, r)| r.current);
-        let named = format!("space:{path}");
-        let content = match self.tree_content(space.as_ref(), path, &named)? {
-            Ok(c) => c,
-            Err(why) => return Ok(Err(Refused::Conflict(why))),
+        let tree = match chosen {
+            Chosen::Dir(path) => self.sealed_dir(space.as_ref(), path)?,
+            Chosen::Paths(paths) => match self.sealed_paths(&txn, space.as_ref(), paths) {
+                Ok(tree) => tree,
+                Err(e) => match WriteRefused::of(&e) {
+                    Some(r) => return Ok(Err(r.into())),
+                    None => return Err(e),
+                },
+            },
         };
-        let Kind::Dir(totals) = content.kind else {
-            return Ok(Err(Refused::Conflict(format!(
-                "{named} is a file: an export is of a directory"
-            ))));
+        let (tree, totals) = match tree {
+            Ok(tree) => tree,
+            Err(why) => return Ok(Err(Refused::Conflict(why))),
         };
         let staging = Staging {
             gitlab: owner.gitlab.clone(),
@@ -189,7 +231,7 @@ impl Artifacts {
             Err(over) => return Ok(Err(Refused::Quota(over))),
         };
         let expires = now.saturating_add(ttl);
-        match txn.commit_export((&content.object, totals), expires, owner, ci) {
+        match txn.commit_export((&tree, totals), expires, owner, ci) {
             Ok(_) => hold.export(&id, held, expires),
             Err(e) => {
                 // It may have landed all the same.
@@ -202,9 +244,84 @@ impl Artifacts {
         }
         Ok(Ok(Sealed {
             id,
-            tree: content.object.digest,
+            tree: tree.digest,
             expires,
         }))
+    }
+
+    /// The tree of the directory `path` of the space whose tree is `space`, or why it cannot be
+    /// sealed.
+    fn sealed_dir(
+        &self,
+        space: Option<&ObjectRef>,
+        path: &str,
+    ) -> Result<std::result::Result<(ObjectRef, TreeTotals), String>> {
+        let named = format!("space:{path}");
+        Ok(match self.tree_content(space, path, &named)? {
+            Ok(content) => match content.kind {
+                Kind::Dir(totals) => Ok((content.object, totals)),
+                _ => Err(format!("{named} is a file: an export is of a directory")),
+            },
+            Err(why) => Err(why),
+        })
+    }
+
+    /// Store in `txn` a tree that holds only `paths` of `space`, at the place they have there.
+    /// Return the tree, or why a path cannot be sealed.
+    fn sealed_paths(
+        &self,
+        txn: &Txn<'_>,
+        space: Option<&ObjectRef>,
+        paths: &[String],
+    ) -> Result<std::result::Result<(ObjectRef, TreeTotals), String>> {
+        let mut root = Node::new_dir();
+        let mut whole: Option<Vec<String>> = None;
+        for path in paths {
+            let named = format!("pipeline/{path}");
+            let asked = names(path)?;
+            // The paths are sorted, so a path comes after its ancestors. If an ancestor is already
+            // included, check only that the path exists: a link below it may lead anywhere in
+            // that ancestor.
+            let below = whole.as_ref().is_some_and(|w| asked.starts_with(w));
+            if below {
+                if let Some(space) = space
+                    && self.entry_at(space, &asked)?.is_none()
+                {
+                    return Ok(Err(format!("{named} is not in the pipeline's files")));
+                }
+                continue;
+            }
+            // As for the source of a batch, refuse a directory with a link that leads outside it.
+            if let Err(why) = self.tree_content(space, path, &named)? {
+                return Ok(Err(why));
+            }
+            let space = space.context("a path was found in the space")?;
+            let (Some((name, dirs)), Some(entry)) =
+                (asked.split_last(), self.entry_at(space, &asked)?)
+            else {
+                return Ok(Err(format!(
+                    "{named} goes through a symlink: name the target of the symlink instead"
+                )));
+            };
+            if matches!(entry.kind, Kind::Link { .. }) {
+                return Ok(Err(format!(
+                    "{named} is a symlink: name its target instead"
+                )));
+            }
+            let mut at = &mut root;
+            for (depth, dir) in dirs.iter().enumerate() {
+                if at.get(self, dir)?.is_none() {
+                    let found = self.entry_at(space, &asked[..=depth])?;
+                    at.set(self, dir, Some(found.context("a directory on the way")?))?;
+                    at.children.insert(dir.clone(), Node::new_dir());
+                }
+                at = at.child(self, dir)?;
+            }
+            at.set(self, name, Some(entry))?;
+            whole = Some(asked);
+        }
+        let (stored, totals) = edit::build(self, txn, &mut root, &mut Vec::new(), None)?;
+        Ok(Ok((stored.root().clone(), totals)))
     }
 
     /// The live export `dir` names, `None` for one that never was, or expired.
@@ -326,7 +443,7 @@ pub(crate) mod tests {
             ci: &ci,
             grants: &[],
             delegation: None,
-            handoff: None,
+            receiving: None,
         };
         let refused = a
             .apply(&dir, "", &[remove("a.iso")], &w, None)
@@ -364,7 +481,7 @@ pub(crate) mod tests {
             other => panic!("{path}: {other:?}"),
         };
         assert!(conflict("iso/a.iso").contains("is a file"));
-        assert!(conflict("none/").contains("names nothing"));
+        assert!(conflict("none/").contains("does not exist"));
         assert!(conflict("iso/").contains("leads outside"));
         assert!(matches!(
             a.seal(&ci, "../x", None).unwrap(),
@@ -719,7 +836,7 @@ pub(crate) mod tests {
         let other = job(2, "main", false);
         assert!(conflict(&other, &format!("export:{id}/a.iso")).contains("no live export"));
         assert!(conflict(&ci, &format!("export:{}/a.iso", "0".repeat(32))).contains("no live"));
-        assert!(conflict(&ci, &format!("export:{id}/none")).contains("names nothing"));
+        assert!(conflict(&ci, &format!("export:{id}/none")).contains("does not exist"));
         let now = vk_peer::now_secs();
         let expired = a
             .seal_at(&ci, "iso", None, || now - 4 * 86_400)
@@ -757,18 +874,18 @@ pub(crate) mod tests {
         for path in ["f", ""] {
             let source = format!("export:{}/{path}", ids[0]);
             let why = denied(&plain, &grants, add("1.0", &source));
-            assert!(why.contains("trusts this export"), "{why}");
+            assert!(why.contains("trusts this source"), "{why}");
         }
         let f = upload(&a, &protected, b"bytes");
         for op in [add("1.0", &f), add("1.0", "space:out"), link("1.0", "x")] {
             let why = denied(&protected, &grants, op);
             assert!(why.contains("only sealed exports"), "{why}");
         }
-        // Nor through a grant trusting promotion alone, which no handoff gave it.
+        // Nor through a grant trusting only files received from a share.
         let promoted = [trusting("release:delivery/", &[Trust::Promoted])];
         let source = format!("export:{}", ids[1]);
         let why = denied(&protected, &promoted, add("1.0", &source));
-        assert!(why.contains("trusts this export"), "{why}");
+        assert!(why.contains("trusts this source"), "{why}");
         // A grant of the entry alone takes a file, never a subtree.
         let entry = [trusting("release:delivery/1.0", &[Trust::Protected])];
         let why = denied(&protected, &entry, add("1.0", &source));
@@ -780,7 +897,7 @@ pub(crate) mod tests {
         let source = format!("export:{}/f", ids[0]);
         run(&a, &dir, "", &plain, &both, &[add("others/f", &source)]).unwrap();
         let why = denied(&plain, &both, add("2.0", &source));
-        assert!(why.contains("trusts this export"), "{why}");
+        assert!(why.contains("trusts this source"), "{why}");
         // The export gone, what was published still tells its sealer.
         let export_dir = export(&protected, &ids[1]);
         std::fs::remove_dir_all(

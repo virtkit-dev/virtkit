@@ -13,12 +13,13 @@ use super::dirs::{Directory, Resolved, StoredTree, Txn, Walk, names};
 use super::edit::{self, Node};
 use super::exports::Export;
 use super::files::Staging;
-use super::handoffs::Handed;
 use super::objects::{
     self, DirOwner, Entry, FileBody, INDEX, Kind, MANIFEST, MAX_DEPTH, ObjectRef, Origin,
-    ParsedTree, Provenance, Published, RefOwner, Retention, Source, Stamp, TreeTotals, Usage,
+    ParsedTree, Provenance, Published, Received, RefOwner, Retention, Source, Stamp, TreeTotals,
+    Usage,
 };
 use super::policy::PublishRoot;
+use super::shares::Handed;
 use super::{Artifacts, WriteRefused};
 use crate::digest_hex;
 
@@ -58,12 +59,13 @@ pub enum Writer<'a> {
     /// A placed job, as its token says, with its directory grants, and the delegation it
     /// presents, if any: it then writes as the delegation's parent pipeline, where the
     /// delegation says ([`Delegation::writes`]), and reads its sources where the delegation
-    /// reads. A redeemed handoff ticket also grants access to its export.
+    /// reads. `receiving` is set only for the batch that adds a share to the space of the
+    /// pipeline that receives it ([`Artifacts::receive`]).
     Job {
         ci: &'a CiClaims,
         grants: &'a [DirGrant],
         delegation: Option<&'a Delegation>,
-        handoff: Option<&'a Handed>,
+        receiving: Option<&'a Handed>,
     },
     /// Maintenance keys can only remove entries in writable publication roots.
     /// Ownership and path policies do not restrict these removals.
@@ -150,19 +152,24 @@ enum Put {
     Export { id: String, path: String },
     /// `delegated:<path>`, in the path of its parent's space the writer's delegation reaches.
     Delegated(String),
-    /// `handoff:<path>`, in the export the handoff ticket the writer redeemed hands over.
-    Handoff(String),
+    /// `share:<path>`, in the export of the share that the writer's pipeline is receiving.
+    Share(String),
 }
 
 impl Put {
-    /// Whether it names sealed content, which a grant with `trust` may take.
-    fn sealed(&self) -> bool {
-        matches!(self, Put::Export { .. } | Put::Handoff(_))
+    /// Whether it names sealed content, which a grant with `trust` may take: the content of an
+    /// export, or a path of the space that the writer's pipeline `received` from a share.
+    fn sealed(&self, received: Option<&Received>) -> bool {
+        match self {
+            Put::Export { .. } => true,
+            Put::Space(path) => received.is_some_and(|r| r.holds(path)),
+            Put::File(_) | Put::Delegated(_) | Put::Share(_) => false,
+        }
     }
 }
 
 /// Whether a grant trusting only `trust` takes an entry from `source`: an export a protected
-/// pipeline sealed, or one a handoff promoted. Nothing else is trusted.
+/// pipeline sealed, or a path received from a share. Nothing else is trusted.
 fn trusted(trust: &[Trust], source: &Source) -> bool {
     let Source::Export {
         sealer, promotion, ..
@@ -319,13 +326,13 @@ impl Artifacts {
         if ops.is_empty() || ops.len() > MAX_OPS {
             return invalid(None, format!("a batch holds 1 to {MAX_OPS} operations"));
         }
-        let (ci, job_grants, delegation, handed) = match writer {
+        let (ci, job_grants, delegation, receiving) = match writer {
             Writer::Job {
                 ci,
                 grants,
                 delegation,
-                handoff,
-            } => (Some(*ci), *grants, *delegation, *handoff),
+                receiving,
+            } => (Some(*ci), *grants, *delegation, *receiving),
             Writer::Maintenance => (None, &[][..], None, None),
         };
         // The delegation the batch writes through, as its parent pipeline; one that names no
@@ -415,6 +422,13 @@ impl Artifacts {
         // Whether grants say where the batch writes: in a publication directory, and in a
         // space written through a delegation.
         let confined = !maintenance && (policy.is_some() || delegation.is_some());
+        // What the job's pipeline received from a share: publishing it keeps its promotion. It is
+        // read again later, with the tree the sources come from, and must be the same.
+        let received = match &own_space {
+            Some(space) if policy.is_some() => self.current(space)?.and_then(|(_, r)| r.received),
+            _ => None,
+        };
+        let received = received.as_deref();
         let writer_ref = ci.and_then(RefOwner::of_job);
         let ctx = Shared {
             policy,
@@ -465,9 +479,11 @@ impl Artifacts {
                 if covering.is_empty() {
                     return deny(format!("no grant covers {}", full_path.join("/")));
                 }
-                // A grant with trust takes only sealed exports, and of those the ones it
-                // trusts, which is checked once the source is read; removing adds nothing.
-                let sealed = matches!(&planned, Planned::Put { source, .. } if source.sealed());
+                // A grant with trust takes only sealed exports and files received from a share.
+                // Whether it trusts the one named is checked once the source is read. Removing
+                // adds nothing.
+                let sealed =
+                    matches!(&planned, Planned::Put { source, .. } if source.sealed(received));
                 let allowing: Vec<&&Granted> = covering
                     .iter()
                     .filter(|g| {
@@ -481,7 +497,8 @@ impl Artifacts {
                     .or(allowing.first())
                 else {
                     return deny(format!(
-                        "the grants covering {} take only sealed exports",
+                        "the grants covering {} take only sealed exports and files received \
+                         from a share",
                         full_path.join("/")
                     ));
                 };
@@ -537,6 +554,44 @@ impl Artifacts {
             }));
         }
         let record = current.map(|(_, r)| r);
+        txn.receive(record.as_ref().and_then(|r| r.received.clone()));
+        // A space receives one share, and what it received never changes.
+        if matches!(dir, Directory::Space { .. })
+            && let Some(held) = record.as_ref().and_then(|r| r.received.as_deref())
+        {
+            if let Some(handed) = receiving {
+                if handed.received.promotion != held.promotion {
+                    return Ok(Err(Refused::Denied {
+                        op: 0,
+                        reason:
+                            "this pipeline already received another share, and can receive only \
+                                 one share"
+                                .into(),
+                    }));
+                }
+                txn.sync_current()?;
+                return Ok(Ok(Done {
+                    record: current_digest,
+                    tree: record.as_ref().map(|r| r.current.digest.clone()),
+                    stale: false,
+                    ops: vec![Outcome::Unchanged; steps.len()],
+                }));
+            }
+            for (i, step) in steps.iter().enumerate() {
+                if let Some(path) = held.touched(&step.path) {
+                    return Ok(Err(Refused::Denied {
+                        op: i,
+                        reason: format!(
+                            "pipeline/{path} is read-only: pipeline {} shared it",
+                            held.promotion.source_pipeline
+                        ),
+                    }));
+                }
+            }
+        }
+        if let Some(handed) = receiving {
+            txn.receive(Some(Box::new(handed.received.clone())));
+        }
         // Keep the space charged throughout the batch. If it expires before renewal,
         // another pipeline could otherwise claim the freed capacity.
         let hold = match (&pipeline, policy) {
@@ -583,7 +638,19 @@ impl Artifacts {
                     )
                 }) =>
             {
-                self.current(space)?.map(|(_, r)| r.current)
+                let space = self.current(space)?.map(|(_, r)| r);
+                // If the space expired meanwhile, it no longer holds what was received.
+                if policy.is_some()
+                    && space.as_ref().and_then(|r| r.received.as_deref()) != received
+                {
+                    return Ok(Err(Refused::Conflict {
+                        op: 0,
+                        reason: "the pipeline's files expired, or the pipeline received a share, \
+                                 while the batch was checked: try again"
+                            .into(),
+                    }));
+                }
+                space.map(|r| r.current)
             }
             _ => None,
         };
@@ -611,8 +678,8 @@ impl Artifacts {
         let mut incomplete: BTreeSet<String> = BTreeSet::new();
         // Each export read once, so every path of it comes from one tree.
         let mut exports: HashMap<String, Option<Export>> = HashMap::new();
-        // Recheck the export. It may have expired or been collected since the ticket
-        // was redeemed, before the batch arrived.
+        // The export of the share being received, read once: it may have expired since the share
+        // was given to the pipeline.
         let mut handed_over: Option<Option<Export>> = None;
         for (i, step) in steps.iter_mut().enumerate() {
             let Planned::Put { source, .. } = &step.planned else {
@@ -633,7 +700,12 @@ impl Artifacts {
                     }
                 }
                 Put::Space(path) => match self.space_content(space_tree.as_ref(), path)? {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        if let Some(received) = received.filter(|r| r.holds(path)) {
+                            origin = received.source();
+                        }
+                        c
+                    }
                     Err(reason) => return Ok(Err(Refused::Conflict { op: i, reason })),
                 },
                 Put::Delegated(path) => {
@@ -655,38 +727,29 @@ impl Artifacts {
                         }
                     }
                 }
-                Put::Handoff(path) => {
-                    let Some(handed) = handed else {
-                        return Ok(Err(Refused::Denied {
-                            op: i,
-                            reason: "handoff: names what a handoff ticket presented with the \
-                                     batch hands over"
-                                .into(),
-                        }));
+                Put::Share(path) => {
+                    let Some(handed) = receiving else {
+                        return invalid(
+                            Some(i),
+                            format!("share:{path}: a batch cannot use this source"),
+                        );
                     };
-                    let named = format!("handoff:{path}");
                     if handed_over.is_none() {
                         handed_over = Some(self.handed_export(handed, now)?);
                     }
                     let Some(Some(export)) = &handed_over else {
                         return Ok(Err(Refused::Conflict {
                             op: i,
-                            reason: format!(
-                                "{named}: the export the handoff ticket hands over has expired"
-                            ),
+                            reason: format!("the share of pipeline/{path} has expired"),
                         }));
                     };
-                    let content = match self.tree_content(Some(&export.tree), path, &named)? {
-                        Ok(c) => c,
+                    match self.tree_content(Some(&export.tree), path, path)? {
+                        Ok(c) => {
+                            origin = handed.received.source();
+                            c
+                        }
                         Err(reason) => return Ok(Err(Refused::Conflict { op: i, reason })),
-                    };
-                    origin = Source::Export {
-                        id: export.id.clone(),
-                        tree: export.tree.digest.clone(),
-                        sealer: Box::new(export.sealer.clone()),
-                        promotion: Some(handed.promotion.clone()),
-                    };
-                    content
+                    }
                 }
                 Put::Export { id, path } => {
                     if !exports.contains_key(id) {
@@ -729,7 +792,7 @@ impl Artifacts {
             };
             // Choose a grant with no `trust` restriction or one that trusts the sealer
             // or promotion. The writer's ref owns the entry the placeholder resolved to.
-            if confined && source.sealed() {
+            if confined && source.sealed(received) {
                 let full_path = full(&step.path);
                 let below = matches!(content.kind, Kind::Dir(_));
                 let taking: Vec<&Granted> = grants
@@ -754,8 +817,9 @@ impl Artifacts {
                     return Ok(Err(Refused::Denied {
                         op: i,
                         reason: format!(
-                            "no grant covering {what}{} trusts this export: one sealed by a \
-                             protected pipeline, or promoted by a handoff, as the grant says",
+                            "no grant covering {what}{} trusts this source: depending on the \
+                             grant's `trust`, a protected pipeline must have sealed or shared it, \
+                             or this pipeline must have received it from a share",
                             full_path.join("/")
                         ),
                     }));
@@ -785,7 +849,7 @@ impl Artifacts {
                 }
                 let full_path = full(&step.path);
                 if confined
-                    && !source.sealed()
+                    && !source.sealed(received)
                     && !grants
                         .iter()
                         .any(|g| g.grant.trust.is_empty() && g.covers_below(&full_path))
@@ -870,7 +934,7 @@ impl Artifacts {
                 }
             };
         }
-        if !work.root.changed_below() && !work.ref_owner_changed {
+        if !work.root.changed_below() && !work.ref_owner_changed && receiving.is_none() {
             // A retry of a batch that landed: what it answers is durable.
             if current_digest.is_some() {
                 txn.sync_current()?;
@@ -1085,7 +1149,7 @@ impl Artifacts {
         path: &str,
         named: &str,
     ) -> Result<std::result::Result<Content, String>> {
-        let nothing = || Ok(Err(format!("{named} names nothing")));
+        let nothing = || Ok(Err(format!("{named} does not exist")));
         let Some(space) = tree else {
             return nothing();
         };
@@ -1131,7 +1195,7 @@ impl Artifacts {
     ) -> Result<std::result::Result<Content, Refusal>> {
         let named = format!("delegated:{path}");
         let Some(tree) = space else {
-            return Ok(Err(Refusal::Conflict(format!("{named} names nothing"))));
+            return Ok(Err(Refusal::Conflict(format!("{named} does not exist"))));
         };
         let (reach, below) = reach;
         let within =
@@ -1144,7 +1208,7 @@ impl Artifacts {
             return Ok(Err(outside()));
         }
         let Walk::Found(found, resolved) = walk else {
-            return Ok(Err(Refusal::Conflict(format!("{named} names nothing"))));
+            return Ok(Err(Refusal::Conflict(format!("{named} does not exist"))));
         };
         if !within(&resolved) || (matches!(found, Resolved::Dir(_)) && !below) {
             return Ok(Err(outside()));
@@ -1247,15 +1311,12 @@ fn parse_source(source: &str) -> std::result::Result<Put, String> {
         }
         return Ok(Put::Delegated(p.to_string()));
     }
-    if let Some(p) = source.strip_prefix("handoff:") {
-        if names(p).is_err() {
-            return Err(format!("{source:?} is not a path"));
-        }
-        return Ok(Put::Handoff(p.to_string()));
+    if let Some(p) = source.strip_prefix("share:") {
+        return Ok(Put::Share(p.to_string()));
     }
     Err(format!(
-        "{source:?}: a source is file:<digest>, space:<path>, export:<id>/<path>, \
-         delegated:<path> or handoff:<path>"
+        "{source:?}: a source is file:<digest>, space:<path>, export:<id>/<path> \
+         or delegated:<path>"
     ))
 }
 
@@ -1888,7 +1949,7 @@ pub(crate) mod tests {
             ci,
             grants,
             delegation: None,
-            handoff: None,
+            receiving: None,
         };
         a.apply(dir, base, ops, &w, None).unwrap()
     }
@@ -2024,7 +2085,7 @@ pub(crate) mod tests {
             ci: &ci,
             grants: &grants,
             delegation: None,
-            handoff: None,
+            receiving: None,
         };
         let f = upload(&a, &ci, b"one");
         let first = a
@@ -4111,7 +4172,7 @@ pub(crate) mod tests {
                     ci: &ci,
                     grants: &[],
                     delegation: None,
-                    handoff: None,
+                    receiving: None,
                 },
                 None,
             );
@@ -4159,7 +4220,7 @@ pub(crate) mod tests {
             ci,
             grants,
             delegation: Some(d),
-            handoff: None,
+            receiving: None,
         };
         a.apply(dir, "", ops, &w, None).unwrap()
     }

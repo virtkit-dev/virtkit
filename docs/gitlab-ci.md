@@ -376,9 +376,10 @@ each job's node uses for images.
 or grants). `VK_PIPELINE_SOURCE` gives the source from GitLab's API or an empty string if
 unknown. Both override pipeline variables of the same name (see [routes](registry-hub.md#tokens)).
 
-`vk-agent cp`, `ls`, `rm` and `artifact` work where `VK_ARTIFACTS` is set and fail elsewhere with
-`no artifact space on this node`. The node puts the embedded agent last on `PATH`: an image
-shipping a `vk-agent` of its own shadows it, and a job there runs `/run/vk/bin/vk-agent`.
+`vk-agent cp`, `ls`, `rm`, `share` and `artifact` work where `VK_ARTIFACTS` is set and fail
+elsewhere with `no artifact space on this node`. The node puts the embedded agent last on
+`PATH`: an image shipping a `vk-agent` of its own shadows it, and a job there runs
+`/run/vk/bin/vk-agent`.
 
 `cp`, `ls` and `rm` need a node on 0.143 or later. There, `vk-agent artifact put`, `get`, `ls`
 and `rm` fail, and `seal`, `publish` and `delegate --write` need the `pipeline/` prefix, which
@@ -399,9 +400,9 @@ vk-agent rm -r pipeline/qa/
 
 - **Paths.** `pipeline/<path>` names a file or directory in the pipeline's space,
   `<root>:<top>/<path>` a publication directory the job's grants let it read,
-  `export:<id>/<path>` a sealed export, `handoff:<path>` what a handoff ticket hands over, and
-  `delegated:<path>` a path of the parent pipeline's space (all below). `cp` takes any other
-  path as local; write `./pipeline/x` or `./a:b` for a local file so named. `cp` and `rm` write
+  `export:<id>/<path>` a sealed export and `delegated:<path>` a path of the parent pipeline's
+  space (all below). `cp` takes any other path as local; write `./pipeline/x` or `./a:b` for a
+  local file so named. `cp` and `rm` write
   the space, or a delegated path, only; `publish` writes publication directories.
 - **Several sources.** `cp` takes several, in either direction, and copies each into the
   destination under its last name. It refuses two with the same name before copying anything,
@@ -498,8 +499,9 @@ vk-agent rm -r pipeline/qa/
   job granted a directory `via = "delegation"` waits for such a node and registry, but a
   job using them with no such grant runs anywhere, and fails on an older node whose
   `vk-agent` has no `delegate`. The same holds for `seal`, `publish` and `url`: no job
-  waits for a node or a registry that has them. A job a handoff rule names does wait, for a
-  node and an artifact registry that have handoffs.
+  waits for a node or a registry that has them. `share` (below) needs a node and an artifact
+  registry on 0.143 or later. The hub does not check this: a job named by a handoff rule can
+  start on an earlier node, where `share` fails.
 - **Exports.** A space changes as jobs write it. `seal` snapshots a directory of it, and
   later jobs take exactly that:
 
@@ -531,10 +533,11 @@ vk-agent rm -r pipeline/qa/
 
   The changes are `add NAME SOURCE` (a new name), `replace NAME SOURCE`, `link NAME TARGET`
   and `remove NAME`, names relative to the directory. A source is a file or directory of an
-  export, of the space (`pipeline/<path>`), of a handoff (`handoff:<path>`) or of a delegated
-  path. Publishing from an export publishes the tree that was sealed and tested, and is
-  what a directory granted with `trust` requires: the hub's grant says whether it takes
-  what a protected pipeline sealed, or what a handoff promoted. The root's policies decide
+  export, of the space (`pipeline/<path>`) or of a delegated path. Publishing from an export
+  publishes the tree that was sealed and tested. A directory granted with
+  `trust = ["protected"]` accepts only what a protected pipeline sealed or shared. With
+  `trust = ["promoted"]`, it accepts only files that the job's pipeline received from another
+  pipeline through `share` (below). The root's policies decide
   the rest, as for any batch ([publication](../vk-registry/DESIGN.md#pipeline-artifacts)).
   Every `publish` presents the job's delegation if it has one. In each root the
   delegation names, the job publishes as its parent and only within the delegated
@@ -565,44 +568,58 @@ vk-agent rm -r pipeline/qa/
   Its handle also names the GitLab instance's enrollment ID, the project and the pipeline,
   and a proxy in front of the registry writes it to its access log with every request: treat
   that log as holding credentials until they expire.
-- **Handoffs.** An integration branch builds and tests a commit, then pushes it to a
-  protected branch, whose pipeline should publish what was tested instead of building it
-  again. Where the hub states a
-  [handoff rule](registry-hub.md#tokens) for the branch, the job the rule names takes an
-  export its pipeline sealed, issues a ticket for it and passes the ticket to the push:
+- **Sharing with the pushed pipeline.** An integration branch builds and tests a commit, then
+  pushes it to a protected branch. The protected branch's pipeline can then publish the tested
+  build instead of building it again. The hub needs a
+  [handoff rule](registry-hub.md#tokens) for the protected branch. The job this rule names as
+  `issuer` shares the files and passes the token to `git push`:
 
   ```sh
   # integration/main/fix, job push-commits, which the pipeline runs only after its tests
-  ticket=$(vk-agent artifact handoff export:$export --base "$TARGET_SHA")
-  git push -o ci.variable="VK_HANDOFF=$ticket" origin HEAD:main
+  token=$(vk-agent share --to main pipeline/iso/ pipeline/sbom.json)
+  git push -o ci.variable="VK_SHARE_TOKEN=$token" origin HEAD:main
   ```
 
-  `--base` is the target branch's head before the push. Use `--target <branch>` when
-  the rules allow several targets. Keep the ticket secret until the push. Capture it
-  in a variable and keep it out of job logs. The pusher must be allowed to set pipeline
-  variables on the target (GitLab's *Minimum role to use pipeline variables*).
-  The job needs a credential that can push to the target branch. On an unprotected
-  integration ref, other pipelines on unprotected refs can read the CI/CD variable
-  holding that credential. Limit its permissions to the push. A handoff grants no
-  additional push rights.
-
-  The jobs the rule names as publishers, in the pipeline that push starts, then read and
-  publish the export as `handoff:<path>`:
+  Every job of the new pipeline finds the files at the same paths. `vk-agent` reads the token
+  from `VK_SHARE_TOKEN`:
 
   ```sh
-  vk-agent ls handoff:
-  vk-agent artifact publish product:ci-iso/main/ add "$n" "handoff:$n"
+  vk-agent cp pipeline/iso/product.iso .
+  vk-agent artifact publish product:ci-iso/main/ add product.iso pipeline/iso/product.iso
   ```
 
-  Only the protected target branch's push pipeline can redeem the ticket. The push
-  must move the branch from `--base` to the commit the integration pipeline built.
-  Manual, API and scheduled pipelines cannot redeem it. The first eligible pipeline
-  to redeem the ticket keeps it even if the command fails. Its publisher jobs can
-  reuse it on retries. Forwarding the variable to a child pipeline grants no access.
-  The registry records these publications as promoted, as required by
-  `trust = ["promoted"]`. Only commands naming a `handoff:` path send the ticket.
-  Publish before the export expires, by default 3 days after sealing. A protected
-  integration ref can request up to 30 days.
+  `share` copies the files as they are when it runs. Sharing a directory shares everything in
+  it. A symlink cannot be shared: share its target. `--to` is optional if the hub's rules
+  allow only one branch.
+
+  Only one pipeline can receive the files: the one started by the push of the tested commit to
+  the protected branch. Pipelines started manually, by the API, by a schedule or by a trigger
+  job cannot. The pipeline receives all the shared files at its first `vk-agent` command, which
+  must run within 3 days of `share`. After that, any job of the pipeline can use them, retried
+  jobs included.
+
+  The pipeline cannot change or remove the files it received, but it can write other files
+  beside them. To publish to a directory granted with `trust = ["promoted"]`, name the received
+  path itself, as above: a copy made by a job is not accepted there.
+
+  While `VK_SHARE_TOKEN` is set, `vk-agent` sends the token with each `cp`, `ls`, `rm`, `share`
+  and `artifact` command. If the pipeline cannot receive the files, all these commands fail,
+  even those that do not use the shared files. To run one without the token, use
+  `env -u VK_SHARE_TOKEN vk-agent …`. This is needed when:
+
+  - the registry no longer accepts the token. This happens 3 days after `share` if the pipeline
+    has not received the files yet. Otherwise it happens when the pipeline's files expire, 7 days
+    after their last change. A deployment job started by hand can run that late;
+  - the pipeline already has another file at a shared path. Remove it with
+    `env -u VK_SHARE_TOKEN vk-agent rm pipeline/<path>`, then run the failed command again;
+  - another pipeline, such as a child pipeline, was given the variable.
+
+  Keep the token secret: store it in a variable, as above, and keep it out of job logs. The user
+  who pushes needs at least the role that the project sets in GitLab as *Minimum role to use
+  pipeline variables*. The job also needs a credential that can push to the protected branch: a
+  share gives no right to push. If the integration branch is not protected, pipelines of other
+  unprotected branches can read the CI/CD variable that holds this credential. Limit its
+  permissions to the push.
 - **Lifetime and quotas.** A space lives 7 days after its last change. Removing a file does
   not release staging or completion charges. They count against the pipeline's quota for
   24 hours after the hour they were incurred. Repeating an identical upload during that

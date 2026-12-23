@@ -10,8 +10,8 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::objects::{
     self, BuiltTree, Chunk, DirOwner, Entry, FileBody, FileInfo, INDEX, Kind, MANIFEST, MAX_OBJECT,
-    Object, ObjectRef, ParsedTree, Provenance, Record, RefOwner, Released, Retention, Stamp,
-    TreeTotals, Usage,
+    Object, ObjectRef, ParsedTree, Provenance, Received, Record, RefOwner, Released, Retention,
+    Stamp, TreeTotals, Usage,
 };
 use super::{Artifacts, Reservation, WriteRefused, Writing, durable};
 use crate::{LockGuard, digest_hex};
@@ -208,6 +208,7 @@ impl Artifacts {
             repository,
             id: TXNS.fetch_add(1, Ordering::Relaxed),
             deferred: RefCell::new(None),
+            received: RefCell::default(),
             _writing: writing,
             _shared: shared,
             _dir: dir_lock,
@@ -695,6 +696,9 @@ pub struct Txn<'a> {
     /// With [`Txn::defer`], the objects stored but not yet written, which reads find all the
     /// same; written once it commits, dropped with it otherwise.
     deferred: RefCell<Option<Vec<Object>>>,
+    /// What the committed record will say the space received from a share, once
+    /// [`Txn::receive`] was called. Otherwise the record keeps what the current one says.
+    received: RefCell<Option<Option<Box<Received>>>>,
     _writing: Writing<'a>,
     _shared: LockGuard,
     _dir: LockGuard,
@@ -804,6 +808,13 @@ impl Txn<'_> {
         let a = self.artifacts;
         let mut held = a.reserve(a.needed(objects), false)?;
         a.put_objects(objects, &mut held)
+    }
+
+    /// Set what the committed record will say the space received: `received`, or nothing if
+    /// `None`. Without this call, the commit copies it from the current record, which may have
+    /// expired since the caller read it.
+    pub(super) fn receive(&self, received: Option<Box<Received>>) {
+        *self.received.borrow_mut() = Some(received);
     }
 
     /// Serve reads from memory until commit so a quota refusal leaves no objects on disk.
@@ -917,6 +928,8 @@ impl Txn<'_> {
             bail!("a tree stored by another transaction");
         }
         let current = self.current()?;
+        let received = (self.received.borrow().clone())
+            .unwrap_or_else(|| current.as_ref().and_then(|(_, r)| r.received.clone()));
         let root = tree.root.clone();
         let a = self.artifacts;
         let store = &a.store;
@@ -925,6 +938,7 @@ impl Txn<'_> {
             && old.retention == retention
             && old.owner == owner
             && old.ref_owner == ref_owner
+            && old.received == received
         {
             // A retry of a commit that may have failed past its rename: make it durable.
             a.sync_tag(&self.repository)?;
@@ -980,6 +994,7 @@ impl Txn<'_> {
                 owner: owner.clone(),
                 ref_owner: ref_owner.clone(),
                 sealer: None,
+                received: received.clone(),
                 published: if stamped { stamp } else { Stamp::Unknown },
             })?);
             Ok(written)
@@ -1040,6 +1055,7 @@ impl Txn<'_> {
             owner: Some(owner),
             ref_owner: None,
             sealer: Some(Box::new(sealer.clone())),
+            received: None,
             published: Stamp::None,
         })?;
         self.put(std::slice::from_ref(&record))?;
@@ -1990,6 +2006,7 @@ pub(crate) mod tests {
                 owner: None,
                 ref_owner: None,
                 sealer: None,
+                received: None,
                 published,
             })
             .unwrap();
@@ -2113,6 +2130,7 @@ pub(crate) mod tests {
                 owner: None,
                 ref_owner: None,
                 sealer: None,
+                received: None,
                 published: Stamp::Unknown,
             });
             record.map_or(usize::MAX, |r| r.bytes.len())

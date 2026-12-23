@@ -124,8 +124,8 @@ EOF
   log "hub: https://127.0.0.1:$HUB_PORT"
 }
 
-# The directory grants for pipeline_artifacts and the rule for artifact_handoff need
-# the enrollment ID. Restart the hub to load them. Skip this without a registry that
+# The directory grants of the pipeline_artifacts scenario and the handoff rule of the share
+# scenario need the enrollment ID. Restart the hub to load them. Skip this without a registry that
 # accepts hub tokens, or jobs with directory grants would wait for one.
 hub_subjects() {
   local gitlab
@@ -144,7 +144,7 @@ gitlab = "$gitlab"
 project = "$GL_PROJECT_PATH"
 ref_type = "branch"
 protected = true
-refs = ["$HANDOFF_TARGET"]
+refs = ["$SHARE_TARGET"]
 handoff = { from = "integration/{target}/*", issuer = "push-commits", publishers = ["publish"] }
 grant = [{ dir = "product:ci-iso/{branch}/", trust = ["promoted"] }]
 EOF

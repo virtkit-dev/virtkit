@@ -324,7 +324,7 @@ fn publish(
         ci,
         grants,
         delegation: None,
-        handoff: None,
+        receiving: None,
     };
     a.apply(dir, "", ops, &w, None)
         .unwrap()

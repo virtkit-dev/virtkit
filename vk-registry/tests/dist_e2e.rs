@@ -1964,7 +1964,7 @@ fn publish_as(
         ci,
         grants: &grants,
         delegation: None,
-        handoff: None,
+        receiving: None,
     };
     let dir = Directory::Publish {
         root: root.into(),

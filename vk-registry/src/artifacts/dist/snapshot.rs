@@ -421,6 +421,7 @@ mod tests {
                 owner: None,
                 ref_owner: None,
                 sealer: None,
+                received: None,
                 published: current.1,
             },
             shards,

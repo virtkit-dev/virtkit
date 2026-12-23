@@ -300,17 +300,17 @@ fn a_read_of_a_displaced_store_is_the_last_answered() {
     r.assert_decoy_untouched("image");
 }
 
-/// A read that would redeem a handoff ticket is refused as a write is: the registry started next
-/// would not know it redeemed.
+/// A read that would receive a share is refused, as a write is: the registry started next would
+/// not know that the pipeline received the share.
 #[test]
-fn no_ticket_is_redeemed_once_a_store_is_displaced() {
-    let mut r = Registry::new("ticket");
+fn no_share_is_received_once_a_store_is_displaced() {
+    let mut r = Registry::new("share");
     r.start(r.command());
     r.displace("artifacts");
     let mut s = r.connect();
     s.write_all(
         b"GET /artifacts/own/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
-          X-VK-Handoff: t\r\n\r\n",
+          X-VK-Share: t\r\n\r\n",
     )
     .unwrap();
     let (head, _) = answer(&mut s);

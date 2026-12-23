@@ -700,10 +700,11 @@ though within them it can claim protection.
   - `dirs`, optional, lists `<root>:<path>` publication grants, each with `owned`, the number
     of path names making the entry a ref placeholder resolved to, when one did. They require
     `ci` with a commit;
-  - `handoff`, optional, lists the branches the job may issue tickets for (`issue`) and
-    the tickets it may redeem (`redeem`). Each `redeem` entry pairs a source ref glob
-    (`from`) with an issuing job glob (`issuer`) from the same rule. `handoff` requires
-    `ci` with a commit on a relay-confirmed branch and a registry advertising `handoffs`.
+  - `handoff`, optional, has two lists. `issue` lists the branches the job may share its
+    pipeline's files with. `redeem` lists, for a job named in `publishers`, the source ref glob
+    (`from`) and the job name glob (`issuer`) of each rule that names it. The registry ignores
+    `redeem`. `handoff` requires `ci` with a commit on a relay-confirmed branch and a registry
+    advertising `handoffs`.
 
   `ci` and `dirs` require a registry advertising `job_claims`.
 - **Directory grants.** The hub config's `[[subject]]` tables grant directories of
@@ -727,8 +728,8 @@ though within them it can claim protection.
   among `grants`. A granted job starts only on a node that reaches the artifact registry
   (below); it waits until one does. A job whose grants can never be issued — its identity
   does not fit a token, or they take a token holding nothing else past its size limit — fails
-  with a configuration error. The hub and registry reject `file`, `space`, `export`,
-  `delegated` and `handoff` as roots at startup, including products used in `{product}:`.
+  with a configuration error. The hub and registry reject `file`, `space`, `export`
+  and `delegated` as roots at startup, including products used in `{product}:`.
   These names remain valid below a root (`reports:qa/{product}/`).
   Rename any such root in `[[subject]]` and `[[publish.root]]`, and
   move what it holds on the registry, before upgrading.
@@ -767,12 +768,12 @@ though within them it can claim protection.
 
   A handoff route needs `ref_type = "branch"` and `refs`, either on the route or inherited
   from the subject. It can omit `protected`. Issuing ignores the issuer's route. In the
-  example, a project job matching `issuer` on a branch matching `from` can issue tickets
-  for its targets even though the integration route grants no directories.
+  example, a project job matching `issuer` on a branch matching `from` can share files with
+  its target branches even though the integration route grants no directories.
 
   Only a matching publisher on a protected target branch gets `redeem` from the selected
-  route's handoff rule. A schedule on `master` takes the scheduled route and gets no
-  redemption rights from this subject.
+  route's handoff rule. A schedule on `master` takes the scheduled route and gets no `redeem`
+  entry from this subject.
 
   The node sets two variables that override job variables of the same name.
 
@@ -814,9 +815,9 @@ though within them it can claim protection.
   and handoffs. Supply a project path, an ID or both. `explain` checks the size
   of a sample token with no other grants. Placement checks the actual job
   identity and token size. The registry still defines its own publication roots.
-- **Handoff rules.** A `[[subject]]` can let a protected branch's pipeline publish
-  artifacts built on another ref after the push to that branch
-  ([handoffs](../vk-registry/DESIGN.md#handoffs)).
+- **Handoff rules.** A `[[subject]]` can let the pipelines of another branch share files with
+  the pipeline that their push to a protected branch starts
+  ([shares](../vk-registry/DESIGN.md#shares)).
 
   ```toml
   [[subject]]
@@ -833,33 +834,40 @@ though within them it can claim protection.
   `refs`. A route can omit `protected` (see *Routes*).
   Directory grants are optional. `from` matches source refs. It may contain `{target}`
   once, with no `*` before it. The target must match `refs`. For example,
-  `integration/release-2/fix` hands off to `release-2`. Without `{target}`, each
-  matching source can hand off to every other branch named literally in `refs`.
+  `integration/release-2/fix` shares with `release-2`. Without `{target}`, each
+  matching source can share with every other branch named literally in `refs`.
 
-  `issuer` matches the issuing job's name. `publishers` lists 1 to 64 job name globs
-  for jobs that redeem tickets. An issuer in the subject's project on a relay-confirmed
-  branch matching `from` gets its target branches in `handoff.issue`. The source branch
-  may be unprotected. Anyone who can push can choose branch and job names, but only
-  the target branch's pipeline can redeem the ticket at the pushed commit.
+  `issuer` matches the name of the job that shares the files. A matching job in the subject's
+  project, on a relay-confirmed branch matching `from`, gets its target branches in
+  `handoff.issue`. The source branch may be unprotected. Anyone who can push can choose branch
+  and job names, but only the pipeline of the target branch at the pushed commit can receive
+  the files.
 
-  A publisher selected by the subject gets one `handoff.redeem` entry per distinct
-  `from` and `issuer` pair, with its branch substituted for `{target}`. Both must match
-  under one rule for the ticket's target branch. Each list holds at most 8 entries.
-  Exceeding either limit or the token size limit fails the job with a configuration error.
+  `publishers` lists 1 to 64 job name globs. It does not restrict who reads or publishes the
+  files: every job of the receiving pipeline can read them, and any job with a grant on a
+  directory can publish them there. A publisher selected by the subject gets one
+  `handoff.redeem` entry per distinct `from` and `issuer` pair, with its branch substituted for
+  `{target}`. `handoff.issue` and `handoff.redeem` each hold at most 8 entries. Exceeding this
+  limit or the token size limit fails the job with a configuration error.
 
-  A job a rule names starts only on a node that reaches the artifact registry (below), whose
-  guests have the handoff commands (`artifact_handoffs` in its inventory), once that registry
-  announces `handoffs` in its current session: an earlier registry would refuse the token
-  whole. It waits until then, other jobs running meanwhile, and its part goes with its
-  directory grants, in the artifact registry's own token where the node has two. Upgrade
-  the artifact registry and the nodes, then the hub, and state handoff rules last: a hub
-  of an earlier release refuses a config holding `handoff`.
+  A job that a rule names, as `issuer` or in `publishers`, waits for a node that reaches the
+  artifact registry (below) and announces `artifact_handoffs`, and for the registry to announce
+  `handoffs` in its current session. Other jobs run meanwhile. On nodes with two tokens, the
+  artifact registry's token carries `handoff` with the directory grants.
 
-  A grant with `trust` accepts only sealed exports. `protected` requires a job on a
-  protected ref to seal the export. `promoted` requires a handoff under the hub's rule.
-  The registry checks that the push moved the branch from the ticket's base to its
-  commit. Pipelines started without a push lack the previous commit and cannot redeem.
-  The push passes the ticket as a pipeline variable. Restrict GitLab's *Minimum role
+  Releases before 0.143 announce `artifact_handoffs` and `handoffs` too, but cannot share files.
+  Upgrade the relays, the hub, the artifact registry and the nodes to 0.143 or later before
+  jobs use `vk-agent share`. On an earlier node, `vk-agent share` fails and the jobs of the
+  receiving pipeline do not find the files. With an earlier relay or hub, the registry refuses
+  to give the files to the receiving pipeline, because it does not know that a push started it.
+
+  A grant with `trust = ["protected"]` accepts only exports sealed by a job on a protected ref,
+  and shared files when the job that shared them ran on a protected ref. A grant with
+  `trust = ["promoted"]` accepts only files that the publishing pipeline received from a share.
+  The registry gives shared files only to a pipeline that a push started, at the shared commit.
+  The relay reads from GitLab's API what started the pipeline. If the relay cannot tell, the
+  pipeline receives nothing.
+  The push passes the share token as a pipeline variable. Restrict GitLab's *Minimum role
   to use pipeline variables* to users allowed to push to the protected branch.
   This setting also applies to `git push -o ci.variable=…`.
 - **The artifact registry.** Every job's pipeline space and publication directories are in

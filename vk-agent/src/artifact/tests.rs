@@ -175,11 +175,6 @@ fn paths_name_the_pipeline_or_a_publication_root() {
     assert_eq!(t("delegated:a:b").api(), "delegated/a:b");
     assert_eq!(t("pipeline/delegated:x").api(), "space/delegated:x");
     assert!(Target::parse("delegated:../x").is_err());
-    let h = t("handoff:iso/a.iso");
-    assert!(h.handed() && !h.in_space() && !h.delegated());
-    assert_eq!(h.api(), "handoff/iso/a.iso");
-    assert_eq!(h.to_string(), "handoff:iso/a.iso");
-    assert_eq!(h.source().unwrap(), "handoff:iso/a.iso");
     let e = t("export:0123/iso/a.iso");
     assert!(e.exported() && !e.in_space());
     assert_eq!(e.api(), "export:0123/iso/a.iso");
@@ -1602,11 +1597,11 @@ fn a_publication_s_changes_are_spelled_on_the_command_line() {
 }
 
 /// A pipeline seals what it built and publishes the export, hands a child pipeline a
-/// delegation that reads it and a machine a URL; an integration pipeline hands its export
-/// to the branch it pushes to, whose pipeline publishes it with the ticket.
+/// delegation that reads it and a machine a URL. An integration pipeline shares what it built
+/// with the pipeline that its push starts, which publishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
-    use vk_hub_proto::token::{Handoff, HandoffFrom, Trust};
+    use vk_hub_proto::token::{Handoff, Trust};
     let dir = scratch("artifact-exports");
     let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
     let t = |s: &str| Target::parse(s).unwrap();
@@ -1763,8 +1758,7 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
         .await
         .unwrap();
 
-    // An integration pipeline hands its export to the branch it pushes to.
-    let base = "1".repeat(40);
+    // An integration pipeline shares what it built with the pipeline its push starts.
     let integration = |name: &str, part: Option<Handoff>| {
         let token = token_of(&signer, 500, |claims| {
             let ci = claims.ci.as_mut().unwrap();
@@ -1780,50 +1774,48 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
         .put(std::slice::from_ref(&out), "pipeline/", &[])
         .await
         .unwrap();
-    let sealed = format!("export:{}", build.seal("pipeline/out", None).await.unwrap());
-    let refused = build.hand_off(&sealed, None, &base).await.unwrap_err();
+    let what = [t("pipeline/out/")];
+    let refused = build.share(&what, None).await.unwrap_err();
     assert!(format!("{refused:#}").contains("issuer"), "{refused:#}");
     let issues = Handoff {
         issue: vec!["main".into()],
         redeem: Vec::new(),
     };
     let issuer = integration("push-commits", Some(issues));
-    let elsewhere = issuer.hand_off(&sealed, Some("release"), &base).await;
+    let elsewhere = issuer.share(&what, Some("release")).await;
     assert!(format!("{:#}", elsewhere.unwrap_err()).contains("release"));
-    let ticket = issuer.hand_off(&sealed, Some("main"), &base).await.unwrap();
-    assert!(ticket.starts_with("vkh_"), "{ticket}");
-    let target = |pipeline: u64, ticket: Option<&str>| {
+    for no in ["pipeline/", "release:iso/main/", &from("a.iso")] {
+        let refused = issuer.share(&[t(no)], None).await.unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("share takes a path below"),
+            "{no}"
+        );
+    }
+    let token = issuer.share(&what, Some("main")).await.unwrap();
+    assert!(token.starts_with("vks_"), "{token}");
+    let target = |pipeline: u64, share: Option<&str>| {
         let token = token_of(&signer, pipeline, |claims| {
             let ci = claims.ci.as_mut().unwrap();
             ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
             ci.protected = true;
-            ci.before_sha = Some(base.clone());
+            ci.source = Some("push".into());
             ci.job_name = "build-iso".into();
             claims.dirs[0].trust = vec![Trust::Promoted];
-            claims.handoff = Some(Handoff {
-                issue: Vec::new(),
-                redeem: vec![HandoffFrom {
-                    from: "integration/main/*".into(),
-                    issuer: "push-commits".into(),
-                }],
-            });
         });
         let a = Artifacts::with_token(&url, &token).unwrap();
-        match ticket {
-            Some(ticket) => a.with_handoff(ticket).unwrap(),
+        match share {
+            Some(share) => a.with_share(share).unwrap(),
             None => a,
         }
     };
-    let promote = change(&["add", "promoted.sum", "handoff:a.iso.sha256sum"]);
-    let without = target(600, None)
-        .publish("release:iso/main/", &promote)
-        .await;
-    assert!(format!("{:#}", without.unwrap_err()).contains("VK_HANDOFF"));
-    let publisher = target(600, Some(&ticket));
+    let none = target(600, None).ls(&t("pipeline/out")).await;
+    assert!(none.is_err(), "without the token: {none:?}");
+    let publisher = target(600, Some(&token));
     assert_eq!(
-        names(publisher.ls(&t("handoff:")).await.unwrap()),
+        names(publisher.ls(&t("pipeline/out")).await.unwrap()),
         ["a.iso", "a.iso.sha256sum"]
     );
+    let promote = change(&["add", "promoted.sum", "pipeline/out/a.iso.sha256sum"]);
     publisher
         .publish("release:iso/main/", &promote)
         .await
@@ -1833,14 +1825,17 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&got).unwrap(), b"another");
-    // Its other commands present no ticket, and a second pipeline's is refused.
+    // The pipeline can add files of its own, but cannot change what it received.
     publisher
         .put(std::slice::from_ref(&got), "pipeline/mine/", &[])
         .await
         .unwrap();
-    let second = target(601, Some(&ticket))
-        .publish("release:iso/main/", &promote)
+    let changed = publisher
+        .put(std::slice::from_ref(&got), "pipeline/out/a.iso", &[])
         .await;
+    assert!(format!("{:#}", changed.unwrap_err()).contains("read-only: pipeline 500 shared it"));
+    // Another pipeline that presents the token has every request refused.
+    let second = target(601, Some(&token)).ls(&t("pipeline/")).await;
     assert!(format!("{:#}", second.unwrap_err()).contains("another pipeline"));
 }
 
@@ -1893,7 +1888,7 @@ fn lossy(upstream: &str, lose: usize) -> (String, Arc<std::sync::atomic::AtomicU
 }
 
 /// A lost reply fails the command without retrying. The registry creates exactly one
-/// export, URL or ticket.
+/// export, URL or share.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_creation_whose_answer_is_lost_is_not_sent_again() {
     use std::sync::atomic::Ordering;
@@ -1945,9 +1940,9 @@ async fn a_creation_whose_answer_is_lost_is_not_sent_again() {
     unseen(cut().url(&format!("{export}/"), None).await.unwrap_err());
     assert_eq!((rows("capabilities"), taken.load(Ordering::SeqCst)), (1, 2));
 
-    let base = "1".repeat(40);
-    unseen(cut().hand_off(&export, None, &base).await.unwrap_err());
-    assert_eq!((rows("handoffs"), taken.load(Ordering::SeqCst)), (1, 3));
+    let out = [Target::parse("pipeline/out").unwrap()];
+    unseen(cut().share(&out, None).await.unwrap_err());
+    assert_eq!((rows("shares"), taken.load(Ordering::SeqCst)), (1, 3));
 
     // Revoking every URL is not sent again either: one minted since would go with it.
     assert!(cut().revoke_url(None).await.is_err());

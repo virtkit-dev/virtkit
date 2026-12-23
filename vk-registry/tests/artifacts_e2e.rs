@@ -82,7 +82,7 @@ fn token_for(signer: &Signer, sub: &str, ci: Option<CiClaims>, dirs: Vec<DirGran
     token_with(signer, sub, ci, dirs, None)
 }
 
-/// [`token_for`], saying what the job may do with handoff tickets.
+/// [`token_for`], with the branches the job may share with.
 fn token_with(
     signer: &Signer,
     sub: &str,
@@ -3671,19 +3671,18 @@ async fn a_capability_url_reads_one_tree_and_nothing_else() {
     assert_eq!(r.headers()["cache-control"], "private, no-store");
 }
 
-/// An integration pipeline seals what it built and its gated job issues a ticket for the
-/// push; the target branch's pipeline, at the pushed commit, redeems it and publishes the
-/// sealed tree where only promoted content goes. A job the rule does not name, a pipeline
-/// from another base, and a second pipeline get nothing.
+/// The issuer job of an integration pipeline shares what the pipeline built. The pipeline that the
+/// push to the target branch starts finds the file among its own, and publishes it to a directory
+/// that accepts only promoted content. A job that the rule does not name cannot share. A pipeline
+/// that no push started, or a second one, receives nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_integration_branch_hands_its_build_to_the_target_s_pipeline() {
-    use vk_hub_proto::token::{Handoff, HandoffFrom, Trust};
+async fn an_integration_branch_shares_its_build_with_the_target_s_pipeline() {
+    use vk_hub_proto::token::{Handoff, Trust};
     let _ = vk_tls::install_default();
-    let dir = tmp("handoffs");
+    let dir = tmp("shares");
     let (state, signer, _) = open_state(&dir);
     let url = spawn(state);
     let http = reqwest::Client::new();
-    let base = "1".repeat(40);
     let promoted = vec![DirGrant {
         trust: vec![Trust::Promoted],
         ..dir_grant("release:iso/main/", None)
@@ -3692,13 +3691,6 @@ async fn an_integration_branch_hands_its_build_to_the_target_s_pipeline() {
         issue: vec!["main".into()],
         redeem: Vec::new(),
     };
-    let redeems = Handoff {
-        issue: Vec::new(),
-        redeem: vec![HandoffFrom {
-            from: "integration/main/*".into(),
-            issuer: "push-commits".into(),
-        }],
-    };
     let integration = |name: &str, part: Option<&Handoff>| {
         let ci = CiClaims {
             job_name: name.into(),
@@ -3706,155 +3698,116 @@ async fn an_integration_branch_hands_its_build_to_the_target_s_pipeline() {
         };
         token_with(&signer, "job:j1", Some(ci), promoted.clone(), part.cloned())
     };
-    let target = |pipeline: u64, name: &str, before: &str, part: Option<&Handoff>| {
+    let target = |pipeline: u64, name: &str, source: Option<&str>| {
         let ci = CiClaims {
             job_name: name.into(),
-            before_sha: Some(before.into()),
+            source: source.map(str::to_string),
             ..branch_ci(pipeline, "main", true)
         };
-        token_with(&signer, "job:j2", Some(ci), promoted.clone(), part.cloned())
+        token_with(&signer, "job:j2", Some(ci), promoted.clone(), None)
     };
     let (build, push) = (
         integration("build", None),
         integration("push-commits", Some(&issues)),
     );
     let image = upload(&http, &url, &build, &[b"the tested image".as_slice()]).await;
-    let ops = serde_json::json!([{ "op": "add", "path": "out/a.iso", "source": format!("file:{image}") }]);
+    let ops = serde_json::json!([
+        { "op": "add", "path": "out/a.iso", "source": format!("file:{image}") },
+        { "op": "add", "path": "out/log", "source": format!("file:{image}") },
+    ]);
     let (status, body) = post_batch(&http, &url, &build, "space", ops, None).await;
     assert_eq!(status, 200, "{body}");
-    let (status, sealed) = seal(&http, &url, &build, serde_json::json!({ "path": "out" })).await;
-    assert_eq!(status, 201, "{sealed}");
-    let export = format!("export:{}", sealed["export"].as_str().unwrap());
-    let issue = |t: String, body: serde_json::Value| {
-        let (http, url) = (http.clone(), url.clone());
+    let share = |t: &str, body: serde_json::Value| {
+        let r = (http.post(format!("{url}/artifacts/shares")))
+            .bearer_auth(t)
+            .json(&body)
+            .send();
         async move {
-            let r = http
-                .post(format!("{url}/artifacts/handoffs"))
-                .bearer_auth(t)
-                .json(&body)
-                .send()
-                .await
-                .unwrap();
+            let r = r.await.unwrap();
             (
                 r.status().as_u16(),
                 r.json::<serde_json::Value>().await.unwrap_or_default(),
             )
         }
     };
-    let ask = serde_json::json!({ "export": export, "base": base });
-    // Only the rule's issuer, with a commit for a base.
-    let (status, body) = issue(build.clone(), ask.clone()).await;
-    assert_eq!(status, 403, "{body}");
-    let (status, body) = issue(
-        push.clone(),
-        serde_json::json!({ "export": export, "base": "main" }),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    // Nor from no commit, which is what GitLab names before a pipeline no push started.
-    let zero = "0".repeat(40);
-    let (status, body) = issue(
-        push.clone(),
-        serde_json::json!({ "export": export, "base": zero }),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    // For the branch the rule has it hand to, named or not.
-    let (status, body) = issue(
-        push.clone(),
-        serde_json::json!({ "export": export, "base": base, "target": "release" }),
-    )
-    .await;
-    assert_eq!(status, 403, "{body}");
-    let (status, named) = issue(
-        push.clone(),
-        serde_json::json!({ "export": export, "base": base, "target": "main" }),
-    )
-    .await;
-    assert_eq!(status, 201, "{named}");
-    let (status, issued) = issue(push.clone(), ask).await;
+    let ask = serde_json::json!({ "paths": ["out/a.iso"] });
+    // Only the rule's issuer shares, only paths the space has, and only with the rule's branch.
+    for (t, body, want) in [
+        (&build, ask.clone(), 403),
+        (&push, serde_json::json!({ "paths": [] }), 400),
+        (&push, serde_json::json!({ "path": "out" }), 400),
+        (&push, serde_json::json!({ "paths": ["gone"] }), 409),
+        (
+            &push,
+            serde_json::json!({ "paths": ["out"], "target": "release" }),
+            403,
+        ),
+    ] {
+        let (status, answer) = share(t, body.clone()).await;
+        assert_eq!(status, want, "{body}: {answer}");
+    }
+    let (status, issued) = share(&push, ask.clone()).await;
     assert_eq!(status, 201, "{issued}");
     assert_eq!(issued["target"], "main");
-    assert_eq!(issued["expires"], sealed["expires"]);
-    let ticket = issued["ticket"].as_str().unwrap();
-    let redeeming = {
+    assert!(issued["expires"].as_u64().unwrap() > vk_peer::now_secs());
+    let presenting = |share: &serde_json::Value| {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-vk-handoff", ticket.parse().unwrap());
+        let token = share["token"].as_str().unwrap();
+        headers.insert("x-vk-share", token.parse().unwrap());
         reqwest::Client::builder()
             .default_headers(headers)
             .build()
             .unwrap()
     };
+    let receiving = presenting(&issued);
+    let publish =
+        serde_json::json!([{ "op": "add", "path": "a.iso", "source": "space:out/a.iso" }]);
     // The integration pipeline itself publishes nothing as promoted.
-    let from_export =
-        serde_json::json!([{ "op": "add", "path": "a.iso", "source": format!("{export}/a.iso") }]);
-    let (status, body) =
-        post_batch(&http, &url, &push, "release:iso/main", from_export, None).await;
-    assert_eq!(status, 403, "{body}");
-
-    let publish = serde_json::json!([{ "op": "add", "path": "a.iso", "source": "handoff:a.iso" }]);
-    // The rule must name the job as a publisher.
-    let other_job = target(300, "test", &base, None);
-    let (status, body) = post_batch(
-        &redeeming,
-        &url,
-        &other_job,
-        "release:iso/main",
-        publish.clone(),
-        None,
-    )
-    .await;
-    assert_eq!(status, 403, "{body}");
-    // Reject a different base, an all-zero previous commit (no push), or a rule
-    // naming another issuer.
-    let other_issuer = Handoff {
-        issue: Vec::new(),
-        redeem: vec![HandoffFrom {
-            from: "integration/main/*".into(),
-            issuer: "push-hotfix".into(),
-        }],
-    };
-    for refused in [
-        target(301, "build-iso", &"2".repeat(40), Some(&redeems)),
-        target(301, "build-iso", &zero, Some(&redeems)),
-        target(301, "build-iso", &base, Some(&other_issuer)),
-    ] {
-        let (status, body) = post_batch(
-            &redeeming,
-            &url,
-            &refused,
-            "release:iso/main",
-            publish.clone(),
-            None,
-        )
-        .await;
-        assert_eq!(status, 403, "{body}");
-    }
-    // The target's pipeline: it reads what is handed over, and publishes it.
-    let publisher = target(300, "build-iso", &base, Some(&redeems));
     let (status, body) = post_batch(
         &http,
         &url,
-        &publisher,
+        &push,
         "release:iso/main",
         publish.clone(),
         None,
     )
     .await;
-    assert_eq!(status, 403, "without the ticket: {body}");
-    let (status, bytes) = read(&redeeming, &url, &publisher, "handoff/a.iso").await;
+    assert_eq!(status, 403, "{body}");
+    // A pipeline that no push started, or whose source is unknown, receives nothing.
+    for source in [None, Some("schedule"), Some("parent_pipeline")] {
+        let (status, _) = read(
+            &receiving,
+            &url,
+            &target(301, "build-iso", source),
+            "space/out/a.iso",
+        )
+        .await;
+        assert_eq!(status, 403, "{source:?}");
+    }
+    let publisher = target(300, "build-iso", Some("push"));
+    let (status, _) = read(&http, &url, &publisher, "space/out/a.iso").await;
+    assert_eq!(status, 404, "without the token");
+    let (status, bytes) = read(&receiving, &url, &publisher, "space/out/a.iso").await;
     assert_eq!(
         (status, bytes.as_slice()),
         (200, b"the tested image".as_slice())
     );
-    let (status, _) = read(&http, &url, &publisher, "handoff/a.iso").await;
-    assert_eq!(status, 403, "without the ticket");
+    let (status, _) = read(&receiving, &url, &publisher, "space/out/log").await;
+    assert_eq!(status, 404, "what was not shared");
+    // From then on every job of that pipeline reads the file without the token, and none can
+    // change it.
+    let sibling = target(300, "test", Some("push"));
+    let (status, _) = read(&http, &url, &sibling, "space/out/a.iso").await;
+    assert_eq!(status, 200);
+    let remove = serde_json::json!([{ "op": "remove", "path": "out/a.iso" }]);
+    let (status, body) = post_batch(&receiving, &url, &sibling, "space", remove, None).await;
+    assert_eq!(status, 403, "{body}");
     let (status, body) = post_batch(
-        &redeeming,
+        &receiving,
         &url,
         &publisher,
         "release:iso/main",
-        publish.clone(),
+        publish,
         None,
     )
     .await;
@@ -3864,15 +3817,36 @@ async fn an_integration_branch_hands_its_build_to_the_target_s_pipeline() {
         (status, bytes.as_slice()),
         (200, b"the tested image".as_slice())
     );
-    // Another job of that pipeline redeems again; another pipeline does not.
-    let sibling = target(300, "build-doc", &base, Some(&redeems));
-    let (status, _) = read(&redeeming, &url, &sibling, "handoff/a.iso").await;
-    assert_eq!(status, 200);
-    let second = target(302, "build-iso", &base, Some(&redeems));
-    let (status, body) =
-        post_batch(&redeeming, &url, &second, "release:iso/main", publish, None).await;
+    // Another pipeline does not receive it. Its requests that present the token are refused, and
+    // the refusal says how to run the command without the shared files.
+    let second = target(302, "build-iso", Some("push"));
+    let ops = serde_json::json!([{ "op": "remove", "path": "out/a.iso" }]);
+    let (status, body) = post_batch(&receiving, &url, &second, "space", ops, None).await;
     assert_eq!(status, 403, "{body}");
     assert!(body.to_string().contains("another pipeline"), "{body}");
+    assert!(body.to_string().contains("unset VK_SHARE_TOKEN"), "{body}");
+    // A pipeline that has its own file at the shared path receives nothing until it removes that
+    // file, by a request without the token.
+    let (status, issued) = share(&push, ask).await;
+    assert_eq!(status, 201, "{issued}");
+    let receiving = presenting(&issued);
+    let own = upload(&http, &url, &second, &[b"its own file".as_slice()]).await;
+    let ops = serde_json::json!([
+        { "op": "add", "path": "out/a.iso", "source": format!("file:{own}") }
+    ]);
+    let (status, body) = post_batch(&http, &url, &second, "space", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+    let remove = serde_json::json!([{ "op": "remove", "path": "out/a.iso" }]);
+    let (status, body) = post_batch(&receiving, &url, &second, "space", remove.clone(), None).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("unset VK_SHARE_TOKEN"), "{body}");
+    let (status, body) = post_batch(&http, &url, &second, "space", remove, None).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, bytes) = read(&receiving, &url, &second, "space/out/a.iso").await;
+    assert_eq!(
+        (status, bytes.as_slice()),
+        (200, b"the tested image".as_slice())
+    );
 }
 
 /// With `[dist] url`, the registry returns both the capability path and the full URL.

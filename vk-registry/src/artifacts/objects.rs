@@ -67,6 +67,7 @@ const A_OLDEST: &str = "org.virtkit.oldest_superseded_at";
 const A_DIR_OWNER: &str = "org.virtkit.dir.owner";
 const A_DIR_REF_OWNER: &str = "org.virtkit.dir.ref_owner";
 const A_SEALER: &str = "org.virtkit.export.sealer";
+const A_RECEIVED: &str = "org.virtkit.space.received";
 const A_ORIGIN: &str = "org.virtkit.origin";
 const A_COPY: &str = "org.virtkit.origin.copy";
 const A_GENERATION: &str = "org.virtkit.generation";
@@ -525,7 +526,8 @@ pub enum Source {
     Legacy,
 }
 
-/// A handoff that promoted an export.
+/// The share that promoted an export ([`super::shares`]): the sha256 of the share token, the
+/// pipeline that shared and the pipeline that received.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Promotion {
@@ -1334,6 +1336,63 @@ fn released_by(trees: &[Superseded]) -> Released {
     r
 }
 
+/// What a space received from the share of another pipeline ([`super::shares`]). The jobs of
+/// the receiving pipeline can read these paths, and cannot change them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Received {
+    /// The export the paths were shared from, its tree, and the job that sealed it.
+    pub export: String,
+    pub tree: String,
+    pub sealer: Box<CiClaims>,
+    pub promotion: Promotion,
+    /// The paths from the top of the space. No path is below another.
+    pub paths: Vec<String>,
+}
+
+impl Received {
+    /// The received path that is `path` or one of its ancestors.
+    pub fn holding(&self, path: &[String]) -> Option<&str> {
+        (self.paths.iter())
+            .find(|p| {
+                let mut at = path.iter();
+                p.split('/').all(|n| at.next().is_some_and(|a| a == n))
+            })
+            .map(String::as_str)
+    }
+
+    /// Whether `path` is a received path or is below one. Always false if `path` contains `..`,
+    /// which could lead outside the received path. Links need no check: no link below a received
+    /// path leads outside it.
+    pub fn holds(&self, path: &str) -> bool {
+        super::dirs::names(path)
+            .is_ok_and(|n| !n.iter().any(|n| n == "..") && self.holding(&n).is_some())
+    }
+
+    /// The received path that a change of `path` would affect: `path` itself, one of its
+    /// ancestors, or a path below it.
+    pub fn touched(&self, path: &[String]) -> Option<&str> {
+        self.holding(path).or_else(|| {
+            (self.paths.iter())
+                .find(|p| {
+                    let mut at = p.split('/');
+                    path.iter().all(|n| at.next() == Some(n))
+                })
+                .map(String::as_str)
+        })
+    }
+
+    /// The source to record for what is published from these paths.
+    pub fn source(&self) -> Source {
+        Source::Export {
+            id: self.export.clone(),
+            tree: self.tree.clone(),
+            sealer: self.sealer.clone(),
+            promotion: Some(self.promotion.clone()),
+        }
+    }
+}
+
 /// A directory's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -1347,6 +1406,8 @@ pub struct Record {
     pub ref_owner: Option<RefOwner>,
     /// The job that sealed it, for an export.
     pub sealer: Option<Box<CiClaims>>,
+    /// What it received from the share of another pipeline, for a space.
+    pub received: Option<Box<Received>>,
     /// Who made the current tree current.
     pub published: Stamp,
 }
@@ -1385,6 +1446,12 @@ pub fn record(r: &Record) -> Result<Object> {
         a.insert(
             A_SEALER.to_string(),
             serde_json::to_string(sealer).context("an export's sealer")?,
+        );
+    }
+    if let Some(received) = &r.received {
+        a.insert(
+            A_RECEIVED.to_string(),
+            serde_json::to_string(received).context("what a space received")?,
         );
     }
     index(DIR, manifests, a)
@@ -1435,6 +1502,10 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record> {
         sealer: a
             .get(A_SEALER)
             .map(|s| serde_json::from_str(s).context("an export's sealer"))
+            .transpose()?,
+        received: a
+            .get(A_RECEIVED)
+            .map(|r| serde_json::from_str(r).context("what a space received"))
             .transpose()?,
         published: Stamp::of(&current.annotations),
     })
@@ -2206,6 +2277,7 @@ pub(crate) mod tests {
                 owner,
                 ref_owner,
                 sealer: None,
+                received: None,
                 published: Stamp::None,
             };
             let o = record(&r).unwrap();
@@ -2515,6 +2587,7 @@ pub(crate) mod tests {
                 owner: None,
                 ref_owner: None,
                 sealer: None,
+                received: None,
                 published,
             };
             assert_eq!(parse_record(&record(&r).unwrap().bytes).unwrap(), r);
@@ -2539,6 +2612,7 @@ pub(crate) mod tests {
             owner: None,
             ref_owner: None,
             sealer: None,
+            received: None,
             published: Stamp::By(published("refs/heads/main", 1)),
         };
         let bytes = record(&r).unwrap().bytes;
