@@ -14,7 +14,6 @@
 //! eviction target and durability at bind time. Collecting sets them on first open.
 //! Inspection preserves an open store's policy.
 
-use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -27,8 +26,9 @@ use hyper::header::{
 };
 use hyper::{Request, Response, StatusCode};
 use tokio::io::AsyncWriteExt;
+use vk_fs::Dir;
 
-use crate::flatstore::{EvictReport, FlatStore, Options, Policy, Usage};
+use crate::flatstore::{self, EvictReport, FlatStore, Options, Policy, Usage};
 use crate::objects::{self, MAX_OBJECT, Part};
 use crate::staging::{DrainError, drain_into};
 use crate::{Authz, Body, accounts, error_response};
@@ -145,7 +145,9 @@ pub(crate) struct Area {
     binding: FlatBinding,
     /// The prefix's components.
     segs: Vec<String>,
-    root: PathBuf,
+    /// The store's directory, and the area's below it.
+    store_root: Arc<Dir>,
+    rel: PathBuf,
     usage: Use,
     store: Mutex<Option<Arc<FlatStore>>>,
 }
@@ -186,19 +188,20 @@ impl Areas {
         Areas { areas: Vec::new() }
     }
 
-    /// Bind `bindings` under `store_root`, which must exist. [`Use::Serve`] opens every area.
-    pub(crate) fn new(store_root: &Path, bindings: Vec<FlatBinding>, usage: Use) -> Result<Areas> {
+    /// Bind `bindings` under `store_root`. [`Use::Serve`] opens every area.
+    pub(crate) fn new(
+        store_root: &Arc<Dir>,
+        bindings: Vec<FlatBinding>,
+        usage: Use,
+    ) -> Result<Areas> {
         check(&bindings)?;
-        // Path aliases must share the same area instances.
-        let base = std::fs::canonicalize(store_root)
-            .with_context(|| format!("resolving {}", store_root.display()))?
-            .join(AREAS_DIR);
         let areas = Areas {
             areas: bindings
                 .into_iter()
                 .map(|binding| Area {
                     segs: binding.prefix.split('/').map(str::to_string).collect(),
-                    root: base.join(binding.dir_name()),
+                    store_root: Arc::clone(store_root),
+                    rel: Path::new(AREAS_DIR).join(binding.dir_name()),
                     binding,
                     usage,
                     store: Mutex::new(None),
@@ -296,14 +299,16 @@ impl Area {
         if let Some(s) = &*held {
             return Ok(Some(Arc::clone(s)));
         }
-        if self.usage != Use::Serve {
-            match std::fs::symlink_metadata(&self.root) {
-                Ok(_) => {}
+        let dir = if self.usage == Use::Serve {
+            flatstore::make_dirs(&self.store_root, &self.rel)
+        } else {
+            match self.store_root.dir(&self.rel) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e).with_context(|| format!("stat {}", self.root.display())),
+                done => done.map_err(Into::into),
             }
-        }
-        let store = shared(&self.root, self.policy(), set)
+        };
+        let store = dir
+            .and_then(|dir| shared(dir, self.policy(), set))
             .with_context(|| format!("opening the flat store of {}", self.binding.prefix))?;
         *held = Some(Arc::clone(&store));
         Ok(Some(store))
@@ -352,21 +357,23 @@ impl Area {
     }
 }
 
-/// Share one instance per `root` in this process. Existing instances take `policy` only when
-/// `set`; new ones use it, but for its cap when not `set`.
-fn shared(root: &Path, policy: Policy, set: bool) -> Result<Arc<FlatStore>> {
-    static OPEN: Mutex<Option<HashMap<PathBuf, Weak<FlatStore>>>> = Mutex::new(None);
+/// Share one instance per area directory in this process, told by what the directories are
+/// now, not by a path. Existing instances take `policy` only when `set`; new ones use it, but
+/// for its cap when not `set`.
+fn shared(dir: Dir, policy: Policy, set: bool) -> Result<Arc<FlatStore>> {
+    static OPEN: Mutex<Vec<Weak<FlatStore>>> = Mutex::new(Vec::new());
     let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let open = open.get_or_insert_with(HashMap::new);
-    open.retain(|_, w| w.strong_count() > 0);
-    if let Some(store) = open.get(root).and_then(Weak::upgrade) {
-        if set && store.policy() != policy {
-            store.set_policy(policy)?;
+    open.retain(|w| w.strong_count() > 0);
+    for store in open.iter().filter_map(Weak::upgrade) {
+        if store.is_at(&dir)? {
+            if set && store.policy() != policy {
+                store.set_policy(policy)?;
+            }
+            return Ok(store);
         }
-        return Ok(store);
     }
-    let store = Arc::new(FlatStore::open(
-        root,
+    let store = Arc::new(FlatStore::open_in(
+        dir,
         Options {
             cap: policy.cap.filter(|_| set),
             evict_to: policy.evict_to,
@@ -374,7 +381,7 @@ fn shared(root: &Path, policy: Policy, set: bool) -> Result<Arc<FlatStore>> {
             ..Options::default()
         },
     )?);
-    open.insert(root.to_path_buf(), Arc::downgrade(&store));
+    open.push(Arc::downgrade(&store));
     Ok(store)
 }
 
@@ -555,6 +562,10 @@ mod tests {
         FlatBinding::new(prefix, 1 << 20)
     }
 
+    fn pin(dir: &Path) -> Arc<Dir> {
+        Arc::new(Dir::open(dir).unwrap())
+    }
+
     /// Prefixes are servable directories below `files/`, apart from one another.
     #[test]
     fn bindings_are_checked() {
@@ -603,7 +614,7 @@ mod tests {
         let dir = crate::testtmp::root().join("flat-find");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let areas = Areas::new(&dir, vec![b("dev/sccache")], Use::Collect).unwrap();
+        let areas = Areas::new(&pin(&dir), vec![b("dev/sccache")], Use::Collect).unwrap();
         let s = |p: &str| p.split('/').map(str::to_string).collect::<Vec<_>>();
         assert!(areas.find(&s("dev/sccache/a/b")).is_some());
         assert!(areas.find(&s("dev/sccache/x")).is_some());
@@ -611,11 +622,7 @@ mod tests {
             assert!(areas.find(&s(miss)).is_none(), "{miss}");
         }
         let area = areas.find(&s("dev/sccache/x")).unwrap();
-        assert!(
-            area.root.ends_with("flat/dev+sccache"),
-            "{}",
-            area.root.display()
-        );
+        assert_eq!(area.rel, Path::new("flat/dev+sccache"));
         // Collecting opens nothing that is not there.
         assert!(area.store().unwrap().is_none());
         assert!(!dir.join("flat").exists());
@@ -628,17 +635,17 @@ mod tests {
         let dir = crate::testtmp::root().join("flat-once");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let one = Areas::new(&dir, vec![b("a")], Use::Serve).unwrap();
-        let two = Areas::new(&dir.join("."), vec![b("a")], Use::Serve).unwrap();
+        let one = Areas::new(&pin(&dir), vec![b("a")], Use::Serve).unwrap();
+        let two = Areas::new(&pin(&dir.join(".")), vec![b("a")], Use::Serve).unwrap();
         let store = one.areas[0].store().unwrap().unwrap();
         assert!(Arc::ptr_eq(&store, &two.areas[0].store().unwrap().unwrap()));
-        let three = Areas::new(&dir, vec![FlatBinding::new("a", 2)], Use::Serve).unwrap();
+        let three = Areas::new(&pin(&dir), vec![FlatBinding::new("a", 2)], Use::Serve).unwrap();
         assert!(Arc::ptr_eq(
             &store,
             &three.areas[0].store().unwrap().unwrap()
         ));
         assert_eq!(store.policy().cap, Some(2));
-        let four = Areas::new(&dir, vec![FlatBinding::new("a", 3)], Use::Inspect).unwrap();
+        let four = Areas::new(&pin(&dir), vec![FlatBinding::new("a", 3)], Use::Inspect).unwrap();
         assert!(Arc::ptr_eq(
             &store,
             &four.areas[0].store().unwrap().unwrap()
@@ -649,9 +656,55 @@ mod tests {
         // A failed open preserves the existing store's cap.
         std::fs::write(dir.join("flat/b"), b"not a store").unwrap();
         let bad = vec![FlatBinding::new("a", 1), FlatBinding::new("b", 1)];
-        assert!(Areas::new(&dir, bad, Use::Serve).is_err());
+        assert!(Areas::new(&pin(&dir), bad, Use::Serve).is_err());
         assert_eq!(store.policy().cap, Some(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A handle opened before the store's path was given to another directory keeps its area;
+    /// one opened on the directory now there has its own.
+    #[test]
+    fn a_replaced_store_has_an_area_of_its_own() {
+        let base = crate::testtmp::root().join("flat-replaced");
+        let dir = base.join("store");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_root = pin(&dir);
+        let old = Areas::new(&old_root, vec![b("a")], Use::Serve).unwrap();
+        let old_store = old.areas[0].serving().unwrap();
+        let moved = base.join("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        // Bound again on the directory held: the same area, and nothing made at the path.
+        let again = Areas::new(&old_root, vec![b("a")], Use::Serve).unwrap();
+        assert!(Arc::ptr_eq(&old_store, &again.areas[0].serving().unwrap()));
+        assert!(!dir.join("flat").exists());
+        let new = Areas::new(&pin(&dir), vec![b("a")], Use::Serve).unwrap();
+        let new_store = new.areas[0].serving().unwrap();
+        assert!(!Arc::ptr_eq(&old_store, &new_store));
+        old_store.put(b"k", &mut &b"old"[..]).unwrap();
+        assert!(!new_store.contains(b"k").unwrap());
+        new_store.put(b"k", &mut &b"new"[..]).unwrap();
+        let object = Path::new("flat/a/objects").join(crate::objindex::object_path(
+            &crate::objindex::KeyHash::of(b"k"),
+        ));
+        assert_eq!(std::fs::read(moved.join(&object)).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join(&object)).unwrap(), b"new");
+    }
+
+    /// An area, or the directory of areas, that is a symlink is refused, not followed.
+    #[test]
+    fn an_area_behind_a_symlink_is_refused() {
+        for link in ["flat", "flat/a"] {
+            let base = crate::testtmp::root().join(format!("flat-linked-{}", link.len()));
+            let (dir, outside) = (base.join("store"), base.join("outside"));
+            std::fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join(link)).unwrap();
+            assert!(Areas::new(&pin(&dir), vec![b("a")], Use::Serve).is_err());
+            let areas = Areas::new(&pin(&dir), vec![b("a")], Use::Collect).unwrap();
+            assert!(areas.evict()[0].outcome.is_err());
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        }
     }
 
     #[test]
@@ -659,17 +712,22 @@ mod tests {
         let dir = crate::testtmp::root().join("flat-uncapped");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let areas = Areas::new(&dir, vec![FlatBinding::new("a", UNCAPPED)], Use::Serve).unwrap();
+        let areas = Areas::new(
+            &pin(&dir),
+            vec![FlatBinding::new("a", UNCAPPED)],
+            Use::Serve,
+        )
+        .unwrap();
         let store = areas.areas[0].serving().unwrap();
         assert_eq!(store.policy().cap, None);
         for k in ["k1", "k2", "k3"] {
             store.put(k.as_bytes(), &mut &[0u8; 100][..]).unwrap();
         }
-        // Wait past the interval when a capped instance would try to take the role.
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        // As its background thread does, when a capped instance would take the role.
+        store.check_now();
         assert!(!store.is_evictor());
         let peer = FlatStore::open(
-            &areas.areas[0].root,
+            &dir.join("flat/a"),
             Options {
                 cap: Some(150),
                 evict_to: 1.0,
@@ -680,7 +738,7 @@ mod tests {
         assert!(peer.evict().unwrap().is_some(), "the peer takes the role");
         assert!(peer.usage().unwrap().bytes <= 150);
         // Another binding in this process reports the cap in force.
-        let capped = Areas::new(&dir, vec![FlatBinding::new("a", 1)], Use::Collect).unwrap();
+        let capped = Areas::new(&pin(&dir), vec![FlatBinding::new("a", 1)], Use::Collect).unwrap();
         assert_eq!(capped.usage()[0].cap, 1);
         areas.areas[0].apply().unwrap();
         assert_eq!(capped.usage()[0].cap, UNCAPPED, "the cap in force");

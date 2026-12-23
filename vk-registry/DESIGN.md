@@ -98,8 +98,10 @@ resolves its directory from the root again, keeps it through the last checks and
 unlink, and fails rather than remove anything through a directory that became a symlink.
 A lease is made, extended and removed in the `leases/` of the directory its lock was taken
 in, whichever handle took the lock; one offered another directory's lock is refused, and the
-build that asked restores in full instead. The flat stores, the hub and account state, some
-of the artifact store's listings and `migrate-layout` still go by the root's path.
+build that asked restores in full instead. Each flat area is
+opened below the store's directory and worked through its own; the handles of a process share
+one instance per area, told by the directory it is and not by a path. The hub and account
+state, some of the artifact store's listings and `migrate-layout` still go by the root's path.
 
 `store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
 image or `[artifacts]` store is refused before either is opened, and again as opened, and

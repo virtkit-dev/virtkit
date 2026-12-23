@@ -15,13 +15,17 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::os::fd::{AsFd as _, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use anyhow::{Context, Result, anyhow, bail};
+use vk_fs::Dir;
 
 /// The number of shard directories: one per first byte of the key hash.
 pub(crate) const SHARDS: usize = 256;
@@ -86,14 +90,25 @@ pub(crate) struct Stat {
 }
 
 impl Stat {
-    pub(crate) fn of(st: &libc::stat) -> Stat {
+    pub(crate) fn of(st: &vk_fs::Stat) -> Stat {
         Stat {
             meta: Meta {
-                size: u64::try_from(st.st_size).unwrap_or(0),
-                mtime: u64::try_from(st.st_mtime).unwrap_or(0),
+                size: st.size,
+                mtime: u64::try_from(st.mtime_sec).unwrap_or(0),
             },
-            ino: st.st_ino,
+            ino: st.ino,
         }
+    }
+
+    pub(crate) fn of_file(file: &File) -> std::io::Result<Stat> {
+        let st = file.metadata()?;
+        Ok(Stat {
+            meta: Meta {
+                size: st.len(),
+                mtime: u64::try_from(st.mtime()).unwrap_or(0),
+            },
+            ino: st.ino(),
+        })
     }
 }
 
@@ -213,7 +228,7 @@ impl Shard {
 
 /// The index of one area's `objects/` directory, for this process.
 pub(crate) struct Index {
-    objects: OwnedFd,
+    objects: Dir,
     /// Replaced, along with every watch, when its queue overflows: the events it still
     /// holds are dropped with it, so none can apply to a shard listed since.
     /// `None` only during a recovery that has not got its new instance yet.
@@ -267,30 +282,10 @@ fn new_inotify() -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// `fstatat` without following a symlink in the final path component.
-pub(crate) fn stat_at(dir: &OwnedFd, path: &str) -> std::io::Result<libc::stat> {
-    let c = c_name(path).map_err(std::io::Error::other)?;
-    // SAFETY: an all-zero `stat` is valid; the kernel overwrites it.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is live, the path NUL-terminated, `st` writable.
-    if unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(st)
-}
-
 impl Index {
     /// The index of the `objects` directory, whose shard directories exist. Nothing is
     /// listed yet; every later access goes through this descriptor, not a path.
-    pub(crate) fn new(objects: &OwnedFd) -> Result<Index> {
+    pub(crate) fn new(objects: &Dir) -> Result<Index> {
         let inotify = RwLock::new(Some(new_inotify()?));
         // SAFETY: no pointers; the result is checked.
         let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -434,7 +429,7 @@ impl Index {
 
     fn stat_object(&self, key: &KeyHash) -> Result<Option<Stat>> {
         let path = object_path(key);
-        match stat_at(&self.objects, &path) {
+        match self.objects.at(&path).stat() {
             Ok(st) => Ok(Some(Stat::of(&st))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("stat {path}")),
@@ -488,43 +483,57 @@ impl Index {
 
     /// Watch shard `s` before listing its names, without statting its entries. Both
     /// operations use the directory opened relative to `objects/`, independent of the
-    /// working directory.
+    /// working directory: the one there once it is watched, as one moved away before says
+    /// nothing of what is put in its place.
     fn watch_and_list(&self, s: u8) -> Result<Shard> {
         let hh = format!("{s:02x}");
-        let c = c_name(&hh)?;
-        // SAFETY: the descriptor is live and the name NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                self.objects.as_raw_fd(),
-                c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("opening objects/{hh}"));
-        }
-        // SAFETY: fresh descriptor.
-        let dir = unsafe { OwnedFd::from_raw_fd(fd) };
-        let path = c_name(&format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
-        {
-            let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
-            let inotify = read_lock(&self.inotify);
-            let Some(inotify) = inotify.as_ref() else {
-                bail!("recovering from an inotify overflow");
+        for _ in 0..3 {
+            let dir = (self.objects.dir(Path::new(&hh)))
+                .with_context(|| format!("opening objects/{hh}"))?;
+            #[cfg(test)]
+            crate::layout::fire(&self.objects, crate::layout::hook::SHARD_OPENED)?;
+            let wd = self.watch(&dir, s)?;
+            let there = match self.objects.dir(Path::new(&hh)) {
+                Ok(now) => now.same(&dir),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
             };
-            // SAFETY: the descriptor is live and the path is NUL-terminated.
-            let wd =
-                unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), WATCH_MASK) };
-            if wd < 0 {
-                return Err(std::io::Error::last_os_error())
-                    .with_context(|| format!("watching objects/{hh}"));
+            if there.with_context(|| format!("looking at objects/{hh}"))? {
+                return self.list(&dir, s);
             }
-            watches.insert(wd, s);
+            let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
+            watches.remove(&wd);
+            if let Some(inotify) = read_lock(&self.inotify).as_ref() {
+                // SAFETY: plain call on a live descriptor; a stale wd is EINVAL.
+                unsafe { libc::inotify_rm_watch(inotify.as_raw_fd(), wd) };
+            }
         }
+        bail!("objects/{hh} is replaced over and over")
+    }
+
+    /// Watch `dir`, the directory of shard `s`: its watch descriptor.
+    fn watch(&self, dir: &Dir, s: u8) -> Result<i32> {
+        let path = c_name(&format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
+        let inotify = read_lock(&self.inotify);
+        let Some(inotify) = inotify.as_ref() else {
+            bail!("recovering from an inotify overflow");
+        };
+        // SAFETY: the descriptor is live and the path is NUL-terminated.
+        let wd = unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), WATCH_MASK) };
+        if wd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("watching objects/{s:02x}"));
+        }
+        watches.insert(wd, s);
+        Ok(wd)
+    }
+
+    /// The objects in `dir`, the directory of shard `s`.
+    fn list(&self, dir: &Dir, s: u8) -> Result<Shard> {
         let mut shard = Shard::default();
         for name in
-            vk_fs::dir_names(dir.as_fd()).with_context(|| format!("listing objects/{hh}"))?
+            vk_fs::dir_names(dir.as_fd()).with_context(|| format!("listing objects/{s:02x}"))?
         {
             if let Some(key) = parse_name(name.as_bytes())
                 && key.shard() == s
@@ -701,8 +710,8 @@ impl Index {
     }
 }
 
-/// `name` as a C string, for the `*at` calls.
-pub(crate) fn c_name(name: &str) -> Result<CString> {
+/// `name` as a C string.
+fn c_name(name: &str) -> Result<CString> {
     CString::new(name).map_err(|_| anyhow!("{name:?} has a NUL"))
 }
 
@@ -711,13 +720,13 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn tmp(name: &str) -> (PathBuf, OwnedFd) {
+    fn tmp(name: &str) -> (PathBuf, Dir) {
         let dir = crate::testtmp::root().join(format!("objindex-{name}"));
         let objects = dir.join("objects");
         for s in 0..SHARDS {
             std::fs::create_dir_all(objects.join(format!("{s:02x}"))).unwrap();
         }
-        let fd = vk_fs::open_dir(&objects).unwrap();
+        let fd = Dir::open(&objects).unwrap();
         (objects, fd)
     }
 

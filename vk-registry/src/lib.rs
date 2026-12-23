@@ -1256,7 +1256,7 @@ impl Store {
         // Serialize serving policy changes with publication across all stores in this process.
         static BINDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _binding = BINDING.lock().unwrap_or_else(|e| e.into_inner());
-        let areas = Arc::new(flat::Areas::new(self.root.shown(), bindings, usage)?);
+        let areas = Arc::new(flat::Areas::new(&self.root, bindings, usage)?);
         *self.flat.write().unwrap_or_else(|e| e.into_inner()) = areas;
         Ok(())
     }
@@ -1872,27 +1872,24 @@ impl Store {
             bail!("{name:?} names no repository");
         }
         let _lock = self.lock_exclusive()?;
-        let Some(repos) = subdir_in(self.root.as_fd(), "repos")? else {
+        let Some(repos) = subdir_in(&self.root, "repos")? else {
             return Ok(false);
         };
         let mut chain = vec![repos];
         for c in name.split('/') {
-            let parent = chain.last().expect("repos/ is open").as_fd();
+            let parent = chain.last().expect("repos/ is open");
             match subdir_in(parent, c).with_context(|| format!("opening repository {name}"))? {
                 Some(fd) => chain.push(fd),
                 None => return Ok(false),
             }
         }
-        let dir = chain.last().expect("the repository is open").as_fd();
+        let dir = chain.last().expect("the repository is open");
         // The files of one directory, `at` below the repository, each checked to be a file
         // before any goes.
-        let files_in = |fd: &std::os::fd::OwnedFd, at: &str, tags: bool| {
+        let files_in = |fd: &vk_fs::Dir, at: &str, tags: bool| {
             let mut names = Vec::new();
             for n in vk_fs::dir_names(fd.as_fd())? {
-                let file = n
-                    .to_str()
-                    .and_then(|n| objindex::stat_at(fd, n).ok())
-                    .is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG);
+                let file = fd.at(&n).stat().is_ok_and(|st| st.is_file());
                 if !file {
                     bail!("{name}/{at}/{n:?} is not a file; refusing to delete {name}");
                 }
@@ -1905,8 +1902,8 @@ impl Store {
         // Each layout directory with its files, and, for the markers of a sharded store, its
         // shards with theirs: at most [`layout::Pool::Markers`]' 16 directories open.
         type Files = Vec<(std::ffi::OsString, bool)>;
-        type Shards = Vec<(std::ffi::OsString, std::os::fd::OwnedFd, Files)>;
-        let mut layout: Vec<(&str, std::os::fd::OwnedFd, Files, Shards)> = Vec::new();
+        type Shards = Vec<(std::ffi::OsString, vk_fs::Dir, Files)>;
+        let mut layout: Vec<(&str, vk_fs::Dir, Files, Shards)> = Vec::new();
         for sub in REPO_SUBDIRS {
             let Some(fd) = subdir_in(dir, sub).with_context(|| format!("opening {name}/{sub}"))?
             else {
@@ -1918,7 +1915,7 @@ impl Store {
                 for n in vk_fs::dir_names(fd.as_fd())? {
                     let shard = n.to_str().filter(|n| layout::Pool::Markers.is_shard(n));
                     if let Some(shard) = shard
-                        && let Some(sfd) = subdir_in(fd.as_fd(), shard)
+                        && let Some(sfd) = subdir_in(&fd, shard)
                             .with_context(|| format!("opening {name}/{sub}/{shard}"))?
                     {
                         let files = files_in(&sfd, &format!("{sub}/{shard}"), false)?;
@@ -1947,10 +1944,7 @@ impl Store {
                 // What is left beside the shards must be files, as in any layout directory.
                 let mut files = Vec::new();
                 for n in names {
-                    let file = n
-                        .to_str()
-                        .and_then(|n| objindex::stat_at(&fd, n).ok())
-                        .is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG);
+                    let file = fd.at(&n).stat().is_ok_and(|st| st.is_file());
                     if !file {
                         bail!("{name}/{sub}/{n:?} is not a file; refusing to delete {name}");
                     }
@@ -1979,7 +1973,7 @@ impl Store {
                     .with_context(|| format!("deleting {name}/{sub}/{n:?}"))?;
                 *tags += u64::from(*tag);
             }
-            vk_fs::remove_empty_dir_in(dir, std::ffi::OsStr::new(sub))
+            vk_fs::remove_empty_dir_in(dir.as_fd(), std::ffi::OsStr::new(sub))
                 .with_context(|| format!("deleting {name}/{sub}"))?;
         }
         for (i, c) in name.rsplit('/').enumerate() {
@@ -3376,7 +3370,7 @@ impl Store {
     /// name components and include their immediate children. Resolve every name from an open
     /// parent without following symlinks, and skip the contents of layout directories.
     fn repo_tree_dirs(&self) -> Vec<Vec<std::ffi::OsString>> {
-        let Ok(Some(root)) = subdir_in(self.root.as_fd(), "repos") else {
+        let Ok(Some(root)) = subdir_in(&self.root, "repos") else {
             return Vec::new();
         };
         let mut dirs = Vec::new();
@@ -3426,7 +3420,7 @@ impl Store {
         let Some((name, parents)) = comps.split_last() else {
             return Ok(());
         };
-        let Ok(Some(root)) = subdir_in(self.root.as_fd(), "repos") else {
+        let Ok(Some(root)) = subdir_in(&self.root, "repos") else {
             return Ok(());
         };
         let Ok(parent) = open_below(root.as_fd(), parents) else {
@@ -7724,17 +7718,11 @@ fn header_has(req: &Request<Incoming>, name: hyper::header::HeaderName, needle: 
 
 /// Directory `name` in the open `dir`, or `None` if there is none. A symlink or any other
 /// file there is an error.
-fn subdir_in(dir: std::os::fd::BorrowedFd<'_>, name: &str) -> Result<Option<std::os::fd::OwnedFd>> {
-    match vk_fs::open_dir_in(dir, std::ffi::OsStr::new(name)) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(e)
-            if e.root_cause()
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e.context(format!("{name} is not a directory"))),
+fn subdir_in(dir: &vk_fs::Dir, name: &str) -> Result<Option<vk_fs::Dir>> {
+    match dir.dir(Path::new(name)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("{name} is not a directory")),
     }
 }
 

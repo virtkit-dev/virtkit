@@ -9,6 +9,9 @@
 //! <area>/evict.lock                       flock'd by the area's evictor
 //! ```
 //!
+//! The area is worked through the directory it was opened on, whatever its path names later,
+//! and a symlink below it is refused.
+//!
 //! Processes sharing an area each have a [`FlatStore`] and an in-memory [`Index`] updated
 //! by inotify. Requests take no cross-process locks. Each key has one name.
 //!
@@ -49,17 +52,18 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsFd as _, AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, ensure};
+use vk_fs::{Dir, Kind, Open};
 
 pub use crate::objindex::Meta;
-use crate::objindex::{Index, KeyHash, SHARDS, Stat, c_name, object_path, parse_name, stat_at};
+use crate::objindex::{Index, KeyHash, SHARDS, Stat, object_name, object_path, parse_name};
 
 /// Moves per trash directory before rotation. A pass also rotates its last directory.
 pub const TRASH_ROTATE: u64 = 1024;
@@ -188,11 +192,9 @@ pub struct FlatStore {
 }
 
 struct Inner {
-    /// For messages only: everything is resolved through the descriptors.
-    root: PathBuf,
-    root_fd: OwnedFd,
+    root: Dir,
     /// `objects/`, which `<hh>/<name>` paths are resolved from.
-    objects: OwnedFd,
+    objects: Dir,
     run: Run,
     index: Index,
     /// Options at open. Read mutable settings from `policy` (see [`FlatStore::set_policy`]).
@@ -208,16 +210,16 @@ struct Inner {
 
 /// This instance's run directory, flock'd for its lifetime.
 struct Run {
-    runs: OwnedFd,
+    runs: Dir,
     name: String,
-    dir: OwnedFd,
+    dir: Dir,
     trash: Mutex<Trash>,
 }
 
 #[derive(Default)]
 struct Trash {
     generation: u64,
-    dir: Option<OwnedFd>,
+    dir: Option<Dir>,
     count: u64,
 }
 
@@ -238,16 +240,16 @@ fn out_of_space(e: &std::io::Error) -> bool {
 
 /// [`Run::discard`] with no room to move `path` into the trash: unlinked where it lives,
 /// leaving a negative dentry, rather than no space ever freed.
-fn unlink_in_place(from: &OwnedFd, path: &str, measure: bool) -> Result<Discarded> {
+fn unlink_in_place(from: &Dir, path: &str, measure: bool) -> Result<Discarded> {
     let size = match measure {
-        true => match stat_at(from, path) {
-            Ok(st) => Stat::of(&st).meta.size,
+        true => match from.at(path).stat() {
+            Ok(st) => st.size,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Discarded::Gone),
             Err(e) => return Err(e).with_context(|| format!("stat {path}")),
         },
         false => 0,
     };
-    match unlink_at(from, path, 0) {
+    match from.at(path).unlink() {
         Ok(()) => Ok(Discarded::Removed(size)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Discarded::Gone),
         Err(e) => Err(e).with_context(|| format!("unlinking {path}")),
@@ -258,104 +260,62 @@ fn errno() -> std::io::Error {
     std::io::Error::last_os_error()
 }
 
-fn open_dir_at(dir: &OwnedFd, name: &str) -> std::io::Result<OwnedFd> {
-    let c = c_name(name).map_err(std::io::Error::other)?;
-    // SAFETY: the descriptor is live and the name NUL-terminated.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(errno());
+/// The directory `name` in `dir`, made owner-only if it is not there. One that lacks owner
+/// permissions gets them back: the umask can mask them, and a process can die before it
+/// restores them.
+fn make_dir(dir: &Dir, name: &str) -> std::io::Result<Dir> {
+    let made = dir.dir_or_create(Path::new(name), 0o700)?.into_dir();
+    let mode = made.stat()?.mode;
+    if mode & 0o700 != 0o700 {
+        made.chmod((mode & 0o7777) | 0o700)?;
     }
-    // SAFETY: fresh descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(made)
 }
 
-/// Create a mode-0700 directory and restore owner permissions masked by the umask.
-fn mkdir_at(dir: &OwnedFd, name: &str) -> std::io::Result<()> {
-    let c = c_name(name).map_err(std::io::Error::other)?;
-    // SAFETY: `dir` is live and `c` is NUL-terminated.
-    if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
-        return Err(errno());
-    }
-    // SAFETY: `dir` is live and `c` names the directory just created.
-    if unsafe { libc::fchmodat(dir.as_raw_fd(), c.as_ptr(), 0o700, 0) } != 0 {
-        return Err(errno());
-    }
-    Ok(())
+/// [`make_dir`], its error naming the directory.
+fn ensure_dir(dir: &Dir, name: &str) -> Result<Dir> {
+    make_dir(dir, name).with_context(|| format!("creating {}", dir.at(name).display()))
 }
 
-/// Make `root` and any missing parent as [`mkdir_at`] does, leaving one that exists as it is.
-fn create_root(root: &Path) -> Result<()> {
-    if root.is_dir() {
-        return Ok(());
+/// The directory at `rel` below `dir`, each component made as [`make_dir`] does.
+pub(crate) fn make_dirs(dir: &Dir, rel: &Path) -> Result<Dir> {
+    let mut at = dir.try_clone()?;
+    for name in rel {
+        let name = name.to_str().context("an area's directory is not UTF-8")?;
+        at = ensure_dir(&at, name)?;
+    }
+    Ok(at)
+}
+
+/// The directory `name` in `dir`, on a descriptor `flock` takes.
+fn open_lockable(dir: &Dir, name: &str) -> Result<Dir> {
+    let found = dir.dir(Path::new(name))?;
+    let fd = vk_fs::reopen_dir(found.as_fd())?;
+    Ok(Dir::from_fd(fd, found.shown().to_path_buf())?)
+}
+
+/// Open `root`, made with any missing parent as [`make_dir`] does. One that exists is left
+/// as it is.
+fn open_root(root: &Path) -> Result<Dir> {
+    match Dir::open(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        done => return Ok(done?),
     }
     let parent = match root.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    create_root(parent)?;
     let name = root
         .file_name()
         .and_then(|n| n.to_str())
         .with_context(|| format!("{} has no UTF-8 final component", root.display()))?;
-    match mkdir_at(&vk_fs::open_dir(parent)?, name) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Create `name` or restore missing owner permissions. A process can die between
-/// [`mkdir_at`]'s two steps.
-fn ensure_dir(dir: &OwnedFd, name: &str) -> Result<()> {
-    match mkdir_at(dir, name) {
-        Ok(()) => return Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e).with_context(|| format!("creating {name}/")),
-    }
-    let mode = stat_at(dir, name)
-        .with_context(|| format!("stat {name}/"))?
-        .st_mode;
-    if mode & 0o700 != 0o700 {
-        let c = c_name(name)?;
-        // SAFETY: the descriptor is live and the name NUL-terminated.
-        if unsafe { libc::fchmodat(dir.as_raw_fd(), c.as_ptr(), (mode & 0o7777) | 0o700, 0) } != 0 {
-            return Err(errno()).with_context(|| format!("restoring {name}/'s mode"));
-        }
-    }
-    Ok(())
+    ensure_dir(&open_root(parent)?, name)
 }
 
 /// Give `fd` the mode `mode`, whatever the umask made it.
 fn fchmod(fd: &impl AsRawFd, mode: libc::mode_t) -> std::io::Result<()> {
     // SAFETY: a live descriptor.
     if unsafe { libc::fchmod(fd.as_raw_fd(), mode) } != 0 {
-        return Err(errno());
-    }
-    Ok(())
-}
-
-fn rename_at(from: &OwnedFd, old: &str, to: &OwnedFd, new: &str) -> std::io::Result<()> {
-    let (o, n) = (
-        c_name(old).map_err(std::io::Error::other)?,
-        c_name(new).map_err(std::io::Error::other)?,
-    );
-    // SAFETY: both directory descriptors are live and both names are NUL-terminated.
-    if unsafe { libc::renameat(from.as_raw_fd(), o.as_ptr(), to.as_raw_fd(), n.as_ptr()) } != 0 {
-        return Err(errno());
-    }
-    Ok(())
-}
-
-fn unlink_at(dir: &OwnedFd, name: &str, flags: libc::c_int) -> std::io::Result<()> {
-    let c = c_name(name).map_err(std::io::Error::other)?;
-    // SAFETY: `dir` is live and `c` is NUL-terminated.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), flags) } != 0 {
         return Err(errno());
     }
     Ok(())
@@ -372,16 +332,6 @@ fn try_flock(fd: &impl AsRawFd) -> std::io::Result<bool> {
     } else {
         Err(e)
     }
-}
-
-fn fstat(file: &File) -> std::io::Result<libc::stat> {
-    // SAFETY: an all-zero `stat` is valid; the kernel overwrites it.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: a live descriptor and a writable `stat`.
-    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
-        return Err(errno());
-    }
-    Ok(st)
 }
 
 /// Set mtime to `secs` capped at `i64::MAX`, or to kernel time for `None`. Preserve atime.
@@ -410,9 +360,9 @@ fn set_mtime(file: &File, secs: Option<u64>) -> std::io::Result<()> {
 }
 
 /// List UTF-8 entry names without statting individual entries.
-fn names(dir: &OwnedFd) -> Result<Vec<String>> {
+fn names(dir: &Dir) -> Result<Vec<String>> {
     // The store creates only UTF-8 names.
-    Ok(vk_fs::dir_names(std::os::fd::AsFd::as_fd(dir))?
+    Ok(vk_fs::dir_names(dir.as_fd())?
         .into_iter()
         .filter_map(|n| n.into_string().ok())
         .collect())
@@ -420,7 +370,7 @@ fn names(dir: &OwnedFd) -> Result<Vec<String>> {
 
 /// Remove interrupted uploads and trash from a run. Unrecognized top-level entries
 /// stay. A later cleanup can retry failed removals.
-fn clear_run(dir: &OwnedFd) {
+fn clear_run(dir: &Dir) {
     let numbered = |name: &str, prefix: &str| {
         name.strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
@@ -430,14 +380,14 @@ fn clear_run(dir: &OwnedFd) {
             continue; // not this store's
         }
         if entry.starts_with("t-") {
-            if let Ok(t) = open_dir_at(dir, &entry) {
+            if let Ok(t) = dir.dir(Path::new(&entry)) {
                 for n in names(&t).unwrap_or_default() {
-                    let _ = unlink_at(&t, &n, 0);
+                    let _ = t.at(n).unlink();
                 }
             }
-            let _ = unlink_at(dir, &entry, libc::AT_REMOVEDIR);
+            let _ = dir.at(entry).rmdir();
         } else {
-            let _ = unlink_at(dir, &entry, 0);
+            let _ = dir.at(entry).unlink();
         }
     }
 }
@@ -457,23 +407,22 @@ pub fn is_run_name(name: &str) -> bool {
 impl Run {
     /// Create the run under a temporary dot name. Publish its final name after
     /// acquiring the lock so a reaper can recognize a live published run.
-    fn create(root: &OwnedFd) -> Result<Run> {
-        ensure_dir(root, "runs")?;
-        let runs = open_dir_at(root, "runs").context("opening runs/")?;
+    fn create(root: &Dir) -> Result<Run> {
+        let runs = ensure_dir(root, "runs")?;
         let name = format!(
             "{}-{}",
             std::process::id(),
             crate::accounts::random_token(8)
         );
         let tmp = format!(".{name}");
-        mkdir_at(&runs, &tmp).with_context(|| format!("creating runs/{tmp}"))?;
-        let dir = open_dir_at(&runs, &tmp).with_context(|| format!("opening runs/{tmp}"))?;
+        ensure_dir(&runs, &tmp)?;
+        let dir = open_lockable(&runs, &tmp).with_context(|| format!("opening runs/{tmp}"))?;
         // A reaper can briefly hold the lock while checking the temporary name's age.
         // SAFETY: plain flock on a live descriptor.
         if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(errno()).context("locking a run directory");
         }
-        rename_at(&runs, &tmp, &runs, &name).with_context(|| format!("naming runs/{name}"))?;
+        (runs.at(&tmp).rename(&runs.at(&name))).with_context(|| format!("naming runs/{name}"))?;
         Ok(Run {
             runs,
             name,
@@ -490,7 +439,7 @@ impl Run {
             if name == self.name || !is_run_name(name.strip_prefix('.').unwrap_or(&name)) {
                 continue;
             }
-            let Ok(dir) = open_dir_at(&self.runs, &name) else {
+            let Ok(dir) = open_lockable(&self.runs, &name) else {
                 continue; // another reaper may already have removed it
             };
             if !try_flock(&dir)? {
@@ -498,19 +447,15 @@ impl Run {
             }
             if name.starts_with('.') {
                 // Being made, or left by a process that died making it.
-                let file = File::from(dir.try_clone()?);
-                let age = file
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
+                let age = (dir.stat().ok())
+                    .and_then(|st| st.modified().elapsed().ok())
                     .unwrap_or_default();
                 if age < UNNAMED_RUN_GRACE {
                     continue;
                 }
             }
             clear_run(&dir);
-            if unlink_at(&self.runs, &name, libc::AT_REMOVEDIR).is_ok() {
+            if self.runs.at(&name).rmdir().is_ok() {
                 reaped += 1;
             }
         }
@@ -519,36 +464,34 @@ impl Run {
 
     /// Remove `path` relative to `from`. If `measure` is set, measure the object in
     /// trash. The in-place fallback measures the public name before unlinking it.
-    fn discard(&self, from: &OwnedFd, path: &str, measure: bool) -> Result<Discarded> {
+    fn discard(&self, from: &Dir, path: &str, measure: bool) -> Result<Discarded> {
         let leaf = path.rsplit('/').next().unwrap_or(path);
         let mut t = self.trash.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = match t.dir.take() {
             Some(dir) => dir,
             None => {
                 let name = format!("t-{}", t.generation);
-                match mkdir_at(&self.dir, &name) {
-                    Ok(()) => {}
-                    // made by an earlier call that failed to open it
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                // It is there already when an earlier call made it but failed to open it.
+                match make_dir(&self.dir, &name) {
+                    Ok(dir) => dir,
                     Err(e) if out_of_space(&e) => return unlink_in_place(from, path, measure),
                     Err(e) => return Err(e).with_context(|| format!("creating {name}")),
                 }
-                open_dir_at(&self.dir, &name).with_context(|| format!("opening {name}"))?
             }
         };
         let dir = t.dir.insert(dir);
-        match rename_at(from, path, dir, leaf) {
+        match from.at(path).rename(&dir.at(leaf)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Discarded::Gone),
             Err(e) if out_of_space(&e) => return unlink_in_place(from, path, measure),
             Err(e) => return Err(e).with_context(|| format!("moving {path} out")),
         }
         let size = match measure {
-            true => stat_at(dir, leaf).map_or(0, |st| Stat::of(&st).meta.size),
+            true => dir.at(leaf).stat().map_or(0, |st| st.size),
             false => 0,
         };
         // A failure leaves it for the rotation to retry, and its bytes uncounted.
-        let size = match unlink_at(dir, leaf, 0) {
+        let size = match dir.at(leaf).unlink() {
             Ok(()) => size,
             Err(_) => 0,
         };
@@ -564,13 +507,9 @@ impl Run {
     fn rotate(&self, t: &mut Trash) {
         if let Some(dir) = t.dir.take() {
             for n in names(&dir).unwrap_or_default() {
-                let _ = unlink_at(&dir, &n, 0);
+                let _ = dir.at(n).unlink();
             }
-            let _ = unlink_at(
-                &self.dir,
-                &format!("t-{}", t.generation),
-                libc::AT_REMOVEDIR,
-            );
+            let _ = self.dir.at(format!("t-{}", t.generation)).rmdir();
             t.generation += 1;
             t.count = 0;
         }
@@ -583,7 +522,7 @@ impl Drop for Run {
         self.rotate(&mut t);
         clear_run(&self.dir);
         // Left for the next reaper if it fails: the lock goes with the descriptor.
-        let _ = unlink_at(&self.runs, &self.name, libc::AT_REMOVEDIR);
+        let _ = self.runs.at(&self.name).rmdir();
     }
 }
 
@@ -628,12 +567,16 @@ impl Upload {
         if inner.policy().durable {
             file.sync_data().context("syncing an upload")?;
         }
-        let meta = Stat::of(&fstat(&file).context("an upload's size")?).meta;
+        let meta = Stat::of_file(&file).context("an upload's size")?.meta;
         drop(file);
         let hash = KeyHash::of(key);
         let path = object_path(&hash);
-        rename_at(&inner.run.dir, &self.name, &inner.objects, &path)
-            .with_context(|| format!("publishing {path}"))?;
+        (inner
+            .run
+            .dir
+            .at(&self.name)
+            .rename(&inner.objects.at(&path)))
+        .with_context(|| format!("publishing {path}"))?;
         self.name.clear();
         inner.index.drain()?;
         Ok(meta)
@@ -653,7 +596,7 @@ impl Drop for Upload {
                 .discard(&self.inner.run.dir, &self.name, false)
                 .is_err()
             {
-                let _ = unlink_at(&self.inner.run.dir, &self.name, 0);
+                let _ = self.inner.run.dir.at(&self.name).unlink();
             }
         }
     }
@@ -680,32 +623,34 @@ impl Inner {
         self.index.fill()
     }
 
-    /// Take `evict.lock` if no one holds it; whether this instance is the evictor.
+    /// Take `evict.lock` if no one holds it; whether this instance is the evictor. Holding the
+    /// lock of a file no longer at that name is holding none: others lock the one there.
     fn elect(&self) -> Result<bool> {
         let mut held = self.evictor.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.is_some() {
-            return Ok(true);
-        }
-        let c = c_name("evict.lock")?;
-        // SAFETY: the descriptor is live and the name NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                self.root_fd.as_raw_fd(),
-                c.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
+        let lock = self.root.at("evict.lock");
+        let bound = |file: &vk_fs::LockFile| match lock.pin_parent()?.binds(&**file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            bound => bound,
         };
-        if fd < 0 {
-            return Err(errno()).context("opening evict.lock");
+        if let Some(file) = &*held {
+            if bound(file).context("looking at evict.lock")? {
+                return Ok(true);
+            }
+            self.is_evictor.store(false, Ordering::Relaxed);
+            *held = None;
         }
-        // SAFETY: fresh descriptor.
-        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let file = lock
+            .open_with(Open::new().write().create(0o600))
+            .context("opening evict.lock")?;
         fchmod(&file, 0o600).context("evict.lock's mode")?;
         if !try_flock(&file).context("locking evict.lock")? {
             return Ok(false);
         }
-        *held = Some(vk_fs::LockFile::new(file));
+        let file = vk_fs::LockFile::new(file);
+        if !bound(&file).context("looking at evict.lock")? {
+            return Ok(false);
+        }
+        *held = Some(file);
         self.is_evictor.store(true, Ordering::Relaxed);
         Ok(true)
     }
@@ -768,19 +713,26 @@ impl Inner {
                     break;
                 }
                 // Check both the cached stat and the name in case its event is still queued.
-                let path = object_path(&hash);
-                let unchanged = self.index.stat(&hash) == Some(st)
-                    && match stat_at(&self.objects, &path) {
-                        Ok(now) => Stat::of(&now) == st,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(e) => return Err(e).with_context(|| format!("stat {path}")),
-                    };
-                if !unchanged {
-                    report.raced += 1;
-                    continue;
-                }
+                // Looked at and removed in one directory, the shard as it is now.
+                let (hh, name) = (format!("{:02x}", hash.shard()), object_name(&hash));
+                let looked = self.objects.dir(Path::new(&hh)).and_then(|shard| {
+                    let now = shard.at(&name).stat()?;
+                    Ok((shard, Stat::of(&now)))
+                });
+                let shard = match looked {
+                    Ok((shard, now)) if now == st && self.index.stat(&hash) == Some(st) => shard,
+                    Ok(_) => {
+                        report.raced += 1;
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        report.raced += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e).with_context(|| format!("stat {hh}/{name}")),
+                };
                 // A replacement after this check may be evicted, leaving a miss.
-                match self.run.discard(&self.objects, &path, true)? {
+                match self.run.discard(&shard, &name, true)? {
                     Discarded::Removed(size) => {
                         report.evicted += 1;
                         report.freed += size;
@@ -817,41 +769,43 @@ impl FlatStore {
     /// enforces the cap.
     fn open_with(root: &Path, opts: Options, spawn: bool) -> Result<FlatStore> {
         opts.validate()?;
-        create_root(root).with_context(|| format!("creating {}", root.display()))?;
-        let root_fd = vk_fs::open_dir(root)?;
-        ensure_dir(&root_fd, "objects")?;
-        let objects = open_dir_at(&root_fd, "objects").context("opening objects/")?;
+        let root = open_root(root).with_context(|| format!("opening {}", root.display()))?;
+        FlatStore::start(root, opts, spawn)
+    }
+
+    /// [`FlatStore::open`] of the area `root` is, which exists.
+    pub fn open_in(root: Dir, opts: Options) -> Result<FlatStore> {
+        FlatStore::start(root, opts, true)
+    }
+
+    fn start(root: Dir, opts: Options, spawn: bool) -> Result<FlatStore> {
+        opts.validate()?;
+        let objects = ensure_dir(&root, "objects")?;
         // List shards to identify missing directories without probing absent names.
         let mut present = [false; SHARDS];
-        for name in names(&objects)? {
-            if let Ok(s) = u8::from_str_radix(&name, 16)
+        for entry in objects.entries().context("listing objects/")? {
+            let entry = entry.context("listing objects/")?;
+            if let Some(name) = entry.name().to_str()
+                && let Ok(s) = u8::from_str_radix(name, 16)
                 && name.len() == 2
                 && name == format!("{s:02x}")
             {
-                // Paths go through it: a symlink would lead puts and removals elsewhere.
-                let st =
-                    stat_at(&objects, &name).with_context(|| format!("stat objects/{name}"))?;
                 ensure!(
-                    st.st_mode & libc::S_IFMT == libc::S_IFDIR,
+                    entry.kind() == Kind::Dir,
                     "objects/{name} is not a directory"
                 );
-                if st.st_mode & 0o700 != 0o700 {
-                    // left by a process that died between mkdir_at's two steps
-                    ensure_dir(&objects, &name)?;
-                }
+                ensure_dir(&objects, name)?;
                 present[usize::from(s)] = true;
             }
         }
         for s in (0..=u8::MAX).filter(|s| !present[usize::from(*s)]) {
-            ensure_dir(&objects, &format!("{s:02x}"))
-                .with_context(|| format!("creating objects/{s:02x}"))?;
+            ensure_dir(&objects, &format!("{s:02x}"))?;
         }
-        let run = Run::create(&root_fd)?;
+        let run = Run::create(&root)?;
         run.reap()?;
         let index = Index::new(&objects)?;
         let inner = Arc::new(Inner {
-            root: root.to_path_buf(),
-            root_fd,
+            root,
             objects,
             run,
             index,
@@ -887,6 +841,11 @@ impl FlatStore {
         })
     }
 
+    /// Whether the area is the one at `dir`, as both are now.
+    pub(crate) fn is_at(&self, dir: &Dir) -> std::io::Result<bool> {
+        self.inner.root.same(dir)
+    }
+
     /// Check the index for `key`, loading its shard on first use.
     pub fn contains(&self, key: &[u8]) -> Result<bool> {
         self.inner.index.contains(&KeyHash::of(key))
@@ -902,26 +861,15 @@ impl FlatStore {
             if !inner.index.contains(&hash)? {
                 return Ok(None);
             }
-            let c = c_name(&path)?;
-            // SAFETY: the descriptor is live and the path NUL-terminated.
-            let fd = unsafe {
-                libc::openat(
-                    inner.objects.as_raw_fd(),
-                    c.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                let e = errno();
-                if e.kind() == std::io::ErrorKind::NotFound {
+            let file = match inner.objects.at(&path).open() {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     inner.index.drain()?;
                     continue;
                 }
-                return Err(e).with_context(|| format!("opening {path}"));
-            }
-            // SAFETY: fresh descriptor.
-            let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-            let mut meta = Stat::of(&fstat(&file).with_context(|| format!("stat {path}"))?).meta;
+                Err(e) => return Err(e).with_context(|| format!("opening {path}")),
+            };
+            let mut meta = (Stat::of_file(&file).with_context(|| format!("stat {path}"))?).meta;
             let fixed = inner.opts.clock.as_ref().map(|c| c());
             let now = fixed.unwrap_or_else(|| {
                 SystemTime::now()
@@ -937,7 +885,7 @@ impl FlatStore {
                 // Read back a kernel-chosen mtime when available.
                 meta.mtime = match fixed {
                     Some(t) => t,
-                    None => fstat(&file).map_or(now, |st| Stat::of(&st).meta.mtime),
+                    None => Stat::of_file(&file).map_or(now, |st| st.meta.mtime),
                 };
             }
             return Ok(Some(Object { file, meta }));
@@ -949,23 +897,12 @@ impl FlatStore {
     pub fn upload(&self) -> Result<Upload> {
         let inner = &self.inner;
         let name = format!("s-{}", inner.next_upload.fetch_add(1, Ordering::Relaxed));
-        let c = c_name(&name)?;
-        // SAFETY: the descriptor is live and the name NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                inner.run.dir.as_raw_fd(),
-                c.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(errno()).with_context(|| format!("creating {name}"));
-        }
+        let file = (inner.run.dir.at(&name))
+            .open_with(Open::new().write().create_new(0o600))
+            .with_context(|| format!("creating {name}"))?;
         let up = Upload {
             inner: Arc::clone(inner),
-            // SAFETY: fresh descriptor.
-            file: Some(File::from(unsafe { OwnedFd::from_raw_fd(fd) })),
+            file: Some(file),
             name,
         };
         // Readable by the instances that will open it, whatever the umask.
@@ -1010,17 +947,18 @@ impl FlatStore {
             .unwrap_or_else(PoisonError::into_inner);
         for s in 0..SHARDS {
             let hh = format!("{s:02x}");
-            let shard = open_dir_at(&inner.objects, &hh)
+            let shard = (inner.objects.dir(Path::new(&hh)))
                 .with_context(|| format!("opening objects/{hh}"))?;
             for name in names(&shard).with_context(|| format!("listing objects/{hh}"))? {
                 let Some(hash) = parse_name(name.as_bytes()) else {
                     continue;
                 };
-                if let Discarded::Removed(size) =
-                    inner
-                        .run
-                        .discard(&inner.objects, &object_path(&hash), true)?
-                {
+                // One of another shard is no object here: none is looked for at this name.
+                if usize::from(hash.shard()) != s {
+                    continue;
+                }
+                let name = object_name(&hash);
+                if let Discarded::Removed(size) = inner.run.discard(&shard, &name, true)? {
                     cleared.0 += 1;
                     cleared.1 += size;
                 }
@@ -1090,6 +1028,12 @@ impl FlatStore {
         self.inner.index.loaded()
     }
 
+    /// Run a background check now, on this thread.
+    #[cfg(test)]
+    pub(crate) fn check_now(&self) {
+        check(&self.inner);
+    }
+
     /// Whether this instance holds `evict.lock`.
     pub fn is_evictor(&self) -> bool {
         self.inner.is_evictor.load(Ordering::Relaxed)
@@ -1109,6 +1053,39 @@ impl Drop for FlatStore {
         // An upload still open keeps the rest of `Inner`, but not the evictor's role.
         self.inner.resign();
     }
+}
+
+/// One background check: enforce the cap, if there is one and this instance is or becomes the
+/// evictor, or leave the role without one. How long to wait for the next.
+fn check(inner: &Inner) -> Duration {
+    let tick = inner.opts.evict_interval;
+    let p = inner.policy();
+    match p.cap {
+        // Only the elected instance loads all shards for background eviction.
+        Some(cap) => {
+            if let Err(e) = inner.evict(cap, p.evict_to, true) {
+                eprintln!(
+                    "flatstore {}: evicting: {e:#}",
+                    inner.root.shown().display()
+                );
+                // Leave the role to others a while before trying again.
+                return tick.max(EVICT_BACKOFF);
+            }
+        }
+        None if inner.is_evictor.load(Ordering::Relaxed) => {
+            // Let any active pass finish before releasing the role.
+            // The cap may change while waiting.
+            let _pass = inner
+                .evicting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if inner.policy().cap.is_none() {
+                inner.resign();
+            }
+        }
+        None => {}
+    }
+    tick
 }
 
 /// Apply inotify events as they come, enforce the cap, and reap.
@@ -1141,7 +1118,11 @@ fn background(inner: &Inner, stop: i32) {
         // SAFETY: three valid pollfds.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, ms) };
         if n < 0 && errno().kind() != std::io::ErrorKind::Interrupted {
-            eprintln!("flatstore {}: poll: {}", inner.root.display(), errno());
+            eprintln!(
+                "flatstore {}: poll: {}",
+                inner.root.shown().display(),
+                errno()
+            );
             return;
         }
         if fds[1].revents != 0 {
@@ -1154,39 +1135,16 @@ fn background(inner: &Inner, stop: i32) {
         if fds[0].revents != 0
             && let Err(e) = inner.index.drain()
         {
-            eprintln!("flatstore {}: {e:#}", inner.root.display());
+            eprintln!("flatstore {}: {e:#}", inner.root.shown().display());
         }
         let now = Instant::now();
         if now >= next_check {
-            next_check = now + tick;
-            let p = inner.policy();
-            match p.cap {
-                // Only the elected instance loads all shards for background eviction.
-                Some(cap) => {
-                    if let Err(e) = inner.evict(cap, p.evict_to, true) {
-                        eprintln!("flatstore {}: evicting: {e:#}", inner.root.display());
-                        // Leave the role to others a while before trying again.
-                        next_check = now + tick.max(EVICT_BACKOFF);
-                    }
-                }
-                None if inner.is_evictor.load(Ordering::Relaxed) => {
-                    // Let any active pass finish before releasing the role.
-                    // The cap may change while waiting.
-                    let _pass = inner
-                        .evicting
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if inner.policy().cap.is_none() {
-                        inner.resign();
-                    }
-                }
-                None => {}
-            }
+            next_check = now + check(inner);
         }
         if now >= next_reap {
             next_reap = now + MAINTENANCE_INTERVAL;
             if let Err(e) = inner.run.reap() {
-                eprintln!("flatstore {}: reaping: {e:#}", inner.root.display());
+                eprintln!("flatstore {}: reaping: {e:#}", inner.root.shown().display());
             }
         }
     }
@@ -1195,6 +1153,7 @@ fn background(inner: &Inner, stop: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
 
     fn area(name: &str) -> PathBuf {
@@ -1242,6 +1201,67 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// `clear` removes what a shard lists there, and nothing it names in another: an object's
+    /// name in a shard not its own is none of the area's.
+    #[test]
+    fn clear_removes_objects_from_the_shard_listed() {
+        let root = area("clear-misplaced");
+        let store = quiet(&root, opts(&Arc::new(AtomicU64::new(1000))));
+        put(&store, "k", b"kept?");
+        let hash = KeyHash::of(b"k");
+        let other = format!("{:02x}", hash.shard().wrapping_add(1));
+        let stray = root.join("objects").join(other).join(object_name(&hash));
+        std::fs::write(&stray, b"stray").unwrap();
+        let mut cleared = (0, 0);
+        store.clear(&mut cleared).unwrap();
+        assert_eq!(cleared, (1, 5));
+        assert_eq!(std::fs::read(&stray).unwrap(), b"stray");
+        assert!(!store.contains(b"k").unwrap());
+    }
+
+    /// A shard replaced while it is being watched and listed: what is indexed is the one there
+    /// now, and what is put there is seen.
+    #[test]
+    fn a_shard_replaced_as_it_is_loaded_is_loaded_again() {
+        let root = area("shard-displaced");
+        let hooks = vk_fs::Hooks::new();
+        drop(quiet(&root, Options::default()));
+        let dir = Dir::open(&root).unwrap().with_hooks(hooks.clone());
+        let store = FlatStore::start(dir, Options::default(), false).unwrap();
+        let hash = KeyHash::of(b"k");
+        let shard = root.join(format!("objects/{:02x}", hash.shard()));
+        let aside = root.with_extension("aside");
+        let _ = std::fs::remove_dir_all(&aside);
+        hooks.once(crate::layout::hook::SHARD_OPENED, move || {
+            std::fs::rename(&shard, &aside)?;
+            std::fs::create_dir(&shard)
+        });
+        assert!(!store.contains(b"k").unwrap());
+        let other = quiet(&root, Options::default());
+        put(&other, "k", b"there");
+        store.inner.index.drain().unwrap();
+        assert!(store.contains(b"k").unwrap());
+        assert_eq!(read(&store, "k").as_deref(), Some(&b"there"[..]));
+    }
+
+    /// The evictor whose lock file was replaced is none any more: the one that locks what is
+    /// at the name now is.
+    #[test]
+    fn a_displaced_evict_lock_elects_no_one() {
+        let root = area("evict-lock-displaced");
+        let capped = || Options {
+            cap: Some(1),
+            ..Options::default()
+        };
+        let (a, b) = (quiet(&root, capped()), quiet(&root, capped()));
+        assert!(a.evict().unwrap().is_some());
+        assert!(b.evict().unwrap().is_none());
+        std::fs::rename(root.join("evict.lock"), root.join("aside")).unwrap();
+        assert!(b.evict().unwrap().is_some());
+        assert!(a.evict().unwrap().is_none());
+        assert!(!a.is_evictor() && b.is_evictor());
     }
 
     #[test]
@@ -1658,6 +1678,61 @@ mod tests {
         put(&b, "k", b"x");
         a.sync().unwrap();
         assert_eq!(read(&a, "k").as_deref(), Some(&b"x"[..]));
+    }
+
+    /// The area renamed away and another put at its path: puts, hits, removals and passes
+    /// stay in the one opened.
+    #[test]
+    fn an_area_stays_on_the_directory_it_opened() {
+        let base = area("pinned");
+        let root = base.join("area");
+        let store = quiet(
+            &root,
+            Options {
+                cap: Some(1),
+                ..Options::default()
+            },
+        );
+        put(&store, "before", b"x");
+        let moved = base.join("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir_all(root.join("objects")).unwrap();
+        std::fs::create_dir(root.join("runs")).unwrap();
+        std::fs::write(root.join("objects/decoy"), b"decoy").unwrap();
+        put(&store, "after", b"y");
+        assert_eq!(read(&store, "before").as_deref(), Some(&b"x"[..]));
+        assert_eq!(read(&store, "after").as_deref(), Some(&b"y"[..]));
+        assert_eq!(files(&moved.join("objects")).len(), 2);
+        assert!(store.delete(b"before").unwrap());
+        assert_eq!(files(&moved.join("objects")).len(), 1);
+        assert!(store.evict().unwrap().is_some());
+        assert!(moved.join("evict.lock").exists());
+        drop(store);
+        assert_eq!(files(&root), vec!["objects/decoy".to_string()]);
+        assert!(files(&moved.join("runs")).is_empty());
+    }
+
+    /// A shard replaced by a symlink is not gone through, whatever it leads to.
+    #[test]
+    fn a_shard_that_became_a_symlink_is_refused() {
+        let root = area("linked-shard");
+        let store = quiet(&root, Options::default());
+        put(&store, "k", b"inside");
+        let path = object_path(&KeyHash::of(b"k"));
+        let (hh, name) = path.split_once('/').unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join(name), b"outside").unwrap();
+        let shard = root.join("objects").join(hh);
+        std::fs::rename(&shard, root.join("aside")).unwrap();
+        std::os::unix::fs::symlink(&outside, &shard).unwrap();
+        assert!(store.get(b"k").is_err());
+        assert!(store.delete(b"k").is_err());
+        assert!(store.clear(&mut (0, 0)).is_err());
+        assert!(store.put(b"k", &mut &b"new"[..]).is_err());
+        assert_eq!(std::fs::read(outside.join(name)).unwrap(), b"outside");
+        assert_eq!(files(&outside).len(), 1);
+        assert_eq!(files(&root.join("aside")).len(), 1);
     }
 
     #[test]
