@@ -1503,3 +1503,9 @@ arbiter routes every ACPI device's interrupt through the PCI routing interface i
 when `PCI0` starts. With COM1 beside `PCI0`, the arbiter calls through NULL (bugcheck 0x7E
 in acpi.sys). Covered by `the_com_ports_sit_under_the_bridge_only_with_legacy_isa` and
 `only_a_bios_payload_takes_the_legacy_isa_layout`.
+
+`src/arch/src/x86_64/{msr.rs,linux/msr.rs}` + `src/libkrun/src/vmm/linux/vstate.rs` — vCPUs that
+boot firmware, paravirtual BIOS included, start with the fast-string bit of IA32_MISC_ENABLE set,
+as after a power-on. KVM clears it and only the direct kernel boot set it. Without it Linux 6.1
+hangs early: it drops ERMS, keeps FSRM, and its `memmove` then runs away on copies shorter than
+32 bytes. Covered by `firmware_vcpus_get_fast_strings_and_keep_the_other_misc_enable_bits`.

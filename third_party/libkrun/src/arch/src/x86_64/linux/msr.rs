@@ -237,6 +237,33 @@ pub fn setup_msrs(vcpu: &VcpuFd) -> Result<()> {
         })
 }
 
+/// Set the fast-string bit of IA32_MISC_ENABLE, keeping the others, for a vCPU that boots firmware
+/// (local patch, see VENDOR.md). Processors power on with it set, KVM's vCPUs with it clear. Linux
+/// then drops ERMS but not FSRM, and with that pair 6.1's `memmove` runs away on copies shorter
+/// than 32 bytes.
+pub fn enable_fast_strings(vcpu: &VcpuFd) -> Result<()> {
+    let mut msrs = Msrs::from_entries(&[kvm_msr_entry {
+        index: MSR_IA32_MISC_ENABLE,
+        ..Default::default()
+    }])
+    .unwrap();
+    if vcpu
+        .get_msrs(&mut msrs)
+        .map_err(Error::GetModelSpecificRegisters)?
+        != 1
+    {
+        return Err(Error::GetModelSpecificRegistersCount);
+    }
+    msrs.as_mut_slice()[0].data |= u64::from(MSR_IA32_MISC_ENABLE_FAST_STRING);
+    match vcpu
+        .set_msrs(&msrs)
+        .map_err(Error::SetModelSpecificRegisters)?
+    {
+        1 => Ok(()),
+        _ => Err(Error::SetModelSpecificRegistersCount),
+    }
+}
+
 /// Returns the list of supported, serializable MSRs.
 ///
 /// # Arguments
@@ -294,5 +321,27 @@ mod tests {
         // expect.
         let entry_vec = create_boot_msr_entries();
         assert_eq!(entry_vec[9], kvm_msrs_wrapper.as_slice()[0]);
+    }
+
+    #[test]
+    fn firmware_vcpus_get_fast_strings_and_keep_the_other_misc_enable_bits() {
+        let kvm = Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let vcpu = vm.create_vcpu(0).unwrap();
+        let misc_enable = || {
+            let mut msrs = Msrs::from_entries(&[kvm_msr_entry {
+                index: MSR_IA32_MISC_ENABLE,
+                ..Default::default()
+            }])
+            .unwrap();
+            assert_eq!(vcpu.get_msrs(&mut msrs).unwrap(), 1);
+            msrs.as_slice()[0].data
+        };
+        let before = misc_enable();
+        enable_fast_strings(&vcpu).unwrap();
+        assert_eq!(
+            misc_enable(),
+            before | u64::from(MSR_IA32_MISC_ENABLE_FAST_STRING)
+        );
     }
 }

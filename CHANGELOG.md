@@ -99,6 +99,8 @@ All notable changes to virtkit will be documented in this file.
 - **A failed or killed pull of a `virtkit/` image no longer keeps its disk space.** What it had
   pulled stayed until the same image was pulled again. The cleanups, `vk gc` included, now take
   it as they do other images'.
+- **Linux disks boot through the paravirtual BIOS.** This fixes an early boot hang with
+  kernels such as Debian 12's in bundles with `"firmware": "bios"`.
 
 ## [0.141.2] - 2026-12-23
 

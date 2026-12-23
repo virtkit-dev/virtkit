@@ -8,6 +8,12 @@ pub enum Error {
     /// Getting supported MSRs failed.
     GetSupportedModelSpecificRegisters(kvm_ioctls::Error),
     #[cfg(target_os = "linux")]
+    /// Reading an MSR failed.
+    GetModelSpecificRegisters(kvm_ioctls::Error),
+    #[cfg(target_os = "linux")]
+    /// KVM does not have the MSR.
+    GetModelSpecificRegistersCount,
+    #[cfg(target_os = "linux")]
     /// Setting up MSRs failed.
     SetModelSpecificRegisters(kvm_ioctls::Error),
     /// Failed to set all MSRs.

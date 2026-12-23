@@ -1545,6 +1545,8 @@ impl Vcpu {
             arch::x86_64::regs::setup_sregs(guest_mem, &self.fd, self.id, pvh)
                 .map_err(Error::SREGSConfiguration)?;
             arch::x86_64::interrupts::set_lint(&self.fd).map_err(Error::LocalIntConfiguration)?;
+        } else {
+            arch::x86_64::msr::enable_fast_strings(&self.fd).map_err(Error::MSRSConfiguration)?;
         }
         Ok(())
     }
