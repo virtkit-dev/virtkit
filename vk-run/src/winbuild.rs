@@ -213,20 +213,20 @@ pub struct Options {
 /// `ENV`, `WORKDIR` and `CMD`; the disk is the cache's for that key, and the password is the
 /// bundle's `admin-password`. The bundle builds only against the cache that made it.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct Layer {
+pub(crate) struct Layer {
     #[serde(skip)]
-    disk: PathBuf,
-    key: String,
+    pub disk: PathBuf,
+    pub key: String,
     /// Administrator password. Empty for Linux, where vk sets no password.
     #[serde(skip)]
-    password: String,
-    shell: Vec<String>,
-    env: Vec<(String, String)>,
-    workdir: Option<String>,
+    pub password: String,
+    pub shell: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub workdir: Option<String>,
     /// The image's `CMD`, as the Windows command line a service runs at each start (its
     /// provisioning: hostname, address, domain join).
     #[serde(default)]
-    provision: Option<String>,
+    pub provision: Option<String>,
     /// `# vk: firmware=uefi-secboot`: the image's machines, and the build's
     /// guests, start with Microsoft's Secure Boot keys enrolled. Inherited by a stage built on
     /// this one. The image does not carry the build guest's variables: each machine starts from
@@ -234,44 +234,44 @@ struct Layer {
     /// guest's reach, and Windows' db and dbx updates apply; without SMM, what remains open to
     /// the guest's kernel is the firmware itself.
     #[serde(default)]
-    secure_boot: bool,
+    pub secure_boot: bool,
     /// `# vk: tpm=on`: the image's machines have a TPM 2.0, each its own. The build's guests
     /// have none: Windows could seal something to a TPM that ends with its step (Windows 11's
     /// automatic device encryption does, leaving an image no machine can boot). Inherited by a
     /// stage built on this one.
     #[serde(default)]
-    tpm: bool,
+    pub tpm: bool,
     /// `FROM winiso:` selects vk's paravirtual BIOS for BIOS-only editions.
     /// Derived stages inherit this setting.
     #[serde(default)]
-    bios: bool,
+    pub bios: bool,
     /// With `bios`, select NT 5's platform (`VmSpec::bios_nt5`) for Windows Server 2003.
     /// Derived stages inherit this flag. Older vk versions ignore it, so builds on
     /// these layers bugcheck at boot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    nt5: bool,
+    pub nt5: bool,
     /// The image runs Linux, installed from an `iso:` image ([`linux`]). Derived stages
     /// inherit this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    linux: bool,
+    pub linux: bool,
     /// Variables set by `ENV` since the last step, still to be made machine-wide.
     #[serde(skip)]
-    unsaved_env: Vec<(String, String)>,
+    pub unsaved_env: Vec<(String, String)>,
     /// `WORKDIR` changed since the last step: the directory is still to be created.
     #[serde(skip)]
-    unmade_workdir: bool,
+    pub unmade_workdir: bool,
     /// Sysprep made this layer: its next step deletes the answer file the generalize step left.
     #[serde(default)]
-    generalized: bool,
+    pub generalized: bool,
     /// A registry-only layer: [`ensure`] pulls it into `disk` when a step builds on it or a
     /// bundle boots it.
     #[serde(skip)]
-    pending: Option<Pending>,
+    pub pending: Option<Pending>,
 }
 
 /// A layer the build cache registry holds and this host has not pulled yet.
 #[derive(Clone, Debug)]
-struct Pending {
+pub(crate) struct Pending {
     /// The manifest digest recorded at lookup, unaffected by later pushes to its tag but
     /// subject to registry retention.
     digest: String,
@@ -1156,7 +1156,7 @@ fn bundle_layer(
 
 /// The layer the bundle `dir` records ([`LAYER_RECORD`]), checked but without its disk or
 /// password.
-fn read_layer(dir: &Path) -> Result<Layer> {
+pub(crate) fn read_layer(dir: &Path) -> Result<Layer> {
     let record = dir.join(LAYER_RECORD);
     let value = layer_record(dir).with_context(|| format!("{}: no layer", record.display()))?;
     if value["version"].as_u64() != Some(LAYER_RECORD_VERSION) {
@@ -2067,7 +2067,7 @@ fn bundle_manifest(layer: &Layer, cpus: u32, mem: &str) -> serde_json::Value {
 /// Write the bundle `vk run` boots into `out`: `vm.json` (`cpus` and `mem`), an overlay over
 /// the built layer, the Administrator password (Windows) and, last, its record ([`LAYER_RECORD`]), with
 /// the layer's `evaluation`.
-fn write_bundle(
+pub(crate) fn write_bundle(
     layer: &Layer,
     cpus: u32,
     mem: &str,
@@ -2110,7 +2110,54 @@ fn write_bundle(
 }
 
 #[cfg(test)]
+pub(crate) mod testutil {
+    use super::*;
+
+    pub fn layer() -> Layer {
+        Layer {
+            disk: PathBuf::from("/c/disk.qcow2"),
+            key: "parent".into(),
+            password: "p".into(),
+            shell: DEFAULT_SHELL.iter().map(|s| s.to_string()).collect(),
+            env: Vec::new(),
+            workdir: None,
+            provision: None,
+            secure_boot: false,
+            tpm: false,
+            bios: false,
+            nt5: false,
+            linux: false,
+            unsaved_env: Vec::new(),
+            unmade_workdir: false,
+            generalized: false,
+            pending: None,
+        }
+    }
+
+    /// A bundle whose layer is `layer`, its disk over a raw one holding `bytes`.
+    pub fn layer_bundle(dir: &Path, layer: Layer, bytes: &[u8]) -> PathBuf {
+        let raw = dir.join("base.raw");
+        std::fs::write(&raw, bytes).unwrap();
+        let (layer, out) = (Layer { disk: raw, ..layer }, dir.join("source"));
+        write_bundle(&layer, 2, "4G", Default::default(), &out).unwrap();
+        out
+    }
+
+    pub fn linux_layer() -> Layer {
+        Layer {
+            key: "d".repeat(64),
+            linux: true,
+            bios: true,
+            env: vec![("SITE".into(), "lab".into())],
+            provision: Some("/setup.sh".into()),
+            ..layer()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::testutil::*;
     use super::*;
 
     fn parsed(text: &str) -> Vec<Stage> {
@@ -2263,27 +2310,6 @@ mod tests {
 
     const WINISO: &str = "FROM winiso:ws.iso@sha256:7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51 \
          --drivers=v.iso@sha256:7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51 AS base\n";
-
-    fn layer() -> Layer {
-        Layer {
-            disk: PathBuf::from("/c/disk.qcow2"),
-            key: "parent".into(),
-            password: "p".into(),
-            shell: DEFAULT_SHELL.iter().map(|s| s.to_string()).collect(),
-            env: Vec::new(),
-            workdir: None,
-            provision: None,
-            secure_boot: false,
-            tpm: false,
-            bios: false,
-            nt5: false,
-            linux: false,
-            unsaved_env: Vec::new(),
-            unmade_workdir: false,
-            generalized: false,
-            pending: None,
-        }
-    }
 
     #[test]
     fn sysprep_reads_the_answer_file_a_generalize_step_writes() {

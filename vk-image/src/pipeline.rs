@@ -154,22 +154,21 @@ pub fn resolve_ref(
     image: &str,
 ) -> Result<ResolvedImage> {
     if let Some(r) = PipelineRef::parse(image)? {
-        return resolve_own(cfg, state_dir, job, &r);
+        return resolve_found(cfg, state_dir, &r, find(cfg, job, &r, None)?);
     }
     refuse_direct(cfg, job, image)?;
     crate::image::resolve_ref(cfg, state_dir, image)
 }
 
-/// The built image `r`, pulled with the job's token ([`pull_registry`]).
-fn resolve_own(
+/// The built image `r`, as `found` ([`find`]), pulled with the job's token.
+pub fn resolve_found(
     cfg: &Config,
     state_dir: &Path,
-    job: Option<&JobRegistry>,
     r: &PipelineRef,
+    found: Found,
 ) -> Result<ResolvedImage> {
-    let found = find(cfg, job, r)?;
     if found.capture.is_some() {
-        bail!("image {r} is a captured service, not supported here");
+        bail!("image {r}: a captured service only boots as a service of a job's compose file");
     }
     crate::registry::resolve_bundle(cfg, state_dir, &found.registry, &r.name, found.digest)
         .with_context(|| format!("image {r}"))
@@ -185,9 +184,15 @@ pub struct Found {
 }
 
 /// Find `r` in the job's pipeline, always by tag: reading a tag is what dates its last use.
-pub fn find(cfg: &Config, job: Option<&JobRegistry>, r: &PipelineRef) -> Result<Found> {
+/// With `pinned`, the digest an earlier call found, that one still.
+pub fn find(
+    cfg: &Config,
+    job: Option<&JobRegistry>,
+    r: &PipelineRef,
+    pinned: Option<&str>,
+) -> Result<Found> {
     let registry = pull_registry(cfg, job)?;
-    let digest = crate::registry::tag_digest_of(&registry, &r.name, &r.tag())
+    let tagged = crate::registry::tag_digest_of(&registry, &r.name, &r.tag())
         .with_context(|| format!("image {r}"))?
         .with_context(|| {
             let why =
@@ -197,6 +202,7 @@ pub fn find(cfg: &Config, job: Option<&JobRegistry>, r: &PipelineRef) -> Result<
                 None => why,
             }
         })?;
+    let digest = pinned.map_or(tagged, str::to_string);
     if let Some(want) = r.digest.as_ref().filter(|want| **want != digest) {
         bail!("image {r}: {} is {digest}, not {want}", r.tag());
     }
@@ -872,22 +878,39 @@ mod tests {
         assert_eq!(r.to_string(), format!("pipeline/runner:job-12@{digest}"));
 
         std::fs::remove_file(&base).unwrap();
-        let current = find(&c, Some(&own), &parsed("pipeline/runner")).unwrap();
-        assert_eq!(
-            (&current.digest, &current.capture),
-            (&digest, &Some(meta.clone()))
-        );
-        assert!(find(&c, Some(&own), &built).unwrap().capture.is_none());
-        let msg = refusal(resolve_ref(
-            &c,
-            &dir.join("state"),
-            Some(&own),
-            "pipeline/runner",
-        ));
-        assert!(msg.contains("captured service"), "{msg}");
+        let resolve = |image: &str, pinned| find(&c, Some(&own), &parsed(image), pinned);
+        for image in ["pipeline/runner", "pipeline/runner:job-12", &r.to_string()] {
+            let found = resolve(image, None).unwrap();
+            assert_eq!(
+                (&found.digest, found.capture.as_ref()),
+                (&digest, Some(&meta)),
+                "{image}"
+            );
+            let msg = refusal(resolve_ref(&c, &dir.join("state"), Some(&own), image));
+            assert!(msg.contains("a captured service only boots"), "{msg}");
+        }
+        assert!(resolve(&built.to_string(), None).unwrap().capture.is_none());
+        for (image, why) in [
+            ("pipeline/runner:job-13".to_string(), "rerun job 13"),
+            ("pipeline/other".to_string(), "not in this pipeline"),
+            (format!("pipeline/runner@{D}"), "not sha256:0123"),
+        ] {
+            let e = resolve(&image, None).err().unwrap();
+            assert!(format!("{e:#}").contains(why), "{image}: {e:#}");
+        }
+        let other = job(Some("ci-pipeline/gl/42/8"));
+        assert!(find(&c, Some(&other), &parsed("pipeline/runner"), None).is_err());
+        // Another job's capture takes `current`; a job that resolved it keeps the first.
+        std::fs::write(&base, vec![9u8; bytes.len()]).unwrap();
+        let newer = publish_disk("13").unwrap().digest.unwrap();
+        std::fs::remove_file(&base).unwrap();
+        let current = resolve("pipeline/runner", None).unwrap();
+        assert_eq!(current.digest, newer);
+        let kept = resolve("pipeline/runner", Some(&digest)).unwrap();
+        assert_eq!(kept.digest, digest);
         let pulled = dir.join("pulled");
         assert!(
-            crate::registry::try_pull_ext4(&current.registry, "runner", CURRENT, &pulled, "x")
+            crate::registry::try_pull_ext4(&current.registry, "runner", "job-12", &pulled, "x")
                 .unwrap()
                 .is_some()
         );
