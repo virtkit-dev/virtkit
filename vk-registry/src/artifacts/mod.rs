@@ -27,6 +27,11 @@ pub mod objects;
 pub(crate) mod pack;
 pub mod policy;
 pub mod quota;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a later change reads files through this module")
+)]
+pub mod rebuild;
 pub mod revoke;
 pub(crate) mod routes;
 pub mod shares;

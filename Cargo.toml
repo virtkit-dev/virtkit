@@ -183,6 +183,10 @@ bzip2 = "0.6"
 # does not decode: lzma-rust2 does, in pure Rust too. The decoder alone ("encoder" is for
 # tests).
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+# The engine that rebuilds the files vk-registry stores as folds. It must go on rebuilding the same
+# bytes for as long as a store holds its recipes, so it is pinned by commit. Without its default
+# features, it builds no C code.
+vk-bitfold = { git = "https://github.com/virtkit-dev/bitfold", rev = "c340cae60686a3ba18ff35bbb808522277615454", default-features = false }
 # tokio features are member-specific; only the version is pinned here.
 tokio = { version = "1" }
 # vk-gitlab notes SIGTERM and SIGINT the moment they arrive, beside tokio's own handling

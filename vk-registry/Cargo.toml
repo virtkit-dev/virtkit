@@ -53,6 +53,8 @@ vk-oidc = { path = "../vk-oidc" }
 futures.workspace = true
 redb.workspace = true
 rand.workspace = true
+# The engine that rebuilds a file from its fold, in a child process.
+vk-bitfold.workspace = true
 
 [dev-dependencies]
 # Hooks that replace a store's root between two of its steps.
@@ -63,6 +65,8 @@ tokio = { workspace = true, features = ["test-util"] }
 vk-testchild = { path = "../vk-testchild" }
 # The reference zstd codec, for test fixtures.
 zstd.workspace = true
+# Makes the gzip and ZIP files that the tests fold.
+flate2.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 rsalloc.workspace = true

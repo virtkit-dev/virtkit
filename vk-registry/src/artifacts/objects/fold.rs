@@ -94,6 +94,20 @@ pub fn recipe_blob(leaves: &[u64], recipe: &[u8]) -> Result<Vec<u8>> {
 /// and the engine's recipe. `leaves` are the leaf blobs of the span: the lengths must add up to
 /// the total size of these blobs. The returned lengths take no more memory than `blob`.
 pub fn parse_recipe<'b>(blob: &'b [u8], leaves: &[Chunk]) -> Result<(Vec<u64>, &'b [u8])> {
+    let (lengths, recipe) = split_recipe(blob)?;
+    let sum = lengths.iter().try_fold(0u64, |t, l| t.checked_add(*l));
+    let held = total(leaves)?;
+    ensure!(
+        sum == Some(held),
+        "the leaf lengths in a recipe blob do not add up to the {held} bytes of the \
+         span's leaf blobs"
+    );
+    Ok((lengths, recipe))
+}
+
+/// Like [`parse_recipe`], for a reader that does not know the span's leaf blobs, and so cannot
+/// check the lengths against them.
+pub(crate) fn split_recipe(blob: &[u8]) -> Result<(Vec<u64>, &[u8])> {
     ensure!(
         blob.len() as u64 <= MAX_RECIPE,
         "a recipe blob has {} bytes, over the limit of {MAX_RECIPE}",
@@ -108,14 +122,7 @@ pub fn parse_recipe<'b>(blob: &'b [u8], leaves: &[Chunk]) -> Result<(Vec<u64>, &
         .and_then(|n| rest.split_at_checked(n.checked_mul(8)?))
         .with_context(|| format!("a recipe blob is too short for {count} leaf lengths"))?;
     let (lengths, _) = lengths.as_chunks();
-    let lengths: Vec<u64> = lengths.iter().map(|l| u64::from_le_bytes(*l)).collect();
-    let sum = lengths.iter().try_fold(0u64, |t, l| t.checked_add(*l));
-    let held = total(leaves)?;
-    ensure!(
-        sum == Some(held),
-        "the leaf lengths in a recipe blob do not add up to the {held} bytes of the \
-         span's leaf blobs"
-    );
+    let lengths = lengths.iter().map(|l| u64::from_le_bytes(*l)).collect();
     Ok((lengths, recipe))
 }
 
@@ -139,12 +146,17 @@ pub struct Engine {
     pub version: u32,
 }
 
+/// The recipe version this release writes and reads. The linked engine must have the same recipe
+/// version: an engine with another version could not rebuild the files folded so far.
+const RECIPE_VERSION: u32 = 5;
+const _: () = assert!(RECIPE_VERSION == vk_bitfold::recipe::VERSION);
+
 impl Engine {
     /// The only engine and recipe version that [`Engine::known`] accepts.
     pub fn current() -> Engine {
         Engine {
             name: "bitfold".to_string(),
-            version: 5,
+            version: RECIPE_VERSION,
         }
     }
 

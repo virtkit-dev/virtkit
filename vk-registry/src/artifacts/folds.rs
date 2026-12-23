@@ -710,7 +710,7 @@ fn hexes_of(objects: &[objects::Object]) -> impl Iterator<Item = &str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
@@ -794,7 +794,11 @@ mod tests {
     }
 
     /// Store a file of `bytes` in chunks of `cut` bytes. No tag names the file.
-    fn store_cut(a: &Artifacts, bytes: &[u8], cut: usize) -> (FileInfo, objects::ObjectRef) {
+    pub(crate) fn store_cut(
+        a: &Artifacts,
+        bytes: &[u8],
+        cut: usize,
+    ) -> (FileInfo, objects::ObjectRef) {
         let put = |c: &[u8]| Chunk {
             digest: a.store.put_blob(c).unwrap(),
             size: c.len() as u64,
