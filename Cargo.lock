@@ -4098,6 +4098,7 @@ dependencies = [
  "serde",
  "serde_json",
  "vk-core",
+ "vk-fs",
  "vk-host",
 ]
 

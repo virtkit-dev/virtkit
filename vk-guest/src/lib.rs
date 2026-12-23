@@ -4,6 +4,7 @@
 //! the user's ssh-agent, filtered to chosen keys from `~/.ssh/config`, that a guest's ssh client
 //! reaches.
 
+pub mod hostfile;
 pub mod qga;
 pub mod relay;
 pub mod shexec;

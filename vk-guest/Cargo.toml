@@ -18,4 +18,5 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vk-core = { path = "../vk-core" }
+vk-fs = { path = "../vk-fs" }
 vk-host = { path = "../vk-host" }

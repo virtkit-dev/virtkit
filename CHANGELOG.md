@@ -17,6 +17,7 @@ All notable changes to virtkit will be documented in this file.
 - **Compose services can run `FROM iso:` bundles.** Any provisioning command must
   succeed as root before the service is ready.
 - **CI jobs can build Linux compose services from an ISO** with `FROM iso:`.
+- **`vk cp` copies files as root to and from Linux guests running vk-agent.**
 
 ### Fixed
 
@@ -32,6 +33,10 @@ All notable changes to virtkit will be documented in this file.
   signal kills the command. Guests need this release's agent.
 - **A Windows build, or a bundle VM or compose service that powers itself off, now fails**
   if the host cannot save the last disk writes, for example when its disk is full.
+- **`vk cp` refuses symlinks at the guest file's name in a host directory.**
+  A guest sharing that directory could otherwise overwrite another host file.
+- **`vk cp` removes or flags partial copies from a guest.** It tries to remove new
+  host files and reports any remaining partial file as incomplete.
 - **CI jobs now fail early when Windows services request settings they previously ignored**,
   such as `x-virtkit.reclaim` or `x-virtkit.nested`. Remove those settings.
 - Updated the packet parser behind VM networking for two flaws in functions vk does not call

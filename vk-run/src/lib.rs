@@ -23,6 +23,7 @@ pub mod diskagent;
 pub mod dockerhash;
 pub mod embed;
 pub mod ensure;
+pub mod guestcp;
 pub mod guesttrim;
 pub mod held;
 pub mod hostexec;
@@ -57,7 +58,7 @@ use vk_config::config;
 #[cfg(test)]
 use vk_config::registry_access;
 use vk_disk::{ext4, ext4_read, initramfs, qcow2, vmdk};
-use vk_guest::{qga, shexec, sshagent, sshconf, wineval, winexec};
+use vk_guest::{hostfile, qga, shexec, sshagent, sshconf, wineval, winexec};
 use vk_host::{
     blockrt, cachelock, consolelog, detach, exec, hostpolicy, prio, quiet, scratch, shell, spawn,
     statefile, task, term, termclean, vmmctl, wsl,

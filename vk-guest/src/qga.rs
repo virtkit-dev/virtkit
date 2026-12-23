@@ -947,7 +947,12 @@ mod tests {
             200_000
         );
         assert_eq!(
-            crate::winexec::copy_out(&relay, remote, &back).unwrap(),
+            crate::winexec::copy_out(
+                &relay,
+                remote,
+                &crate::hostfile::Destination::new(&back, "back")
+            )
+            .unwrap(),
             200_000
         );
         assert_eq!(std::fs::read(&back).unwrap(), bytes);

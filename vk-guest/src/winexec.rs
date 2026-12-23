@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::hostfile::Destination;
 use crate::qga::{AgentError, Client};
 
 /// Where `vk exec` leaves its batch files and logs in the guest: under SYSTEM's own temp
@@ -706,22 +707,23 @@ pub fn copy_in(socket: &Path, local: &Path, remote: &str) -> Result<u64> {
     Ok(copied)
 }
 
-/// Copy the guest file `remote` in the guest behind `socket` to the host file `local`.
-pub fn copy_out(socket: &Path, remote: &str, local: &Path) -> Result<u64> {
+/// Copy `remote` from the guest behind `socket` to `local`.
+pub fn copy_out(socket: &Path, remote: &str, local: &Destination) -> Result<u64> {
     let mut ga = Client::connect(socket, CONNECT_TIMEOUT)?;
     let handle = ga.file_open(remote, "rb").with_context(|| {
         format!("opening {remote} in the guest (the guest side must be a file's full path)")
     })?;
-    let read = std::fs::File::create(local)
-        .with_context(|| format!("creating {}", local.display()))
-        .and_then(|mut file| {
-            let mut copied = 0;
-            drain(&mut ga, handle, &mut file, &mut copied)
-                .with_context(|| format!("copying {remote} from the guest"))?;
-            Ok(copied)
-        });
-    ga.file_close(handle)?;
-    read
+    let read = local.create(0o666).and_then(|mut out| {
+        let mut copied = 0;
+        let read = drain(&mut ga, handle, &mut out.file, &mut copied)
+            .with_context(|| format!("copying {remote} from the guest"));
+        out.settle(read.map(|()| copied))
+    });
+    // A close error after losing the agent must not mask the copy error.
+    let closed = ga.file_close(handle);
+    let copied = read?;
+    closed?;
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -875,6 +877,50 @@ mod tests {
         let mut out = Vec::new();
         let code = follow(&mut ga, 1, "b", &mut out);
         (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_copy_out_writes_no_planted_link_and_leaves_no_partial_file() {
+        use crate::qga::testutil::{TempDir, fake_agent, synced};
+        let dir = TempDir::new("winexec-copy-out");
+        let socket = dir.0.join("qga.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // An agent that sends the start of a file, then fails.
+        std::thread::spawn(move || {
+            for port in listener.incoming() {
+                let reads = std::sync::atomic::AtomicU32::new(0);
+                fake_agent(port.unwrap(), move |request| {
+                    let reply = match request["execute"].as_str() {
+                        Some("guest-sync-delimited") => return synced(request),
+                        Some("guest-file-open") => serde_json::json!(1),
+                        Some("guest-file-read") => {
+                            if reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                                return b"{\"error\": {\"class\": \"GenericError\", \"desc\": \"no\"}}\n"
+                                    .to_vec();
+                            }
+                            let b64 = crate::sshagent::b64_encode(b"half");
+                            serde_json::json!({ "count": 4, "buf-b64": b64, "eof": false })
+                        }
+                        _ => serde_json::json!({}),
+                    };
+                    format!("{}\n", serde_json::json!({ "return": reply })).into_bytes()
+                });
+            }
+        });
+        let (shared, victim) = (dir.0.join("shared"), dir.0.join("victim"));
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(&victim, b"kept").unwrap();
+        let (to, out) = (Destination::new(&shared, "out"), shared.join("out"));
+        let copy = || format!("{:#}", copy_out(&socket, "C:/out", &to).unwrap_err());
+
+        assert!(copy().contains("copying C:/out from the guest"));
+        assert!(!out.exists());
+        std::os::unix::fs::symlink(&victim, &out).unwrap();
+        assert!(copy().contains("is a symbolic link"));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"kept");
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(&out, b"old").unwrap();
+        assert!(copy().contains("out is incomplete: "));
     }
 
     #[test]
