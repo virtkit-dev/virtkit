@@ -343,13 +343,6 @@ pub struct Exclusive {
     _file: LockFile,
 }
 
-/// Lock the entry whose sidecar is `lock` exclusively, without waiting. Returns `None` if held,
-/// unopenable or replaced. Unlike [`try_reclaim`], keeps new references blocked across steps.
-pub fn try_exclusive(lock: &Path) -> Option<Exclusive> {
-    let file = LockFile::new(open_lock(lock).ok()?);
-    lock_exclusive(&file, lock).then_some(Exclusive { _file: file })
-}
-
 /// Lock the entry whose sidecar is named `lock` in `dir` exclusively, without waiting and never
 /// through a symlink. `None` if held or replaced; one that cannot be opened or locked is an
 /// error. Unlike [`try_reclaim`], keeps new references blocked across steps.

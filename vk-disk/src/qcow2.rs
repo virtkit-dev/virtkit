@@ -284,6 +284,20 @@ impl Qcow2 {
 /// refcount metadata + a zeroed L1 table, laid out exactly like qemu-img's so libkrun and
 /// qemu-img both accept and grow it. The overlay's virtual size matches the backing's.
 pub fn create_overlay(path: &Path, backing: &Path) -> Result<()> {
+    write_overlay(path, backing, File::create)
+}
+
+/// [`create_overlay`] of a `path` that must not exist, a symlink included: nothing there is
+/// overwritten.
+pub fn create_new_overlay(path: &Path, backing: &Path) -> Result<()> {
+    write_overlay(path, backing, File::create_new)
+}
+
+fn write_overlay(
+    path: &Path,
+    backing: &Path,
+    create: impl FnOnce(PathBuf) -> std::io::Result<File>,
+) -> Result<()> {
     const CB: u32 = 16;
     const CS: u64 = 1 << CB; // 64 KiB cluster
     const L2_ENTRIES: u64 = CS / 8; // 8192 entries per L2 table
@@ -371,7 +385,7 @@ pub fn create_overlay(path: &Path, backing: &Path) -> Result<()> {
     wbe64(&mut buf, 0x08, name_off as u64); // backing_file_offset
     wbe32(&mut buf, 0x10, backing_name.len() as u32); // backing_file_size
 
-    let mut out = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut out = create(path.into()).with_context(|| format!("creating {}", path.display()))?;
     use std::io::Write;
     let mut write = |bytes: &[u8]| {
         out.write_all(bytes)
@@ -4050,6 +4064,24 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::metadata(path).unwrap();
         (m.blocks() * 512, m.blksize())
+    }
+
+    /// An overlay made where nothing is to be overwritten leaves what is there as it is, be it
+    /// through a link.
+    #[test]
+    fn a_new_overlay_overwrites_nothing() {
+        let dir = crate::testtmp::Scratch::dir("qcow2-new-overlay");
+        let (base, there, link) = (dir.join("base"), dir.join("there"), dir.join("link"));
+        std::fs::write(&base, vec![0; 1 << 16]).unwrap();
+        std::fs::write(&there, b"theirs").unwrap();
+        std::os::unix::fs::symlink(&there, &link).unwrap();
+        for taken in [&there, &link] {
+            assert!(create_new_overlay(taken, &base).is_err());
+        }
+        assert_eq!(std::fs::read(&there).unwrap(), b"theirs");
+        let new = dir.join("new");
+        create_new_overlay(&new, &base).unwrap();
+        assert_eq!(Qcow2::open(&new).unwrap().virtual_size(), 1 << 16);
     }
 
     /// Check that a sparse snapshot preserves offsets, unaligned reads and backing data.

@@ -274,16 +274,18 @@ refused, as a build drops its reference to the install under a layer it is publi
 remaining pulled layer reads, and what a process that is gone left half made and has not
 touched for as long. The sweep first locks every idle entry nobody references, and keeps the
 chain of every other one. If listing layers, settled bases or installs fails, the sweep warns
-and skips that cache. A dangling symlink can hide a layer on an unmounted disk. An empty
-mount point looks like an empty cache, so link to a directory inside the mount when storing
-part of the cache on another disk. A build references each entry before it reads it, waiting behind
-the sweep's lock, and fails with "gone from the Windows build cache; build again" when the
-sweep took it. The build holds its references until it finishes. A CI job holds its service's
-whole chain for the life of the job. A pull blocks chunk cleanup until it publishes its layer.
-`vk build` releases its references when the build ends; `vk run` holds those of the bundles it
-runs, from its start until their VMs end, if they stand on the cache of its own environment
-(`XDG_CACHE_HOME`). On a CI host, a bundle nobody runs cannot boot once
-the sweep has reclaimed its layers.
+and skips that cache. A dangling symlink can hide a layer on an unmounted disk. An empty mount
+point looks like an empty cache, so link to a directory inside the mount when storing part of
+the cache on another disk. Only `layers`, `winiso`, a directory in `winiso`, `registry`,
+`scopes` and a scope's own directory can be such links. A symlink in place of a layer or an
+install counts as a failure to list it. A build references each entry before it reads it,
+waiting behind the sweep's lock, and fails with "gone from the Windows build cache; build
+again" when the sweep took it. The build holds its references until it finishes. A CI job holds
+its service's whole chain for the life of the job. A pull blocks chunk cleanup until it
+publishes its layer. `vk build` releases its references when the build ends; `vk run` holds
+those of the bundles it runs, from its start until their VMs end, if they stand on the cache of
+its own environment (`XDG_CACHE_HOME`). On a CI host, a bundle nobody
+runs cannot boot once the sweep has reclaimed its layers.
 
 ## Tests
 

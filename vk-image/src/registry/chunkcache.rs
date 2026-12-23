@@ -408,4 +408,6 @@ pub(crate) mod hook {
     pub(crate) const SHARD_MADE: &str = "vk-image.chunk-shard-made";
     /// A chunk's staging file is made, empty yet.
     pub(crate) const STAGED: &str = "vk-image.chunk-staged";
+    /// A view is written, under another name yet. Run by the directory it goes in.
+    pub(crate) const VIEW_WRITTEN: &str = "vk-image.view-written";
 }

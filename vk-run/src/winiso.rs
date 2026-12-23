@@ -28,7 +28,7 @@
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::build::hex;
 use crate::qga::Client;
 use crate::vmm::Disk;
-use crate::wincache::{Discarded, Lookup, scratch_beside};
+use crate::wincache::{BUILT_DISK, Discarded, Lookup, Scratch, write_new};
 
 /// The image scheme of a Windows install stage.
 pub const SCHEME: &str = "winiso:";
@@ -398,20 +398,6 @@ const EDITIONS: [(&str, &str); 10] = [
 /// Only these editions, keyed by driver directory, use vk's paravirtual BIOS.
 /// Their UEFI support requires a CSM, which vk lacks.
 const BIOS_ONLY: [&str; 2] = [LEGACY_DIR, NT5_DIR];
-
-/// Publish the finished entry `tmp` as `dir`. When a concurrent build published the same key
-/// first, theirs stays and `tmp` goes: the key names the content, so either will do.
-pub fn publish(tmp: &Path, dir: &Path) -> Result<()> {
-    match std::fs::rename(tmp, dir) {
-        Ok(()) => Ok(()),
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) => {
-            // Only a duplicate is lost if this fails; the next build of the key clears it.
-            let _ = std::fs::remove_dir_all(tmp);
-            Ok(())
-        }
-        Err(e) => Err(e).with_context(|| format!("renaming {} into place", tmp.display())),
-    }
-}
 
 /// What a `FROM winiso:` stage installs.
 #[derive(Debug, Clone, PartialEq)]
@@ -876,16 +862,9 @@ pub fn read_base(dir: &Path, key: &str) -> Result<Option<Base>> {
 
 /// Write `record`, a base layer's `base.json`, into its unpublished directory `tmp`, readable
 /// by its owner only: it holds the Administrator password.
-fn write_base_record(tmp: &Path, record: &serde_json::Value) -> Result<()> {
-    let path = tmp.join("base.json");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    std::io::Write::write_all(&mut file, serde_json::to_string_pretty(record)?.as_bytes())?;
-    Ok(())
+fn write_base_record(tmp: &vk_fs::Dir, record: &serde_json::Value) -> Result<()> {
+    let record = serde_json::to_string_pretty(record)?;
+    crate::wincache::write_new(tmp, "base.json", 0o600, record.as_bytes())
 }
 
 /// The disk of the base layer `key` if `cache` holds it.
@@ -1126,12 +1105,13 @@ fn remote_base(rg: &crate::config::Registry, dir: &Path, key: &str) -> Lookup<Ba
 }
 
 /// Pull the base layer `key`, the build cache's manifest `digest`, into its directory under
-/// `cache`, with its record.
+/// `cache`, with its record. `refs` references the base.
 pub fn pull_base(
     rg: &crate::config::Registry,
     cache: &Path,
     key: &str,
     digest: &str,
+    refs: &crate::wincache::Refs,
 ) -> Result<()> {
     let dir = cache.join("settled").join(key);
     if dir.join("base.json").is_file() {
@@ -1140,7 +1120,7 @@ pub fn pull_base(
     let root = cache.parent().unwrap_or(cache);
     // Held until the base is published, so a sweep keeps the chunks its view reads.
     let chunks = crate::wincache::hold_chunks(root)?;
-    let tmp = scratch_beside(&dir)?;
+    let tmp = chunks.scratch(crate::wincache::SETTLED, key)?;
     let placed = (|| {
         let record =
             crate::wincache::pull(rg, &chunks, key, Some(digest), &tmp)?.with_context(|| {
@@ -1150,12 +1130,11 @@ pub fn pull_base(
                     &key[..12]
                 )
             })?;
-        write_base_record(&tmp, &record)?;
-        publish(&tmp, &dir)
+        write_base_record(tmp.dir(), &record)?;
+        chunks.publish(&tmp, refs)
     })();
     if placed.is_err() {
-        // Best effort: a sweep clears a leftover.
-        let _ = std::fs::remove_dir_all(&tmp);
+        tmp.remove();
     }
     placed
 }
@@ -1186,17 +1165,18 @@ fn make_base(
     refs.reference(&install_dir)?;
     if !install_dir.join("installed").exists() {
         let media = self::media(source, media, refs)?;
-        let tmp = scratch_beside(&install_dir)?;
-        let disk = tmp.join("disk.qcow2");
-        if let Err(e) = install(&tmp, &disk, &media, disk_size, cpus, mem) {
+        let scratch = refs.scratch(&install_dir)?;
+        if let Err(e) = install(&scratch, &media, disk_size, cpus, mem) {
             // Its logs stay for whoever reads the error; its disk is no use to them.
-            let _ = std::fs::remove_file(&disk);
+            let _ = scratch.dir().at(BUILT_DISK).unlink();
             return Err(e);
         }
-        let _ = std::fs::remove_dir_all(tmp.join("install"));
-        std::fs::write(tmp.join("installed"), "")?;
-        publish(&tmp, &install_dir)?;
+        // Best effort: what is left of it is only in the way.
+        let _ = scratch.remove_dir("install");
+        write_new(scratch.dir(), "installed", 0o666, b"")?;
+        scratch.publish()?;
     }
+
     // To tell it from an install made there once this attempt has let go of it.
     let installed = std::fs::File::open(&install_dir)
         .with_context(|| format!("opening {}", install_dir.display()))?;
@@ -1207,22 +1187,22 @@ fn make_base(
         return Err(e.context(format!("install {} cannot be used", &install_key[..12])));
     }
 
-    let tmp = scratch_beside(&dir)?;
-    let disk = tmp.join("disk.qcow2");
-    crate::qcow2::create_overlay(&disk, &installed_disk)?;
-    let password = match settle(&tmp, &disk, cpus, mem, source) {
+    let scratch = refs.scratch(&dir)?;
+    let disk = scratch.path().join(BUILT_DISK);
+    crate::qcow2::create_new_overlay(&disk, &installed_disk)?;
+    let password = match settle(&scratch, &disk, cpus, mem, source) {
         Ok(password) => password,
         Err(e) => {
             // Whatever failed, the next build installs again: a broken install is not reused,
             // and a transient failure costs one reinstall. The settle's logs stay. Best effort:
             // the overlay is unpublished scratch, and an install that stays is the sweep's.
-            let _ = std::fs::remove_file(&disk);
+            let _ = scratch.dir().at(BUILT_DISK).unlink();
             discard_install(root, &install_dir, &installed, refs);
             return Err(e);
         }
     };
     write_base_record(
-        &tmp,
+        scratch.dir(),
         &serde_json::json!({
             "password": password,
             "edition": source.edition,
@@ -1231,8 +1211,9 @@ fn make_base(
             "serial_rng_drivers": source.serial_rng_drivers.as_ref().map(|p| &p.sha256),
         }),
     )?;
-    let _ = std::fs::remove_dir_all(tmp.join("settle"));
-    publish(&tmp, &dir)?;
+    // Best effort, as above.
+    let _ = scratch.remove_dir("settle");
+    scratch.publish()?;
     // What is in place, which is another build's base if it placed one first: its disk was
     // given that build's password, not this one's.
     read_base(&dir, key)?.context("the base just placed has no record")
@@ -1349,20 +1330,24 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     let setup_cmd = source.setup_cmd();
     let media_sh = source.media_sh();
     let winpeshl = source.winpeshl();
-    let out = scratch_beside(&dir)?;
+    let scratch = refs.scratch(&dir)?;
+    let out = scratch.path();
     // Restrict access to the owner, as for `base.json`. The answer file can contain
     // a product key, including in boot.wim or as WINNT.SIF on Server 2003's install.iso.
-    std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+    scratch
+        .dir()
+        .chmod(0o700)
         .with_context(|| format!("restricting {}", out.display()))?;
-    let img = out.join(if source.nt5() {
+    let img = scratch.dir().at(if source.nt5() {
         "install.iso"
     } else if source.bios() {
         "answer.iso"
     } else {
         "media.img"
     });
-    let assets = out.join("assets");
-    std::fs::create_dir_all(&assets)?;
+    let assets = scratch.make_dir("assets")?;
+    let into = (scratch.dir().dir("assets".as_ref()))
+        .with_context(|| format!("opening {}", assets.display()))?;
     for (name, body) in [
         ("Dockerfile", source.dockerfile().as_str()),
         ("media.sh", media_sh.as_str()),
@@ -1377,7 +1362,7 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
         ("setup.cmd", setup_cmd.as_str()),
         ("winpeshl.ini", winpeshl.as_str()),
     ] {
-        std::fs::write(assets.join(name), body)?;
+        write_new(&into, name, 0o666, body.as_bytes())?;
     }
     eprintln!("virtkit: winiso: building the install medium (a Linux helper VM; several minutes)");
     let mut serial_rng = Vec::new();
@@ -1396,7 +1381,7 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
         .args(["-v", &volume(&source.iso.dir()?, "/in/iso:ro")?])
         .args(["-v", &volume(&source.drivers.dir()?, "/in/drivers:ro")?])
         .args(["-v", &volume(&assets, "/assets:ro")?])
-        .args(["-v", &volume(&out, "/out")?])
+        .args(["-v", &volume(out, "/out")?])
         .args(["--env", &format!("ISO={}", source.iso.file_name()?)])
         .args(["--env", &format!("DRIVERS={}", source.drivers.file_name()?)])
         .args(["--env", &format!("DRIVERDIR={}", source.driver_dir())])
@@ -1405,13 +1390,13 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
         .args(["--", "sh", "/assets/media.sh"])
         .status()
         .context("starting the media helper")?;
-    if !status.success() || !img.exists() {
+    if !status.success() || !img.exists()? {
         bail!("building the Windows install medium failed ({status})");
     }
     // The unused assets contain a plaintext copy of the answer file.
-    std::fs::remove_dir_all(&assets).with_context(|| format!("removing {}", assets.display()))?;
-    std::fs::write(out.join("complete"), "")?;
-    publish(&out, &dir)?;
+    scratch.remove_dir("assets")?;
+    write_new(scratch.dir(), "complete", 0o666, b"")?;
+    scratch.publish()?;
     built(&source.iso)
 }
 
@@ -1430,25 +1415,17 @@ fn volume(host: &Path, guest: &str) -> Result<String> {
     Ok(format!("{host}:{guest}"))
 }
 
-/// Install Windows from `media` onto a fresh `disk` of `disk_size` bytes, in `dir`.
-fn install(
-    dir: &Path,
-    disk: &Path,
-    media: &Medium,
-    disk_size: u64,
-    cpus: u32,
-    mem: &str,
-) -> Result<()> {
-    let work = dir.join("install");
-    std::fs::create_dir_all(&work)?;
-    let _ = std::fs::remove_file(disk);
-    crate::qcow2::Qcow2Writer::create(disk, disk_size, 0o644)?.finish()?;
-    let mut disks = vec![Disk::overlay(disk.to_path_buf())];
+/// Install Windows from `media` onto a fresh [`BUILT_DISK`] of `disk_size` bytes in `scratch`.
+fn install(scratch: &Scratch, media: &Medium, disk_size: u64, cpus: u32, mem: &str) -> Result<()> {
+    let work = scratch.make_dir("install")?;
+    let disk = scratch.path().join(BUILT_DISK);
+    crate::qcow2::Qcow2Writer::create(&disk, disk_size, 0o644)?.finish()?;
+    let mut disks = vec![Disk::overlay(disk.clone())];
     let bios_media = match media {
         Medium::Disk(media) => {
             // Setup writes to its medium; the cached one stays as built.
             let media_overlay = work.join("media.qcow2");
-            crate::qcow2::create_overlay(&media_overlay, media)?;
+            crate::qcow2::create_new_overlay(&media_overlay, media)?;
             disks.push(Disk::overlay(media_overlay));
             None
         }
@@ -1500,7 +1477,7 @@ fn install(
         if started.elapsed() > INSTALL_TIMEOUT {
             bail!("the Windows install did not finish within {INSTALL_TIMEOUT:?}");
         }
-        let written = disk_written(disk)?;
+        let written = disk_written(&disk)?;
         if setup_stalled(written, started.elapsed()) {
             bail!(
                 "Windows Setup wrote under {} MiB to the disk in {}: it waits at a prompt, \
@@ -1530,7 +1507,7 @@ fn install(
     }
     // WinPE can power off before its failure report reaches the console.
     // Checking disk usage also catches Setup exiting early.
-    if !setup_started(disk_written(disk)?) {
+    if !setup_started(disk_written(&disk)?) {
         if nt5 {
             bail!(
                 "Server 2003's Setup powered off with under {} MiB written to the disk: check \
@@ -1585,10 +1562,9 @@ fn says(console: &[u8], marker: &str) -> bool {
 
 /// Boot the installed `disk` until Windows has done its first-boot servicing, give the
 /// Administrator a random password, turn autologon off and power off. Returns the password.
-fn settle(dir: &Path, disk: &Path, cpus: u32, mem: &str, source: &Source) -> Result<String> {
+fn settle(scratch: &Scratch, disk: &Path, cpus: u32, mem: &str, source: &Source) -> Result<String> {
     let bios = source.bios();
-    let work = dir.join("settle");
-    std::fs::create_dir_all(&work)?;
+    let work = scratch.make_dir("settle")?;
     let password = random_password()?;
     // Only SYSTEM and administrators can read the password in the PowerShell script.
     // Server 2003 keeps it out of guest files. Any guest process can see the password
@@ -1899,14 +1875,14 @@ mod tests {
         let dir = root.join("settled").join("k");
         assert!(read_base(&dir, "k").unwrap().is_none());
         for password in ["first", "second"] {
-            let tmp = scratch_beside(&dir).unwrap();
-            write_base_record(&tmp, &serde_json::json!({ "password": password })).unwrap();
-            let mode = std::fs::metadata(tmp.join("base.json"))
+            let tmp = Scratch::beside(&dir).unwrap();
+            write_base_record(tmp.dir(), &serde_json::json!({ "password": password })).unwrap();
+            let mode = std::fs::metadata(tmp.path().join("base.json"))
                 .unwrap()
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
-            publish(&tmp, &dir).unwrap();
+            tmp.publish().unwrap();
             assert_eq!(read_base(&dir, "k").unwrap().unwrap().password, "first");
         }
         std::fs::write(dir.join("base.json"), "{}").unwrap();
@@ -2684,10 +2660,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("key");
         for content in ["first", "second"] {
-            let tmp = scratch_beside(&dir).unwrap();
-            std::fs::write(tmp.join("f"), content).unwrap();
-            publish(&tmp, &dir).unwrap();
-            assert!(!tmp.exists());
+            let tmp = Scratch::beside(&dir).unwrap();
+            std::fs::write(tmp.path().join("f"), content).unwrap();
+            tmp.publish().unwrap();
+            assert!(!tmp.path().exists());
         }
         assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "first");
         let _ = std::fs::remove_dir_all(&root);
@@ -3150,7 +3126,6 @@ mod tests {
     /// unless a layer stands on it. One whose disk could not be read stays.
     #[test]
     fn an_install_without_a_usable_disk_is_discarded() {
-        use crate::wincache::BUILT_DISK;
         let tmp = crate::testtmp::Scratch::dir("winiso-broken-install");
         let absent = |n: &str| Pinned {
             path: tmp.join(n),
@@ -3183,7 +3158,13 @@ mod tests {
             for dir in [&install, &layer] {
                 std::fs::create_dir_all(dir).unwrap();
             }
-            std::fs::write(install.join("installed"), b"").unwrap();
+            write_new(
+                &vk_fs::Dir::open(&install).unwrap(),
+                "installed",
+                0o666,
+                b"",
+            )
+            .unwrap();
             crate::qcow2::Qcow2Writer::create(&disk, 1 << 20, 0o644)
                 .and_then(|disk| disk.finish())
                 .unwrap();

@@ -51,7 +51,7 @@ use vk_registry::{TRANSPARENT_ZSTD_HEADER, zstd_chunk_frame, zstd_with_size};
 use vk_disk::vk_ro_img::{CDC_AVG, CDC_MIN};
 pub use vk_disk::vk_ro_img::{
     CDC_MAX, LazyChunk, VK_RO_IMG_CODEC_RAW, VK_RO_IMG_CODEC_ZSTD, VK_RO_IMG_EXT,
-    VK_RO_IMG_LAYOUT_STORE_ROOT, chunk_workers, write_vk_ro_img,
+    VK_RO_IMG_LAYOUT_STORE_ROOT, chunk_workers, vk_ro_img, write_vk_ro_img,
 };
 #[cfg(test)]
 use vk_disk::vk_ro_img::{VK_RO_IMG_LAYOUT_FLAT, VK_RO_IMG_MAGIC};
@@ -681,9 +681,9 @@ impl BuildLease {
 pub struct LazyView {
     /// The manifest digest of the bundle.
     pub digest: String,
-    /// `false` over a local store where no view of the bundle can be relied on: its chunks were
-    /// not leased — none was asked for, or it could not be had — so a gc of the store may break
-    /// the view, or it has zstd frames, of which none is written. Restore it in full instead.
+    /// `false` for a view over a local store whose chunks were not leased — none was asked for,
+    /// or it could not be had — which a gc of the store may break, and for an image of a local
+    /// store no view can read, which none is written of: read it in full instead.
     pub protected: bool,
 }
 
@@ -694,7 +694,7 @@ pub struct LazyView {
 /// only for the ranges a guest boot actually reads. Returns `None` if the tag is absent,
 /// exactly like `try_pull_ext4`. `meter`, when set, counts the chunks in as they land; a
 /// local store reads no chunk here, so it leaves the meter alone. A view over a local store
-/// adds its chunks to `lease`; without one, a bundle of zstd frames there is an error.
+/// adds its chunks to `lease`.
 pub fn try_pull_ext4_lazy(
     rg: &Registry,
     name: &str,
@@ -704,21 +704,70 @@ pub fn try_pull_ext4_lazy(
     meter: Option<&TransferMeter>,
     lease: Option<&BuildLease>,
 ) -> Result<Option<LazyView>> {
-    pull_lazy(rg, name, tag, dest, label, meter, lease, None)
+    pull_lazy(rg, name, tag, ViewTo::Path(dest), label, meter, lease)
 }
 
 /// [`try_pull_ext4_lazy`] into the chunk cache `cache`, whatever `dest` is beside: the view
-/// names it by its path. Over a local store, whose blobs a view reads in place, the chunks
-/// are not leased.
+/// names it by its path. `dest` must be free, in the directory it holds. Over a local store,
+/// whose blobs a view reads in place, the chunks are not leased.
 pub fn try_pull_ext4_lazy_into(
     rg: &Registry,
     name: &str,
     tag: &str,
-    dest: &Path,
+    dest: &Held,
     label: &str,
     cache: &ChunkCache,
 ) -> Result<Option<LazyView>> {
-    pull_lazy(rg, name, tag, dest, label, None, None, Some(cache))
+    let to = ViewTo::Held { dest, cache };
+    pull_lazy(rg, name, tag, to, label, None, None)
+}
+
+/// Where a lazy pull writes its view.
+#[derive(Clone, Copy)]
+enum ViewTo<'a> {
+    /// At a path, replacing what is there, over the chunk cache a restore there uses.
+    Path(&'a Path),
+    /// As a new file of a directory held, over `cache`.
+    Held {
+        dest: &'a Held,
+        cache: &'a ChunkCache,
+    },
+}
+
+impl ViewTo<'_> {
+    /// Write the view over `chunks`, found under `cache_dir`.
+    fn write(self, total_size: u64, cache_dir: &Path, chunks: &[LazyChunk]) -> Result<()> {
+        let layout = VK_RO_IMG_LAYOUT_STORE_ROOT;
+        match self {
+            ViewTo::Path(dest) => write_vk_ro_img(dest, total_size, layout, cache_dir, chunks),
+            ViewTo::Held { dest, .. } => {
+                let bytes = vk_ro_img(total_size, layout, cache_dir, chunks)?;
+                // Under another name first: a sweep of an earlier release reads a view in the
+                // making, and gives up on one cut short.
+                let mut tmp = dest.name().to_os_string();
+                tmp.push(".tmp");
+                let tmp = dest.dir().hold(&tmp);
+                (tmp.create_new(0o666))
+                    .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+                    .with_context(|| format!("writing {tmp}"))?;
+                #[cfg(test)]
+                dest.dir().hooks().fire(chunkcache::hook::VIEW_WRITTEN)?;
+                // The directory is this pull's own, so nothing is there. Not every filesystem can
+                // refuse to replace what is.
+                (tmp.rename(dest)).with_context(|| format!("placing {tmp} at {dest}"))
+            }
+        }
+    }
+
+    /// The chunk cache. Beside a path, the one the eager path uses (same staging-bundle path
+    /// shape, see `tier_above`), so a lazy and an eager restore of the same image share one
+    /// regardless of which ran first.
+    fn cache(self) -> Result<ChunkCache> {
+        match self {
+            ViewTo::Path(dest) => ChunkCache::create(tier_above(&staging_bundle(dest, ".vkpull-"))),
+            ViewTo::Held { cache, .. } => Ok(cache.clone()),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -726,11 +775,10 @@ fn pull_lazy(
     rg: &Registry,
     name: &str,
     tag: &str,
-    dest: &Path,
+    dest: ViewTo<'_>,
     label: &str,
     meter: Option<&TransferMeter>,
     lease: Option<&BuildLease>,
-    cache: Option<&ChunkCache>,
 ) -> Result<Option<LazyView>> {
     if let Some(root) = rg.local_root() {
         return local::try_pull_ext4_lazy(&root, name, tag, dest, lease);
@@ -743,7 +791,6 @@ fn pull_lazy(
         label,
         meter,
         &Arc::default(),
-        cache,
     ))?;
     Ok(digest.map(|digest| LazyView {
         digest,
@@ -787,11 +834,10 @@ async fn try_pull_ext4_lazy_async(
     rg: &Registry,
     name: &str,
     tag: &str,
-    dest: &Path,
+    dest: ViewTo<'_>,
     label: &str,
     meter: Option<&TransferMeter>,
     pool: &Arc<ChunkPool>,
-    cache: Option<&ChunkCache>,
 ) -> Result<Option<String>> {
     let (client, auth) = client(rg)?;
     // A digest (`sha256:…`) pins content a tag may since have moved off, as in `fetch_bundle`.
@@ -827,13 +873,7 @@ async fn try_pull_ext4_lazy_async(
         m.start(layers.iter().map(layer_size).sum());
     }
 
-    // Unless given one, the same shared local chunk cache the eager path uses (same
-    // staging-bundle path shape, see `tier_above`), so a lazy and an eager restore of the same
-    // image share one cache regardless of which ran first.
-    let cache = match cache {
-        Some(cache) => cache.clone(),
-        None => ChunkCache::create(tier_above(&staging_bundle(dest, ".vkpull-")))?,
-    };
+    let cache = dest.cache()?;
     // The one directory the chunks are found and published in: there even for an image with none.
     cache
         .dir()
@@ -879,13 +919,7 @@ async fn try_pull_ext4_lazy_async(
     .await?;
     chunks.sort_unstable_by_key(|c| c.offset);
 
-    write_vk_ro_img(
-        dest,
-        config.total_size,
-        VK_RO_IMG_LAYOUT_STORE_ROOT,
-        &cache.path(),
-        &chunks,
-    )?;
+    dest.write(config.total_size, &cache.path(), &chunks)?;
 
     crate::quiet::note!(
         "virtkit: registry: {label}: {} chunks ({counts}, lazy restore)",
@@ -4761,7 +4795,7 @@ mod local {
         root: &Path,
         name: &str,
         tag: &str,
-        dest: &Path,
+        dest: super::ViewTo<'_>,
         lease: Option<&super::BuildLease>,
     ) -> Result<Option<super::LazyView>> {
         let store = Store::new(root.to_path_buf())?;
@@ -4772,11 +4806,13 @@ mod local {
         let layers =
             chunk_layers(manifest.layers.clone()).with_context(|| format!("{name}@{digest}"))?;
         check_placed(&layers, config.total_size).with_context(|| format!("{name}@{digest}"))?;
-        // Pushed over HTTP as zstd frames: the store has each frame as a blob, perhaps
-        // compressed again, and a view would have the guest read those for the image's bytes.
+        // A chunk pushed as a zstd frame, and named by the frame's digest, is in the store as a
+        // blob that is the frame: a view would take it for the chunk's own bytes.
         if layers.iter().any(|l| l.media_type == CHUNK_MEDIA_TYPE) {
-            if lease.is_none() {
-                bail!("{name}@{digest} has compressed chunks, which cannot be read in place");
+            if let super::ViewTo::Held { dest, .. } = dest {
+                bail!(
+                    "{name}@{digest} was pushed with compressed chunks, which {dest} cannot read in place"
+                );
             }
             return Ok(Some(super::LazyView {
                 digest,
@@ -4801,13 +4837,7 @@ mod local {
             .map(|l| image::digest_hex(&l.digest))
             .collect::<Result<Vec<_>>>()?;
         let protected = lease.is_some_and(|l| l.add(&store, &lock, hexes));
-        write_vk_ro_img(
-            dest,
-            config.total_size,
-            VK_RO_IMG_LAYOUT_STORE_ROOT,
-            root,
-            &chunks,
-        )?;
+        dest.write(config.total_size, root, &chunks)?;
         Ok(Some(super::LazyView { digest, protected }))
     }
 
@@ -5392,7 +5422,7 @@ mod local {
             let lazy = dir.join("runner.vk_ro_img");
             let lease = super::super::BuildLease::default();
             let restore = || {
-                local::try_pull_ext4_lazy(&root, "img", "t1", &lazy, Some(&lease))
+                local::try_pull_ext4_lazy(&root, "img", "t1", ViewTo::Path(&lazy), Some(&lease))
                     .unwrap()
                     .expect("tag present")
                     .protected
@@ -5442,19 +5472,21 @@ mod local {
             local::push_ext4(&root, "img", "t1", &ext4, "generic").unwrap();
             let lazy = dir.join("runner.vk_ro_img");
             // Without a lease to add to, as a Windows layer pull asks: none is taken.
-            let unleased = local::try_pull_ext4_lazy(&root, "img", "t1", &lazy, None)
+            let unleased = local::try_pull_ext4_lazy(&root, "img", "t1", ViewTo::Path(&lazy), None)
                 .unwrap()
                 .expect("tag present");
             assert!(!unleased.protected);
             assert!(!root.join("leases").exists(), "no lease without a build's");
             let lease = super::super::BuildLease::default();
-            let view = local::try_pull_ext4_lazy(&root, "img", "t1", &lazy, Some(&lease))
-                .unwrap()
-                .expect("tag present");
+            let view =
+                local::try_pull_ext4_lazy(&root, "img", "t1", ViewTo::Path(&lazy), Some(&lease))
+                    .unwrap()
+                    .expect("tag present");
             assert!(view.digest.starts_with("sha256:"));
             assert!(view.protected, "a view over a local store is leased");
             // A second restore adds to the build's one lease.
-            local::try_pull_ext4_lazy(&root, "img", "t1", &lazy, Some(&lease)).unwrap();
+            local::try_pull_ext4_lazy(&root, "img", "t1", ViewTo::Path(&lazy), Some(&lease))
+                .unwrap();
             let leases: Vec<_> = std::fs::read_dir(root.join("leases"))
                 .unwrap()
                 .flatten()
@@ -8293,8 +8325,10 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A full local restore decodes a chunk named by its zstd frame, which the store may have
-    /// compressed again. A lazy restore leaves it to that one, and is refused without a lease.
+    /// A local restore of a chunk named by its frame's digest, as a push to a registry on that
+    /// store leaves it, decodes the frame, whether the store kept it as it was or compressed it
+    /// again. A lazy restore leaves it to that one, and a view that has to be read in place is
+    /// refused.
     #[test]
     fn a_local_restore_decodes_a_chunk_named_by_its_frame() {
         for again in [false, true] {
@@ -8347,11 +8381,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!lazy.protected && !view.exists());
-        let Err(err) = try_pull_ext4_lazy(&rg, "img", "t", &view, "img", None, None) else {
+        let held = Arc::new(Dir::open(&dir).unwrap());
+        let cache = ChunkCache::create(&dir.join("chunks")).unwrap();
+        let dest = held.hold("held.vk_ro_img".as_ref());
+        let Err(err) = try_pull_ext4_lazy_into(&rg, "img", "t", &dest, "img", &cache) else {
             panic!("a view of frames read in place");
         };
         assert!(format!("{err:#}").contains("compressed chunks"), "{err:#}");
-        assert!(!view.exists());
         let out = dir.join("out.raw");
         try_pull_ext4(&rg, "img", &lazy.digest, &out, "img")
             .unwrap()
@@ -9091,7 +9127,13 @@ mod tests {
                 if lazy {
                     let view = img.join("view.vk_ro_img");
                     block_on(try_pull_ext4_lazy_async(
-                        &rg, "img", "t", &view, "img", None, &pool, None,
+                        &rg,
+                        "img",
+                        "t",
+                        ViewTo::Path(&view),
+                        "img",
+                        None,
+                        &pool,
                     ))
                     .unwrap()
                     .unwrap();
@@ -9276,7 +9318,13 @@ mod tests {
                 if lazy {
                     let view = img.join(format!("{to}.vk_ro_img"));
                     block_on(try_pull_ext4_lazy_async(
-                        &rg, "img", "t", &view, "img", None, &pool, None,
+                        &rg,
+                        "img",
+                        "t",
+                        ViewTo::Path(&view),
+                        "img",
+                        None,
+                        &pool,
                     ))
                     .unwrap()
                     .unwrap();
@@ -9598,6 +9646,40 @@ mod tests {
         let err = format!("{:#}", block_on(pull).err().unwrap());
         assert!(err.contains("stopped here"), "{err}");
         assert!(!staged.exists());
+    }
+
+    /// A view pulled into a directory held is at its name only once whole, put there by a plain
+    /// rename, which every filesystem has.
+    #[test]
+    fn a_held_view_is_placed_whole() {
+        let dir = retry_tmpdir("view-placed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (at, tmp) = (dir.join("disk.vk_ro_img"), dir.join("disk.vk_ro_img.tmp"));
+        let hooks = vk_fs::Hooks::new();
+        let (placed, staged) = (at.clone(), tmp.clone());
+        hooks.on(chunkcache::hook::VIEW_WRITTEN, move || {
+            assert!(!placed.exists() && staged.exists());
+            Err(std::io::Error::other("stopped here"))
+        });
+        let held = std::sync::Arc::new(Dir::open(&dir).unwrap().with_hooks(hooks.clone()));
+        let (dest, cache) = (
+            held.hold("disk.vk_ro_img".as_ref()),
+            ChunkCache::create(&dir.join("tier")).unwrap(),
+        );
+        let write = || {
+            let (dest, cache) = (&dest, &cache);
+            ViewTo::Held { dest, cache }.write(0, &cache.path(), &[])
+        };
+        let err = write().unwrap_err();
+        assert!(format!("{err:#}").contains("stopped here"), "{err:#}");
+        assert!(!at.exists());
+        std::fs::remove_file(&tmp).unwrap();
+        hooks.clear(chunkcache::hook::VIEW_WRITTEN);
+        std::fs::write(&at, b"replaced").unwrap();
+        write().unwrap();
+        assert!(!tmp.exists());
+        assert!(std::fs::read(&at).unwrap().starts_with(b"VKROIMG"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An image of zeros has no chunk: its view needs the cache's directory all the same.

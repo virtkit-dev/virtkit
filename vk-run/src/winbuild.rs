@@ -294,7 +294,7 @@ fn ensure(
     let rg = registry.context("a layer pending from the registry with no registry")?;
     if pending.base {
         let winiso = cache.join("winiso");
-        crate::winiso::pull_base(rg, &winiso, &layer.key, &pending.digest)
+        crate::winiso::pull_base(rg, &winiso, &layer.key, &pending.digest, refs)
             .map_err(|e| e.context(PullFailed::new(&layer.key, "could not be pulled")))?;
         let base = crate::winiso::read_base(&winiso.join("settled").join(&layer.key), &layer.key)?
             .context("a pulled base without its record")?;
@@ -305,7 +305,7 @@ fn ensure(
     } else {
         let dir = cache.join("layers").join(&layer.key);
         if !dir.join("complete").exists()
-            && !pull_step(rg, cache, &layer.key, &pending.digest, &dir)?
+            && !pull_step(rg, cache, &layer.key, &pending.digest, refs)?
         {
             return Err(PullFailed::new(&layer.key, "could not be pulled").into());
         }
@@ -1016,7 +1016,7 @@ fn bundle_layer(
                 &layer.key[..12]
             ),
         }
-        && pull_step(rg, cache, &layer.key, &remote.digest, &step)?
+        && pull_step(rg, cache, &layer.key, &remote.digest, refs)?
     {
         crate::wincache::layer_disk(&step)
     } else {
@@ -1550,27 +1550,28 @@ fn step(
     } else {
         ensure(layer, steps.cache, steps.registry, steps.refs)?;
         clear_attempts(&steps.cache.join("layers"), &key);
-        let tmp = crate::wincache::scratch_beside(&dir)?;
-        let work = tmp.join("run");
-        std::fs::create_dir_all(&work)?;
-        let disk = tmp.join("disk.qcow2");
-        crate::qcow2::create_overlay(&disk, &layer.disk)?;
+        let scratch = steps.refs.scratch(&dir)?;
+        let work = scratch.make_dir("run")?;
+        let disk = scratch.path().join(crate::wincache::BUILT_DISK);
+        crate::qcow2::create_new_overlay(&disk, &layer.disk)?;
         let started = Instant::now();
         let evaluation = match make_step(layer, &work, &disk, steps, network, act) {
             Ok(evaluation) => evaluation,
             Err(e) => {
                 // The step's logs stay for whoever reads the error; its disk is no use to them.
-                let _ = std::fs::remove_file(&disk);
+                let _ = scratch.dir().at(crate::wincache::BUILT_DISK).unlink();
                 return Err(e.context(format!("the step's logs are in {}", work.display())));
             }
         };
         if let Some(evaluation) = evaluation {
-            std::fs::write(tmp.join(EVALUATION), serde_json::to_string(&evaluation)?)?;
+            let evaluation = serde_json::to_string(&evaluation)?;
+            crate::wincache::write_new(scratch.dir(), EVALUATION, 0o666, evaluation.as_bytes())?;
         }
-        let _ = std::fs::remove_dir_all(&work);
-        crate::wincache::write_password(&tmp, &layer.password)?;
-        std::fs::write(tmp.join("complete"), "")?;
-        crate::winiso::publish(&tmp, &dir)?;
+        // Best effort: what is left of it is only in the way.
+        let _ = scratch.remove_dir("run");
+        crate::wincache::write_password(scratch.dir(), &layer.password)?;
+        crate::wincache::write_new(scratch.dir(), "complete", 0o666, b"")?;
+        scratch.publish()?;
         eprintln!("virtkit:   done in {}s", started.elapsed().as_secs());
         // A disk built on this host, not pulled, is pushed. A concurrent build here that
         // placed its own first may push the same layer too, which is harmless.
@@ -1618,26 +1619,24 @@ fn step(
 /// Boot the cached `layer` without a network to query Windows' licensing and record the answer
 /// in its directory `dir`. Later builds reuse it: the answer is a date.
 fn evaluate_cached(layer: &Layer, dir: &Path, steps: &Steps) -> Result<()> {
-    let tmp = crate::wincache::scratch_beside(dir)?;
-    let work = tmp.join("run");
-    std::fs::create_dir_all(&work)?;
-    let disk = tmp.join("disk.qcow2");
-    crate::qcow2::create_overlay(&disk, &layer.disk)?;
+    let entry = vk_fs::Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    let scratch = steps.refs.scratch(dir)?;
+    let work = scratch.make_dir("run")?;
+    let disk = scratch.path().join(crate::wincache::BUILT_DISK);
+    crate::qcow2::create_new_overlay(&disk, &layer.disk)?;
     let evaluation = make_step(layer, &work, &disk, steps, false, |_, _, _| Ok(()));
     // Best effort: the next attempt at this key clears a leftover (see [`clear_attempts`]).
-    let _ = std::fs::remove_dir_all(&tmp);
+    scratch.remove();
     if let Some(evaluation) = evaluation? {
-        let file = dir.join(format!("{EVALUATION}.tmp-{}", std::process::id()));
-        std::fs::write(&file, serde_json::to_string(&evaluation)?)?;
-        std::fs::rename(&file, dir.join(EVALUATION))?;
+        let evaluation = serde_json::to_string(&evaluation)?;
+        crate::wincache::replace(&entry, EVALUATION, evaluation.as_bytes())?;
     }
     Ok(())
 }
 
 /// Remove what earlier attempts at the layer `key` left in `layers`: a failed step keeps its
-/// logs (see [`step`]), and a killed build its whole directory. An attempt whose process is
-/// still running is left alone; the new attempt replaces the logs of the others, however
-/// recent.
+/// logs (see [`step`]), and a killed build its whole directory. An attempt under way is left
+/// alone; the new attempt replaces the logs of the others, however recent.
 fn clear_attempts(layers: &Path, key: &str) {
     crate::wincache::clear_dead_scratch(
         layers,
@@ -1685,17 +1684,17 @@ fn remote_step(rg: &crate::config::Registry, key: &str) -> Lookup<Remote> {
     })
 }
 
-/// Pull layer `key`, the manifest `digest` in `rg`, into its directory `dir` under `cache`;
-/// false when the registry does not have it.
+/// Pull layer `key`, the manifest `digest` in `rg`, into its directory under `cache`; false
+/// when the registry does not have it. `refs` references the layer.
 fn pull_step(
     rg: &crate::config::Registry,
     cache: &Path,
     key: &str,
     digest: &str,
-    dir: &Path,
+    refs: &Refs,
 ) -> Result<bool> {
     let chunks = crate::wincache::hold_chunks(cache)?;
-    let tmp = crate::wincache::scratch_beside(dir)?;
+    let tmp = chunks.scratch(crate::wincache::LAYERS, key)?;
     let pulled = (|| -> Result<bool> {
         let Some(meta) = crate::wincache::pull(rg, &chunks, key, Some(digest), &tmp)? else {
             return Ok(false);
@@ -1709,15 +1708,15 @@ fn pull_step(
             return Ok(false);
         }
         if !meta["evaluation"].is_null() {
-            std::fs::write(tmp.join(EVALUATION), meta["evaluation"].to_string())?;
+            let evaluation = meta["evaluation"].to_string();
+            crate::wincache::write_new(tmp.dir(), EVALUATION, 0o666, evaluation.as_bytes())?;
         }
-        std::fs::write(tmp.join("complete"), "")?;
-        crate::winiso::publish(&tmp, dir)?;
+        crate::wincache::write_new(tmp.dir(), "complete", 0o666, b"")?;
+        chunks.publish(&tmp, refs)?;
         Ok(true)
     })();
     if !matches!(pulled, Ok(true)) {
-        // Best effort: a sweep clears a leftover.
-        let _ = std::fs::remove_dir_all(&tmp);
+        tmp.remove();
     }
     Ok(pulled.unwrap_or_else(|e| {
         eprintln!(
@@ -2475,7 +2474,7 @@ mod tests {
         let live = format!("k.tmp-{}", std::process::id());
         for dir in [
             "k.tmp-999999999",
-            "k.tmp-999999999.0",
+            "k.tmp-999999999.7",
             live.as_str(),
             "other.tmp-999999999",
             "k",
@@ -3035,7 +3034,7 @@ mod tests {
         let dir = cache.join("layers").join(&key);
         let remote = remote_step(&rg, &key).found().unwrap();
         assert_eq!(remote.password, "the install's");
-        assert!(pull_step(&rg, &cache, &key, &remote.digest, &dir).unwrap());
+        assert!(pull_step(&rg, &cache, &key, &remote.digest, &Refs::default()).unwrap());
         assert_eq!(
             crate::wincache::password(&dir).unwrap().as_deref(),
             Some("the install's")
@@ -3058,7 +3057,7 @@ mod tests {
                 &cache,
                 &absent,
                 &format!("sha256:{}", "0".repeat(64)),
-                &cache.join("layers").join(&absent)
+                &Refs::default()
             )
             .unwrap()
         );
@@ -3138,7 +3137,7 @@ mod tests {
         let here = cache.join("layers").join(&local);
         std::fs::create_dir_all(&here).unwrap();
         std::fs::write(here.join("complete"), "").unwrap();
-        crate::wincache::write_password(&here, "this host's").unwrap();
+        crate::wincache::write_password(&vk_fs::Dir::open(&here).unwrap(), "this host's").unwrap();
         let raw = root.join("local.raw");
         std::fs::write(&raw, vec![9u8; 4 << 20]).unwrap();
         crate::qcow2::create_overlay(&here.join(crate::wincache::BUILT_DISK), &raw).unwrap();

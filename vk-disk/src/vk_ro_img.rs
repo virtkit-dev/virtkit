@@ -57,10 +57,26 @@ pub fn write_vk_ro_img(
     cache_dir: &Path,
     chunks: &[LazyChunk],
 ) -> Result<()> {
+    let buf = vk_ro_img(total_size, layout, cache_dir, chunks)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    let tmp = dest.with_extension(format!("{VK_RO_IMG_EXT}.tmp"));
+    std::fs::write(&tmp, &buf).with_context(|| format!("writing {}", tmp.display()))?;
+    let _ = std::fs::remove_file(dest);
+    std::fs::rename(&tmp, dest)
+        .with_context(|| format!("placing {} at {}", tmp.display(), dest.display()))?;
+    Ok(())
+}
+
+/// The bytes of the manifest [`write_vk_ro_img`] writes.
+pub fn vk_ro_img(
+    total_size: u64,
+    layout: u8,
+    cache_dir: &Path,
+    chunks: &[LazyChunk],
+) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(64 + chunks.len() * 45);
     buf.extend_from_slice(VK_RO_IMG_MAGIC);
     buf.extend_from_slice(&total_size.to_le_bytes());
@@ -80,12 +96,7 @@ pub fn write_vk_ro_img(
         buf.push(c.codec);
         buf.extend_from_slice(&c.digest);
     }
-    let tmp = dest.with_extension(format!("{VK_RO_IMG_EXT}.tmp"));
-    std::fs::write(&tmp, &buf).with_context(|| format!("writing {}", tmp.display()))?;
-    let _ = std::fs::remove_file(dest);
-    std::fs::rename(&tmp, dest)
-        .with_context(|| format!("placing {} at {}", tmp.display(), dest.display()))?;
-    Ok(())
+    Ok(buf)
 }
 
 /// Cap each host-side chunk decode or encode pool to limit CPU contention with other
