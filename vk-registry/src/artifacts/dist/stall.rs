@@ -23,7 +23,8 @@ pub struct Pace {
 }
 
 /// Guard registry writes against stalls only while a capability or `/public/` download
-/// holds body slots. Other registry responses have no minimum transfer rate.
+/// holds body slots, or while a job or a maintenance key reads a rebuilt copy. Other registry
+/// responses have no minimum transfer rate.
 #[derive(Clone, Debug, Default)]
 pub struct Watch(Arc<AtomicUsize>);
 

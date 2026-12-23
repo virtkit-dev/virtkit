@@ -43,9 +43,11 @@ const MAX_SAID: usize = 2048;
 
 const NOT_STARTED: &str = "cannot start a process to rebuild a file";
 
-/// What a child may use.
+/// What a rebuild may use, and what each of its children may use.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
+    /// Elapsed time for the whole file, including the work of the registry and of every child.
+    pub(crate) wall: Duration,
     /// CPU time of one child, in seconds.
     pub(crate) cpu: u64,
     /// Address space of one child, in bytes. Like [`MAX_PLAIN`], this limit may only grow.
@@ -56,6 +58,7 @@ impl Default for Limits {
     /// The limits of a rebuild whose caller does not choose other limits.
     fn default() -> Self {
         Limits {
+            wall: Duration::from_secs(600),
             cpu: 600,
             memory: 4 << 30,
         }
@@ -662,7 +665,17 @@ pub(crate) mod tests {
         let mut socket = unsafe { std::fs::File::from_raw_fd(0) };
         let mut asked = Vec::new();
         let mut read = || socket.read_to_end(&mut asked).unwrap();
-        match mode.to_str().unwrap() {
+        // `gated:PATH` does nothing until PATH is there, then rebuilds.
+        let mode = match mode.to_str().unwrap().split_once(':') {
+            Some(("gated", gate)) => {
+                while !std::path::Path::new(gate).exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                "rebuild".into()
+            }
+            _ => mode.into_string().unwrap(),
+        };
+        match mode.as_str() {
             "rebuild" => {
                 std::mem::forget(socket);
                 std::process::exit(match serve() == ExitCode::SUCCESS {
@@ -752,6 +765,7 @@ pub(crate) mod tests {
     }
 
     const LIMITS: Limits = Limits {
+        wall: LONG,
         cpu: 33,
         memory: 3 << 30,
     };

@@ -5713,7 +5713,7 @@ async fn serve_refusing(
             );
             // Beneath TLS, so its records, alerts and shutdown are guarded too.
             match served.surface {
-                // Guard writes only while a capability or /public download holds slots.
+                // Guard writes only while a download holds the watch: see `Watch`.
                 Surface::Registry => {
                     let watch = artifacts::dist::stall::Watch::default();
                     let stream =
@@ -8963,7 +8963,8 @@ pub fn system_unit(facts: &UnitFacts, account: &str, exe: &Path) -> Result<Strin
         .parent()
         .with_context(|| format!("the binary {} has no directory", exe.display()))?;
     // `OOMPolicy=continue`: when memory runs out and the kernel kills a process that rebuilds a
-    // file, only that rebuild fails. By default, systemd would stop the whole service.
+    // file, only the requests that wait for that file fail. By default, systemd would stop the
+    // whole service.
     // The artifact store is never inside the image store, so it needs a grant of its own.
     let artifacts = match artifacts {
         Some(a) => format!("ReadWritePaths={}\n", unit_path("the artifact store", a)?),

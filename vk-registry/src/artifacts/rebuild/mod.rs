@@ -1,6 +1,8 @@
 //! Rebuilds a file from its fold ([`super::objects::fold`]). Once gc has freed the file's chunks,
 //! this is the only way to get the file back.
 
+pub(crate) mod body;
+pub(crate) mod copies;
 pub mod worker;
 
 use std::fs::File;
@@ -14,6 +16,11 @@ use super::objects::Chunk;
 use super::objects::fold::{self, Fold, MAX_LEAF_BLOB, MAX_RECIPE, Span};
 use crate::{Store, digest_hex};
 use worker::{Limits, Program, Until};
+
+/// What a reader is told when a file is not rebuilt for now. `BUSY`: there is no turn or no room.
+/// `CHANGED`: the way the store holds the file changed meanwhile.
+pub(super) const BUSY: &str = "no capacity to rebuild this file now: try again";
+pub(super) const CHANGED: &str = "this file is temporarily unavailable: try again";
 
 /// Rebuild the whole file of `fold` into `to`, and check that the result is that file. `to` must be
 /// empty, and nothing else may use it. The digest of every blob is checked, and a child process
@@ -184,7 +191,10 @@ fn unnamed(dir: &std::sync::Arc<vk_fs::Dir>) -> Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+mod reads;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use std::io::Write;
 
     use vk_bitfold::{Formats, Outcome};
@@ -197,7 +207,7 @@ mod tests {
     use super::*;
 
     /// `len` bytes of words, which compress well. The same `seed` always gives the same bytes.
-    fn words(seed: u64, len: usize) -> Vec<u8> {
+    pub(super) fn words(seed: u64, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len + 16);
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         while out.len() < len {
@@ -210,14 +220,14 @@ mod tests {
         out
     }
 
-    fn gzip(content: &[u8]) -> Vec<u8> {
+    pub(super) fn gzip(content: &[u8]) -> Vec<u8> {
         let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
         w.write_all(content).unwrap();
         w.finish().unwrap()
     }
 
     /// A ZIP of `files`, each deflated.
-    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let (mut out, mut directory) = (Vec::new(), Vec::new());
         for (name, content) in files {
             let mut w = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
@@ -254,7 +264,7 @@ mod tests {
 
     /// Fold `bytes`, a ZIP or a gzip file, with the engine itself, and return the folded span. The
     /// recipe and the leaves are stored through `change`, the leaves in blobs of `cut` bytes.
-    fn span_of(change: &mut FoldChange<'_>, bytes: &[u8], cut: usize) -> Span {
+    pub(super) fn span_of(change: &mut FoldChange<'_>, bytes: &[u8], cut: usize) -> Span {
         let limits = vk_bitfold::Limits {
             formats: Formats {
                 gzip: true,

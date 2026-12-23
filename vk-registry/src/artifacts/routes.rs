@@ -18,12 +18,15 @@ use super::bases::{ChunkSet, MAX_BASE_CHUNKS, MAX_BASES};
 use super::batch::{MAX_OPS, Op, Outcome, Refused as BatchRefused, Writer};
 use super::capabilities;
 use super::dirs::{Directory, Resolved, Walk, names};
+use super::dist::{Client, Peer, unavailable};
 use super::exports;
 use super::files::{MAX_CHUNK, Refused, Staging};
 use super::objects::{Chunk, Entry, Kind};
 use super::pack;
+use super::rebuild::body::{FileReader, Opened, Waiting, Wanted};
+use super::rebuild::copies::Asker;
 use super::shares::{self, Lent};
-use super::uploads;
+use super::{rebuild, uploads};
 use crate::{Body, body_of, digest_hex, error_response};
 
 pub const PREFIX: &str = "/artifacts/";
@@ -208,6 +211,7 @@ pub(crate) async fn route(
     let dirs: Vec<_> = token.map(|c| c.dirs.clone()).unwrap_or_default();
     let images = (token.and_then(|c| c.images.clone())).map(|p| (Arc::clone(store), p));
     let method = req.method().clone();
+    let peer = Peer::of(&req);
     if path == REVOKE_PATH {
         return Ok(denied("only a maintenance key revokes a file"));
     }
@@ -459,10 +463,7 @@ pub(crate) async fn route(
             }));
         };
         let head = method == Method::HEAD;
-        return blocking(&artifacts, "reading an artifact path", move |a| {
-            read(a, &within, head)
-        })
-        .await;
+        return read_path(artifacts, within, head, peer).await;
     }
     Ok(not_found())
 }
@@ -490,6 +491,7 @@ pub(crate) async fn maintain(
         return Ok(not_found());
     };
     let method = req.method().clone();
+    let peer = Peer::of(&req);
     if path == REVOKE_PATH {
         if method != Method::POST {
             return Ok(not_allowed());
@@ -533,10 +535,7 @@ pub(crate) async fn maintain(
         all: true,
     };
     let head = method == Method::HEAD;
-    blocking(&artifacts, "reading an artifact path", move |a| {
-        read(a, &within, head)
-    })
-    .await
+    read_path(artifacts, within, head, peer).await
 }
 
 /// The route a maintenance key revokes a file by.
@@ -1601,14 +1600,91 @@ fn base_sets(
     Ok(Ok(sets))
 }
 
-fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body>> {
+/// The answer to `peer`, a job or a maintenance key, that reads `within`. With `head`, only the
+/// head of the answer.
+async fn read_path(
+    artifacts: Arc<Artifacts>,
+    within: Within,
+    head: bool,
+    peer: Peer,
+) -> Result<Response<Body>> {
+    let reader = peer.clone();
+    let read = blocking(&artifacts, "reading an artifact path", move |a| {
+        read(a, &within, head, &reader)
+    })
+    .await?;
+    read.answer(&peer).await
+}
+
+/// What a read resolved to.
+enum Resolution {
+    Answer(Response<Body>),
+    /// A file being rebuilt, and the head of the answer that will send it.
+    Waiting(hyper::http::response::Builder, Waiting),
+}
+
+impl Resolution {
+    /// The answer. If the file is being rebuilt, wait for it first.
+    async fn answer(self, peer: &Peer) -> Result<Response<Body>> {
+        let (head, waiting) = match self {
+            Resolution::Answer(answer) => return Ok(answer),
+            Resolution::Waiting(head, waiting) => (head, waiting),
+        };
+        match waiting.reader().await {
+            Ok(reader) => Ok(head.body(body_for(peer, reader))?),
+            Err(why) => not_rebuilt(why),
+        }
+    }
+}
+
+/// The body that sends `reader` to `peer`. A rebuilt copy takes room that other jobs may wait for,
+/// so the peer has to keep the minimum pace while it reads one.
+fn body_for(peer: &Peer, reader: FileReader) -> Body {
+    let reader = match reader.is_copy() {
+        true => reader.holding(peer.watched()),
+        false => reader,
+    };
+    crate::stream_body(reader, "an artifact file")
+}
+
+/// The answer when a file had to be rebuilt and there is no copy to send.
+fn not_rebuilt(why: rebuild::copies::Refused) -> Result<Response<Body>> {
+    use rebuild::copies::Refused;
+    match why {
+        Refused::Unpaid | Refused::Busy => Ok(unavailable(rebuild::BUSY)),
+        Refused::Changed => Ok(unavailable(rebuild::CHANGED)),
+        Refused::TooLarge(why) => {
+            eprintln!("vk-registry: artifacts: {why}");
+            Ok(error_response(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "FULL",
+                &why,
+            ))
+        }
+        Refused::Revoked => Ok(revoked()),
+        Refused::Failed(why) => Err(anyhow::anyhow!("{why}")),
+    }
+}
+
+/// The answer for a revoked file. It is marked `no-cache`, as the file was, so that no cache goes
+/// on serving the file, nor this answer.
+fn revoked() -> Response<Body> {
+    let mut gone = error_response(StatusCode::GONE, "REVOKED", "this file is revoked");
+    gone.headers_mut().insert(
+        CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-cache"),
+    );
+    gone
+}
+
+fn read(a: &Arc<Artifacts>, within: &Within, head: bool, peer: &Peer) -> Result<Resolution> {
     // Resolved under the store lock shared, and a file's chunks leased before it is let go:
     // a gc that replaces or expires the tree meanwhile leaves the stream its chunks.
     let shared = a.store.lock_shared()?;
     let (record_digest, resolved) = match locate(a, within)? {
         Ok(Some((record, resolved))) => (record, resolved),
-        Ok(None) => return Ok(not_found()),
-        Err(refused) => return Ok(refused),
+        Ok(None) => return Ok(Resolution::Answer(not_found())),
+        Err(refused) => return Ok(Resolution::Answer(refused)),
     };
     match resolved {
         Resolved::Dir(tree) => {
@@ -1642,37 +1718,34 @@ fn read(a: &Arc<Artifacts>, within: &Within, head: bool) -> Result<Response<Body
             // Of the listing as served: its record, and which entries are revoked, change
             // with no change of its tree.
             let etag = format!("\"sha256:{}\"", crate::sha256_hex_raw(&listing));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/json")
-                .header(ETAG, etag)
-                .header(CACHE_CONTROL, "no-cache")
-                .header("x-content-type-options", "nosniff")
-                .header(RECORD_HEADER, &record_digest)
-                .body(body_of(Bytes::from(listing)))?)
+            Ok(Resolution::Answer(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ETAG, etag)
+                    .header(CACHE_CONTROL, "no-cache")
+                    .header("x-content-type-options", "nosniff")
+                    .header(RECORD_HEADER, &record_digest)
+                    .body(body_of(Bytes::from(listing)))?,
+            ))
         }
-        Resolved::File(entry) => serve_file(a, shared, &entry, head, Some(&record_digest)),
+        Resolved::File(entry) => serve_file(a, shared, &entry, head, peer, Some(&record_digest)),
     }
 }
 
-/// The file `entry` names, or its head alone, read under `shared`, the store lock shared it
-/// was resolved under; `record` is the directory record it was read from, when the reader is
-/// told.
+/// The file that `entry` names, or only the head of the answer with `head`, for `peer`.
+/// `shared` is the shared store lock under which `entry` was resolved. `record` is the directory
+/// record that the file was read from, if the reader is told.
 fn serve_file(
     a: &Arc<Artifacts>,
     shared: crate::LockGuard,
     entry: &Entry,
     head: bool,
+    peer: &Peer,
     record: Option<&str>,
-) -> Result<Response<Body>> {
+) -> Result<Resolution> {
     let Some((info, chunks)) = a.readable_file(&entry.object)? else {
-        // Revalidated like the file it replaces, so no cache keeps serving either.
-        let mut gone = error_response(StatusCode::GONE, "REVOKED", "this file is revoked");
-        gone.headers_mut().insert(
-            CACHE_CONTROL,
-            hyper::header::HeaderValue::from_static("no-cache"),
-        );
-        return Ok(gone);
+        return Ok(Resolution::Answer(revoked()));
     };
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -1687,11 +1760,26 @@ fn serve_file(
         builder = builder.header(RECORD_HEADER, record);
     }
     if head {
-        return Ok(builder.body(body_of(Bytes::new()))?);
+        return Ok(Resolution::Answer(builder.body(body_of(Bytes::new()))?));
     }
-    let reader = ChunkReader::open_range(a, &shared, chunks, 0, info.size)?;
-    drop(shared);
-    Ok(builder.body(crate::stream_body(reader, "an artifact file"))?)
+    let wanted = Wanted {
+        object: &entry.object,
+        info: &info,
+        chunks,
+        start: 0,
+        len: info.size,
+    };
+    let by = Asker {
+        client: peer.client.map(|Client(ip)| ip),
+        job: true,
+    };
+    // A job takes no body slots. Only the limits on rebuilds apply to it.
+    let opened = rebuild::body::open(a, &shared, wanted, by, &|_| Some(Arc::new(())))?;
+    Ok(match opened {
+        Opened::Ready(reader) => Resolution::Answer(builder.body(body_for(peer, reader))?),
+        Opened::Waiting(waiting) => Resolution::Waiting(builder, waiting),
+        Opened::Refused(why) => Resolution::Answer(not_rebuilt(why)?),
+    })
 }
 
 /// A file's bytes, read a chunk at a time from the store at `artifacts`, its chunks leased
@@ -1709,8 +1797,6 @@ pub(crate) struct ChunkReader {
     /// Bytes still to hand out.
     left: u64,
     _lease: crate::Lease,
-    /// Whatever else must live as long as the body, such as the slots it was admitted on.
-    _held: Option<Box<dyn Send + Sync>>,
 }
 
 impl ChunkReader {
@@ -1723,32 +1809,21 @@ impl ChunkReader {
         chunks: Vec<Chunk>,
     ) -> Result<Self> {
         let size = chunks.iter().map(|c| c.size).sum();
-        Self::open_range(artifacts, held, chunks, 0, size)
+        Self::open_range(artifacts, held, &chunks, 0, size)?
+            .map_err(|gone| anyhow::anyhow!("the chunk sha256:{gone} is missing"))
     }
 
-    /// Read `len` bytes from offset `start`. For a nonempty range, lease only the
-    /// chunks it spans under the shared store lock `held`.
+    /// Read `len` bytes from offset `start`. For a nonempty range, lease only the chunks it spans,
+    /// under the shared store lock `held`. If one of these chunks is missing, return its digest in
+    /// hex instead of a reader.
     pub(crate) fn open_range(
         artifacts: &Arc<Artifacts>,
         held: &crate::LockGuard,
-        chunks: Vec<Chunk>,
+        chunks: &[Chunk],
         start: u64,
         len: u64,
-    ) -> Result<Self> {
-        let end = start.saturating_add(len);
-        let mut at = 0u64;
-        let mut skip = 0;
-        let mut touched = VecDeque::new();
-        for c in chunks {
-            let next = at.saturating_add(c.size);
-            if next > start && at < end {
-                if touched.is_empty() {
-                    skip = start - at;
-                }
-                touched.push_back(c);
-            }
-            at = next;
-        }
+    ) -> Result<std::result::Result<Self, String>> {
+        let (touched, from) = rebuild::body::touched(chunks, start, len);
         let hexes: Vec<&str> = touched
             .iter()
             .map(|c| digest_hex(&c.digest).context("a chunk's digest"))
@@ -1757,25 +1832,18 @@ impl ChunkReader {
             .iter()
             .find(|h| artifacts.store.find_blob(h).is_none())
         {
-            anyhow::bail!("the chunk sha256:{gone} of a published file is missing");
+            return Ok(Err(gone.to_string()));
         }
         let mut lease = artifacts.store.lease(held)?;
         lease.add(held, hexes)?;
-        Ok(ChunkReader {
+        Ok(Ok(ChunkReader {
             artifacts: Arc::clone(artifacts),
-            chunks: touched,
+            chunks: touched.iter().cloned().collect(),
             current: None,
-            skip,
+            skip: if touched.is_empty() { 0 } else { start - from },
             left: len,
             _lease: lease,
-            _held: None,
-        })
-    }
-
-    /// Keep `held` alive until the reader is dropped.
-    pub(crate) fn holding(mut self, held: impl Send + Sync + 'static) -> Self {
-        self._held = Some(Box::new(held));
-        self
+        }))
     }
 
     /// Open the next chunk's blob, positioned past the bytes to skip.
@@ -2000,7 +2068,9 @@ mod tests {
         let size = bytes.len() as u64;
         let mut tail = {
             let shared = a.store.lock_shared().unwrap();
-            ChunkReader::open_range(&a, &shared, chunks.clone(), size - 2, 2).unwrap()
+            ChunkReader::open_range(&a, &shared, &chunks, size - 2, 2)
+                .unwrap()
+                .unwrap()
         };
         // The tree goes, and everything idles past the grace.
         commit(Vec::new());
@@ -2075,8 +2145,9 @@ mod tests {
             (0, 12, [true, true, true]),
         ] {
             let shared = a.store.lock_shared().unwrap();
-            let mut reader =
-                ChunkReader::open_range(&a, &shared, chunks.clone(), start, len).unwrap();
+            let mut reader = ChunkReader::open_range(&a, &shared, &chunks, start, len)
+                .unwrap()
+                .unwrap();
             drop(shared);
             assert_eq!(leased(&a, &chunks), held, "{start}+{len}");
             let mut got = Vec::new();

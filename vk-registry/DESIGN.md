@@ -1431,8 +1431,6 @@ file counts in each repository that names the file, and not again under `folds`.
 
 ### Rebuilding a folded file
 
-No request rebuilds a file yet.
-
 A file is always rebuilt whole. The registry reads every blob of the fold and checks its size and
 digest. It copies the raw spans, and the engine rebuilds the folded ones. The registry then checks
 the size and sha256 of each folded span, and of the whole file.
@@ -1461,8 +1459,9 @@ socket, and sends the rebuilt bytes back through the same socket.
 | priority | a nice value 10 above the registry's, 19 at most |
 | when memory runs out | the first to be killed (`oom_score_adj` 1000) |
 
-When memory runs out and the kernel kills the child, only the rebuild of this file should fail.
-Under systemd and under Kubernetes, this requires a setting. Without it, the registry stops too:
+When memory runs out and the kernel kills the child, only the requests that wait for this file
+should fail. Under systemd and under Kubernetes, this requires a setting. Without it, the registry
+stops too:
 
 - Under systemd, the unit must set `OOMPolicy=continue`, as the units from `install-service` do. By
   default, systemd stops the whole service.
@@ -1471,7 +1470,8 @@ Under systemd and under Kubernetes, this requires a setting. Without it, the reg
   cannot change the kubelet, give the container a memory limit that leaves 4 GiB for each rebuild
   that can run at the same time.
 
-The registry kills a child when the rebuild is stopped, fails or runs out of time.
+The rebuild of a whole file may take 10 minutes, including the time each child takes to read what it
+is sent. The registry kills a child when that time is up, and when the rebuild fails.
 
 The registry waits for each child by its pid. It never waits for whichever child ends first: during
 a hand-over, the registry has another child, the new release, whose exit status must be left for the
@@ -1489,6 +1489,98 @@ child's address space.
 The engine is linked at a fixed commit. The build fails if the engine's recipe version is not the
 version that folds name: a release with another recipe version could not rebuild the files folded so
 far.
+
+### Reading a folded file
+
+A read uses the file's chunks if all the chunks that the range touches are stored. Otherwise the
+registry rebuilds the file from its fold. A revoked file is refused before the registry looks at its
+chunks or its fold. The registry checks again after a rebuild that the file is not revoked. A
+`HEAD`, 304 or 416 rebuilds nothing.
+
+If chunks are missing and no fold can replace them, the answer is a 500. The log names the
+missing chunk and says why the fold is of no use: there is none, or it needs an engine that this
+release does not have, for example. If the file has no fold, the registry finds this out before the
+reader asks for a turn, so the reader neither waits nor is told to try again. When the registry has
+found a chunk missing and then finds no fold, it looks for the chunks again, because the file may
+have been unfolded meanwhile.
+
+The registry takes the shared store lock once to find the file, to choose between its chunks and its
+fold, and to lease the blobs that the read or the rebuild needs. Then the request waits for the
+rebuild with no lock, no read slot and no thread. The answer starts once the whole file is rebuilt
+and checked, so a failed rebuild is an error status and never a body cut short. The
+lease belongs to the rebuild, not to the request: the fold may be removed, and a gc may run, before
+the rebuild ends.
+
+All requests for a file that is being rebuilt wait for the same rebuild. If they all leave, a
+rebuild under way goes on, still charged to the request that began it. A rebuild that still waits
+for its turn is dropped.
+
+The registry keeps the rebuilt copy, as a file without a name, so that the file can be read again.
+It finds the copy by the file's SHA-256, in memory only: processes never share copies, and a restart
+loses them.
+
+The limits below differ for jobs and maintenance keys, which use the artifact routes, and for
+readers of the distribution surfaces: the [distribution listener](#distribution), `/public/` and
+[capability URLs](#capability-urls). The room is what the copies may take, in bytes and in files.
+
+| Per process | |
+|---|---|
+| copies | 4 GiB and 64 files, including the copies being made and those still being read |
+| space left free on the filesystem | 1 GiB |
+| rebuilds at once | 2, at most 1 of them for the distribution surfaces |
+| rebuilds waiting, for jobs and maintenance keys | 256 |
+| rebuilds waiting, for the distribution surfaces | 4, at most 2 of them per client address |
+| time a request waits for a rebuild | 14 minutes |
+
+The registry takes the room for a copy before the rebuild starts. To make room, it evicts the copies
+that have been unused the longest. It never evicts a copy that is being read.
+
+A job or a maintenance key waits for its turn and for room, with no limit per client address. The
+jobs of a CI node share one address, and an agent gives up after a few refusals in a row. A job gets
+its room together with its turn, and holds no room while it waits. Jobs are served in the order they
+asked.
+
+A job or a maintenance key that reads a rebuilt copy must keep the [pace](#distribution) that the
+distribution listener asks for, because the copy takes room. If it falls behind, the registry drops
+the connection. Reading a file from its chunks has no such limit.
+
+A job that lacks room holds back the jobs after it, so that smaller files do not take the room it
+waits for. It does not hold back a rebuild that already has its room, because the job may be waiting
+for that very room. The registry looks for room again every 200 ms, because readers may have ended.
+If the filesystem would have too little space for a job even without any copy, only something
+outside the registry can free enough space. The job then holds back nobody.
+
+A job or a maintenance key gets a 507 at once for a file that is too large for the room or for the
+filesystem. On the distribution surfaces, the answer for such a file is a 500.
+
+A request waits at most 14 minutes because the virtual switch of a job's guest resets a connection
+on which the guest has sent nothing for 15 minutes.
+
+Readers of the distribution surfaces wait for a turn within the limits above. They take their room
+when they ask. Without a place to wait or without room, they are refused. The limits below ensure
+that they cannot take the turns or the room of jobs and maintenance keys:
+
+- Together, these readers hold at most half of the room, even in copies made for jobs.
+- The other half is for jobs. If the filesystem has too little space for what jobs have not used of
+  their half, these readers get no new copy.
+- One client address holds at most half of the readers' half: 1 GiB and 16 files. This counts the
+  copies being made for that address and those it reads, because it may read as slowly as the
+  listener allows. Behind a reverse proxy, all clients share this limit.
+
+A reader who is refused evicts no copy. The limits are the same for readers with a distribution key
+and readers without a key.
+
+Except for a file that is too large, a request past any of these limits gets a 503. A request also
+gets a 503 if the filesystem fills up during the rebuild. So does a request that waits for the
+rebuild of another request, if that rebuild does not start because the file was unfolded meanwhile.
+
+`Retry-After` is 1 second on the artifact routes. On the distribution surfaces, it is 10 seconds,
+about what a rebuild takes, if the request lacked a turn or room, waited too long, or met a full
+filesystem. It is 1 second if the request lacked body slots or if the file was unfolded.
+
+On the distribution surfaces, a rebuild takes as many body slots as reading the whole file from its
+chunks, and takes them before it asks for its turn. Reading a copy that exists takes only the slots
+of the range.
 
 ### Chunks, files and reads (`/artifacts/`)
 
@@ -1617,7 +1709,8 @@ chunk at a time, with the file object's digest as `ETag` and the whole file's SH
 in `x-vk-sha256`. Listings and files carry `Cache-Control: no-cache`. Both name the
 directory's record in
 `x-vk-record`, for a batch's `If-Match`. The file's chunks are leased for the whole response,
-so gc cannot remove them. The registry streams each blob from disk, decompressing it
+so gc cannot remove them. If a chunk is not stored, the file is [read from its
+fold](#reading-a-folded-file). The registry streams each blob from disk, decompressing it
 as needed. A chunk size mismatch fails the response.
 
 ### Batches

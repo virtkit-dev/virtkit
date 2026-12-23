@@ -282,6 +282,17 @@ impl Artifacts {
         Ok(self.store.check_fold(file, named)?.map(Some))
     }
 
+    /// Whether a fold is tagged for the file object `file`. Unlike [`Artifacts::fold_of`], this
+    /// does not check that the fold can replace the file's chunks.
+    pub(crate) fn has_fold(&self, file: &ObjectRef) -> Result<bool> {
+        #[cfg(test)]
+        if let Some(meanwhile) = tests::BEFORE_TAG.take() {
+            meanwhile();
+        }
+        let repository = fold::repository(&file.digest)?;
+        Ok(tag_at(&self.store.tag_path(&repository, CURRENT))?.is_some())
+    }
+
     /// Start changing the fold of the file object `file`. Returns `None` if the file object or one
     /// of its parts is missing or damaged. The chunks of the file may be missing.
     pub fn change_fold(&self, file: &str) -> Result<Option<FoldChange<'_>>> {
@@ -717,7 +728,7 @@ pub(crate) mod tests {
 
     use super::super::dirs::MissingObject;
     use super::super::dirs::tests::{
-        Durability, age, entry, file, open, open_at, publish, set, store_file,
+        Durability, age, entry, open, open_at, publish, set, store_file,
     };
     use super::super::durable::log::{self, Event};
     use super::super::objects::fold::Engine;
@@ -729,9 +740,11 @@ pub(crate) mod tests {
     std::thread_local! {
         /// Whether files of up to [`MAX_SUMS`] may be folded, as most of these tests do.
         pub(super) static FOLD_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-        /// If set, `Artifacts::fold_of` runs this hook once on this thread, before it reads the
-        /// fold's tag.
-        pub(super) static BEFORE_FOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        /// Hooks that run once on this thread, before the tag of a fold is read: `BEFORE_TAG` in
+        /// `Artifacts::has_fold`, `BEFORE_FOLD` in `Artifacts::fold_of`.
+        pub(crate) static BEFORE_TAG: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        pub(crate) static BEFORE_FOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -781,7 +794,7 @@ pub(crate) mod tests {
         a.store.get_blob(digest_hex(digest).unwrap()).unwrap()
     }
 
-    fn tag(a: &Artifacts, file: &str) -> PathBuf {
+    pub(crate) fn tag(a: &Artifacts, file: &str) -> PathBuf {
         let repository = fold::repository(file).unwrap();
         crate::path_of(a.store.tag_path(&repository, CURRENT))
     }
@@ -1407,17 +1420,27 @@ pub(crate) mod tests {
     /// Publish a file of `bytes` as the only entry of the directory `top`. Returns the digest of
     /// the file object.
     fn published(a: &Artifacts, top: &str, bytes: &[u8]) -> String {
-        let mut digest = String::new();
-        name(a, top, |set| {
-            let e = file(a, "f", bytes, set);
-            digest = e.object.digest.clone();
-            vec![e]
-        });
-        digest
+        published_as(a, top, bytes, 4)
+    }
+
+    /// Like [`published`], with the file stored in chunks of `cut` bytes.
+    pub(crate) fn published_as(a: &Artifacts, top: &str, bytes: &[u8], cut: usize) -> String {
+        let (info, file) = store_cut(a, bytes, cut);
+        name(a, top, |set| vec![entry("f", info, &file.digest, set)]);
+        file.digest
+    }
+
+    /// Every blob that the fold tagged for `file` needs, including the fold's own objects.
+    pub(crate) fn blobs_of_fold(a: &Artifacts, file: &str) -> Vec<String> {
+        let named = std::fs::read_to_string(tag(a, file)).unwrap();
+        let stored = a.store.stored_fold(digest_hex(&named).unwrap()).unwrap();
+        let objects = stored.unwrap().objects;
+        let objects = objects.iter().map(|h| format!("sha256:{h}"));
+        blobs_of(a, &named).into_iter().chain(objects).collect()
     }
 
     /// The digests of the chunks of the file object `file`, in order.
-    fn chunks_of(a: &Artifacts, file: &str) -> Vec<String> {
+    pub(crate) fn chunks_of(a: &Artifacts, file: &str) -> Vec<String> {
         let stored = a.store.stored_file(digest_hex(file).unwrap()).unwrap();
         stored
             .ok()
@@ -1428,15 +1451,17 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Delete the chunks of the file object `file`. The file must have a fold, which is then its
-    /// only complete form.
-    fn drop_chunks(a: &Artifacts, file: &str) {
+    /// Delete the chunks of the file object `file`, except those that its fold needs. The file must
+    /// have a fold, which is then its only complete form.
+    pub(crate) fn drop_chunks(a: &Artifacts, file: &str) {
+        let needed = blobs_of_fold(a, file);
         for chunk in chunks_of(a, file) {
-            if let Some((blob, _)) = a.store.find_blob(digest_hex(&chunk).unwrap()) {
+            if !needed.contains(&chunk)
+                && let Some((blob, _)) = a.store.find_blob(digest_hex(&chunk).unwrap())
+            {
                 std::fs::remove_file(crate::path_of(blob)).unwrap();
             }
         }
-        assert_eq!(forms(a, file), (false, true));
     }
 
     in_both_layouts! {
@@ -1456,6 +1481,7 @@ pub(crate) mod tests {
         let refused = || MissingObject::of(&commit("refused").unwrap_err()).map(|m| m.0.clone());
         let chunks = chunks_of(&a, &file);
         drop_chunks(&a, &file);
+        assert_eq!(forms(&a, &file), (false, true));
         commit("folded").unwrap();
 
         // Each of these tags names something that cannot replace the chunks.

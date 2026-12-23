@@ -27,10 +27,6 @@ pub mod objects;
 pub(crate) mod pack;
 pub mod policy;
 pub mod quota;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a later change reads files through this module")
-)]
 pub mod rebuild;
 pub mod revoke;
 pub(crate) mod routes;
@@ -161,6 +157,8 @@ pub struct Artifacts {
     /// the store's root and held open: a blob published into one needs no directory synced on
     /// its way ([`Artifacts::durable_dir`]).
     durable_dirs: Mutex<DurableDirs>,
+    /// The copies of files rebuilt from their folds, and the rebuilds under way.
+    pub(crate) copies: rebuild::copies::Copies,
 }
 
 type DurableDirs = std::collections::HashMap<PathBuf, durable::HeldShard>;
@@ -364,6 +362,7 @@ impl Artifacts {
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
             registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
             durable_dirs: Mutex::new(durable_dirs),
+            copies: rebuild::copies::Copies::default(),
         };
         artifacts.recount()?;
         Ok(artifacts)
@@ -407,6 +406,7 @@ impl Artifacts {
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
             registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
             durable_dirs: Mutex::default(),
+            copies: rebuild::copies::Copies::default(),
         })
     }
 
