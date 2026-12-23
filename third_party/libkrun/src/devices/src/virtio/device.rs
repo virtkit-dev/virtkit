@@ -507,13 +507,17 @@ pub trait VirtioDevice: AsAny + Send {
 }
 
 pub trait VmmExitObserver: Send {
-    /// Callback to finish processing or cleanup the device resources
-    fn on_vmm_exit(&mut self) {}
+    /// Callback to finish processing or cleanup the device resources. Returns whether it kept
+    /// what the guest gave it to store.
+    fn on_vmm_exit(&mut self) -> bool {
+        true
+    }
 }
 
 impl<F: Fn() + Send> VmmExitObserver for F {
-    fn on_vmm_exit(&mut self) {
-        self()
+    fn on_vmm_exit(&mut self) -> bool {
+        self();
+        true
     }
 }
 

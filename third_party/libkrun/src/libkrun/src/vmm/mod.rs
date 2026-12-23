@@ -809,12 +809,14 @@ impl Vmm {
     pub fn stop(&mut self, exit_code: i32) {
         info!("Vmm is stopping.");
 
+        let mut kept = true;
         for observer in &self.exit_observers {
-            observer
+            kept &= observer
                 .lock()
                 .expect("Poisoned mutex for exit observer")
                 .on_vmm_exit();
         }
+        let exit_code = stop_code(exit_code, kept);
 
         // Exit from Firecracker using the provided exit code. Safe because we're terminating
         // the process anyway.
@@ -1001,9 +1003,28 @@ impl Subscriber for Vmm {
     }
 }
 
+/// The exit code of a VMM that stops with `exit_code`, `kept` false when a device could not
+/// store what the guest gave it. A guest reset stays one, for the supervisor to reboot the VM.
+fn stop_code(exit_code: i32, kept: bool) -> i32 {
+    if kept || exit_code != i32::from(FC_EXIT_CODE_OK) {
+        exit_code
+    } else {
+        i32::from(FC_EXIT_CODE_GENERIC_ERROR)
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_power_off_that_lost_writes_exits_with_an_error() {
+        let reset = i32::from(KRUN_EXIT_GUEST_RESET);
+        assert_eq!(stop_code(0, true), 0);
+        assert_eq!(stop_code(0, false), 1);
+        assert_eq!(stop_code(reset, false), reset);
+        assert_eq!(stop_code(2, false), 2);
+    }
 
     /// A vCPU thread that answers every event with `answer`.
     fn fake_vcpu(answer: fn() -> VcpuResponse) -> VcpuHandle {

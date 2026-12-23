@@ -638,7 +638,9 @@ impl Manager {
                             Some(code) => anyhow::bail!("{name} exited with code {code}"),
                             None => anyhow::bail!("{name} ended with no exit code logged"),
                         },
-                        Some(status) => anyhow::bail!("{name} ended with {status}"),
+                        Some(status) => {
+                            anyhow::bail!("{name}: {}", crate::run::vmm_failure(&console, status))
+                        }
                         None => anyhow::bail!("{name} was not started"),
                     };
                 }

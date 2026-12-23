@@ -10,6 +10,8 @@ All notable changes to virtkit will be documented in this file.
   sites such as fedorapeople.org returned HTML instead of the file.
 - **`vk exec` preserves trailing output** even if the client is slow or a
   signal kills the command. Guests need this release's agent.
+- **A Windows build, or a bundle VM or compose service that powers itself off, now fails**
+  if the host cannot save the last disk writes, for example when its disk is full.
 - Updated the packet parser behind VM networking for two flaws in functions vk does not call
   (RUSTSEC-2026-0720, RUSTSEC-2026-0721).
 

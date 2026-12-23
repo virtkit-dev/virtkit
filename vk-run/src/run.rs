@@ -6750,8 +6750,27 @@ pub fn forward_hard_resets(keeper: &Child) {
 }
 
 /// Report a VMM exit during boot with guest serial and VMM stdout/stderr tails.
-/// libkrun writes its abort reason to `<serial>.vmm.log`.
 pub fn boot_failure(console: &Path, status: std::process::ExitStatus) -> String {
+    format!(
+        "libkrun exited during boot ({status})\n{}",
+        vmm_output(console)
+    )
+}
+
+/// Report a VMM failure at any point of the guest's life, with the output [`boot_failure`]
+/// shows. A full host disk can keep the VMM from logging that its last flush failed, so the
+/// text names that cause.
+pub fn vmm_failure(console: &Path, status: std::process::ExitStatus) -> String {
+    format!(
+        "the VMM ended with {status}; if the guest was powering off, the host may not have \
+         stored its last disk writes\n{}",
+        vmm_output(console)
+    )
+}
+
+/// Guest serial and VMM stdout/stderr tails. The VMM log (`console.vmm.log` for `console.log`)
+/// has libkrun's abort reason.
+fn vmm_output(console: &Path) -> String {
     let vmm_log = console.with_extension("vmm.log");
     // Read once for both the tail and the complaints to avoid rereading a large guest log
     // when reporting a boot failure.
@@ -6784,7 +6803,7 @@ pub fn boot_failure(console: &Path, status: std::process::ExitStatus) -> String 
         ""
     };
     format!(
-        "libkrun exited during boot ({status})\n{problems}--- serial ({}) ---\n{}\n--- vmm ({}) ---\n{}{hint}",
+        "{problems}--- serial ({}) ---\n{}\n--- vmm ({}) ---\n{}{hint}",
         console.display(),
         serial,
         vmm_log.display(),

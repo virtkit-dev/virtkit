@@ -1394,7 +1394,7 @@ impl Guest {
                 if status.success() {
                     return Ok(true);
                 }
-                bail!("{}", crate::run::boot_failure(&self.console(), status));
+                bail!("{}", crate::run::vmm_failure(&self.console(), status));
             }
             if Instant::now() >= end {
                 return Ok(false);
@@ -1424,7 +1424,7 @@ impl Guest {
         if !status.success() {
             bail!(
                 "the guest did not shut down cleanly: {}",
-                crate::run::boot_failure(&self.console(), status)
+                crate::run::vmm_failure(&self.console(), status)
             );
         }
         Ok(after)
@@ -1794,7 +1794,7 @@ async fn hold(ch: &mut Child, console: &Path, args: &crate::run::RunArgs) -> Res
                 bail!("{}", crate::run::boot_failure(console, status));
             }
             if !status.success() {
-                bail!("the VMM exited with {status}");
+                bail!("{}", crate::run::vmm_failure(console, status));
             }
             crate::quiet::note!("virtkit: guest powered off");
             return Ok(());
