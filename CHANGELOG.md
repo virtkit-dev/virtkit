@@ -13,6 +13,10 @@ All notable changes to virtkit will be documented in this file.
   most files into smaller chunks than before, so a small change in a rebuilt file can cost
   less to upload and store. Against a registry older than this release it cuts files as
   before.
+- **The registry takes more small artifact chunk uploads at once, and gives up one that
+  stalls.** It bounds the memory chunk uploads hold by their sizes rather than their number;
+  an upload whose body sends nothing for 30 seconds once the registry is reading it is
+  answered 408.
 
 ## [0.141.2] - 2026-12-23
 

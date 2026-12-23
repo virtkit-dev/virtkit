@@ -23,7 +23,8 @@ use super::exports;
 use super::files::{MAX_CHUNK, Refused, Staging};
 use super::handoffs::{self, Handed};
 use super::objects::{Chunk, Entry, Kind};
-use crate::{Body, body_of, collect_capped, digest_hex, error_response};
+use super::uploads;
+use crate::{Body, body_of, digest_hex, error_response};
 
 pub const PREFIX: &str = "/artifacts/";
 
@@ -50,9 +51,6 @@ struct BatchBody {
 
 /// The header naming the record a read was served from, for a batch's `If-Match`.
 pub const RECORD_HEADER: &str = "x-vk-record";
-
-/// Chunk bodies held in memory at once.
-pub(super) const CHUNK_UPLOADS: usize = 8;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +99,22 @@ async fn receive(req: Request<Incoming>, cap: usize) -> Received {
         Ok(b) => Received::Whole(b.to_bytes()),
         Err(e) if e.is::<http_body_util::LengthLimitError>() => Received::TooLarge,
         Err(_) => Received::Broken,
+    }
+}
+
+/// What answers a body that did not arrive whole.
+fn broken_body(broken: uploads::Broken, what: &str) -> Response<Body> {
+    match broken {
+        uploads::Broken::Idle => error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "TIMEOUT",
+            &format!("{what} sent nothing for {} s", uploads::IDLE.as_secs()),
+        ),
+        uploads::Broken::Short | uploads::Broken::Long => error_response(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            &format!("{what} did not arrive whole"),
+        ),
     }
 }
 
@@ -1433,23 +1447,37 @@ async fn put_chunk(
         Some(n) if n > MAX_CHUNK as u64 => return Ok(refused(Refused::TooLarge)),
         Some(_) => {}
     }
+    // At most MAX_CHUNK, checked above.
+    let len = declared.unwrap_or_default() as usize;
+    put_chunk_body(artifacts, staging, digest, len, req.into_body()).await
+}
+
+/// [`put_chunk`] of the `len` bytes `body` sends.
+async fn put_chunk_body<B>(
+    artifacts: Arc<Artifacts>,
+    staging: Staging,
+    digest: String,
+    len: usize,
+    mut body: B,
+) -> Result<Response<Body>>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
     if artifacts.handing_over() {
         return Ok(refused(Refused::HandingOver));
     }
-    let _slot = artifacts
-        .uploads
-        .acquire()
-        .await
-        .context("the chunk upload slots are closed")?;
-    let Ok(raw) = collect_capped(req, MAX_CHUNK).await else {
-        return Ok(error_response(
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-            "the chunk's body did not arrive whole",
-        ));
+    // Held until the store is done with the bytes, even past a client gone.
+    let held = artifacts.uploads.hold(len).await?;
+    let raw = match uploads::read_exact(&mut body, len, uploads::IDLE).await {
+        Ok(raw) => raw,
+        Err(broken) => return Ok(broken_body(broken, "the chunk's body")),
     };
+    // One value, the bytes dropped before what holds them, however the closure ends.
+    let upload = (raw, held);
     let done = blocking(&artifacts, "storing a chunk", move |a| {
-        a.put_chunk(&staging, &digest, &raw)
+        let done = a.put_chunk(&staging, &digest, &upload.0);
+        drop(upload);
+        done
     })
     .await?;
     Ok(match done {
@@ -1927,6 +1955,116 @@ mod tests {
     use super::*;
     use crate::artifacts::dirs::tests::{file, open, publish};
     use crate::artifacts::objects::{self, Provenance, Retention, Source};
+
+    /// An upload holds a slot and its share of the budget from before it reads its body until
+    /// the store is done with the bytes, and gives them back however it ends: stored, cut
+    /// short, stalled, or dropped while it reads or while the store has the bytes, as for a
+    /// client gone.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_holds_its_share_until_done() {
+        use crate::artifacts::uploads::tests::{Fed, polled};
+        use crate::artifacts::uploads::{IDLE, WORK, units};
+        let a = Arc::new(open("upload-held"));
+        let full = a.uploads.free();
+        let chunk = Bytes::from(vec![7u8; 100 << 10]);
+        let holding = (full.0 - 1, full.1 - units(chunk.len()) as usize);
+        let digest = format!("sha256:{}", crate::sha256_hex_raw(&chunk));
+        let staging = Staging {
+            gitlab: "ab".repeat(16),
+            project_id: 7,
+            pipeline: 1,
+        };
+        assert_eq!(full.0, WORK);
+        let put = |body: Fed| {
+            let (a, staging, digest) = (Arc::clone(&a), staging.clone(), digest.clone());
+            tokio::spawn(put_chunk_body(a, staging, digest, chunk.len(), body))
+        };
+        // A body sending its first piece, then waited on for the next.
+        let started = || async {
+            let (tx, body) = Fed::new();
+            let polls = Arc::clone(&body.polls);
+            tx.send(chunk.slice(..10)).unwrap();
+            let task = put(body);
+            tokio::time::timeout(10 * IDLE, polled(&polls, 2))
+                .await
+                .expect("the upload reads its body");
+            assert_eq!(a.uploads.free(), holding);
+            (tx, task)
+        };
+
+        let (tx, task) = started().await;
+        for piece in chunk[10..].chunks(30 << 10) {
+            tx.send(Bytes::copy_from_slice(piece)).unwrap();
+        }
+        drop(tx);
+        assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::CREATED);
+        assert_eq!(a.uploads.free(), full);
+        assert_eq!(
+            a.staged(&staging, std::slice::from_ref(&digest)).unwrap(),
+            [true]
+        );
+
+        let (tx, task) = started().await;
+        drop(tx);
+        let r = task.await.unwrap().unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(a.uploads.free(), full);
+
+        let (tx, task) = started().await;
+        tokio::time::advance(IDLE - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        assert_eq!(a.uploads.free(), holding);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let r = task.await.unwrap().unwrap();
+        assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(a.uploads.free(), full);
+        drop(tx);
+
+        let (tx, task) = started().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(a.uploads.free(), full);
+        drop(tx);
+
+        // Dropped once the store has the bytes, waiting to write: held until it is done.
+        let (tx, task) = started().await;
+        let (locked, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let writes = {
+            let a = Arc::clone(&a);
+            std::thread::spawn(move || {
+                let _writes = a.writes.lock().unwrap();
+                locked.0.send(()).unwrap();
+                release.1.recv().unwrap();
+            })
+        };
+        locked.1.recv().unwrap();
+        let before = Arc::strong_count(&a);
+        tx.send(chunk.slice(10..)).unwrap();
+        drop(tx);
+        // The store's own reference.
+        let give_up = std::time::Instant::now() + Duration::from_secs(60);
+        while Arc::strong_count(&a) <= before {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the store never had the bytes"
+            );
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(a.uploads.free(), holding);
+        release.0.send(()).unwrap();
+        writes.join().unwrap();
+        let give_up = std::time::Instant::now() + Duration::from_secs(60);
+        while a.uploads.free() != full {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the store kept what it held"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     /// After gc removes the tree, each reader keeps its chunks leased until it
     /// drops. The next gc collects any chunks no other reader holds.

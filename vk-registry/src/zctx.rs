@@ -320,24 +320,38 @@ fn encoder_from<W: Write>(
 /// Read `raw` directly into a new compressed frame. The bytes match streaming output
 /// with a pledge of `raw.len()` when `sized` is true, or without a pledge otherwise.
 pub(crate) fn compress(raw: &[u8], sized: bool) -> io::Result<Vec<u8>> {
-    compress_from(&ENCODERS, raw, sized)
+    compress_from(&ENCODERS, raw, sized, Vec::new())
+}
+
+/// The longest frame [`compress_stored`] makes of `len` bytes: the bytes themselves where they
+/// do not compress, a 3-byte header for each block, of at least 8 KiB, and the frame's header
+/// and checksum, with room to spare.
+pub(crate) fn compressed_bound(len: usize) -> usize {
+    len + len / 1024 + 64
 }
 
 /// Compress `raw` to the same frame as [`store_encoder`].
 pub(crate) fn compress_stored(raw: &[u8], frames: StoredFrames) -> io::Result<Vec<u8>> {
-    compress_from(store_pool(frames), raw, true)
+    compress_from(store_pool(frames), raw, true, Vec::new())
+}
+
+/// [`compress_stored`], in a buffer of [`compressed_bound`] made at once, which it never
+/// outgrows: what it takes is known before it starts.
+pub(crate) fn compress_stored_bounded(raw: &[u8], frames: StoredFrames) -> io::Result<Vec<u8>> {
+    let frame = Vec::with_capacity(compressed_bound(raw.len()));
+    compress_from(store_pool(frames), raw, true, frame)
 }
 
 fn compress_from(
     pool: &'static Pool<zstd_codec::Encoder>,
     raw: &[u8],
     sized: bool,
+    mut frame: Vec<u8>,
 ) -> io::Result<Vec<u8>> {
     let mut state = pool.take();
     let mut enc = state
         .take()
         .ok_or_else(|| io::Error::other("missing zstd context"))?;
-    let mut frame = Vec::new();
     match sized {
         true => enc.compress(raw, &mut frame),
         false => enc.compress_unsized(raw, &mut frame),
@@ -360,6 +374,40 @@ pub(crate) fn finish<W: Write>(mut encoder: Encoder<W>) -> io::Result<W> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A frame of bytes that do not compress fits its bound, in the buffer made for it.
+    #[test]
+    fn a_frame_fits_its_bound() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..(16 << 20) + 1)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        for len in [
+            0,
+            1,
+            8 << 10,
+            (128 << 10) + 1,
+            1 << 20,
+            16 << 20,
+            (16 << 20) + 1,
+        ] {
+            for frames in [StoredFrames::Local, StoredFrames::Served] {
+                let raw = &noise[..len];
+                let frame = compress_stored_bounded(raw, frames).unwrap();
+                assert!(
+                    frame.len() <= compressed_bound(len),
+                    "{len}: {}",
+                    frame.len()
+                );
+                assert_eq!(frame.capacity(), compressed_bound(len), "{len}");
+            }
+        }
+    }
 
     /// Partly compressible test data with a repeatable mix of random and patterned bytes.
     pub(crate) fn sample(len: usize, seed: u64) -> Vec<u8> {

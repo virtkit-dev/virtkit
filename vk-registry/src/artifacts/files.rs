@@ -139,7 +139,7 @@ impl Artifacts {
             None
         } else {
             Some(
-                crate::zctx::compress_stored(raw, self.store.stored_frames)
+                crate::zctx::compress_stored_bounded(raw, self.store.stored_frames)
                     .context("zstd-compressing")?,
             )
             .filter(|z| z.len() < raw.len())

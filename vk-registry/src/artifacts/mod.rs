@@ -29,6 +29,7 @@ pub mod policy;
 pub mod quota;
 pub mod revoke;
 pub(crate) mod routes;
+pub(crate) mod uploads;
 
 /// `[artifacts]`: where the store lives and how much of its filesystem it may take.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -133,8 +134,8 @@ pub struct Artifacts {
     usage: Mutex<Usage>,
     writes: Mutex<Writes>,
     drained: Condvar,
-    /// Chunk uploads whose bodies may be held in memory now.
-    uploads: tokio::sync::Semaphore,
+    /// What chunk uploads may hold at once.
+    uploads: uploads::Uploads,
     /// What a probe's answer advertises.
     advertised: Mutex<Advertised>,
     /// The distribution listener's state, when `[dist]` configures one.
@@ -278,7 +279,7 @@ impl Artifacts {
             }),
             writes: Mutex::default(),
             drained: Condvar::new(),
-            uploads: tokio::sync::Semaphore::new(routes::CHUNK_UPLOADS),
+            uploads: uploads::Uploads::new(),
             advertised: Mutex::default(),
             dist,
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
@@ -317,7 +318,7 @@ impl Artifacts {
             }),
             writes: Mutex::default(),
             drained: Condvar::new(),
-            uploads: tokio::sync::Semaphore::new(routes::CHUNK_UPLOADS),
+            uploads: uploads::Uploads::new(),
             advertised: Mutex::default(),
             dist: None,
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),

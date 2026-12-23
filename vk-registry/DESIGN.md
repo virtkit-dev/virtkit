@@ -1237,11 +1237,20 @@ durably with a membership marker in `staging/<gitlab>/<project>/<pipeline>` and 
 507 if the reservation exceeds the cap or 507 `QUOTA` if staging exceeds the pipeline or
 project quota (below). A stored chunk reserves zero bytes, but even that reservation can
 fail if the store is already over its cap. A chunk staged already, or whose marker is
-renewed, is answered only once its marker is synced, whichever writer made it. At most 8
-chunk bodies are held in memory at once. A probe checks only the pipeline's unexpired
-staging markers and the named bases. It holds the shared store lock through lookup and
-refresh so gc cannot intervene. It restarts each present chunk's grace period and reports
-the chunk missing if the refresh fails.
+renewed, is answered only once its marker is synced, whichever writer made it. A probe
+checks only the pipeline's unexpired staging markers and the named bases. It holds the
+shared store lock through lookup and refresh so gc cannot intervene. It restarts each
+present chunk's grace period and reports the chunk missing if the refresh fails.
+
+**Upload memory.** Before reading a chunk's body an upload waits for one of 32 slots and for
+its share of a 256 MiB budget: the chunk's length, for the body as read, and the longest
+zstd frame it may compress to, a little over its length, for the buffer of the copy the
+store may compress, each in 64 KiB units begun. It holds both until the store is done with
+the bytes, even after the client has gone. The budget leaves out what any request holds,
+the connection's buffers and the request's own state, and the compressor's own state, one
+for each store thread. A body that sends no byte for 30 s once its upload holds its share
+is answered 408, and what it held is freed; the wait for a slot or the budget does not
+count, as the client is not the one late.
 
 **File identity.** A file is its size and SHA-256, however it was cut into chunks: a batch
 adding a file where the same bytes are already (below) is a retry, and an import racing a job
