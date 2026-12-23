@@ -57,7 +57,7 @@ impl<'a> Progress<'a> {
         if now >= self.next {
             let waited = now - self.start;
             eprintln!(
-                "virtkit: {}: still waiting for Windows ({}s…)",
+                "virtkit: {}: still waiting for the guest ({}s…)",
                 self.label,
                 waited.as_secs()
             );
@@ -135,6 +135,9 @@ pub struct ExecStatus {
     pub exited: bool,
     #[serde(default)]
     pub exitcode: Option<i32>,
+    /// the signal that ended a Linux command, which then has no exit code
+    #[serde(default)]
+    pub signal: Option<i32>,
     /// what a command started with `capture_output` wrote to stderr, in base64
     #[serde(rename = "err-data", default)]
     pub err_data: Option<String>,
@@ -245,14 +248,25 @@ impl Client {
         }
     }
 
-    /// True only if the agent names a non-Windows OS. Missing IDs and agent errors
-    /// return `false`. Transport errors propagate.
+    /// Whether the guest runs another OS than Windows. When the agent does not name its OS, being
+    /// too old or having `guest-get-osinfo` disabled, the shell the guest has tells: `/bin/sh` or
+    /// Windows' cmd.exe. A guest with neither is an error, since only Windows may be sent a batch
+    /// file.
     pub fn runs_another_os(&mut self) -> Result<bool> {
         match self.call("guest-get-osinfo", None, DEFAULT_TIMEOUT) {
-            Ok(info) => Ok(info["id"].is_string() && !osinfo_is_windows(&info)),
-            Err(e) if e.is::<AgentError>() => Ok(false),
-            Err(e) => Err(e.context("asking qemu-ga for the guest's OS")),
+            Ok(info) if info["id"].is_string() => return Ok(!osinfo_is_windows(&info)),
+            Err(e) if !e.is::<AgentError>() => {
+                return Err(e.context("asking qemu-ga for the guest's OS"));
+            }
+            _ => {}
         }
+        for (shell, other) in [("/bin/sh", true), (r"C:\Windows\System32\cmd.exe", false)] {
+            if let Some(handle) = crate::winexec::open_if_present(self, shell)? {
+                self.file_close(handle)?;
+                return Ok(other);
+            }
+        }
+        bail!("qemu-ga does not name the guest's OS, and opens neither /bin/sh nor cmd.exe")
     }
 
     /// Cache the Windows `kernel-version` from `guest-get-osinfo` as `(major, minor)` per
@@ -387,15 +401,32 @@ impl Client {
     /// return its pid. With `capture_output`, the agent keeps its output for
     /// [`Client::exec_status`].
     pub fn exec(&mut self, path: &str, args: &[String], capture_output: bool) -> Result<i64> {
-        let reply = self.call(
-            "guest-exec",
-            Some(serde_json::json!({
-                "path": path,
-                "arg": args,
-                "capture-output": capture_output,
-            })),
-            DEFAULT_TIMEOUT,
-        )?;
+        self.start(serde_json::json!({
+            "path": path,
+            "arg": args,
+            "capture-output": capture_output,
+        }))
+    }
+
+    /// [`Client::exec`] with the `KEY=value` entries `env` as the command's whole environment.
+    pub fn exec_env(
+        &mut self,
+        path: &str,
+        args: &[String],
+        env: &[String],
+        capture_output: bool,
+    ) -> Result<i64> {
+        self.start(serde_json::json!({
+            "path": path,
+            "arg": args,
+            "env": env,
+            "capture-output": capture_output,
+        }))
+    }
+
+    /// `guest-exec` with the arguments `command`; the pid it returns.
+    fn start(&mut self, command: serde_json::Value) -> Result<i64> {
+        let reply = self.call("guest-exec", Some(command), DEFAULT_TIMEOUT)?;
         reply
             .get("pid")
             .and_then(serde_json::Value::as_i64)
@@ -609,6 +640,63 @@ pub mod testutil {
         client.sync(DEFAULT_TIMEOUT).unwrap();
         client
     }
+
+    /// A qemu-ga of the host's own, listening on a socket in a directory of the test's.
+    pub struct RealAgent {
+        child: std::process::Child,
+        pub socket: std::path::PathBuf,
+    }
+
+    impl Drop for RealAgent {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// qemu-ga started in `dir`, with the commands that stop or freeze the host blocked; `None`
+    /// when it is not installed or does not start.
+    pub fn real_agent(dir: &Path) -> Option<RealAgent> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let bin = std::env::split_paths(&path)
+            .chain(["/usr/sbin".into(), "/sbin".into()])
+            .map(|dir| dir.join("qemu-ga"))
+            .find(|bin| bin.is_file())?;
+        let conf = dir.join("qemu-ga.conf");
+        std::fs::write(&conf, "").ok()?;
+        let socket = dir.join("ga.sock");
+        let child = std::process::Command::new(bin)
+            .arg("--config")
+            .arg(&conf)
+            .args(["--method", "unix-listen", "--path"])
+            .arg(&socket)
+            .arg("--pidfile")
+            .arg(dir.join("ga.pid"))
+            .arg("--statedir")
+            .arg(dir)
+            .arg("--logfile")
+            .arg(dir.join("ga.log"))
+            .arg(
+                "--block-rpcs=guest-shutdown,guest-suspend-disk,guest-suspend-ram,\
+                 guest-suspend-hybrid,guest-fsfreeze-freeze,guest-fsfreeze-freeze-list,\
+                 guest-set-time",
+            )
+            .spawn()
+            .ok()?;
+        let mut agent = RealAgent { child, socket };
+        // A connection only succeeds once qemu-ga listens; one that exited never will.
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        while Instant::now() < deadline {
+            if UnixStream::connect(&agent.socket).is_ok() {
+                return Some(agent);
+            }
+            if !matches!(agent.child.try_wait(), Ok(None)) {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -787,63 +875,6 @@ mod tests {
         assert_eq!(reply, "fast");
     }
 
-    /// A qemu-ga of the host's own, listening on a socket in a directory of the test's.
-    struct RealAgent {
-        child: std::process::Child,
-        socket: std::path::PathBuf,
-    }
-
-    impl Drop for RealAgent {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    /// qemu-ga started in `dir`, with the commands that stop or freeze the host blocked; `None`
-    /// when it is not installed or does not start.
-    fn real_agent(dir: &Path) -> Option<RealAgent> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let bin = std::env::split_paths(&path)
-            .chain(["/usr/sbin".into(), "/sbin".into()])
-            .map(|dir| dir.join("qemu-ga"))
-            .find(|bin| bin.is_file())?;
-        let conf = dir.join("qemu-ga.conf");
-        std::fs::write(&conf, "").ok()?;
-        let socket = dir.join("ga.sock");
-        let child = std::process::Command::new(bin)
-            .arg("--config")
-            .arg(&conf)
-            .args(["--method", "unix-listen", "--path"])
-            .arg(&socket)
-            .arg("--pidfile")
-            .arg(dir.join("ga.pid"))
-            .arg("--statedir")
-            .arg(dir)
-            .arg("--logfile")
-            .arg(dir.join("ga.log"))
-            .arg(
-                "--block-rpcs=guest-shutdown,guest-suspend-disk,guest-suspend-ram,\
-                 guest-suspend-hybrid,guest-fsfreeze-freeze,guest-fsfreeze-freeze-list,\
-                 guest-set-time",
-            )
-            .spawn()
-            .ok()?;
-        let mut agent = RealAgent { child, socket };
-        // A connection only succeeds once qemu-ga listens; one that exited never will.
-        let deadline = Instant::now() + DEFAULT_TIMEOUT;
-        while Instant::now() < deadline {
-            if UnixStream::connect(&agent.socket).is_ok() {
-                return Some(agent);
-            }
-            if !matches!(agent.child.try_wait(), Ok(None)) {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        None
-    }
-
     #[test]
     fn a_real_qemu_ga_serves_clients_through_the_relay() {
         let dir = TempDir::new("qga-real");
@@ -949,23 +980,32 @@ mod tests {
         assert!(!osinfo_is_windows(&serde_json::json!({})));
     }
 
-    /// Only an agent that names another OS is refused Windows' commands.
     #[test]
-    fn another_os_is_one_the_agent_names() {
-        for (reply, other) in [
-            (r#"{"return": {"id": "haos"}}"#, true),
-            (r#"{"return": {"id": "mswindows"}}"#, false),
-            (r#"{"return": {}}"#, false),
-            (
-                r#"{"error": {"class": "CommandNotFound", "desc": "no"}}"#,
-                false,
-            ),
+    fn a_guest_whose_agent_names_no_os_is_told_by_its_shell() {
+        let refused = r#"{"error": {"class": "CommandNotFound", "desc": "no"}}"#;
+        let cmd = r"C:\Windows\System32\cmd.exe";
+        for (osinfo, shell, other) in [
+            (r#"{"return": {"id": "haos"}}"#, "", Some(true)),
+            (r#"{"return": {"id": "mswindows"}}"#, "/bin/sh", Some(false)),
+            (r#"{"return": {}}"#, "/bin/sh", Some(true)),
+            (r#"{"return": {}}"#, cmd, Some(false)),
+            (refused, "/bin/sh", Some(true)),
+            (refused, cmd, Some(false)),
+            (refused, "", None),
         ] {
-            let mut ga = testutil::client(move |request| match request["execute"].as_str() {
-                Some("guest-get-osinfo") => format!("{reply}\n").into_bytes(),
-                _ => testutil::synced(request),
+            let mut ga = testutil::client(move |request| {
+                let reply = match request["execute"].as_str() {
+                    Some("guest-get-osinfo") => osinfo,
+                    Some("guest-file-open") if request["arguments"]["path"] == shell => {
+                        r#"{"return": 7}"#
+                    }
+                    Some("guest-file-open") => refused,
+                    Some("guest-file-close") => r#"{"return": {}}"#,
+                    _ => return testutil::synced(request),
+                };
+                format!("{reply}\n").into_bytes()
             });
-            assert_eq!(ga.runs_another_os().unwrap(), other, "{reply}");
+            assert_eq!(ga.runs_another_os().ok(), other, "{osinfo} {shell}");
         }
     }
 

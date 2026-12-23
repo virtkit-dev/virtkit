@@ -57,7 +57,7 @@ use vk_config::config;
 use vk_accounting::usage;
 use vk_accounting::{admit, atop_report, atop_view, atoplog, numa};
 // The guest agent clients and the ssh-agent forward, reachable as `crate::qga` and so on.
-use vk_guest::{sshagent, winexec};
+use vk_guest::{qga, shexec, sshagent, winexec};
 // The host-side plumbing, reachable as `crate::spawn` and so on.
 use vk_host::{consolelog, detach, exec, hostpolicy, outrelay, quiet, statefile, term, termclean};
 // The disk image formats, reachable as `crate::qcow2` and so on.
@@ -1566,8 +1566,9 @@ enum Cmd {
     /// no separate `vk-agent` binary. `vk` exits with the command's own status. The
     /// command goes after `--`; the optional token before it selects the VM.
     ///
-    /// A Windows guest runs it through its qemu-ga, as SYSTEM, its arguments passed
-    /// verbatim; a cmd built-in such as `call` expands `%` in them again.
+    /// A bundle's guest runs it through its qemu-ga, its arguments passed verbatim: as root
+    /// on Linux, as SYSTEM on Windows, where a cmd built-in such as `call` expands `%` in
+    /// them again.
     #[command(arg_required_else_help = true, display_order = 3)]
     Exec {
         /// which VM: a name, a pid, a project directory, or a raw agent address
@@ -6492,7 +6493,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 Ok(t) => t,
                 Err(e) => return fail(&e, 2),
             };
-            // A Windows guest has no vk-agent: its qemu-ga runs the command instead.
+            // A bundle's guest has no vk-agent: its qemu-ga runs the command instead.
             let socket = match windows_exec_socket(&target) {
                 Ok(socket) => socket,
                 Err(e) => return fail(&e, 2),
@@ -6501,27 +6502,20 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 if tty || user.is_some() || clear_env {
                     return fail(
                         &anyhow::anyhow!(
-                            "--tty, --user and --clear-env need vk-agent; a Windows guest runs \
-                             commands through qemu-ga, as SYSTEM"
+                            "--tty, --user and --clear-env need vk-agent; this guest runs \
+                             commands through qemu-ga, as root or SYSTEM"
                         ),
                         2,
                     );
                 }
-                let env = match winexec::parse_env(&env) {
-                    Ok(env) => env,
-                    Err(e) => return fail(&e, 2),
-                };
-                if let Err(e) = winexec::check_command(&command, dir.as_deref()) {
-                    return fail(&e, 2);
-                }
                 let ran = tokio::task::spawn_blocking(move || {
-                    winexec::exec(&socket, &command, &env, dir.as_deref(), background)
+                    agentless_exec(&socket, &command, &env, dir.as_deref(), background)
                 })
                 .await;
                 return match ran {
                     // A Windows exit code past 255 (an NTSTATUS) still reads as a failure.
                     Ok(Ok(code)) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
-                    Ok(Err(e)) => fail(&e, 1),
+                    Ok(Err((e, code))) => fail(&e, code),
                     Err(e) => fail(&anyhow::anyhow!("{e}"), 1),
                 };
             }
@@ -7010,6 +7004,32 @@ async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
         Ok(Err(e)) => fail(&e, 1),
         Err(e) => fail(&anyhow::anyhow!("{e}"), 1),
     }
+}
+
+/// Run `command` via qemu-ga at `socket` using the guest OS's argument and `--env` rules.
+/// Return the command's exit code on success. On error, return the error and vk's exit
+/// code (2 for invalid arguments).
+fn agentless_exec(
+    socket: &std::path::Path,
+    command: &[String],
+    env: &[String],
+    dir: Option<&str>,
+    background: bool,
+) -> std::result::Result<i32, (anyhow::Error, i32)> {
+    let failed = |e| (e, 1);
+    let usage = |e| (e, 2);
+    // Validate --env before waiting for a booting guest.
+    shexec::parse_env(env).map_err(usage)?;
+    let mut ga = qga::Client::connect(socket, winexec::CONNECT_TIMEOUT).map_err(failed)?;
+    if ga.runs_another_os().map_err(failed)? {
+        let env = shexec::parse_env(env).map_err(usage)?;
+        shexec::check_env(&env).map_err(usage)?;
+        let out = &mut std::io::stdout().lock();
+        return shexec::exec(&mut ga, command, &env, dir, background, out).map_err(failed);
+    }
+    let env = winexec::parse_env(env).map_err(usage)?;
+    winexec::check_command(command, dir).map_err(usage)?;
+    winexec::exec(&mut ga, command, &env, dir, background).map_err(failed)
 }
 
 /// Run a `vk stop`-like command on the VMs its TARGET selects: print its report, and exit 1

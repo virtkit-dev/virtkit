@@ -1,5 +1,5 @@
-//! `vk exec` and `vk cp` against an agent-less (Windows) guest, through its qemu-ga
-//! ([`crate::qga`]).
+//! `vk exec` and `vk cp` against an agent-less Windows guest, through its qemu-ga
+//! ([`crate::qga`]); [`crate::shexec`] runs commands in a Linux one.
 //!
 //! qemu-ga's `guest-exec` returns a command's output only once it has exited, builds the
 //! child's command line with quoting cmd.exe does not read, and opens files sharing them for
@@ -27,14 +27,14 @@ use crate::qga::{AgentError, Client};
 const RUN_DIR: &str = r"C:\Windows\System32\config\systemprofile\AppData\Local\Temp\vk";
 
 /// How often a running command's log is read.
-const POLL: Duration = Duration::from_millis(250);
+pub(crate) const POLL: Duration = Duration::from_millis(250);
 
 /// The most a single `guest-file-read` or `guest-file-write` moves.
-const CHUNK: usize = 48 * 1024;
+pub(crate) const CHUNK: usize = 48 * 1024;
 
 /// How long to wait for the guest agent to answer a new connection: a guest still booting
 /// has not started it yet.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many times following one command reconnects to the agent before giving up.
 const MAX_RECONNECTS: u32 = 3;
@@ -272,7 +272,7 @@ pub fn write_from(ga: &mut Client, path: &str, mut src: impl Read) -> Result<u64
 
 /// Open the guest file `path` for reading, or `None` when the agent cannot (it is not there
 /// yet, or the agent failed to open it); any other failure is an error.
-fn open_if_present(ga: &mut Client, path: &str) -> Result<Option<i64>> {
+pub(crate) fn open_if_present(ga: &mut Client, path: &str) -> Result<Option<i64>> {
     match ga.file_open(path, "rb") {
         Ok(handle) => Ok(Some(handle)),
         Err(e) if e.downcast_ref::<AgentError>().is_some() => Ok(None),
@@ -405,11 +405,11 @@ pub fn restart(ga: &mut Client, code: i32, running: &mut dyn FnMut() -> bool) ->
     }
 }
 
-/// Run `argv` in the guest behind `socket`, stream its output to stdout and return its exit
+/// Run `argv` in the Windows guest behind `ga`, stream its output to stdout and return its exit
 /// code. With `background`, log output beside the batch file, print the log path to stderr
 /// and return 0 once the command starts.
 pub fn exec(
-    socket: &Path,
+    ga: &mut Client,
     argv: &[String],
     env: &[(String, String)],
     dir: Option<&str>,
@@ -420,12 +420,8 @@ pub fn exec(
         .map(|a| quote_arg(a))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut ga = Client::connect(socket, CONNECT_TIMEOUT)?;
-    if ga.runs_another_os()? {
-        bail!("the guest does not run Windows: vk runs commands through qemu-ga in Windows only");
-    }
     run_line(
-        &mut ga,
+        ga,
         &line,
         env,
         dir,
@@ -534,28 +530,38 @@ fn console_launch(encoded: &str) -> Vec<String> {
         .collect()
 }
 
-/// How far [`follow`] has got, kept across reconnects.
+/// How far following a command's output has got, kept across reconnects.
 #[derive(Default)]
-struct Progress {
+pub(crate) struct Progress {
     /// the segment being copied
-    segment: u64,
-    /// how many of its bytes are already in `out`
-    offset: u64,
+    pub segment: u64,
+    /// how many bytes of the open file are already in `out`
+    pub offset: u64,
     /// the guest file open, to close after a reconnect
-    open: Option<i64>,
+    pub open: Option<i64>,
     /// the command's status once it has exited: qemu-ga forgets a command once it has said so
-    exited: Option<crate::qga::ExecStatus>,
+    pub exited: Option<crate::qga::ExecStatus>,
 }
 
 /// Copy the output of the wrapper `pid`, published as `<base>.<n>.seg`, to `out` as it
-/// appears, until it exits; returns the command's exit code. Reconnect up to [`MAX_RECONNECTS`]
-/// times after a lost connection, resuming at the byte reached: the relay drops clients whose
-/// answers are slow to come.
+/// appears, until it exits; returns the command's exit code.
 fn follow(ga: &mut Client, pid: i64, base: &str, out: &mut impl Write) -> Result<i32> {
-    let mut progress = Progress::default();
+    resuming(ga, &mut Progress::default(), |ga, progress| {
+        follow_from(ga, pid, base, progress, out)
+    })
+}
+
+/// Follow a command with `follow`, which returns its exit code. Reconnect up to
+/// [`MAX_RECONNECTS`] times after a lost connection, `follow` resuming at the byte `progress`
+/// reached: the relay drops clients whose answers are slow to come.
+pub(crate) fn resuming(
+    ga: &mut Client,
+    progress: &mut Progress,
+    mut follow: impl FnMut(&mut Client, &mut Progress) -> Result<i32>,
+) -> Result<i32> {
     let mut reconnects = 0;
     loop {
-        let e = match follow_from(ga, pid, base, &mut progress, out) {
+        let e = match follow(ga, progress) {
             Ok(code) => return Ok(code),
             Err(e) => e,
         };
@@ -661,7 +667,12 @@ fn copy_segments(
 }
 
 /// Copy the guest file behind `handle` to `out`, to its end, counting the bytes in `copied`.
-fn drain(ga: &mut Client, handle: i64, out: &mut impl Write, copied: &mut u64) -> Result<()> {
+pub(crate) fn drain(
+    ga: &mut Client,
+    handle: i64,
+    out: &mut impl Write,
+    copied: &mut u64,
+) -> Result<()> {
     loop {
         let (bytes, eof) = ga.file_read(handle, CHUNK)?;
         out.write_all(&bytes)?;

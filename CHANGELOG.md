@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk exec` runs commands as root in Linux bundles with qemu-guest-agent.** It supports
+  `--env`, `--dir` and `--background`.
+
 ### Changed
 
 - **A registry batch adding a file where the same bytes already are, however they were

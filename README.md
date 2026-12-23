@@ -1318,8 +1318,8 @@ services:
 ```
 
 While the project runs, `vk start`, `stop` and `restart NAME/haos` control just that service.
-`vk console NAME/haos` attaches to its serial console. `vk exec` supports Windows only and
-refuses commands if qemu-ga identifies another OS.
+`vk console NAME/haos` attaches to its serial console. If the guest runs qemu-ga, `vk exec`
+runs commands as root.
 
 Use `--name`, `--detach` or `--state-dir` to keep the machine. Resume it with `vk start NAME`.
 A new `vk run --detach` starts another machine unless you reuse the same `--state-dir`.
@@ -1337,7 +1337,11 @@ instructions for recording the bundle path instead.
 `vk snapshot --run-dir` leaves machines running. `--from-snapshot` boots them from their
 own disks. A snapshot bundle cannot be a machine.
 
-**Reach a running guest.** Everything goes through qemu-ga, as SYSTEM:
+**Reach a running guest.** `vk exec` uses qemu-ga to run commands as SYSTEM on Windows
+and as root on Linux. On Linux, up to 4 MiB of output wait in the guest, less
+after short writes, then the command blocks until `vk exec` reads on. If `vk exec` is killed, it
+may block for good. With `--background`, the output goes to a file on the guest's `/run`, without
+a limit.
 
 ```sh
 vk exec ./run -- ipconfig                       # a vk run --state-dir ./run of a bundle
