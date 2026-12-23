@@ -575,9 +575,7 @@ impl Manager {
                 .clone()
                 .with_context(|| format!("{name} declares no healthcheck to be healthy by"))?;
             let target = match st.unit.source {
-                crate::compose::Source::Bundle { .. } => {
-                    crate::health::Target::GuestAgent(st.dir.join(crate::uefi::GUEST_AGENT_SOCKET))
-                }
+                crate::compose::Source::Bundle { .. } => crate::winsvc::health_target(&st.dir),
                 _ => crate::health::Target::Agent {
                     addr: unit_addr(&st.dir),
                     user: st.unit.user.clone(),

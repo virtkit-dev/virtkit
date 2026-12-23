@@ -150,7 +150,16 @@ pub fn addr_if_any(work: &Path) -> Option<SocketAddr> {
 
 /// Ask the guest at `addr` to power off without waiting for shutdown to finish.
 pub async fn power_off(addr: &SocketAddr) -> Result<()> {
-    let command = ["systemctl", "--no-block", "poweroff"].map(String::from);
+    systemctl(addr, "poweroff").await
+}
+
+/// Ask the guest at `addr` to reboot without waiting for the restart to finish.
+pub async fn reboot(addr: &SocketAddr) -> Result<()> {
+    systemctl(addr, "reboot").await
+}
+
+async fn systemctl(addr: &SocketAddr, verb: &str) -> Result<()> {
+    let command = ["systemctl", "--no-block", verb].map(String::from);
     let quiet = OutputSink::Routed(std::sync::Arc::new(|_, _| {}));
     let ask = crate::guestexec::exec_command(addr, &command, Vec::new(), None, &quiet);
     let ended = tokio::time::timeout(Duration::from_secs(10), ask)
@@ -158,9 +167,29 @@ pub async fn power_off(addr: &SocketAddr) -> Result<()> {
         .context("vk-agent did not answer")??;
     match ended.code {
         Some(0) => Ok(()),
-        code => bail!("systemctl poweroff failed ({code:?})"),
+        code => bail!("systemctl {verb} failed ({code:?})"),
     }
 }
+
+/// Time allowed for the guest's own network setup followed by [`Network`] configuration.
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Wait for `network.sh` to finish with `sh -c NETWORK_UP vk <seconds>`.
+const NETWORK_UP: &str = r#"
+for try in $(seq "$1"); do
+	[ ! -e /run/vk-network ] || exit 0
+	if systemctl is-failed --quiet vk-network.service; then
+		journalctl --no-pager -o cat -n 20 -u vk-network.service
+		exit 1
+	fi
+	sleep 1
+done
+echo "network.target is not reached yet; waiting for:"
+systemctl list-jobs --no-pager --no-legend
+exit 1"#;
+
+/// Root-only directory for service secrets on tmpfs.
+const SECRETS_DIR: &str = "/run/secrets";
 
 /// Write a new empty file: `sh -c CREATE vk <path>`, its directory made.
 const CREATE: &str = r#"umask 022
@@ -190,7 +219,8 @@ impl Write for Tail {
     }
 }
 
-/// How long one of vk's own commands may take: a guest may answer and then hang.
+/// How long one of vk's own commands may take, the longest being [`NETWORK_UP`]: a guest may
+/// answer and then hang.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Runs commands as root through the vk-agent of a guest.
@@ -209,7 +239,7 @@ impl Agent {
 
     /// Wait up to `timeout` for the agent at `addr` while the guest is `running`.
     /// Use `label` in progress messages.
-    fn connect(
+    pub fn connect(
         addr: SocketAddr,
         timeout: Duration,
         label: &str,
@@ -331,6 +361,31 @@ impl Agent {
         self.exec(argv, env, dir, Vec::new(), None, out)
     }
 
+    /// Wait until the guest has the address its [`Network`] gives it.
+    pub fn wait_network(&self) -> Result<()> {
+        let seconds = NETWORK_TIMEOUT.as_secs().to_string();
+        self.check(NETWORK_UP, &[&seconds], Vec::new())
+            .context("the guest's network is not set up")
+    }
+
+    /// Write `secrets` (name, content) to a fresh [`SECRETS_DIR`], readable by root alone.
+    pub fn put_secrets(&self, secrets: &[(String, Vec<u8>)]) -> Result<()> {
+        if secrets.is_empty() {
+            return Ok(());
+        }
+        const MAKE: &str = r#"rm -rf "$1" && mkdir -m 700 "$1""#;
+        self.check(MAKE, &[SECRETS_DIR], Vec::new())
+            .with_context(|| format!("creating {SECRETS_DIR}"))?;
+        for (name, content) in secrets {
+            self.put(
+                &format!("{SECRETS_DIR}/{name}"),
+                0o400,
+                &mut content.as_slice(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Copy `src` to `path` in the guest, creating parent directories and setting mode `mode`.
     pub fn put(&self, path: &str, mode: u32, src: &mut dyn Read) -> Result<()> {
         /// How much of a file is held in memory at once.
@@ -397,13 +452,17 @@ mod tests {
         network.gateway = None;
         let script = start_script(Some(&network));
         assert!(script.contains(" 192.168.127.2/24 none\n"), "{script}");
-        for script in [script.as_str(), NETWORK] {
+        for script in [script.as_str(), NETWORK, NETWORK_UP] {
             let parsed = std::process::Command::new("sh")
                 .args(["-n", "-c", script])
                 .status()
                 .unwrap();
             assert!(parsed.success(), "{script}");
         }
+        // Both name the flag the setup leaves.
+        assert!(
+            NETWORK.contains(">/run/vk-network\n") && NETWORK_UP.contains("-e /run/vk-network ")
+        );
     }
 
     /// A directory for a test, with [`TOOLS`] that write to its `console` and read its `mounts`.

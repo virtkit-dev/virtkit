@@ -19,9 +19,14 @@
 //! A service started from its snapshot (`vk run --compose --from-snapshot`) resumes instead of
 //! booting, provisioned already: it is up once its qemu-ga answers, and its clock is then set.
 //!
+//! A bundle of an installed Linux system is provisioned through its vk-agent instead
+//! ([`linux`]).
+//!
 //! A machine service (`x-virtkit.machine`) keeps its overlays, UEFI variables and identity
 //! across starts like `vk run` with `--state-dir`. Persistent bundles use their own disks.
 //! The service skips provisioning and is up when its VMM starts.
+
+mod linux;
 
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -32,7 +37,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use vk_ro_img::ChunkDirs;
 
-use crate::uefi::{Bundle, GUEST_AGENT_SOCKET};
+use crate::uefi::{Agent, Bundle, GUEST_AGENT_SOCKET};
 
 /// How long Windows has to come up — a generalized image's first boot runs specialize and
 /// OOBE — at the start and after each restart its provisioning asks for. Generous: on a
@@ -74,6 +79,17 @@ pub fn check(unit: &crate::compose::Unit, state: Option<&Path>) -> Result<()> {
     let context = || format!("service {name}");
     let bundle = Bundle::open(dir).with_context(context)?;
     let manifest = &bundle.manifest;
+    if manifest.agent == Agent::VkAgent {
+        if unit.tap.is_some() && !machine {
+            bail!("service {name}: `x-virtkit.tap` does not apply to a Linux system's bundle yet");
+        }
+    } else if let Some(crate::compose::HealthTest::Shell(line)) =
+        unit.healthcheck.as_ref().map(|c| &c.test)
+    {
+        // A Windows guest runs a shell-form test from a batch file, which a newline would end.
+        crate::winexec::check_line(line, None)
+            .with_context(|| format!("service {name}: healthcheck"))?;
+    }
     if manifest.persistent && !machine {
         bail!(
             "service {name}: {}: a persistent bundle's disks are its one machine's: give the \
@@ -171,13 +187,6 @@ fn boot_as(
     use std::os::fd::AsRawFd;
     let label = format!("service {}", svc.name);
     let bundle = Bundle::open(&svc.ext4)?;
-    if bundle.manifest.agent == crate::uefi::Agent::VkAgent {
-        bail!(
-            "{label}: {} runs Linux with vk-agent: vk boots such a bundle with `vk run` only, not \
-             as a compose service yet",
-            svc.ext4.display()
-        );
-    }
     // Every start, restarts included: the tap may have gone or been taken since the last.
     if let Some(tap) = &svc.tap {
         crate::net::probe_tap(&tap.tap).with_context(|| format!("service {}", svc.name))?;
@@ -212,7 +221,7 @@ fn boot_as(
         crate::uefi::usb_devices(&bundle.manifest, &svc.usb).with_context(|| label.clone())?;
     // Last, as it may merge a kept overlay into its disk for good.
     let crate::uefi::MachineFiles {
-        disks,
+        mut disks,
         locks,
         entries,
     } = if machine {
@@ -221,6 +230,21 @@ fn boot_as(
     } else {
         new_machine(dir, &bundle, &svc.chunk_dirs)?
     };
+    let vk_agent = bundle.manifest.agent == Agent::VkAgent;
+    if vk_agent {
+        let network = crate::diskagent::Network {
+            addr: svc.addr,
+            prefix: svc.prefix,
+            // With a tap, the switch supplies no default route.
+            gateway: svc.tap.is_none().then_some(gateway),
+        };
+        disks.push(
+            crate::diskagent::disk(dir, None, Some(&network)).with_context(|| label.clone())?,
+        );
+    } else {
+        // Remove any previous bundle's agent disk so it cannot identify this guest as Linux.
+        crate::uefi::remove_files(dir, [crate::diskagent::DISK])?;
+    }
     let mut spec = crate::uefi::guest_spec(
         firmware.as_ref(),
         dir,
@@ -244,6 +268,9 @@ fn boot_as(
         gateway,
     )
     .nics;
+    if vk_agent {
+        spec.vsock_ports.push(crate::diskagent::vsock_port(dir));
+    }
     let vmm = crate::vmm::selected();
     let child = crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal)?;
     if let Some(trim) = trim {
@@ -251,7 +278,8 @@ fn boot_as(
         crate::guesttrim::trim_when_up(svc.name.clone(), socket, trim, None, child.id());
     }
     // A new machine's tap is configured by its provisioning, a machine's as `vk run` does it.
-    if let (true, Some(tap)) = (machine, &svc.tap) {
+    // Linux machines configure the tap in the guest.
+    if let (true, false, Some(tap)) = (machine, vk_agent, &svc.tap) {
         let hosts = svc.tap_hosts.clone();
         crate::uefi::set_tap_address_when_up(
             label,
@@ -308,14 +336,25 @@ fn new_machine(dir: &Path, bundle: &Bundle, dirs: &ChunkDirs) -> Result<crate::u
     Ok(files)
 }
 
+/// Provisioning command in the form the guest OS expects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// a Windows command line
+    Line(String),
+    /// a Linux argument vector
+    Argv(Vec<String>),
+}
+
 /// What one start's provisioning runs, gathered so it can run without the units lock.
 pub struct Provisioning {
     pub name: String,
     pub dir: PathBuf,
     /// the compose `command:`, else the image's `CMD`; `None`: nothing to run
-    pub command: Option<String>,
+    pub command: Option<Command>,
     pub workdir: Option<String>,
     pub env: Vec<(String, String)>,
+    /// The guest is an installed Linux system, provisioned through vk-agent ([`linux`]).
+    pub linux: bool,
     /// copied into [`SECRETS_DIR`] before the provisioning runs
     pub secrets: Vec<crate::compose::Secret>,
     /// The service resumes from a snapshot, provisioned already: only its clock is set.
@@ -337,43 +376,46 @@ impl Provisioning {
         gateway: Ipv4Addr,
     ) -> Result<Provisioning> {
         let record = crate::winbuild::provisioning(&svc.ext4)?;
-        if record.linux {
-            bail!(
-                "service {}: {} runs Linux: vk boots such a bundle with `vk run` only, not as a \
-                 compose service yet",
-                svc.name,
-                svc.ext4.display()
-            );
-        }
         crate::winbuild::warn_evaluation(&svc.ext4, &format!("service {}", svc.name));
         let restored = matches!(
             unit.source,
             crate::compose::Source::Bundle { snapshot: true, .. }
         );
-        let command = match &unit.source {
-            crate::compose::Source::Bundle {
-                command: Some(line),
-                ..
-            } => Some(line.clone()),
-            _ => record.provision,
+        let declared = match &unit.source {
+            crate::compose::Source::Bundle { command, .. } => command.clone(),
+            _ => None,
         };
-        let mut env = vec![
+        let command = if record.linux {
+            linux::argv(declared, record.provision)
+                .with_context(|| format!("service {}: command", svc.name))?
+                .map(Command::Argv)
+        } else {
+            declared
+                .map(|command| command.windows_line())
+                .or(record.provision)
+                .map(Command::Line)
+        };
+        // Windows already stores `ENV` variables in the installed system.
+        let mut env = if record.linux { record.env } else { Vec::new() };
+        env.extend([
             ("VK_HOSTNAME".to_string(), svc.hostname.clone()),
             ("VK_IP".to_string(), svc.addr.to_string()),
             ("VK_PREFIX".to_string(), svc.prefix.to_string()),
             ("VK_GATEWAY".to_string(), gateway.to_string()),
-        ];
+        ]);
         env.extend(svc.config.env.iter().cloned());
         // The provisioning runs from a batch file, as `vk exec --env` does. Its variables and
         // command line are checked here, so a start that cannot run them fails before booting.
-        if let Some((k, v)) = env.iter().find(|(k, v)| !crate::winexec::valid_var(k, v)) {
+        if !record.linux
+            && let Some((k, v)) = env.iter().find(|(k, v)| !crate::winexec::valid_var(k, v))
+        {
             bail!(
                 "service {}: environment {k}={v:?}: a Windows guest's variables cannot hold \
                  quotes or newlines",
                 svc.name
             );
         }
-        if let Some(line) = &command {
+        if let Some(Command::Line(line)) = &command {
             crate::winexec::check_line(line, record.workdir.as_deref())?;
         }
         Ok(Provisioning {
@@ -382,6 +424,7 @@ impl Provisioning {
             command,
             workdir: record.workdir,
             env,
+            linux: record.linux,
             secrets: unit.secrets.clone(),
             restored,
             tap: svc.tap.clone(),
@@ -415,17 +458,32 @@ impl Provisioning {
             return Ok(());
         }
         crate::quiet::note!(
-            "virtkit: service {}: waiting for Windows, then its provisioning (log {})",
+            "virtkit: service {}: waiting for {}, then its provisioning (log {})",
             self.name,
+            if self.linux { "Linux" } else { "Windows" },
             log_path.display()
         );
+        if self.linux {
+            let provisioning = linux::Provisioning {
+                label: &label,
+                dir: &self.dir,
+                argv: match &self.command {
+                    Some(Command::Argv(argv)) => Some(argv),
+                    _ => None,
+                },
+                workdir: self.workdir.as_deref(),
+                env: &self.env,
+                secrets: &self.secrets,
+            };
+            return provisioning.run(&mut log, &log_path, running);
+        }
         let mut ga = crate::uefi::wait_started(&socket, &console, START_TIMEOUT, &label, running)?;
         if let Some(tap) = &self.tap {
             crate::wintap::configure(&mut ga, tap, &self.tap_hosts)
                 .with_context(|| format!("service {}", self.name))?;
         }
         self.put_secrets(&mut ga)?;
-        let Some(command) = &self.command else {
+        let Some(Command::Line(command)) = &self.command else {
             return Ok(());
         };
         let mut restarts = 0;
@@ -533,10 +591,24 @@ pub fn stop(name: &str, child: &mut Child, dir: &Path) -> bool {
     off
 }
 
-/// Request an in-place reboot through qemu-ga in `dir`. Return `false` on connection
+/// Select the health check agent for the bundle service running in `dir`.
+pub fn health_target(dir: &Path) -> crate::health::Target {
+    match crate::diskagent::addr_if_any(dir) {
+        Some(addr) => crate::health::Target::Agent { addr, user: None },
+        None => crate::health::Target::GuestAgent(dir.join(GUEST_AGENT_SOCKET)),
+    }
+}
+
+/// Request an in-place reboot through vk-agent or qemu-ga in `dir`. Return `false` on connection
 /// failure or a failed reboot request. A `machine` may run any OS and treats silence
 /// after the request as success ([`crate::qga::Client::reboot`]).
 pub fn reboot(dir: &Path, machine: bool) -> bool {
+    if let Some(addr) = crate::diskagent::addr_if_any(dir) {
+        let asked = crate::shutdown::on_own_runtime(move || async move {
+            crate::diskagent::reboot(&addr).await
+        });
+        return matches!(asked.map(|thread| thread.join()), Ok(Ok(Ok(()))));
+    }
     crate::qga::Client::connect(&dir.join(GUEST_AGENT_SOCKET), Duration::from_secs(5))
         .and_then(|mut ga| match machine {
             true => ga.reboot(),
@@ -568,9 +640,6 @@ mod tests {
 
     /// [`provisioning_of`], for the project in `base`.
     fn provisioning_in(base: &Path, compose: &str) -> Result<Provisioning> {
-        let bundle = base.join(format!("win-{}", crate::scratch::random_nonce().unwrap()));
-        std::fs::create_dir_all(&bundle).unwrap();
-        std::fs::write(bundle.join(crate::uefi::MANIFEST), "{}").unwrap();
         let record = serde_json::json!({
             "version": 1,
             "key": "c".repeat(64),
@@ -579,6 +648,18 @@ mod tests {
             "workdir": r"C:\vk",
             "provision": "cmd /c image.cmd",
         });
+        provisioning_from(base, &record, compose)
+    }
+
+    /// [`provisioning_in`], over a bundle with the layer record `record`.
+    fn provisioning_from(
+        base: &Path,
+        record: &serde_json::Value,
+        compose: &str,
+    ) -> Result<Provisioning> {
+        let bundle = base.join(format!("win-{}", crate::scratch::random_nonce().unwrap()));
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join(crate::uefi::MANIFEST), "{}").unwrap();
         std::fs::write(bundle.join("layer.json"), record.to_string()).unwrap();
         let yaml = format!(
             "services:\n  dc:\n    image: ./{}\n{compose}",
@@ -613,7 +694,7 @@ mod tests {
     #[test]
     fn a_provisioning_runs_the_image_cmd_with_the_vk_variables_first() {
         let p = provisioning_of("    environment:\n      DOMAIN: corp\n").unwrap();
-        assert_eq!(p.command.as_deref(), Some("cmd /c image.cmd"));
+        assert_eq!(p.command, Some(Command::Line("cmd /c image.cmd".into())));
         assert_eq!(p.workdir.as_deref(), Some(r"C:\vk"));
         let names: Vec<_> = p.env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
@@ -630,7 +711,8 @@ mod tests {
             "    command: powershell -File C:\\vk\\dc.ps1\n    environment:\n      VK_HOSTNAME: other\n",
         )
         .unwrap();
-        assert_eq!(p.command.as_deref(), Some(r"powershell -File C:\vk\dc.ps1"));
+        let line = r"powershell -File C:\vk\dc.ps1";
+        assert_eq!(p.command, Some(Command::Line(line.into())));
         // The batch file sets them in order: the service's value wins.
         let hostnames: Vec<_> = p
             .env
@@ -639,6 +721,90 @@ mod tests {
             .map(|(_, v)| v.as_str())
             .collect();
         assert_eq!(hostnames, ["dc", "other"]);
+    }
+
+    #[test]
+    fn a_linux_system_runs_its_image_cmd_in_a_shell_and_a_command_as_docker_splits_it() {
+        let record = |provision: serde_json::Value| {
+            serde_json::json!({
+                "version": 1,
+                "key": "c".repeat(64),
+                "shell": ["/bin/sh", "-c"],
+                "env": [["SITE", "paris"]],
+                "workdir": "/srv",
+                "linux": true,
+                "provision": provision,
+            })
+        };
+        let image = record("setup --first && echo \"done\"".into());
+        let argv = |record: &serde_json::Value, compose: &str| {
+            let p = provisioning_from(&project(), record, compose).unwrap();
+            assert!(p.linux);
+            assert_eq!(p.workdir.as_deref(), Some("/srv"));
+            match p.command {
+                Some(Command::Argv(argv)) => Some(argv),
+                None => None,
+                line => panic!("{line:?}"),
+            }
+        };
+        let words = |words: &[&str]| Some(words.iter().map(|w| w.to_string()).collect());
+        assert_eq!(
+            argv(&image, ""),
+            words(&["/bin/sh", "-c", "setup --first && echo \"done\""])
+        );
+        assert_eq!(
+            argv(&image, "    command: setup 'two words'\n"),
+            words(&["setup", "two words"])
+        );
+        assert_eq!(
+            argv(&image, "    command: [\"sh\", \"-c\", \"a; b\"]\n"),
+            words(&["sh", "-c", "a; b"])
+        );
+        // As in Docker, an empty command is none.
+        assert_eq!(argv(&image, "    command: []\n"), None);
+        assert_eq!(argv(&record(serde_json::Value::Null), ""), None);
+        // No batch file carries its variables.
+        let p = provisioning_from(
+            &project(),
+            &image,
+            "    environment:\n      TEXT: \"a \\\"b\\\"\\nc\"\n",
+        )
+        .unwrap();
+        assert_eq!(p.env.last().unwrap().1, "a \"b\"\nc");
+        // The image's `ENV` comes first, as in Docker.
+        assert_eq!(p.env[0], ("SITE".to_string(), "paris".to_string()));
+    }
+
+    #[test]
+    fn a_healthcheck_a_batch_file_cannot_carry_is_refused_for_windows_alone() {
+        let base = project();
+        std::fs::create_dir_all(base.join("img")).unwrap();
+        let checked = |manifest: &str, more: &str| {
+            std::fs::write(base.join("img").join(crate::uefi::MANIFEST), manifest).unwrap();
+            std::fs::write(base.join("img/d"), "").unwrap();
+            let yaml = format!(
+                "services:\n  s:\n    image: ./img\n    healthcheck:\n      test: \"a\\nb\"\n{more}"
+            );
+            let units = crate::compose::parse(&yaml, &base, &|_| None, None).unwrap();
+            check(&units[0], None).map_err(|e| format!("{e:#}"))
+        };
+        let linux = r#"{"disks": ["d"], "agent": "vk-agent", "firmware": "bios"}"#;
+        let err = checked(r#"{"disks": ["d"], "firmware": "uefi"}"#, "").unwrap_err();
+        assert!(err.contains("newlines"), "{err}");
+        checked(linux, "").unwrap();
+        let tap = "    x-virtkit:\n      tap: { name: vktap0, mac: '52:54:00:00:00:01' }\n";
+        let err = checked(linux, tap).unwrap_err();
+        assert!(err.contains("x-virtkit.tap"), "{err}");
+    }
+
+    #[test]
+    fn a_health_check_goes_to_the_agent_the_guest_was_given() {
+        let dir = project();
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = || health_target(&dir);
+        assert!(matches!(target(), crate::health::Target::GuestAgent(_)));
+        std::fs::write(dir.join(crate::diskagent::DISK), "").unwrap();
+        assert!(matches!(target(), crate::health::Target::Agent { .. }));
     }
 
     #[test]
@@ -740,6 +906,7 @@ mod tests {
             command: None,
             workdir: None,
             env: Vec::new(),
+            linux: false,
             secrets: vec![crate::compose::Secret {
                 target: "join".into(),
                 file: dir.join("pw.txt"),

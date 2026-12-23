@@ -34,9 +34,9 @@ use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, w
 #[cfg(test)]
 use vk_run::manager;
 use vk_run::{
-    atop_attach, autogc, build, check, console, dockerhash, ensure, hostexec, mkoci, namematch,
-    names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units, vmlist, vms,
-    vmstate, winbuild, winiso,
+    atop_attach, autogc, build, check, console, diskagent, dockerhash, ensure, hostexec, mkoci,
+    namematch, names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units, vmlist,
+    vms, vmstate, winbuild, winiso,
 };
 // The compose model, reachable as `crate::compose`.
 use vk_compose::compose;
@@ -7713,10 +7713,12 @@ fn running_vm<'a>(
 fn resolve_exec_addr(target: &ExecTarget) -> anyhow::Result<SocketAddr> {
     match target {
         ExecTarget::Addr(addr) => Ok(addr.clone()),
-        ExecTarget::Qga(socket) => anyhow::bail!(
-            "that service is a bundle's guest: it has no vk-agent, only qemu-ga at {}",
-            socket.display()
-        ),
+        ExecTarget::Qga(socket) => bundle_service_agent(socket).ok_or_else(|| {
+            anyhow::anyhow!(
+                "that service is a bundle's guest: it has no vk-agent, only qemu-ga at {}",
+                socket.display()
+            )
+        }),
         ExecTarget::Ref { sel, vm, service } => {
             let entry = running_vm(sel, vm)?;
             match service {
@@ -7789,6 +7791,11 @@ fn windows_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>> {
     }
 }
 
+/// The vk-agent of the bundle service whose qemu-ga socket is `socket`, if its guest runs one.
+fn bundle_service_agent(socket: &Path) -> Option<SocketAddr> {
+    diskagent::addr_if_any(socket.parent()?)
+}
+
 /// Use [`windows_exec_socket`] only for guests without vk-agent.
 /// A bundle running vk-agent needs no qemu-ga.
 fn agentless_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>> {
@@ -7801,7 +7808,7 @@ fn agentless_exec_socket(target: &ExecTarget) -> anyhow::Result<Option<PathBuf>>
     {
         return Ok(None);
     }
-    windows_exec_socket(target)
+    Ok(windows_exec_socket(target)?.filter(|socket| bundle_service_agent(socket).is_none()))
 }
 
 /// [`windows_exec_socket`] for a service: its socket under `named`, else under the run

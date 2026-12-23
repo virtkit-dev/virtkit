@@ -1302,6 +1302,8 @@ A machine accepts `cpus`, `mem`, `reclaim`, `usb`, `depends_on`, `profiles` and 
   On other systems, set the address in the guest.
 - `hostname` names the machine on the run's LAN without changing the guest's hostname.
 - `healthcheck` runs through qemu-ga. Outside Windows, use the exec form (`["CMD", …]`).
+  For [`FROM iso:`](#linux-systems-installed-from-their-iso) guests, vk-agent runs both
+  shell and exec health checks.
 
 Machines such as a Windows desktop or the Home Assistant OS appliance below accept no
 `command`, `environment`, `env_file`, `secrets` or `volumes`.
@@ -1463,15 +1465,29 @@ Server stages.
 - `COPY` preserves only the executable bit and skips empty directories. End the destination
   with `/` to copy a file into an existing directory.
 - As with Windows, vk shares the installed base and layers through the build cache registry.
-  `vk build --reinstall` repeats the installation. Only `vk build` and `vk run` support
-  these stages or bundles. Compose services, CI jobs, `vk cp` and `vk snapshot` are unsupported.
+  `vk build --reinstall` repeats the installation. These guests do not support `vk cp` or
+  `vk snapshot`.
 
-**Networking.** With `vk run --net`, the guest gets its address
+**Networking.** With `vk run --net` or as a compose service, the guest gets its address
 at every boot, even without DHCP. vk configures the interface after `network.target`.
 Unless a tap is present, vk adds a default route and a name server if missing. Only the
 `nameserver` line it appends to `/etc/resolv.conf` can persist. Check the `vk-network.service`
 journal for failures. Builds skip this setup. `RUN --network=default` gets connectivity if
 its guest requests a DHCP lease.
+
+**Compose services.** Set `image: ./box` to boot the bundle. The
+[Windows service rules](#windows-guests) apply with these exceptions.
+
+- vk-agent runs provisioning as root with the image's `ENV`. For `command:`, vk passes a
+  list of arguments directly and splits a string into words as Docker does. If you omit
+  `command:`, vk runs the image's `CMD` under `/bin/sh -c`. The system may still be starting.
+  To wait for startup, begin with `systemctl is-system-running --wait`. Provisioning must
+  exit with status 0 and leave the system running without a restart.
+- Only root can read `secrets:` in `/run/secrets/<target>`. They disappear on reboot.
+- `healthcheck:` and `vk exec --service` use vk-agent.
+- Only [machines](#windows-guests) accept `x-virtkit.tap`. Configure the tap address in the guest.
+
+Only `vk build` can build a `FROM iso:` stage. CI jobs cannot build these services yet.
 
 ## Operational behavior
 

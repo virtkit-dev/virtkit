@@ -15,6 +15,8 @@ All notable changes to virtkit will be documented in this file.
 - **`FROM iso:` and `FROM winiso:` accept HTTP(S) URLs** in place of media paths. vk checks
   the digest, caches the download and prefers a copy from the build cache registry.
 - **`vk run --net` assigns `FROM iso:` guests an address at every boot**, even without DHCP.
+- **Compose services can run `FROM iso:` bundles.** If set, `command:` or the image's `CMD`
+  must succeed as root before the service is ready.
 
 ### Fixed
 

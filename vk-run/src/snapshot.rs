@@ -252,7 +252,8 @@ fn service_machine(snapshot: &Path, dir: &Path) -> Result<Machine> {
 type Services = Vec<(String, PathBuf)>;
 
 /// Split `run_dir`'s bundle services into Windows services and machines
-/// (`x-virtkit.machine`), each in name order. Only bundle services have a qemu-ga socket.
+/// (`x-virtkit.machine`), each in name order. Only bundles have a qemu-ga socket.
+/// Keep machines in their own list and skip other Linux services running vk-agent.
 fn run_services(run_dir: &Path) -> Result<(Services, Services)> {
     Ok(crate::vms::service_vms(run_dir)?
         .into_iter()
@@ -260,6 +261,12 @@ fn run_services(run_dir: &Path) -> Result<(Services, Services)> {
             control
                 .with_file_name(crate::uefi::GUEST_AGENT_SOCKET)
                 .exists()
+        })
+        .filter(|(_, control)| {
+            control.with_file_name(crate::uefi::MACHINE).exists()
+                || control
+                    .parent()
+                    .is_none_or(|dir| crate::diskagent::addr_if_any(dir).is_none())
         })
         .partition(|(_, control)| !control.with_file_name(crate::uefi::MACHINE).exists()))
 }

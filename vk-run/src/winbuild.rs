@@ -37,6 +37,8 @@ use vk_ro_img::ChunkDirs;
 
 mod linux;
 
+pub use linux::DEFAULT_SHELL as LINUX_SHELL;
+
 pub use linux::kept_mode;
 
 /// The shell of a shell-form `RUN`, as Docker's on Windows.
@@ -1189,14 +1191,22 @@ pub struct Provisioning {
     pub workdir: Option<String>,
     /// The image runs Linux.
     pub linux: bool,
+    /// For Linux, vk records `ENV` in the bundle without changing the installed environment.
+    pub env: Vec<(String, String)>,
 }
 
-/// The provisioning the bundle at `dir` records; none for a bundle without a layer record (one
-/// not made by `vk build`).
+/// Read provisioning from the layer record in `dir`. Without a record from `vk build`,
+/// the bundle has no provisioning and its manifest identifies Linux guests.
 pub fn provisioning(dir: &Path) -> Result<Provisioning> {
     let path = dir.join(LAYER_RECORD);
     match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Provisioning::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let manifest = crate::uefi::Bundle::open(dir)?.manifest;
+            return Ok(Provisioning {
+                linux: manifest.agent == crate::uefi::Agent::VkAgent,
+                ..Provisioning::default()
+            });
+        }
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         Ok(_) => {}
     }
@@ -1205,6 +1215,7 @@ pub fn provisioning(dir: &Path) -> Result<Provisioning> {
         provision: layer.provision,
         workdir: layer.workdir,
         linux: layer.linux,
+        env: layer.env,
     })
 }
 
@@ -2498,8 +2509,14 @@ mod tests {
     #[test]
     fn a_service_reads_its_provisioning_from_the_layer_record() {
         let dir = scratch("prov");
-        let none = provisioning(&dir).unwrap();
-        assert_eq!((none.provision, none.workdir), (None, None));
+        for (agent, linux) in [("qemu-ga", false), ("vk-agent", true)] {
+            let manifest =
+                format!(r#"{{"firmware":"bios","disks":["disk.qcow2"],"agent":"{agent}"}}"#);
+            std::fs::write(dir.join(crate::uefi::MANIFEST), manifest).unwrap();
+            let none = provisioning(&dir).unwrap();
+            assert_eq!((none.provision, none.workdir), (None, None));
+            assert_eq!(none.linux, linux);
+        }
         let mut record = serde_json::to_value(Layer {
             key: "c".repeat(64),
             workdir: Some(r"C:\vk".into()),
