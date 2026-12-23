@@ -36,7 +36,7 @@
 //! busts the cache; the build driver applies the resolved steps, and `docker-hash` prints
 //! the same per-stage keys ([`stage_keys`]).
 
-mod add;
+pub(crate) mod add;
 mod exec;
 pub use add::Fetch;
 pub(crate) mod interp;

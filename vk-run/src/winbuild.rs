@@ -132,12 +132,10 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
                 .iter()
                 .filter(|(k, _)| k == "drivers" || k == "serial-rng-drivers")
                 .map(|(_, v)| v.as_str());
-            for spec in std::iter::once(iso).chain(drivers) {
-                paths.push(spec.rsplit_once("@sha256:").map_or(spec, |(path, _)| path));
-            }
+            paths.extend(std::iter::once(iso).chain(drivers).filter_map(medium_path));
         } else if let Some(iso) = from.image.strip_prefix(crate::iso::SCHEME) {
             // All builds confine `--initrd-dir=` and `--seed=` to the build context.
-            paths.push(iso.rsplit_once("@sha256:").map_or(iso, |(path, _)| path));
+            paths.extend(medium_path(iso));
         } else {
             paths.push(from.image.as_str());
         }
@@ -163,6 +161,12 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Return the local path of a pinned medium, or `None` for a URL.
+fn medium_path(spec: &str) -> Option<&str> {
+    let path = spec.rsplit_once("@sha256:").map_or(spec, |(path, _)| path);
+    (!parser::is_url(path)).then_some(path)
 }
 
 /// What to build.
@@ -618,10 +622,12 @@ fn build_with(opts: &Options) -> Result<crate::wincache::HeldEntries> {
         None => shared.clone(),
     };
     let media_dir = shared.join("winiso");
+    let downloads = crate::build::add::Fetch::for_build(opts.net.clone(), None);
     let media = crate::winiso::MediaSource {
         dir: &media_dir,
         registry: opts.media_registry.as_ref().map_err(String::as_str),
         approved: opts.approved_media.as_deref(),
+        downloads: &downloads,
     };
     let started = Instant::now();
     let refs = Refs::with_dirs(opts.chunk_dirs.clone());
@@ -2692,6 +2698,8 @@ mod tests {
             "FROM ../ctx/out\n".to_string(),
             "FROM /abs/bundle\n".to_string(),
             "FROM link\n".to_string(),
+            // A base is never downloaded: this is a path.
+            "FROM https://example.org/../b\n".to_string(),
             format!("FROM winiso:/etc/passwd{pin} --drivers=v.iso{pin}\n"),
             format!("FROM winiso:ws.iso{pin} --drivers=../v.iso{pin}\n"),
             format!(
@@ -2996,6 +3004,7 @@ mod tests {
         };
         let refs = Refs::default();
         let media_dir = cache.join("winiso");
+        let downloads = crate::build::add::Fetch::offline();
         let mut build = Build {
             opts: &opts,
             cache: &cache,
@@ -3003,6 +3012,7 @@ mod tests {
                 dir: &media_dir,
                 registry: Err(crate::winiso::NO_REGISTRY),
                 approved: None,
+                downloads: &downloads,
             },
             built: HashMap::new(),
             reinstalled: Vec::new(),

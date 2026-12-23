@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -368,7 +369,7 @@ fn matches(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Re
 }
 
 /// Use the last segment of the decoded URL path, ignoring trailing slashes, or `__unnamed__`.
-fn url_file_name(url: &str) -> String {
+pub fn url_file_name(url: &str) -> String {
     let path = reqwest::Url::parse(url)
         .map(|u| u.path().to_string())
         .unwrap_or_default();
@@ -600,6 +601,47 @@ fn download(
         bail!("ADD {url}: its sha256 is {digest}, not the --checksum's {want}");
     }
     Ok(digest)
+}
+
+/// Download `url` to `dest` if its SHA-256 is `sha256`, under the network policy of `fetch`.
+pub fn download_pinned(fetch: &Fetch, url: &str, sha256: &str, dest: &Path) -> Result<()> {
+    let Some(layers) = fetch.layers(None)? else {
+        bail!("{url}: this build has no network (--build-net none)");
+    };
+    get_pinned(url, &layers, false, sha256, dest)
+}
+
+fn get_pinned(
+    url: &str,
+    layers: &[Egress],
+    loopback: bool,
+    sha256: &str,
+    dest: &Path,
+) -> Result<()> {
+    // Stage beside `dest` so only a verified download is published there, in a directory that is
+    // not a link and stays the one opened here.
+    let (Some(entry), Some(name)) = (dest.parent(), dest.file_name()) else {
+        bail!("{}: no file name", dest.display());
+    };
+    let entry = vk_fs::Dir::open_nofollow(entry).with_context(|| entry.display().to_string())?;
+    let staging = entry
+        .dir_or_create(".download".as_ref(), 0o777)
+        .with_context(|| format!("creating {}", entry.at(".download")))?
+        .into_dir();
+    let open = PathBuf::from(format!("/proc/self/fd/{}", staging.as_fd().as_raw_fd()));
+    let (got, _) = crate::blockrt::block_on(get(url, layers, loopback, &open))
+        .with_context(|| url.to_string())?;
+    let file = staging.at(&got);
+    if got != sha256 {
+        let _ = file.unlink();
+        bail!("{url}: its sha256 is {got}, not {sha256}");
+    }
+    let dest = entry.at(name);
+    match file.rename(&dest) {
+        // Another build published the same bytes and moved them there first.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dest.exists()? => Ok(()),
+        done => done.with_context(|| format!("writing {dest}")),
+    }
 }
 
 /// Fetch `url` into `cache`, checking `layers` at each redirect. Return the digest and
@@ -1208,6 +1250,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_download_is_kept_only_with_its_digest() {
+        let dir = crate::testtmp::root().join("pinned-download");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.iso");
+        let url = format!("http://127.0.0.1:{}/a.iso", serve(vec![ok(b"b"), ok(b"a")]));
+        let sha256 = hex(&Sha256::digest(b"a"));
+        let get = || get_pinned(&url, &[Egress::AllowAll], true, &sha256, &dest);
+        let err = format!("{:#}", get().unwrap_err());
+        assert!(err.contains("its sha256 is"), "{err}");
+        assert!(!dest.exists());
+        get().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"a");
+        assert_eq!(std::fs::read_dir(dir.join(".download")).unwrap().count(), 0);
+        let err = download_pinned(&Fetch::offline(), &url, &sha256, &dest).unwrap_err();
+        assert!(err.to_string().contains("no network"), "{err}");
+    }
+
+    #[test]
     fn a_download_names_virtkit_as_its_client() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/a", listener.local_addr().unwrap());
@@ -1589,5 +1649,20 @@ mod tests {
         assert!(dirs.windows(2).all(|w| w[0] == w[1]));
         assert_eq!(std::fs::read_to_string(dirs[0].join("0/0/f")).unwrap(), "x");
         let _ = std::fs::remove_dir_all(&context);
+    }
+
+    #[test]
+    fn a_pinned_download_does_not_follow_a_link_to_stage() {
+        let dir = std::env::temp_dir().join(format!("vk-add-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (entry, other) = (dir.join("entry"), dir.join("other"));
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&other, entry.join(".download")).unwrap();
+        let url = "http://127.0.0.1:9/a.iso";
+        let err = get_pinned(url, &[], true, "00", &entry.join("a.iso")).unwrap_err();
+        assert!(err.to_string().contains(".download"), "{err:#}");
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

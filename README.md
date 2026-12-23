@@ -1405,6 +1405,12 @@ vk boots the installer's kernel directly with an empty disk (`vda`) and the unmo
 attached read-only as a second disk (`vdb`). The stage supplies the distribution-specific
 settings for an unattended installation.
 
+Specify a path in the build context or an HTTP(S) URL such as
+`FROM iso:https://example.org/debian.iso@sha256:<digest>`. The digest alone identifies
+the ISO. vk checks its media cache, then the build cache registry (`vk registry put debian.iso`),
+then downloads from the URL if `--build-net` allows it. `FROM winiso:` and its drivers
+also accept URLs.
+
 - Find the `--kernel` and `--initrd` paths in the ISO's boot menu entry. For multiple
   initrds, separate the paths with commas.
 - `--append` adds kernel arguments after vk's own, which send the console to `ttyS0`.

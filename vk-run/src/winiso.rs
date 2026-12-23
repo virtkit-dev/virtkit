@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-use crate::build::hex;
+use crate::build::{add, hex, parser};
 use crate::qga::Client;
 use crate::vmm::Disk;
 use crate::wincache::{BUILT_DISK, Discarded, Lookup, Scratch, has, write_new};
@@ -138,10 +138,13 @@ const SETTLE_ATTEMPTS: u32 = 6;
 /// The directory of the digest stamps ([`Pinned::verify`]) in the cache of media.
 const VERIFIED: &str = "verified";
 
-/// A file named with the digest it must have: `<path>@sha256:<hex>`.
+/// A file named with the digest it must have: `<path or URL>@sha256:<hex>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pinned {
+    /// Local path, or just the file name for a URL.
     pub path: PathBuf,
+    /// HTTP(S) fallback when neither the media cache nor the registry has the file.
+    pub url: Option<String>,
     pub sha256: String,
 }
 
@@ -155,13 +158,29 @@ impl Pinned {
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("{spec}: the sha256 digest must be 64 hex digits");
         }
-        if path.contains("://") {
-            bail!("{spec}: give a local path; downloading the ISO is not supported yet");
+        let url = parser::is_url(path).then(|| path.to_string());
+        let path = match &url {
+            Some(url) => match add::url_file_name(url).as_str() {
+                "" | "." | ".." | "__unnamed__" => bail!("{spec}: the URL names no file"),
+                name => PathBuf::from(name),
+            },
+            None if path.contains("://") => bail!("{spec}: only http and https are fetched"),
+            None => context.join(path),
+        };
+        Ok(Pinned { path, url, sha256 })
+    }
+
+    /// Whether the Dockerfile names an existing local file.
+    pub(crate) fn is_here(&self) -> bool {
+        self.url.is_none() && self.path.exists()
+    }
+
+    /// The file as the Dockerfile names it.
+    fn shown(&self) -> String {
+        match &self.url {
+            Some(url) => url.clone(),
+            None => self.path.display().to_string(),
         }
-        Ok(Pinned {
-            path: context.join(path),
-            sha256,
-        })
     }
 
     /// Check the file's digest, remembering a match (by path, size, mtime, inode and ctime)
@@ -237,8 +256,9 @@ impl Pinned {
         Ok(())
     }
 
-    /// Use the medium at the Dockerfile's path, or fetch it once by digest from `registry`
-    /// into `cache` ([`crate::files`]); a required fetch reports why no registry is available.
+    /// Prefer the Dockerfile's local file, then `cache`. On a miss, fetch once by digest
+    /// from `registry` ([`crate::files`]), falling back to the URL if `downloads` permits.
+    /// Without a URL, report why a required registry is unavailable.
     /// Preserve its file name: the install script uses it. With `approved`, only those digests
     /// are taken from outside the build context ([`Pinned::check_approved`]).
     pub(crate) fn local_or_fetched(
@@ -246,8 +266,9 @@ impl Pinned {
         cache: &Path,
         registry: Result<&crate::config::Registry, &str>,
         approved: Option<&[String]>,
+        downloads: &add::Fetch,
     ) -> Result<Pinned> {
-        if self.path.exists() {
+        if self.is_here() {
             return Ok(self.clone());
         }
         self.check_approved(approved)?;
@@ -257,6 +278,7 @@ impl Pinned {
             .with_context(|| format!("{}: no file name", self.path.display()))?;
         let dir = cache.join("iso").join(&self.sha256);
         let local = Pinned {
+            url: None,
             path: dir.join(name),
             sha256: self.sha256.clone(),
         };
@@ -269,6 +291,7 @@ impl Pinned {
         // filesystem, or a concurrent build's link already there), falls back to a fetch.
         if let Some(path) = crate::wincache::any_file(&dir)? {
             let other = Pinned {
+                url: None,
                 path,
                 sha256: self.sha256.clone(),
             };
@@ -283,26 +306,42 @@ impl Pinned {
                 return Ok(local);
             }
         }
-        let rg = match registry {
-            Ok(rg) => rg,
-            Err(why) => bail!("{}: no such file, and {why}", self.path.display()),
+        let rg = match (registry, &self.url) {
+            (Ok(rg), _) => Some(rg),
+            (Err(_), Some(_)) => None,
+            (Err(why), None) => bail!("{}: no such file, and {why}", self.shown()),
         };
-        eprintln!(
-            "virtkit: fetching {} from the build cache ({}:{})",
-            self.path.display(),
-            crate::files::BY_DIGEST,
-            self.sha256
-        );
         std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-        let Some(file) = crate::files::fetch(rg, &self.sha256, &local.path)
-            .with_context(|| self.path.display().to_string())?
-        else {
-            bail!(
+        let fetched = match rg {
+            Some(rg) => {
+                eprintln!(
+                    "virtkit: fetching {} from the build cache ({}:{})",
+                    self.shown(),
+                    crate::files::BY_DIGEST,
+                    self.sha256
+                );
+                crate::files::fetch(rg, &self.sha256, &local.path).with_context(|| self.shown())
+            }
+            None => Ok(None),
+        };
+        let file = match (fetched, &self.url) {
+            (Ok(Some(file)), _) => file,
+            (missing, Some(url)) => {
+                if let Err(e) = missing {
+                    eprintln!("virtkit: warning: {e:#}");
+                }
+                eprintln!("virtkit: downloading {url}");
+                add::download_pinned(downloads, url, &self.sha256, &local.path)?;
+                local.open_verified(cache)?;
+                return Ok(local);
+            }
+            (Err(e), None) => return Err(e),
+            (Ok(None), None) => bail!(
                 "{}: no such file, nor in the build cache: put it there with \
                  `vk registry put {}`",
-                self.path.display(),
-                self.path.display()
-            );
+                self.shown(),
+                self.shown()
+            ),
         };
         // The fetch checked the digest as the bytes came in.
         local.remember(cache, &file.metadata()?)?;
@@ -316,7 +355,7 @@ impl Pinned {
             bail!(
                 "{}: not in the build context, and its digest {} is not one this node takes \
                  for a job: list it in [executor] windows_media",
-                self.path.display(),
+                self.shown(),
                 self.sha256
             );
         }
@@ -1011,6 +1050,8 @@ pub struct MediaSource<'a> {
     pub dir: &'a Path,
     pub registry: Result<&'a crate::config::Registry, &'a str>,
     pub approved: Option<&'a [String]>,
+    /// The network policy of the media's URLs.
+    pub downloads: &'a add::Fetch,
 }
 
 /// Why a build outside a placed job has no registry to fetch media from.
@@ -1334,7 +1375,7 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     // media against the approval list before trusting the cache, whoever built it.
     if from.approved.is_some() {
         for pinned in source.pins() {
-            if pinned.path.exists() {
+            if pinned.is_here() {
                 pinned.verify(cache)?;
             } else {
                 pinned.check_approved(from.approved)?;
@@ -1346,7 +1387,7 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     refs.reference(&dir)?;
     // A medium fetched into the cache, before `local_or_fetched` looks for it there.
     for pinned in source.pins() {
-        if !pinned.path.exists() {
+        if !pinned.is_here() {
             refs.reference(&cache.join("iso").join(&pinned.sha256))?;
         }
     }
@@ -1367,7 +1408,7 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
                     .with_context(|| format!("opening {}", path.display()))?,
             )
         } else if source.bios() {
-            let iso = iso.local_or_fetched(cache, registry, from.approved)?;
+            let iso = iso.local_or_fetched(cache, registry, from.approved, from.downloads)?;
             Medium::Cds {
                 iso: iso.open_verified(cache)?,
                 answer: file("answer.iso")?,
@@ -1382,14 +1423,14 @@ fn media(source: &Source, from: MediaSource<'_>, refs: &crate::wincache::Refs) -
     let source = &Source {
         iso: source
             .iso
-            .local_or_fetched(cache, registry, from.approved)?,
+            .local_or_fetched(cache, registry, from.approved, from.downloads)?,
         drivers: source
             .drivers
-            .local_or_fetched(cache, registry, from.approved)?,
+            .local_or_fetched(cache, registry, from.approved, from.downloads)?,
         serial_rng_drivers: source
             .serial_rng_drivers
             .as_ref()
-            .map(|p| p.local_or_fetched(cache, registry, from.approved))
+            .map(|p| p.local_or_fetched(cache, registry, from.approved, from.downloads))
             .transpose()?,
         ..source.clone()
     };
@@ -1910,6 +1951,9 @@ pub fn media_registry(
 mod tests {
     use super::*;
 
+    /// No medium of these tests is downloaded.
+    static OFFLINE: std::sync::LazyLock<add::Fetch> = std::sync::LazyLock::new(add::Fetch::offline);
+
     /// A base the registry lacks, or holds without a password, is not taken from it.
     #[test]
     fn a_base_without_a_password_is_not_taken() {
@@ -2046,6 +2090,37 @@ mod tests {
         assert!(err.to_string().contains("unknown flag --editon"), "{err}");
         assert!(Pinned::parse("ws.iso@sha256:abc", Path::new("/")).is_err());
         assert!(Pinned::parse("ws.iso", Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn a_medium_with_a_url_is_fetched_from_it_last() {
+        let of = |name: &str| Pinned::parse(&format!("{name}@sha256:{DIGEST}"), Path::new("/"));
+        let url = "https://example.org/iso/a%20b.iso?x=1";
+        let pinned = of(url).unwrap();
+        assert_eq!(pinned.path, Path::new("a b.iso"));
+        assert!(!pinned.is_here());
+        for (name, want) in [
+            ("ftp://example.org/a.iso", "only http and https"),
+            ("https://example.org/", "names no file"),
+            ("https://example.org/a%2F..", "names no file"),
+        ] {
+            let err = of(name).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
+        let dir = std::env::temp_dir().join(format!("vk-iso-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fetch = |approved: Option<&[String]>| {
+            pinned.local_or_fetched(&dir, Err(NO_REGISTRY), approved, &OFFLINE)
+        };
+        // A build without a network takes a copy it has.
+        let err = format!("{:#}", fetch(None).unwrap_err());
+        assert!(err.contains(url) && err.contains("no network"), "{err}");
+        let err = format!("{:#}", fetch(Some(&[])).unwrap_err());
+        assert!(err.contains("not one this node takes"), "{err}");
+        std::fs::write(dir.join("iso").join(DIGEST).join("a b.iso"), "").unwrap();
+        let local = fetch(None).unwrap();
+        assert!(local.url.is_none() && local.path.starts_with(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2828,18 +2903,21 @@ mod tests {
             crate::files::put(&rg, &src, None, crate::files::PutRetention::Idle).unwrap();
         let cache = dir.join("cache");
         let missing = Pinned {
+            url: None,
             path: dir.join("context/ws2025.iso"),
             sha256: sha256.clone(),
         };
         let err = format!(
             "{:#}",
             missing
-                .local_or_fetched(&cache, Err(NO_REGISTRY), None)
+                .local_or_fetched(&cache, Err(NO_REGISTRY), None, &OFFLINE)
                 .unwrap_err()
         );
         assert!(err.contains("no build cache registry"), "{err}");
 
-        let local = missing.local_or_fetched(&cache, Ok(&rg), None).unwrap();
+        let local = missing
+            .local_or_fetched(&cache, Ok(&rg), None, &OFFLINE)
+            .unwrap();
         assert_eq!(
             local.path,
             cache.join("iso").join(&sha256).join("ws2025.iso")
@@ -2855,17 +2933,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.join("store"));
         assert_eq!(
             missing
-                .local_or_fetched(&cache, Ok(&rg), None)
+                .local_or_fetched(&cache, Ok(&rg), None, &OFFLINE)
                 .unwrap()
                 .path,
             local.path
         );
         // Nor for the same bytes pinned under another name.
         let renamed = Pinned {
+            url: None,
             path: dir.join("context/renamed.iso"),
             sha256: sha256.clone(),
         }
-        .local_or_fetched(&cache, Ok(&rg), None)
+        .local_or_fetched(&cache, Ok(&rg), None, &OFFLINE)
         .unwrap();
         assert_eq!(
             renamed.path,
@@ -2876,6 +2955,7 @@ mod tests {
         assert!(renamed.is_verified(&cache, &meta).unwrap());
         // Other bytes than those of its digest are not taken for them, whatever their directory.
         let wrong = Pinned {
+            url: None,
             path: dir.join("context/wrong.iso"),
             sha256: "ef".repeat(32),
         };
@@ -2884,29 +2964,33 @@ mod tests {
         std::fs::write(there.join("other.iso"), b"other bytes").unwrap();
         assert!(
             wrong
-                .local_or_fetched(&cache, Err(NO_REGISTRY), None)
+                .local_or_fetched(&cache, Err(NO_REGISTRY), None, &OFFLINE)
                 .is_err()
         );
         assert!(!there.join("wrong.iso").exists());
         // A file in its place is used as it is.
         assert_eq!(
             Pinned {
+                url: None,
                 path: src.clone(),
                 sha256: sha256.clone()
             }
-            .local_or_fetched(&cache, Ok(&rg), None)
+            .local_or_fetched(&cache, Ok(&rg), None, &OFFLINE)
             .unwrap()
             .path,
             src
         );
 
         let absent = Pinned {
+            url: None,
             path: dir.join("context/other.iso"),
             sha256: "ab".repeat(32),
         };
         let err = format!(
             "{:#}",
-            absent.local_or_fetched(&cache, Ok(&rg), None).unwrap_err()
+            absent
+                .local_or_fetched(&cache, Ok(&rg), None, &OFFLINE)
+                .unwrap_err()
         );
         assert!(err.contains("vk registry put"), "{err}");
 
@@ -2914,23 +2998,29 @@ mod tests {
         let err = format!(
             "{:#}",
             missing
-                .local_or_fetched(&cache, Ok(&rg), Some(&["cd".repeat(32)]))
+                .local_or_fetched(&cache, Ok(&rg), Some(&["cd".repeat(32)]), &OFFLINE)
                 .unwrap_err()
         );
         assert!(err.contains("[executor] windows_media"), "{err}");
         assert_eq!(
             missing
-                .local_or_fetched(&cache, Ok(&rg), Some(std::slice::from_ref(&sha256)))
+                .local_or_fetched(
+                    &cache,
+                    Ok(&rg),
+                    Some(std::slice::from_ref(&sha256)),
+                    &OFFLINE
+                )
                 .unwrap()
                 .path,
             local.path
         );
         assert_eq!(
             Pinned {
+                url: None,
                 path: src.clone(),
                 sha256: sha256.clone()
             }
-            .local_or_fetched(&cache, Err(NO_REGISTRY), Some(&[]))
+            .local_or_fetched(&cache, Err(NO_REGISTRY), Some(&[]), &OFFLINE)
             .unwrap()
             .path,
             src
@@ -2992,6 +3082,7 @@ mod tests {
         };
         let approved = [sha256.clone()];
         let missing = Pinned {
+            url: None,
             path: dir.join("context/ws2025.iso"),
             sha256: sha256.clone(),
         };
@@ -3004,19 +3095,19 @@ mod tests {
         .unwrap();
         assert!(
             missing
-                .local_or_fetched(&dir.join("c1"), Ok(&with_job), Some(&approved))
+                .local_or_fetched(&dir.join("c1"), Ok(&with_job), Some(&approved), &OFFLINE)
                 .is_err()
         );
         let rg = media_registry(&cfg, Some(&job), true, 1).unwrap().unwrap();
         let local = missing
-            .local_or_fetched(&dir.join("c2"), Ok(&rg), Some(&approved))
+            .local_or_fetched(&dir.join("c2"), Ok(&rg), Some(&approved), &OFFLINE)
             .unwrap();
         assert_eq!(std::fs::read(&local.path).unwrap(), b"an approved medium");
         // Reject unapproved digests before contacting the registry.
         let err = format!(
             "{:#}",
             missing
-                .local_or_fetched(&dir.join("c3"), Ok(&rg), Some(&["cd".repeat(32)]))
+                .local_or_fetched(&dir.join("c3"), Ok(&rg), Some(&["cd".repeat(32)]), &OFFLINE)
                 .unwrap_err()
         );
         assert!(err.contains("[executor] windows_media"), "{err}");
@@ -3031,7 +3122,7 @@ mod tests {
         let err = format!(
             "{:#}",
             missing
-                .local_or_fetched(&dir.join("c4"), Err(&why), Some(&approved))
+                .local_or_fetched(&dir.join("c4"), Err(&why), Some(&approved), &OFFLINE)
                 .unwrap_err()
         );
         assert!(
@@ -3052,10 +3143,12 @@ mod tests {
         let (iso, drivers) = ("11".repeat(32), "22".repeat(32));
         let source = Source {
             iso: Pinned {
+                url: None,
                 path: dir.join("context/ws.iso"),
                 sha256: iso.clone(),
             },
             drivers: Pinned {
+                url: None,
                 path: dir.join("context/virtio.iso"),
                 sha256: drivers.clone(),
             },
@@ -3075,6 +3168,7 @@ mod tests {
                 dir: cache,
                 registry: Err(NO_REGISTRY),
                 approved,
+                downloads: &OFFLINE,
             }
         }
         assert!(matches!(
@@ -3116,10 +3210,12 @@ mod tests {
         let rg = local_registry(&dir);
         let source = Source {
             iso: Pinned {
+                url: None,
                 path: dir.join("absent.iso"),
                 sha256: "11".repeat(32),
             },
             drivers: Pinned {
+                url: None,
                 path: dir.join("absent-drivers.iso"),
                 sha256: "22".repeat(32),
             },
@@ -3154,6 +3250,7 @@ mod tests {
             dir: &cache,
             registry: Ok(&rg),
             approved: None,
+            downloads: &OFFLINE,
         };
         let base = base(
             &source,
@@ -3205,10 +3302,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let source = Source {
             iso: Pinned {
+                url: None,
                 path: dir.join("absent.iso"),
                 sha256: "11".repeat(32),
             },
             drivers: Pinned {
+                url: None,
                 path: dir.join("absent-drivers.iso"),
                 sha256: "22".repeat(32),
             },
@@ -3238,6 +3337,7 @@ mod tests {
             dir: &cache,
             registry: Err(NO_REGISTRY),
             approved: None,
+            downloads: &OFFLINE,
         };
         let base = base(
             &source, size, 1, "1G", &cache, from, false, None, true, &refs,
@@ -3254,6 +3354,7 @@ mod tests {
     fn an_install_without_a_usable_disk_is_discarded() {
         let tmp = crate::testtmp::Scratch::dir("winiso-broken-install");
         let absent = |n: &str| Pinned {
+            url: None,
             path: tmp.join(n),
             sha256: "11".repeat(32),
         };
@@ -3269,6 +3370,7 @@ mod tests {
             dir: &cache,
             registry: Err(NO_REGISTRY),
             approved: None,
+            downloads: &OFFLINE,
         };
         let key = "ab".repeat(32);
         let install = cache.join("install").join(&key);
@@ -3331,10 +3433,12 @@ mod tests {
         std::fs::write(linked.join("other.iso"), b"drivers").unwrap();
         let source = Source {
             iso: Pinned {
+                url: None,
                 path: dir.join("context/ws.iso"),
                 sha256: iso,
             },
             drivers: Pinned {
+                url: None,
                 path: dir.join("context/virtio.iso"),
                 sha256: drivers,
             },
@@ -3348,6 +3452,7 @@ mod tests {
             dir: &cache,
             registry: Err(NO_REGISTRY),
             approved: None,
+            downloads: &OFFLINE,
         };
         assert!(media(&source, from, &refs).is_err());
         assert!(linked.join("virtio.iso").exists(), "the drivers are linked");

@@ -416,12 +416,15 @@ impl Installer for Source {
         refs: &crate::wincache::Refs,
     ) -> Result<()> {
         // Protect the cache entry from eviction before `local_or_fetched` looks it up.
-        if !self.iso.path.exists() {
+        if !self.iso.is_here() {
             refs.reference(&media.dir.join("iso").join(&self.iso.sha256))?;
         }
-        let iso = self
-            .iso
-            .local_or_fetched(media.dir, media.registry, media.approved)?;
+        let iso = self.iso.local_or_fetched(
+            media.dir,
+            media.registry,
+            media.approved,
+            media.downloads,
+        )?;
         let name = iso.path.display();
         // Pass the verified file descriptor to the VMM so replacing the path cannot redirect it.
         let file = iso.open_verified(media.dir)?;
