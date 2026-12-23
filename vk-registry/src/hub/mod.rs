@@ -153,18 +153,23 @@ pub async fn join(
     replace: bool,
 ) -> Result<String> {
     let hub = vk_peer::net::normalize_hub_url(hub)?;
-    let state = state_dir_at(root)?;
-    let existing = (state.open().ok()).and_then(|dir| Some((read_enrollment(&dir).ok()?, dir)));
-    if let Some((existing, _)) = &existing
-        && !replace
-    {
-        bail!(
-            "this registry is already enrolled with {} as {}: `vk-registry leave` first, \
-             or pass --replace",
-            existing.hub,
-            existing.registry_id
-        );
-    }
+    let look = || -> Result<_> {
+        let state = state_dir_at(root)?;
+        let existing = (state.open().ok()).and_then(|dir| Some((read_enrollment(&dir).ok()?, dir)));
+        if let Some((existing, _)) = &existing
+            && !replace
+        {
+            bail!(
+                "this registry is already enrolled with {} as {}: `vk-registry leave` first, \
+                 or pass --replace",
+                existing.hub,
+                existing.registry_id
+            );
+        }
+        Ok((state, existing))
+    };
+    // Before a token is asked for, whose typing nobody else waits for.
+    look()?;
     if token.on_command_line() {
         eprintln!(
             "vk-registry: warning: a token on the command line is visible to every local user \
@@ -180,6 +185,9 @@ pub async fn join(
         }
         None => None,
     };
+    // Until the new enrollment is written or the previous one is back.
+    let _change = wait_change(&ServerDir::adopted_at(root, HUB_DIR)?)?;
+    let (state, existing) = look()?;
     // What follows is one directory's: the name the enrollment has there, and the one it is
     // moved aside to.
     let place = (state.hold())
@@ -272,7 +280,7 @@ impl std::fmt::Display for Replaced {
 impl std::error::Error for Replaced {}
 
 /// Put the enrollment `aside` back at `place`, in the stead of `dir`, made there for one that
-/// failed. Another there by now, as of a `join` meanwhile, is left as it is.
+/// failed. Another there by now, as of a `join` of an older release, is left as it is.
 fn put_back(place: &Held, dir: &Dir, aside: &Held) -> Result<()> {
     if let Err(e) = remove_dir(place, dir) {
         eprintln!("vk-registry: removing {}: {e:#}", place.display());
@@ -280,9 +288,46 @@ fn put_back(place: &Held, dir: &Dir, aside: &Held) -> Result<()> {
     Ok(aside.rename_noreplace(place)?)
 }
 
+/// [`lock_change`]'s file, beside the enrollment where [`ServerDir::adopted`] puts it.
+const CHANGE_LOCK: &str = ".hub.lock";
+
+/// The lock on which enrollment a registry has, in `dir`, the directory
+/// [`ServerDir::adopted`] keeps it in: outside the enrollment, which is replaced, and the same
+/// whether `serve` has moved it out of the default store or not. Held from the look at the
+/// enrollment to the last change of it by `join`, until the new one is written or the previous
+/// one back, by `leave`, and by `serve` as it moves one out of the store.
+///
+/// Waited for if `wait`, which is said, as `join` holds it while its hub answers, 30 s at most;
+/// else fails with [`crate::layout::Busy`].
+pub(crate) fn lock_change(dir: &Dir, wait: bool) -> Result<vk_fs::LockFile> {
+    use crate::layout::{Access, Busy, flock};
+    let lock = |wait| flock(dir, CHANGE_LOCK, Access::Exclusive, wait);
+    match lock(false) {
+        Err(e) if e.is::<Busy>() && wait => {
+            eprintln!(
+                "vk-registry: waiting for the `join` or `leave` under way to be done with the \
+                 enrollment in {}; a `join` waits for its hub 30 s at most",
+                dir.shown().display()
+            );
+            lock(true)
+        }
+        Err(e) if e.is::<Busy>() => {
+            Err(e.context("a `join` or `leave` is changing the enrollment"))
+        }
+        locked => locked,
+    }
+}
+
+/// [`lock_change`], however long that takes, of the enrollment `kept` is the lasting place of.
+fn wait_change(kept: &ServerDir) -> Result<vk_fs::LockFile> {
+    let at = (kept.hold())
+        .with_context(|| format!("opening the directory {} is in", kept.path().display()))?;
+    lock_change(at.dir(), true)
+}
+
 /// Move the enrollment open as `dir`, at `place`, to a sibling of its own,
-/// `hub.replaced-<time>`, and return where. Another there by now, as of a `join` meanwhile, is
-/// left as it is.
+/// `hub.replaced-<time>`, and return where. Another there by now, as of a `join` of an older
+/// release, which takes no [`lock_change`], is left as it is.
 fn move_aside(place: &Held, dir: &Dir) -> Result<Held> {
     if !(place.binds(dir)).with_context(|| format!("looking at {}", place.display()))? {
         bail!(
@@ -364,10 +409,18 @@ async fn enroll(dir: &Dir, hub: &str, token: String, ca_pem: Option<&[u8]>) -> R
 
 /// `vk-registry leave`: forget the hub. Whether there was an enrollment to forget.
 pub fn leave(root: &Path) -> Result<bool> {
+    let missing =
+        |state: &ServerDir| (state.open()).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let kept = ServerDir::adopted_at(root, HUB_DIR)?;
+    // No `join` moved it aside: that makes the lock's file first.
+    let lock = kept.path().with_file_name(CHANGE_LOCK);
+    if missing(&state_dir_at(root)?) && !lock.exists() {
+        return Ok(false);
+    }
+    let _change = wait_change(&kept)?;
     let state = state_dir_at(root)?;
-    match state.open() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        _ => {}
+    if missing(&state) {
+        return Ok(false);
     }
     (state.hold().map_err(Into::into))
         .and_then(|place| remove(&place))
@@ -1750,6 +1803,61 @@ mod tests {
         move_aside(&home.hold().unwrap(), &home.open().unwrap()).unwrap()
     }
 
+    /// Wait for `thread` to wait for the lock on the file `held`, which the kernel lists as
+    /// `->`. It fails with `early` if the thread ends first.
+    fn wait_locked<T>(thread: &std::thread::JoinHandle<T>, held: &Path, early: &str) {
+        use std::os::unix::fs::MetadataExt;
+        let ino = format!(":{} ", std::fs::metadata(held).unwrap().ino());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !std::fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .any(|l| l.contains("->") && l.contains(&ino))
+        {
+            assert!(!thread.is_finished(), "{early}");
+            assert!(Instant::now() < deadline, "nothing waits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// [`join`] `root` anew with the hub at `at`, on a thread of its own.
+    fn joining(root: &Path, at: std::net::SocketAddr) -> std::thread::JoinHandle<Result<String>> {
+        // As `main` does, for the enrollment's client.
+        let _ = vk_tls::install_default();
+        let root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let token = vk_peer::net::TokenSource::Literal("t".into());
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(join(&root, &format!("http://{at}"), &token, None, true))
+        })
+    }
+
+    /// Answer the enrollment asked for on `conn`: with `id`, or refused.
+    fn answer(mut conn: std::net::TcpStream, id: Option<&str>) {
+        use std::io::{Read, Write};
+        let mut asked = Vec::new();
+        // The body is JSON, and ends with it.
+        while !asked.ends_with(b"}") {
+            let mut buf = [0; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            assert_ne!(n, 0, "cut short");
+            asked.extend_from_slice(&buf[..n]);
+        }
+        let (status, body) = match id {
+            Some(id) => ("200 OK", format!("{{\"registry_id\":\"{id}\"}}")),
+            None => ("403 Forbidden", String::new()),
+        };
+        let len = body.len();
+        write!(
+            conn,
+            "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+        )
+        .unwrap();
+    }
+
     /// A fresh store `tag`, enrolled with a hub it never reaches.
     fn enrolled(tag: &str) -> PathBuf {
         let root = crate::testtmp::root().join(format!("registry-link-{tag}"));
@@ -2786,6 +2894,55 @@ mod tests {
                 .registry_id,
             "0".repeat(32)
         );
+    }
+
+    /// A `join --replace` or a `leave` started while another `join --replace` waits for its hub
+    /// waits for it, and then finds the enrollment that one, refused, put back.
+    #[test]
+    fn changes_of_an_enrollment_take_turns() {
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = hub.local_addr().unwrap();
+        for leaves in [false, true] {
+            let root = enrolled(&format!("turns-{leaves}"));
+            let first = joining(&root, at);
+            let (asked, _) = hub.accept().unwrap();
+            let lock = root.join(CHANGE_LOCK);
+            let id = "1".repeat(32);
+            if leaves {
+                let second = std::thread::spawn({
+                    let root = root.clone();
+                    move || leave(&root)
+                });
+                wait_locked(&second, &lock, "left while another joins");
+                answer(asked, None);
+                assert!(first.join().unwrap().is_err());
+                assert!(second.join().unwrap().unwrap());
+                assert!(!dir(&root).exists());
+                assert!(!leave(&root).unwrap());
+                continue;
+            }
+            let second = joining(&root, at);
+            wait_locked(&second, &lock, "joined while another does");
+            answer(asked, None);
+            assert!(first.join().unwrap().is_err());
+            answer(hub.accept().unwrap().0, Some(&id));
+            assert_eq!(second.join().unwrap().unwrap(), id);
+            let registry_id = |dir: &Path| {
+                read_enrollment(&Dir::open(dir).unwrap())
+                    .unwrap()
+                    .registry_id
+            };
+            assert_eq!(registry_id(&dir(&root)), id);
+            let aside: Vec<_> = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.to_string_lossy().contains(REPLACED))
+                .collect();
+            let [aside] = &aside[..] else {
+                panic!("{aside:?}");
+            };
+            assert_eq!(registry_id(aside), "0".repeat(32));
+        }
     }
 
     /// A registry whose `hub/` is a symlink does not start, rather than serve without its hub.

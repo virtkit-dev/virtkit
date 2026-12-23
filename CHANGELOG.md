@@ -54,6 +54,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **A `vk-registry join` or `leave` waits for another under way.** Of two `join --replace` at
+  once, the second could report success for an enrollment lost once the hub refused the first.
 - **`vk-registry accounts` never makes an accounts database.** Run as a registry starting for
   the first time after an upgrade moved it, it could make an empty one in its place and list
   no users.

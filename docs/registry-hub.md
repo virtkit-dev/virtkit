@@ -358,7 +358,8 @@ other. `join` resolves the store root as `status` does (`--root`, `VK_REGISTRY_R
 `root` in `--config`, the shared store) and creates `<root>/hub/` (mode `0700`) with the
 registry's ed25519 key, the hub's URL, its CA bundle when given, and the registry ID the hub
 assigns; it prints the ID. `--replace` enrolls an enrolled registry again, as a new one, the
-old enrollment moved aside and put back if the new one fails. A `serve` running unenrolled
+old enrollment moved aside and put back if the new one fails. A `join` or `leave` waits for
+another under way on the store. A `serve` running unenrolled
 picks up a first enrollment within a minute, and one started later connects at start; after
 `--replace`, restart `serve`. Until then the original link stays with its hub, fails any
 pending update and refuses further updates. It saves state in the directory moved aside

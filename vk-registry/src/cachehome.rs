@@ -255,11 +255,40 @@ impl ServerDir {
         }
     }
 
+    /// Where [`ServerDir::of`] is once [`adopt_server_state`] has moved the item, whether it
+    /// has or not: one place for a store, wherever the item is by now.
+    pub(crate) fn adopted(root: &Arc<Dir>, item: &str) -> ServerDir {
+        let outside = match (data_base(), cache_base()) {
+            (Some(data), Some(cache)) => {
+                let is_default = |d: &Path| matches!(root.names(d), Named::Here);
+                kept_outside(&data, &cache, is_default, Path::new(""), || false, item)
+            }
+            _ => None,
+        };
+        match outside {
+            Some(dir) => ServerDir::Outside(dir),
+            None => ServerDir::InStore(root.hold(OsStr::new(item))),
+        }
+    }
+
     /// [`ServerDir::of`] the store at `root`, which may not exist yet: nothing is there then
     /// to stay in, and the item goes by path.
     pub(crate) fn at(root: &Path, item: &str) -> Result<ServerDir> {
+        ServerDir::open_at(root, item, ServerDir::of)
+    }
+
+    /// [`ServerDir::adopted`] of the store at `root`, as [`ServerDir::at`].
+    pub(crate) fn adopted_at(root: &Path, item: &str) -> Result<ServerDir> {
+        ServerDir::open_at(root, item, ServerDir::adopted)
+    }
+
+    fn open_at(
+        root: &Path,
+        item: &str,
+        of: impl Fn(&Arc<Dir>, &str) -> ServerDir,
+    ) -> Result<ServerDir> {
         match Dir::open(root) {
-            Ok(dir) => Ok(ServerDir::of(&Arc::new(dir), item)),
+            Ok(dir) => Ok(of(&Arc::new(dir), item)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ServerDir::Outside(server_dir(root, item)))
             }
@@ -343,7 +372,8 @@ const SERVER_STATE: [&str; 2] = ["accounts", "hub"];
 /// an older release's server left in the store (`accounts/`, `hub/`) to
 /// `$XDG_DATA_HOME/virtkit/registry-server`, where [`server_dir`] looks first, so the store
 /// is a cache again. Each moves by one rename, only on the same filesystem and while no
-/// process holds its accounts db; otherwise it is left, and used, where it is, with a note.
+/// process holds its accounts db or changes its enrollment ([`crate::hub::lock_change`]);
+/// otherwise it is left, and used, where it is, with a note.
 /// Keep the directory where this server opens `accounts_db`. Other servers'
 /// configurations are unknown.
 pub fn adopt_server_state(root: &Dir, accounts_db: Option<&Path>) {
@@ -417,11 +447,16 @@ fn adopt_in(data: &Path, cache: &Path, root: &Dir, accounts_db: Option<&Path>) {
                 continue;
             }
         };
-        let moved = Dir::create_all(&home, 0o700).and_then(|home| {
+        let moved = (|| {
+            let home = Dir::create_all(&home, 0o700)?;
+            let _change = match item {
+                "hub" => Some(crate::hub::lock_change(&home, false)?),
+                _ => None,
+            };
             let name = OsStr::new(item);
             // The directory looked at above, not one put at its name since.
             if !root.dir(Path::new(item))?.same(&dir)? {
-                return Err(std::io::Error::other("it was replaced meanwhile"));
+                bail!("it was replaced meanwhile");
             }
             rename_at(
                 root.as_fd(),
@@ -429,8 +464,9 @@ fn adopt_in(data: &Path, cache: &Path, root: &Dir, accounts_db: Option<&Path>) {
                 home.as_fd(),
                 name,
                 libc::RENAME_NOREPLACE,
-            )
-        });
+            )?;
+            Ok(())
+        })();
         match moved {
             Ok(()) => report(
                 Outcome::Moved,
@@ -446,7 +482,7 @@ fn adopt_in(data: &Path, cache: &Path, root: &Dir, accounts_db: Option<&Path>) {
                 "virtkit: note: {old} holds registry server state inside the store, and could \
                  not be moved to {new} ({detail}); unless a server's accounts_db names a \
                  database in it, move it there while no server runs",
-                &e.to_string(),
+                &format!("{e:#}"),
             ),
         }
     }
@@ -1807,6 +1843,25 @@ mod tests {
             server_dir_in(&b.old, &b.new, &store, "accounts"),
             home.join("accounts")
         );
+    }
+
+    /// The enrollment is not moved while a `join` or a `leave` is at work on it.
+    #[test]
+    fn an_enrollment_being_changed_is_not_moved() {
+        let b = Fx::new("adopt-joining");
+        let store = b.new.join(REGISTRY);
+        std::fs::create_dir_all(store.join("hub")).unwrap();
+        let home = b.old.join(SERVER_HOME);
+        std::fs::create_dir(&home).unwrap();
+        let joining = crate::hub::lock_change(&Dir::open(&home).unwrap(), false).unwrap();
+        let root = Dir::open(&store).unwrap();
+        adopt_in(&b.old, &b.new, &root, None);
+        assert!(is_real_dir(&store.join("hub")));
+        assert!(!home.join("hub").exists());
+        drop(joining);
+        adopt_in(&b.old, &b.new, &root, None);
+        assert!(!store.join("hub").exists());
+        assert!(is_real_dir(&home.join("hub")));
     }
 
     /// A configured path keeps the accounts directory in place even through an alias or
