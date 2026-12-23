@@ -42,6 +42,7 @@ use vk_fs::{Dir, Held, Named, Open};
 use crate::blockrt::block_on;
 use crate::config::{Config, Registry};
 use crate::image::{self, Reference, ResolvedImage};
+use crate::qcow2::ChunkDirs;
 // The content-addressed store lives in the standalone vk-registry crate; the client
 // uses the store's zstd pools, transparent-zstd capability header and sized encoder.
 // Repeated pushes of the same chunk need identical frame bytes to deduplicate.
@@ -690,6 +691,16 @@ pub struct LazyView {
     pub dir: Arc<Dir>,
 }
 
+impl LazyView {
+    /// Reassemble at `dest` the image `name` this is no view of to read (not
+    /// [`Self::protected`]), from the local store it was found in, whatever is at that one's
+    /// path by now. By digest: the tag may have moved since.
+    pub fn restore(&self, name: &str, dest: &Path) -> Result<Option<String>> {
+        let store = vk_registry::Store::new_in(Arc::clone(&self.dir))?;
+        local::restore_ext4(&store, self.dir.shown(), name, &self.digest, dest)
+    }
+}
+
 /// Lazy counterpart of [`try_pull_ext4`]: ensure every chunk of the cached bundle is
 /// present in the local chunk cache (fetching over the network on a miss, exactly like a
 /// normal restore would), then write a `.vk_ro_img` manifest at `dest` instead of
@@ -1316,13 +1327,15 @@ pub fn pull_raw_file(
 /// explicit-zero clusters. Gaps represent them, clearing parent bytes without publishing
 /// chunks. The sets must be disjoint: a parent chunk spanning both is read whole, then only its
 /// hole sub-ranges are zeroed; an overlap would erase live bytes. `total_size` is the parent's
-/// because the ext4 size is fixed across RUNs. [`push_disk_diff`] with no `meta`.
+/// because the ext4 size is fixed across RUNs. A lazy view under `ext4` is read from the
+/// directory `dirs` holds for it, if any. [`push_disk_diff`] with no `meta`.
 #[allow(clippy::too_many_arguments)]
 pub fn push_ext4_diff(
     rg: &Registry,
     name: &str,
     tag: &str,
     ext4: &Path,
+    dirs: &ChunkDirs,
     boot_kind: &str,
     total_size: u64,
     dirty: &[(u64, u64)],
@@ -1334,6 +1347,7 @@ pub fn push_ext4_diff(
         name,
         tag,
         ext4,
+        dirs,
         boot_kind,
         total_size,
         dirty,
@@ -1353,6 +1367,7 @@ pub fn push_ext4_diff_partial(
     name: &str,
     tag: &str,
     ext4: &Path,
+    dirs: &ChunkDirs,
     boot_kind: &str,
     total_size: u64,
     dirty: &[(u64, u64)],
@@ -1365,6 +1380,7 @@ pub fn push_ext4_diff_partial(
         name,
         tag,
         ext4,
+        dirs,
         boot_kind,
         total_size,
         dirty,
@@ -1456,6 +1472,7 @@ pub fn push_disk_diff(
     name: &str,
     tag: &str,
     disk: &Path,
+    dirs: &ChunkDirs,
     boot_kind: &str,
     total_size: u64,
     dirty: &[(u64, u64)],
@@ -1468,6 +1485,7 @@ pub fn push_disk_diff(
         name,
         tag,
         disk,
+        dirs,
         boot_kind,
         total_size,
         dirty,
@@ -1486,6 +1504,7 @@ fn push_disk_diff_within(
     name: &str,
     tag: &str,
     disk: &Path,
+    dirs: &ChunkDirs,
     boot_kind: &str,
     total_size: u64,
     dirty: &[(u64, u64)],
@@ -1500,6 +1519,7 @@ fn push_disk_diff_within(
             name,
             tag,
             disk,
+            dirs,
             boot_kind,
             total_size,
             dirty,
@@ -1515,6 +1535,7 @@ fn push_disk_diff_within(
             name,
             tag,
             disk,
+            dirs,
             boot_kind,
             total_size,
             dirty,
@@ -1553,6 +1574,7 @@ async fn push_disk_diff_async(
     name: &str,
     tag: &str,
     disk: &Path,
+    dirs: &ChunkDirs,
     boot_kind: &str,
     total_size: u64,
     dirty: &[(u64, u64)],
@@ -1592,7 +1614,7 @@ async fn push_disk_diff_async(
     // regions from it directly via the native reader — no flat-raw `qemu-img convert`. A
     // parent chunk straddling a dirty extent still reads correctly: `read_at` resolves the
     // unchanged part through the backing chain.
-    let mut q = crate::qcow2::Qcow2::open(disk)?;
+    let mut q = crate::qcow2::Qcow2::open_held(disk, dirs)?;
     let mut layers: Vec<OciDescriptor> = Vec::with_capacity(parent_layers.len());
     let (mut uploaded, mut reused, mut regened, mut added) = (0usize, 0usize, 0usize, 0usize);
     let mut covered: Vec<(u64, u64)> = Vec::with_capacity(parent_layers.len());
@@ -1661,7 +1683,7 @@ async fn push_disk_diff_async(
         ensure_readable(readable, start, len, disk)?;
         // stream this region from the captured overlay (qcow2) via the native reader.
         let reader: Box<dyn std::io::Read + Send> = Box::new(crate::qcow2::RegionReader::new(
-            crate::qcow2::Qcow2::open(disk)?,
+            crate::qcow2::Qcow2::open_held(disk, dirs)?,
             start,
             len,
         ));
@@ -4701,9 +4723,19 @@ mod local {
         tag: &str,
         dest: &Path,
     ) -> Result<Option<String>> {
-        let store = Store::new(root.to_path_buf())?;
+        restore_ext4(&Store::new(root.to_path_buf())?, root, name, tag, dest)
+    }
+
+    /// [`try_pull_ext4`] from the store open as `store`, which was at `root`.
+    pub(super) fn restore_ext4(
+        store: &Store,
+        root: &Path,
+        name: &str,
+        tag: &str,
+        dest: &Path,
+    ) -> Result<Option<String>> {
         let _lock = store.lock_shared()?;
-        let Some((digest, manifest, config)) = manifest_and_config(&store, name, tag)? else {
+        let Some((digest, manifest, config)) = manifest_and_config(store, name, tag)? else {
             return Ok(None);
         };
         let chunks = chunk_layers(manifest.layers).with_context(|| format!("{name}@{digest}"))?;
@@ -4890,6 +4922,7 @@ mod local {
         name: &str,
         tag: &str,
         disk: &Path,
+        dirs: &ChunkDirs,
         boot_kind: &str,
         total_size: u64,
         dirty: &[(u64, u64)],
@@ -4903,7 +4936,7 @@ mod local {
         // same shape as push_disk_diff_async: reuse clean parent chunks, drop freed ones as
         // holes, re-chunk the dirty ones from the captured overlay, then chunk writes into
         // former holes.
-        let mut q = crate::qcow2::Qcow2::open(disk)?;
+        let mut q = crate::qcow2::Qcow2::open_held(disk, dirs)?;
         let mut layers: Vec<OciDescriptor> = Vec::with_capacity(parent_layers.len());
         let mut covered: Vec<(u64, u64)> = Vec::with_capacity(parent_layers.len());
         let touched = touched_ranges(dirty, holes);
@@ -4973,7 +5006,7 @@ mod local {
                 // a private qcow2 handle per region: the mapping cache is not shared, and a
                 // reader owns its position.
                 Ok(crate::qcow2::RegionReader::new(
-                    crate::qcow2::Qcow2::open(disk)?,
+                    crate::qcow2::Qcow2::open_held(disk, dirs)?,
                     start,
                     len,
                 ))
@@ -8316,8 +8349,21 @@ mod tests {
                 .unwrap();
         };
         let diff = || {
+            let none = ChunkDirs::default();
             let kind = "generic-disk";
-            push_ext4_diff(&rg, "img", "diff", &overlay, kind, total, &[], &[], &chunks).unwrap();
+            push_ext4_diff(
+                &rg,
+                "img",
+                "diff",
+                &overlay,
+                &none,
+                kind,
+                total,
+                &[],
+                &[],
+                &chunks,
+            )
+            .unwrap();
         };
         let uses: [(&str, &dyn Fn()); 3] = [
             ("lazy", &|| drop(pull().unwrap().unwrap())),
@@ -8406,11 +8452,12 @@ mod tests {
             panic!("a view of frames read in place");
         };
         assert!(format!("{err:#}").contains("compressed chunks"), "{err:#}");
+        // From the store it was found in, with another one at its path since.
         let out = dir.join("out.raw");
-        try_pull_ext4(&rg, "img", &lazy.digest, &out, "img")
-            .unwrap()
-            .unwrap();
+        std::fs::rename(&root, dir.join("away")).unwrap();
+        lazy.restore("img", &out).unwrap().expect("still in it");
         assert!(std::fs::read(&out).unwrap() == raw);
+        assert!(!root.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9157,7 +9204,7 @@ mod tests {
                     .unwrap();
                     let manifest = crate::qcow2::ViewManifest::read(&view).unwrap();
                     assert!(dir.same(&Dir::open(manifest.cache_dir()).unwrap()).unwrap());
-                    crate::qcow2::materialize_to_raw(&view, &out).unwrap();
+                    crate::qcow2::materialize_to_raw(&view, &out, &ChunkDirs::default()).unwrap();
                 } else {
                     block_on(try_pull_ext4_async(&rg, "img", "t", &out, "img", &pool))
                         .unwrap()
@@ -9243,7 +9290,7 @@ mod tests {
                 assert_eq!((old.dev(), old.ino()), (new.dev(), new.ino()), "linked");
             }
             let out = state.join("img/older.raw");
-            crate::qcow2::materialize_to_raw(&older, &out).unwrap();
+            crate::qcow2::materialize_to_raw(&older, &out, &ChunkDirs::default()).unwrap();
             assert!(std::fs::read(&out).unwrap() == data);
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -9348,7 +9395,7 @@ mod tests {
                     ))
                     .unwrap()
                     .unwrap();
-                    crate::qcow2::materialize_to_raw(&view, &out).unwrap();
+                    crate::qcow2::materialize_to_raw(&view, &out, &ChunkDirs::default()).unwrap();
                 } else {
                     block_on(try_pull_ext4_async(&rg, "img", "t", &out, "img", &pool))
                         .unwrap()
@@ -9755,7 +9802,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let out = dir.join("out.raw");
-        crate::qcow2::materialize_to_raw(&view, &out).unwrap();
+        crate::qcow2::materialize_to_raw(&view, &out, &ChunkDirs::default()).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), vec![0; 4096]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -9883,6 +9930,7 @@ mod tests {
             name,
             "child",
             &overlay,
+            &ChunkDirs::default(),
             "generic-disk",
             total,
             &dirty,
@@ -9896,6 +9944,55 @@ mod tests {
             store.get_manifest(name, "child").unwrap().unwrap().0,
             digest
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A disk over a lazy view is pushed as the directory the caller holds for the view has
+    /// it, not as the one at the path the view names, here with chunks of the same length:
+    /// into a store and over HTTP, whole and regenerating a chunk of its parent.
+    #[test]
+    fn a_push_reads_the_cache_its_caller_holds() {
+        let _ = vk_tls::install_default();
+        let dir = retry_tmpdir("push-held");
+        let (cache, away) = (dir.join("chunks"), dir.join("away"));
+        let content = pseudo_random(4 << 20, 0x77);
+        let digest: [u8; 32] = Sha256::digest(&content).into();
+        let name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        for (at, bytes) in [(&away, &content), (&cache, &pseudo_random(4 << 20, 0x78))] {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join(&name), bytes).unwrap();
+        }
+        let view = dir.join("view.vk_ro_img");
+        let chunk = LazyChunk {
+            offset: 0,
+            length: content.len() as u32,
+            codec: VK_RO_IMG_CODEC_RAW,
+            digest,
+        };
+        let size = content.len() as u64;
+        write_vk_ro_img(&view, size, VK_RO_IMG_LAYOUT_FLAT, &cache, &[chunk]).unwrap();
+        let disk = dir.join("disk.qcow2");
+        crate::qcow2::create_overlay(&disk, &view).unwrap();
+        let mut dirs = ChunkDirs::default();
+        dirs.insert(&view, Arc::new(Dir::open(&away).unwrap()));
+
+        let store = std::sync::Arc::new(vk_registry::Store::new(dir.join("remote")).unwrap());
+        let url = serve_store(store, vk_registry::auth::Auth::None);
+        let remote = Registry::for_share(url, true, None, String::new(), None, None, None);
+        for rg in [&local_registry(&dir.join("store")), &remote] {
+            let push = |tag: &str, dirty: &[_], parent: &[_]| {
+                let kind = "generic-disk";
+                push_ext4_diff(rg, "img", tag, &disk, &dirs, kind, size, dirty, &[], parent)
+                    .unwrap()
+            };
+            let (parent, ..) = push("whole", &[], &[]);
+            push("diff", &[(0, 4096)], &parent);
+            for tag in ["whole", "diff"] {
+                let out = dir.join("out.raw");
+                try_pull_ext4(rg, "img", tag, &out, "img").unwrap().unwrap();
+                assert!(std::fs::read(&out).unwrap() == content, "{tag}");
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9936,6 +10033,7 @@ mod tests {
                 name,
                 tag,
                 &snap,
+                &ChunkDirs::default(),
                 "generic-disk",
                 total,
                 &dirty,
@@ -10193,6 +10291,7 @@ mod tests {
             "build-cache",
             "child",
             &overlay,
+            &ChunkDirs::default(),
             "generic-disk",
             total,
             &dirty,
@@ -10243,14 +10342,15 @@ mod tests {
         // Freed since the parent, in no order; the overlay still reads the parent's bytes there.
         let holes = [(9u64 << 20, 64u64 << 10), (4 << 20, 64 << 10)];
         let reads = diff_push_reads(&parent, &dirty, &holes).unwrap().unwrap();
+        let none = ChunkDirs::default();
         let kind = "generic-disk";
         push_ext4_diff_partial(
-            &rg, "cache", "partial", &overlay, kind, total, &dirty, &holes, &parent, &reads,
+            &rg, "cache", "partial", &overlay, &none, kind, total, &dirty, &holes, &parent, &reads,
         )
         .unwrap_err();
         assert!(fetch_chunks(&rg, "cache", "partial").unwrap().is_none());
         push_ext4_diff(
-            &rg, "cache", "whole", &overlay, kind, total, &dirty, &holes, &parent,
+            &rg, "cache", "whole", &overlay, &none, kind, total, &dirty, &holes, &parent,
         )
         .unwrap();
         let dest = root.join("whole.ext4");
@@ -10327,6 +10427,7 @@ mod tests {
                 "build-cache",
                 tag,
                 disk,
+                &ChunkDirs::default(),
                 "generic-disk",
                 total,
                 &dirty,
@@ -10339,6 +10440,7 @@ mod tests {
                 "build-cache",
                 tag,
                 disk,
+                &ChunkDirs::default(),
                 "generic-disk",
                 total,
                 &dirty,
@@ -10409,6 +10511,7 @@ mod tests {
                 "build-cache",
                 tag,
                 disk,
+                &ChunkDirs::default(),
                 "generic-disk",
                 total,
                 &dirty,
@@ -10421,6 +10524,7 @@ mod tests {
                 "build-cache",
                 tag,
                 disk,
+                &ChunkDirs::default(),
                 "generic-disk",
                 total,
                 &dirty,
@@ -10449,6 +10553,7 @@ mod tests {
             "build-cache",
             "orphan",
             &snap,
+            &ChunkDirs::default(),
             "generic-disk",
             total,
             &dirty,
@@ -10768,6 +10873,7 @@ mod tests {
             "hc",
             "child",
             &overlay,
+            &ChunkDirs::default(),
             "generic-disk",
             total,
             &[],     // nothing written
@@ -10821,6 +10927,7 @@ mod tests {
             "sp",
             "child",
             &overlay,
+            &ChunkDirs::default(),
             "generic-disk",
             total,
             &[dirty],
@@ -10874,6 +10981,7 @@ mod tests {
             "build-cache",
             "child",
             &overlay,
+            &ChunkDirs::default(),
             "generic-disk",
             total,
             &[(0, 64 << 10)], // must not limit the no-parent fallback
@@ -11006,6 +11114,7 @@ mod tests {
                         "dc",
                         &format!("child{t}"),
                         &ovl,
+                        &ChunkDirs::default(),
                         "generic-disk",
                         total,
                         &[], // untouched overlay: no dirty chunks, reuse the whole parent

@@ -2437,8 +2437,9 @@ pub fn ensure_persist_root(backing: &Path, image: &Path, root_image_id: &str) ->
         let tmp = PathBuf::from(tmp);
         let _ = std::fs::remove_file(&tmp);
         let publish = (|| -> Result<()> {
-            let mut w = crate::qcow2::materialize_standalone_open(image, &tmp, 0o600)
-                .with_context(|| format!("materializing the root from {}", image.display()))?;
+            let mut w =
+                crate::qcow2::materialize_standalone_open(image, &tmp, 0o600, &Default::default())
+                    .with_context(|| format!("materializing the root from {}", image.display()))?;
             // Build stages are journal-less: the throwaway root only ever read them. This root
             // is written in place and outlives the run, so it gets a journal — the fix-up an
             // exported image receives — and a killed guest leaves a recoverable filesystem
@@ -4204,7 +4205,7 @@ mod tests {
             backing
         );
         let flat = dir.join("flat.raw");
-        crate::qcow2::flatten_to_raw(&backing, &flat).unwrap();
+        crate::qcow2::flatten_to_raw(&backing, &flat, &crate::qcow2::ChunkDirs::default()).unwrap();
         assert_eq!(crate::ext4::has_journal(&flat), Some(true));
 
         // Stand-in for the guest's writes: bytes that must survive a same-image restart.

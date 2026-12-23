@@ -2677,7 +2677,12 @@ mod tests {
         let plain = base.join("plain.raw");
         let other = base.join("other");
         build_empty_journaled_qcow2(&journaled_qcow2, 8192, 0o600).expect("build journaled");
-        crate::qcow2::flatten_to_raw(&journaled_qcow2, &journaled).expect("flatten journaled");
+        crate::qcow2::flatten_to_raw(
+            &journaled_qcow2,
+            &journaled,
+            &crate::qcow2::ChunkDirs::default(),
+        )
+        .expect("flatten journaled");
         build_empty(&plain, 8192).expect("build plain");
         std::fs::write(&other, b"not a filesystem").unwrap();
 

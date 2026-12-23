@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use vk_fs::Dir;
-use vk_ro_img::{ChunkDirs, Chunks};
+pub use vk_ro_img::ChunkDirs;
+use vk_ro_img::Chunks;
 
 const MAGIC: u32 = 0x5146_49fb; // "QFI\xfb"
 // Cluster-offset mask (bits 9..55): both L1 and standard-L2 entries store the host offset
@@ -73,15 +74,23 @@ pub struct Qcow2 {
 }
 
 impl Qcow2 {
-    /// Open `path` (and recursively its backing image, resolved relative to `path`'s dir).
+    /// Open `path` (and recursively its backing image, resolved relative to `path`'s dir). A
+    /// lazy view under it reads the chunk cache now at the path it names: a caller that holds
+    /// that cache uses [`Qcow2::open_held`].
     pub fn open(path: &Path) -> Result<Qcow2> {
-        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::open_file(file, path)
+        Self::open_held(path, &ChunkDirs::default())
     }
 
-    /// Like [`Qcow2::open`], using an already-open file. `path` identifies the image in
+    /// [`Qcow2::open`], each lazy view under `path` read from the directory `dirs` holds for
+    /// it, if any.
+    pub fn open_held(path: &Path, dirs: &ChunkDirs) -> Result<Qcow2> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::open_file(file, path, dirs)
+    }
+
+    /// Like [`Qcow2::open_held`], using an already-open file. `path` identifies the image in
     /// errors, and its parent directory anchors relative backing names.
-    pub fn open_file(file: File, path: &Path) -> Result<Qcow2> {
+    pub fn open_file(file: File, path: &Path, dirs: &ChunkDirs) -> Result<Qcow2> {
         let Layer {
             header: h,
             cluster_bits,
@@ -92,7 +101,7 @@ impl Qcow2 {
 
         let backing_path = read_backing_name(&file, &h, path)?;
         let backing = match &backing_path {
-            Some(bpath) => open_backing(bpath).with_context(|| {
+            Some(bpath) => open_backing(bpath, dirs).with_context(|| {
                 format!("opening backing {} of {}", bpath.display(), path.display())
             })?,
             None => Backing::None,
@@ -335,7 +344,7 @@ fn write_overlay(
                 }
                 ("raw", ViewManifest::read(backing)?.total_size)
             }
-            ImageKind::Qcow2 => ("qcow2", Qcow2::open(backing)?.virtual_size()),
+            ImageKind::Qcow2 => ("qcow2", virtual_size(backing)?),
             ImageKind::Raw => ("raw", f.metadata()?.len()),
         }
     };
@@ -412,9 +421,10 @@ fn write_overlay(
 /// Flatten the full logical content of a qcow2 (resolving its whole backing chain) into a
 /// raw image at `out` — the native replacement for `qemu-img convert -O raw`. Only the
 /// chain's data regions are read and written; runs of zero are left as holes, so the output
-/// is sparse and byte-identical to what `qemu-img convert` produces.
-pub fn flatten_to_raw(src: &Path, out: &Path) -> Result<()> {
-    let mut q = Qcow2::open(src)?;
+/// is sparse and byte-identical to what `qemu-img convert` produces. A lazy view under `src` is
+/// read from the directory `dirs` holds for it, if any, as by [`Qcow2::open_held`].
+pub fn flatten_to_raw(src: &Path, out: &Path, dirs: &ChunkDirs) -> Result<()> {
+    let mut q = Qcow2::open_held(src, dirs)?;
     let size = q.virtual_size();
     let outf = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     outf.set_len(size)?;
@@ -440,9 +450,10 @@ pub fn flatten_to_raw(src: &Path, out: &Path) -> Result<()> {
 /// then sync it: its data clusters are written and its zero clusters, like any all-zero block
 /// of its data, become holes. `raw` then reads as the overlay did, when it held what the
 /// overlay's backing held (the backing itself, or a copy of it): the native `qemu-img commit`.
-pub fn commit_to_raw(overlay: &Path, raw: &File) -> Result<()> {
+/// `dirs` as for [`flatten_to_raw`].
+pub fn commit_to_raw(overlay: &Path, raw: &File, dirs: &ChunkDirs) -> Result<()> {
     const BLOCK: usize = 64 << 10;
-    let mut q = Qcow2::open(overlay)?;
+    let mut q = Qcow2::open_held(overlay, dirs)?;
     let size = q.virtual_size();
     let len = raw.metadata().context("stat the raw image")?.len();
     if len != size {
@@ -1100,9 +1111,10 @@ impl Qcow2Writer {
 /// Write the image a `.vk_ro_img` `view` stands for into a sparse raw file at `out`, decoding
 /// its chunks with a capped worker pool. For an export whose overlay holds nothing of its
 /// own (see [`Qcow2::empty_lazy_backing`]), where the view is the whole content.
-pub fn materialize_lazy_parallel(view: &Path, out: &Path) -> Result<()> {
+/// `dirs` as for [`flatten_to_raw`].
+pub fn materialize_lazy_parallel(view: &Path, out: &Path, dirs: &ChunkDirs) -> Result<()> {
     let outf = File::create(out).with_context(|| format!("creating {}", out.display()))?;
-    let img = VkRoImg::open(view)?;
+    let img = VkRoImg::open(view, dirs)?;
     outf.set_len(img.manifest.total_size)
         .with_context(|| format!("sizing {}", out.display()))?;
     img.materialize_parallel(&mut |off, data| {
@@ -1111,15 +1123,16 @@ pub fn materialize_lazy_parallel(view: &Path, out: &Path) -> Result<()> {
     })
 }
 
-/// Materialize a lazy image into an open qcow2 writer.
-pub fn materialize_lazy_into(view: &Path, w: &mut Qcow2Writer) -> Result<()> {
-    VkRoImg::open(view)?.materialize_parallel(&mut |off, data| w.write_at(off, data))
+/// Materialize a lazy image into an open qcow2 writer. `dirs` as for [`flatten_to_raw`].
+pub fn materialize_lazy_into(view: &Path, w: &mut Qcow2Writer, dirs: &ChunkDirs) -> Result<()> {
+    VkRoImg::open(view, dirs)?.materialize_parallel(&mut |off, data| w.write_at(off, data))
 }
 
 /// Flatten a chain into an open qcow2 writer in 64 KiB blocks, leaving zeros unallocated.
-pub fn flatten_into(src: &Path, w: &mut Qcow2Writer) -> Result<()> {
+/// `dirs` as for [`flatten_to_raw`].
+pub fn flatten_into(src: &Path, w: &mut Qcow2Writer, dirs: &ChunkDirs) -> Result<()> {
     const BLOCK: usize = 64 << 10;
-    let mut q = Qcow2::open(src)?;
+    let mut q = Qcow2::open_held(src, dirs)?;
     let size = q.virtual_size();
     let regions = q.chain_data_extents()?;
     let mut buf = vec![0u8; 1 << 20];
@@ -1150,8 +1163,13 @@ pub fn flatten_into(src: &Path, w: &mut Qcow2Writer) -> Result<()> {
 /// entry or per-run base that can go away.
 ///
 /// As with [`materialize_to_raw`], a manifest's `out` must be a sibling of `view` unless `view`
-/// is absolute: the scratch overlay is written beside `out`.
-pub fn materialize_standalone_open(view: &Path, out: &Path, mode: u32) -> Result<Qcow2Writer> {
+/// is absolute: the scratch overlay is written beside `out`. `dirs` as for [`flatten_to_raw`].
+pub fn materialize_standalone_open(
+    view: &Path,
+    out: &Path,
+    mode: u32,
+    dirs: &ChunkDirs,
+) -> Result<Qcow2Writer> {
     let f = File::open(view).with_context(|| format!("opening {}", view.display()))?;
     // A manifest has no shape a reader takes directly; it is wrapped in an empty overlay and that
     // is flattened. The wrap path is fixed here but created inside the closure below (like
@@ -1178,9 +1196,9 @@ pub fn materialize_standalone_open(view: &Path, out: &Path, mode: u32) -> Result
             }
             // A qcow2, or the overlay wrapped around a manifest: the chain reader flattens it.
             ImageKind::Qcow2 | ImageKind::Lazy => {
-                let size = Qcow2::open(src)?.virtual_size();
+                let size = virtual_size(src)?;
                 let mut w = Qcow2Writer::create(out, size, mode)?;
-                flatten_into(src, &mut w)?;
+                flatten_into(src, &mut w, dirs)?;
                 Ok(w)
             }
         }
@@ -1196,8 +1214,9 @@ pub fn materialize_standalone_open(view: &Path, out: &Path, mode: u32) -> Result
 /// chunk view of a cached stage) is wrapped in an empty overlay and flattened through the same
 /// reader an export uses, a qcow2 is flattened directly, and a raw image is copied. For a caller
 /// that needs a real filesystem where the build only has a view of one — `--debug`'s `e2fsck`
-/// check, which is otherwise blind to everything the lazy restore path produces.
-pub fn materialize_to_raw(view: &Path, out: &Path) -> Result<()> {
+/// check, which is otherwise blind to everything the lazy restore path produces. `dirs` as for
+/// [`flatten_to_raw`].
+pub fn materialize_to_raw(view: &Path, out: &Path, dirs: &ChunkDirs) -> Result<()> {
     let mut f = File::open(view).with_context(|| format!("opening {}", view.display()))?;
     match sniff_kind(&f) {
         ImageKind::Lazy => {
@@ -1207,12 +1226,12 @@ pub fn materialize_to_raw(view: &Path, out: &Path) -> Result<()> {
             // it names, not libkrun's own reader.
             let wrap = out.with_extension("wrap.qcow2");
             let created = create_overlay(&wrap, view);
-            let flattened = created.and_then(|()| flatten_to_raw(&wrap, out));
+            let flattened = created.and_then(|()| flatten_to_raw(&wrap, out, dirs));
             // The wrap is scratch either way, including after a half-written `create_overlay`.
             let _ = std::fs::remove_file(&wrap);
             flattened
         }
-        ImageKind::Qcow2 => flatten_to_raw(view, out),
+        ImageKind::Qcow2 => flatten_to_raw(view, out, dirs),
         ImageKind::Raw => {
             // Straight from the open fd, so the path is not resolved a second time.
             let mut o = File::create(out).with_context(|| format!("creating {}", out.display()))?;
@@ -1383,11 +1402,11 @@ fn read_kind(f: &File) -> std::io::Result<ImageKind> {
     })
 }
 
-fn open_backing(path: &Path) -> Result<Backing> {
+fn open_backing(path: &Path, dirs: &ChunkDirs) -> Result<Backing> {
     let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     match sniff_kind(&f) {
-        ImageKind::Lazy => Ok(Backing::Lazy(Box::new(VkRoImg::open(path)?))),
-        ImageKind::Qcow2 => Ok(Backing::Qcow2(Box::new(Qcow2::open(path)?))),
+        ImageKind::Lazy => Ok(Backing::Lazy(Box::new(VkRoImg::open(path, dirs)?))),
+        ImageKind::Qcow2 => Ok(Backing::Qcow2(Box::new(Qcow2::open_file(f, path, dirs)?))),
         ImageKind::Raw => Ok(Backing::Raw(f)),
     }
 }
@@ -1548,10 +1567,11 @@ impl ViewManifest {
 }
 
 impl VkRoImg {
-    /// The view at `path`, attached to the directory its manifest names, opened now.
-    pub fn open(path: &Path) -> Result<VkRoImg> {
+    /// The view at `path`, attached to the directory `dirs` holds for it, else to the one its
+    /// manifest names, opened now.
+    pub fn open(path: &Path, dirs: &ChunkDirs) -> Result<VkRoImg> {
         let manifest = ViewManifest::read(path)?;
-        let dir = ChunkDirs::default()
+        let dir = dirs
             .open(path, &manifest.cache_dir)
             .with_context(|| format!("attaching {}", path.display()))?;
         Ok(Self::attach(manifest, dir))
@@ -2116,7 +2136,7 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join(digest_hex(&digests[0])), [8u8; 100]).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("blobs/sha256/ab")).unwrap();
-        let view = VkRoImg::open(&view).unwrap();
+        let view = VkRoImg::open(&view, &ChunkDirs::default()).unwrap();
         let err = view.load_chunk(0, &mut Vec::new()).unwrap_err();
         let io = err.downcast_ref::<std::io::Error>().expect("an I/O error");
         assert!(vk_fs::is_refused_link(io), "{err:#}");
@@ -2127,7 +2147,7 @@ mod tests {
         let dir = crate::testtmp::Scratch::dir("vk-ro-img-gone");
         let (view, _) = store_view(&dir, "gone", &dir.join("cache"), &[&[7u8; 100]], false);
         std::fs::remove_dir_all(dir.join("cache")).unwrap();
-        let Err(err) = VkRoImg::open(&view) else {
+        let Err(err) = VkRoImg::open(&view, &ChunkDirs::default()) else {
             panic!("a view over no cache opened");
         };
         assert!(
@@ -2165,7 +2185,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let view = VkRoImg::open(&manifest).unwrap();
+        let view = VkRoImg::open(&manifest, &ChunkDirs::default()).unwrap();
         let err = view.load_chunk(0, &mut Vec::new()).unwrap_err();
         let io = err.downcast_ref::<std::io::Error>().expect("an I/O error");
         assert_eq!(io.kind(), std::io::ErrorKind::NotADirectory, "{err:#}");
@@ -2176,7 +2196,7 @@ mod tests {
         let dir = crate::testtmp::Scratch::dir(format!("vk-ro-img-layout-{}", std::process::id()));
         let manifest = dir.join("odd.vk_ro_img");
         crate::vk_ro_img::write_vk_ro_img(&manifest, 0, 2, &dir, &[]).unwrap();
-        let Err(err) = VkRoImg::open(&manifest) else {
+        let Err(err) = VkRoImg::open(&manifest, &ChunkDirs::default()) else {
             panic!("a view naming layout 2 opened");
         };
         assert!(
@@ -2261,7 +2281,7 @@ mod tests {
         create_overlay(&overlay, &manifest).unwrap();
 
         let out = dir.join("flat.raw");
-        flatten_to_raw(&overlay, &out).unwrap();
+        flatten_to_raw(&overlay, &out, &ChunkDirs::default()).unwrap();
 
         let mut want = vec![0u8; total_size as usize];
         want[0..chunk_a.len()].copy_from_slice(&chunk_a);
@@ -2437,7 +2457,7 @@ mod tests {
 
         let flat = dir.join("flat.raw");
         let want = dir.join("want.raw");
-        flatten_to_raw(&overlay, &flat).unwrap();
+        flatten_to_raw(&overlay, &flat, &ChunkDirs::default()).unwrap();
         assert!(
             Command::new("qemu-img")
                 .args(["convert", "-O", "raw"])
@@ -2508,7 +2528,7 @@ mod tests {
             .write(true)
             .open(&copy)
             .unwrap();
-        commit_to_raw(&overlay, &raw).unwrap();
+        commit_to_raw(&overlay, &raw, &ChunkDirs::default()).unwrap();
         assert_eq!(
             std::fs::read(&copy).unwrap(),
             std::fs::read(&want).unwrap(),
@@ -2631,7 +2651,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        flatten_to_raw(&top, &got).unwrap();
+        flatten_to_raw(&top, &got, &ChunkDirs::default()).unwrap();
         assert_eq!(
             std::fs::read(&got).unwrap(),
             std::fs::read(&want).unwrap(),
@@ -2942,7 +2962,7 @@ mod tests {
         .unwrap();
 
         let out = dir.join("materialized.ext4");
-        materialize_to_raw(&manifest, &out).unwrap();
+        materialize_to_raw(&manifest, &out, &ChunkDirs::default()).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), image);
         // `Skipped` is a pass in production too (no `e2fsck` on the host); only corruption fails.
         match crate::ext4::fsck(&out) {
@@ -3006,7 +3026,7 @@ mod tests {
         want[b_off as usize..b_off as usize + chunk_b.len()].copy_from_slice(&chunk_b);
 
         let out = dir.join("materialized.raw");
-        materialize_to_raw(&manifest, &out).unwrap();
+        materialize_to_raw(&manifest, &out, &ChunkDirs::default()).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), want, "manifest -> raw");
         assert!(
             !out.with_extension("wrap.qcow2").exists(),
@@ -3017,7 +3037,7 @@ mod tests {
         let raw_in = dir.join("plain.raw");
         std::fs::write(&raw_in, &want).unwrap();
         let raw_out = dir.join("plain-copy.raw");
-        materialize_to_raw(&raw_in, &raw_out).unwrap();
+        materialize_to_raw(&raw_in, &raw_out, &ChunkDirs::default()).unwrap();
         assert_eq!(std::fs::read(&raw_out).unwrap(), want, "raw -> raw");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3170,7 +3190,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut img = VkRoImg::open(&manifest).unwrap();
+        let mut img = VkRoImg::open(&manifest, &ChunkDirs::default()).unwrap();
         assert_eq!(img.manifest.total_size, total_size);
         let mut got = vec![0xFFu8; total_size as usize];
         img.read_at(0, &mut got).unwrap();
@@ -3188,7 +3208,7 @@ mod tests {
         // an empty overlay over the view exposes it as its lazy backing.
         let raw = dir.join("parallel.raw");
         std::fs::write(&raw, vec![0xEEu8; 16]).unwrap();
-        materialize_lazy_parallel(&manifest, &raw).unwrap();
+        materialize_lazy_parallel(&manifest, &raw, &ChunkDirs::default()).unwrap();
         assert_eq!(std::fs::read(&raw).unwrap(), want, "parallel export");
         let overlay = dir.join("empty.qcow2");
         create_overlay(&overlay, &manifest).unwrap();
@@ -3231,7 +3251,9 @@ mod tests {
             )
             .unwrap();
             let mut got = Vec::new();
-            let loaded = VkRoImg::open(&manifest).unwrap().load_chunk(0, &mut got);
+            let loaded = VkRoImg::open(&manifest, &ChunkDirs::default())
+                .unwrap()
+                .load_chunk(0, &mut got);
             if claimed == 100 {
                 loaded.unwrap();
                 assert_eq!(got, chunk);
@@ -3284,7 +3306,7 @@ mod tests {
         .unwrap();
 
         let raw = dir.join("holes.raw");
-        materialize_lazy_parallel(&manifest, &raw).unwrap();
+        materialize_lazy_parallel(&manifest, &raw, &ChunkDirs::default()).unwrap();
         assert_eq!(
             std::fs::read(&raw).unwrap(),
             chunk,
@@ -3357,7 +3379,7 @@ mod tests {
         let dir = crate::testtmp::Scratch::dir(format!("vk-ro-img-codecs-{}", std::process::id()));
         let data = vec![7u8; 4096];
         let (manifest, _) = write_chunked_view(&dir, VK_RO_IMG_LAYOUT_FLAT, &[(data, 3)], 0);
-        let Err(err) = VkRoImg::open(&manifest) else {
+        let Err(err) = VkRoImg::open(&manifest, &ChunkDirs::default()) else {
             panic!("a view naming codec 3 opened");
         };
         assert!(
@@ -3405,7 +3427,7 @@ mod tests {
             let (manifest, want) = write_chunked_view(&sub, layout, &chunks, 4096);
 
             let raw = sub.join("parallel.raw");
-            materialize_lazy_parallel(&manifest, &raw).unwrap();
+            materialize_lazy_parallel(&manifest, &raw, &ChunkDirs::default()).unwrap();
             assert_eq!(
                 std::fs::read(&raw).unwrap(),
                 want,
@@ -3414,14 +3436,14 @@ mod tests {
 
             let qcow2 = sub.join("parallel.qcow2");
             let mut w = Qcow2Writer::create(&qcow2, want.len() as u64, 0o600).unwrap();
-            materialize_lazy_into(&manifest, &mut w).unwrap();
+            materialize_lazy_into(&manifest, &mut w, &ChunkDirs::default()).unwrap();
             w.finish().unwrap();
             let mut got = vec![0xAAu8; want.len()];
             Qcow2::open(&qcow2).unwrap().read_at(0, &mut got).unwrap();
             assert_eq!(got, want, "layout {layout}: qcow2 output");
 
             let seq = sub.join("seq.raw");
-            materialize_to_raw(&manifest, &seq).unwrap();
+            materialize_to_raw(&manifest, &seq, &ChunkDirs::default()).unwrap();
             assert_eq!(
                 std::fs::read(&seq).unwrap(),
                 want,
@@ -3442,7 +3464,7 @@ mod tests {
         ];
         let (manifest, want) =
             write_chunked_view(&dir, crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT, &chunks, 0);
-        let mut img = VkRoImg::open(&manifest).unwrap();
+        let mut img = VkRoImg::open(&manifest, &ChunkDirs::default()).unwrap();
         let read = |img: &mut VkRoImg, idx: usize| {
             let c = &img.manifest.chunks[idx];
             let (off, len) = (c.offset as usize, c.length as usize);
@@ -3548,7 +3570,9 @@ mod tests {
             )
             .unwrap();
             let mut got = vec![7u8; 3];
-            let loaded = VkRoImg::open(&manifest).unwrap().load_chunk(0, &mut got);
+            let loaded = VkRoImg::open(&manifest, &ChunkDirs::default())
+                .unwrap()
+                .load_chunk(0, &mut got);
             match fails {
                 None => {
                     loaded.unwrap();
@@ -3576,7 +3600,7 @@ mod tests {
             .collect();
         let (manifest, _) =
             write_chunked_view(&dir, crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT, &chunks, 0);
-        let img = VkRoImg::open(&manifest).unwrap();
+        let img = VkRoImg::open(&manifest, &ChunkDirs::default()).unwrap();
         let mut calls = 0;
         let err = img
             .materialize_parallel(&mut |_, _| {
@@ -3643,7 +3667,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        match open_backing(&manifest).unwrap() {
+        match open_backing(&manifest, &ChunkDirs::default()).unwrap() {
             Backing::Lazy(img) => assert_eq!(img.manifest.total_size, 100),
             _ => panic!("expected Backing::Lazy for a .vk_ro_img manifest"),
         }
@@ -3720,7 +3744,7 @@ mod tests {
         };
 
         let out = dir.join("root.qcow2");
-        materialize_standalone_open(&overlay, &out, 0o600)
+        materialize_standalone_open(&overlay, &out, 0o600, &ChunkDirs::default())
             .unwrap()
             .finish()
             .unwrap();
@@ -3769,7 +3793,7 @@ mod tests {
         .unwrap();
 
         let out = dir.join("root.qcow2");
-        materialize_standalone_open(&manifest, &out, 0o600)
+        materialize_standalone_open(&manifest, &out, 0o600, &ChunkDirs::default())
             .unwrap()
             .finish()
             .unwrap();
@@ -3937,7 +3961,7 @@ mod tests {
             ),
         ] {
             write(&chunks);
-            let err = match VkRoImg::open(&manifest) {
+            let err = match VkRoImg::open(&manifest, &ChunkDirs::default()) {
                 Ok(_) => panic!("a manifest with an {name} chunk must not parse"),
                 Err(e) => e.to_string(),
             };

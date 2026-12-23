@@ -453,7 +453,7 @@ fn merge_overlay(overlay: &Path, base: &Path, work: &Path) -> Result<File> {
         if kind == crate::qcow2::ImageKind::Qcow2 {
             let size = crate::qcow2::virtual_size(overlay)?;
             let mut w = crate::qcow2::Qcow2Writer::create(&tmp, size, 0o600)?;
-            crate::qcow2::flatten_into(overlay, &mut w)?;
+            crate::qcow2::flatten_into(overlay, &mut w, &Default::default())?;
             w.finish()?;
         } else {
             crate::qcow2::snapshot(base, &tmp, None)
@@ -463,7 +463,7 @@ fn merge_overlay(overlay: &Path, base: &Path, work: &Path) -> Result<File> {
                 .write(true)
                 .open(&tmp)
                 .with_context(|| format!("opening {}", tmp.display()))?;
-            crate::qcow2::commit_to_raw(overlay, &raw)
+            crate::qcow2::commit_to_raw(overlay, &raw, &Default::default())
                 .with_context(|| format!("merging {}", overlay.display()))?;
         }
         let mode = std::fs::metadata(base)?.permissions();

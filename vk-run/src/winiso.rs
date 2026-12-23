@@ -1046,7 +1046,9 @@ pub fn base(
                 .with_context(|| format!("{} is gone", path.display()))?,
         )
         .with_context(|| format!("parsing {}", path.display()))?;
-        if let Err(e) = crate::wincache::push(rg, &key, &base.disk, None, record) {
+        if let Err(e) =
+            crate::wincache::push(rg, &key, &base.disk, &refs.chunk_dirs(), None, record)
+        {
             eprintln!(
                 "virtkit: warning: pushing base {} failed: {e:#}",
                 &key[..12]
@@ -1853,7 +1855,15 @@ mod tests {
         std::fs::write(&raw, vec![1u8; 4 << 20]).unwrap();
         let disk = root.join(crate::wincache::BUILT_DISK);
         crate::qcow2::create_overlay(&disk, &raw).unwrap();
-        crate::wincache::push(&rg, &bare, &disk, None, serde_json::json!({})).unwrap();
+        crate::wincache::push(
+            &rg,
+            &bare,
+            &disk,
+            &Default::default(),
+            None,
+            serde_json::json!({}),
+        )
+        .unwrap();
         assert!(remote_base(&rg, &dir, &bare).found().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3054,6 +3064,7 @@ mod tests {
                 &rg,
                 &key,
                 &disk,
+                &Default::default(),
                 None,
                 serde_json::json!({"password": format!("theirs-{n}")}),
             )

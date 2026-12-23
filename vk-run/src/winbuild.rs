@@ -1579,7 +1579,7 @@ fn step(
         if let Some(rg) = steps.registry
             && crate::wincache::has(&dir, crate::wincache::BUILT_DISK)?
         {
-            push_step(rg, &key, &dir, layer);
+            push_step(rg, &key, &dir, layer, &steps.refs.chunk_dirs());
         }
     }
     // A layer records the password its install was given, which need not be the one of the
@@ -1732,7 +1732,14 @@ fn pull_step(
 
 /// Push the layer `key` this host just made in `dir` over `parent`, the layer it was made on.
 /// Best effort, as the Linux build cache's pushes: the layer is built here either way.
-fn push_step(rg: &crate::config::Registry, key: &str, dir: &Path, parent: &Layer) {
+/// `dirs` as for [`crate::wincache::push`].
+fn push_step(
+    rg: &crate::config::Registry,
+    key: &str,
+    dir: &Path,
+    parent: &Layer,
+    dirs: &vk_ro_img::ChunkDirs,
+) {
     // A layer Windows did not answer for has no evaluation; one that does not parse is pushed
     // without it too, and the host that pulls it asks Windows again (`evaluate_cached`).
     let evaluation = crate::wincache::read(dir, EVALUATION)
@@ -1747,6 +1754,7 @@ fn push_step(rg: &crate::config::Registry, key: &str, dir: &Path, parent: &Layer
         rg,
         key,
         &dir.join(crate::wincache::BUILT_DISK),
+        dirs,
         parent.disk.parent(),
         meta,
     ) {
@@ -2813,6 +2821,7 @@ mod tests {
             &rg,
             &key,
             &disk,
+            &Default::default(),
             None,
             serde_json::json!({"password": "pa"}),
         )
@@ -3041,7 +3050,7 @@ mod tests {
         std::fs::write(made.join(EVALUATION), evaluation.to_string()).unwrap();
         let mut parent = layer();
         parent.password = "the install's".into();
-        push_step(&rg, &key, &made, &parent);
+        push_step(&rg, &key, &made, &parent, &Default::default());
 
         let cache = root.join("b");
         let dir = cache.join("layers").join(&key);
@@ -3109,7 +3118,7 @@ mod tests {
             std::fs::create_dir_all(&made).unwrap();
             let disk = made.join(crate::wincache::BUILT_DISK);
             crate::qcow2::create_overlay(&disk, &raw).unwrap();
-            crate::wincache::push(&rg, key, &disk, None, meta).unwrap();
+            crate::wincache::push(&rg, key, &disk, &Default::default(), None, meta).unwrap();
         };
         let pending = |key: &str, digest: String, base: bool| {
             let mut layer = layer();
@@ -3202,7 +3211,7 @@ mod tests {
             std::fs::create_dir_all(&made).unwrap();
             let disk = made.join(crate::wincache::BUILT_DISK);
             crate::qcow2::create_overlay(&disk, &raw).unwrap();
-            crate::wincache::push(&rg, key, &disk, None, meta).unwrap();
+            crate::wincache::push(&rg, key, &disk, &Default::default(), None, meta).unwrap();
         };
         let record_for = |key: &str| {
             let mut record = serde_json::to_value(layer()).unwrap();

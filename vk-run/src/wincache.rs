@@ -297,18 +297,20 @@ pub fn pull(
 /// Push the layer `key` whose disk is `disk`, a qcow2 overlay in the published layer directory,
 /// with `meta`; `parent` is the directory of the layer under it, `None` for an install. Records
 /// the manifest's digest in the layer's directory. A diff over the parent's chunks when the
-/// parent is in the registry as this host has it, the whole chain otherwise.
+/// parent is in the registry as this host has it, the whole chain otherwise. A pulled layer under
+/// it is read from the directory `dirs` holds for it, if any.
 pub fn push(
     rg: &Registry,
     key: &str,
     disk: &Path,
+    dirs: &ChunkDirs,
     parent: Option<&Path>,
     meta: serde_json::Value,
 ) -> Result<String> {
     let dir = disk.parent().context("a layer disk with no directory")?;
     let entry = Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
     let (dirty, holes, total_size) = {
-        let mut q = crate::qcow2::Qcow2::open(disk)?;
+        let mut q = crate::qcow2::Qcow2::open_held(disk, dirs)?;
         let (data, zero) = q.own_extents()?;
         (data, zero, q.virtual_size())
     };
@@ -337,6 +339,7 @@ pub fn push(
         CACHE_REPO,
         &tag(key),
         disk,
+        dirs,
         // The registry's only boot kind: the entry is a disk, as a Linux build step's is.
         crate::image::boot_kind_tag(crate::image::BootKind::GenericDisk),
         total_size,
@@ -2094,6 +2097,7 @@ mod tests {
             rg,
             &key(1),
             &base,
+            &ChunkDirs::default(),
             None,
             serde_json::json!({"password": "pa"}),
         )
@@ -2111,6 +2115,7 @@ mod tests {
             rg,
             &key(2),
             &step,
+            &ChunkDirs::default(),
             Some(&base_dir),
             serde_json::json!({"password": "pa"}),
         )
@@ -2148,6 +2153,7 @@ mod tests {
             rg,
             &key(3),
             &next,
+            &ChunkDirs::default(),
             Some(&pulled),
             serde_json::json!({"password": "pb"}),
         )

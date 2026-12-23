@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
+use vk_ro_img::ChunkDirs;
 
 use super::Ns;
 use super::parser::{Cmdline, Copy, Mount};
@@ -806,8 +807,9 @@ pub struct MicroVm {
     /// past every guest that reads one.
     lease: Arc<crate::registry::BuildLease>,
     /// The directories the build's lazy views were made over, shared across workers like
-    /// `lease`: every guest that reads one is handed them.
-    chunk_dirs: Arc<Mutex<vk_ro_img::ChunkDirs>>,
+    /// `lease`: every guest that reads one is handed them, and the host reads a stage's image
+    /// through them ([`Self::held_dirs`]).
+    chunk_dirs: Arc<Mutex<ChunkDirs>>,
     /// the current stage's long-lived guest (booted on its first RUN, reused for the
     /// rest, committed + torn down by `stage_end`). `None` between stages.
     session: Option<crate::run::VmSession>,
@@ -1067,9 +1069,14 @@ const GUEST_AGENT: &str = "/proc/self/exe";
 /// overlay qcow2s, read natively through their backing chains. Every block is byte-compared,
 /// so base-identical holes neither overlay wrote stay clean. The reassembly localizer uses
 /// this logical diff to find where a pulled image differs from the live one.
-fn content_diff(prev: &Path, cur: &Path, within: &[(u64, u64)]) -> Result<Vec<(u64, u64)>> {
-    let mut a = crate::qcow2::Qcow2::open(prev)?;
-    let mut b = crate::qcow2::Qcow2::open(cur)?;
+fn content_diff(
+    prev: &Path,
+    cur: &Path,
+    within: &[(u64, u64)],
+    dirs: &ChunkDirs,
+) -> Result<Vec<(u64, u64)>> {
+    let mut a = crate::qcow2::Qcow2::open_held(prev, dirs)?;
+    let mut b = crate::qcow2::Qcow2::open_held(cur, dirs)?;
     const BLK: usize = 256 * 1024; // comparison + dirty-extent granularity
     let mut ba = vec![0u8; BLK];
     let mut bb = vec![0u8; BLK];
@@ -1826,7 +1833,7 @@ impl MicroVm {
                 .join(format!("imgkernel-{}", label_slug(&fs.label)));
             std::fs::create_dir_all(&work)?;
             let raw = work.join("rootfs.raw");
-            crate::qcow2::flatten_to_raw(&ext4, &raw).with_context(|| {
+            crate::qcow2::flatten_to_raw(&ext4, &raw, &self.held_dirs()).with_context(|| {
                 format!(
                     "--kernel=image: flattening {} to read its kernel",
                     ext4.display()
@@ -1861,7 +1868,7 @@ impl MicroVm {
             .image_kernel_boot
             .as_ref()
             .map(|b| (b.kernel.as_path(), b.initramfs.as_path()));
-        let chunk_dirs = self.chunk_dirs.lock().unwrap().clone();
+        let chunk_dirs = self.held_dirs();
         let s = block_on(crate::run::boot_session(
             &self.kernel,
             &self.agent,
@@ -1916,7 +1923,7 @@ impl MicroVm {
         }
         drop(f);
         let raw = view.with_extension("fsck-view.raw");
-        let materialized = crate::qcow2::materialize_to_raw(view, &raw)
+        let materialized = crate::qcow2::materialize_to_raw(view, &raw, &self.held_dirs())
             .with_context(|| format!("reassembling {} for the --debug ext4 check", view.display()));
         if materialized.is_err() {
             // A partially-written raw may linger even on failure; do not leak it.
@@ -1927,6 +1934,13 @@ impl MicroVm {
         let _ = std::fs::remove_file(&raw); // best-effort: the raw is scratch for the check
         r
     }
+
+    /// The directories the build's lazy views were made over, to read an image that may stand
+    /// on one: the store at the path a view names may be another since.
+    fn held_dirs(&self) -> ChunkDirs {
+        self.chunk_dirs.lock().unwrap().clone()
+    }
+
     /// `--debug`: run `e2fsck` on a raw ext4 as it crosses the cache boundary. A clean fs
     /// (or an inconclusive skip — e2fsck absent) passes; genuine corruption fails the build
     /// with `context` naming where it was caught, so a bad snapshot never silently becomes a
@@ -1957,7 +1971,7 @@ impl MicroVm {
             return Ok(());
         }
         let raw = snap.with_extension("fsck.raw");
-        let flattened = crate::qcow2::flatten_to_raw(snap, &raw)
+        let flattened = crate::qcow2::flatten_to_raw(snap, &raw, &self.held_dirs())
             .with_context(|| format!("flattening {} for the --debug ext4 check", snap.display()));
         if flattened.is_err() {
             // A partially-written raw may linger even on failure; do not leak it.
@@ -2004,7 +2018,7 @@ impl MicroVm {
             let localize = (|| -> Result<String> {
                 crate::qcow2::create_overlay(&overlay, &pulled)?;
                 // Full logical byte-compare over the whole image (holes included).
-                let diffs = content_diff(snap, &overlay, &[(0, total_size)])?;
+                let diffs = content_diff(snap, &overlay, &[(0, total_size)], &self.held_dirs())?;
                 let missed: Vec<(u64, u64)> = diffs
                     .iter()
                     .copied()
@@ -2076,8 +2090,7 @@ impl MicroVm {
         }
         let _ = std::fs::remove_file(&lazy);
         let ext4 = self.image_path(label);
-        // By digest: the tag may have moved since.
-        let digest = crate::registry::try_pull_ext4(rg, CACHE_REPO, &view.digest, &ext4, context)?;
+        let digest = view.restore(CACHE_REPO, &ext4)?;
         Ok(digest.map(|d| (ext4, d, false)))
     }
     fn stage_image(&self, fs: &Rootfs) -> Result<PathBuf> {
@@ -2242,6 +2255,7 @@ impl MicroVm {
             CACHE_REPO,
             key,
             snap,
+            &self.held_dirs(),
             boot_kind,
             parent_total,
             dirty,
@@ -2293,7 +2307,7 @@ impl MicroVm {
         }
         let img = self.stage_image(fs)?;
         let (data, zero, total_size) = {
-            let mut q = crate::qcow2::Qcow2::open(&img)?;
+            let mut q = crate::qcow2::Qcow2::open_held(&img, &self.held_dirs())?;
             let (data, zero) = q.own_extents()?;
             (data, zero, q.virtual_size())
         };
@@ -2958,7 +2972,8 @@ impl Executor for MicroVm {
     }
     fn export_ext4(&mut self, fs: &Rootfs, out: &Path, format: ImageFormat) -> Result<Exported> {
         let image = self.stage_image(fs)?;
-        let mut q = crate::qcow2::Qcow2::open(&image)?;
+        let dirs = self.held_dirs();
+        let mut q = crate::qcow2::Qcow2::open_held(&image, &dirs)?;
         let what = out.display().to_string();
         let mut exported = match format {
             ImageFormat::Raw => {
@@ -2972,14 +2987,14 @@ impl Executor for MicroVm {
                     if let Some(view) = q.empty_lazy_backing()? {
                         // For the lazy form (libkrun's default), reassemble the cached chunks
                         // on every core instead of decoding through the overlay reader.
-                        crate::qcow2::materialize_lazy_parallel(&view, out).with_context(|| {
-                            format!("exporting {} -> {}", view.display(), out.display())
-                        })?;
+                        crate::qcow2::materialize_lazy_parallel(&view, out, &dirs).with_context(
+                            || format!("exporting {} -> {}", view.display(), out.display()),
+                        )?;
                     } else {
                         // Otherwise flatten the qcow2 overlay chain natively into a raw ext4
                         // (a base ext4 plus the stage's CoW layers; sparse, like qemu-img
                         // convert).
-                        crate::qcow2::flatten_to_raw(&image, out).with_context(|| {
+                        crate::qcow2::flatten_to_raw(&image, out, &dirs).with_context(|| {
                             format!("exporting {} -> {}", image.display(), out.display())
                         })?;
                     }
@@ -2991,11 +3006,11 @@ impl Executor for MicroVm {
                 // every core, or read through the overlay chain.
                 let mut w = crate::qcow2::Qcow2Writer::create(out, q.virtual_size(), 0o666)?;
                 if let Some(view) = q.empty_lazy_backing()? {
-                    crate::qcow2::materialize_lazy_into(&view, &mut w).with_context(|| {
-                        format!("exporting {} -> {}", view.display(), out.display())
-                    })?;
+                    crate::qcow2::materialize_lazy_into(&view, &mut w, &dirs).with_context(
+                        || format!("exporting {} -> {}", view.display(), out.display()),
+                    )?;
                 } else {
-                    crate::qcow2::flatten_into(&image, &mut w).with_context(|| {
+                    crate::qcow2::flatten_into(&image, &mut w, &dirs).with_context(|| {
                         format!("exporting {} -> {}", image.display(), out.display())
                     })?;
                 }
@@ -3096,7 +3111,9 @@ impl Executor for MicroVm {
     fn restored_mid_stage(&mut self, fs: &Rootfs) -> bool {
         // What the agent's `cleanup` removes last (its `EPHEMERAL_REGISTRY`).
         let found = self.stage_image(fs).and_then(|image| {
-            crate::ext4_read::Ext4Reader::open(&image)?.lookup("/.virtkit-ephemeral")
+            let disk = vk_disk::diskimg::DiskImage::open_held(&image, &self.held_dirs())?;
+            crate::ext4_read::Ext4Reader::open_image(disk, &image.display().to_string())?
+                .lookup("/.virtkit-ephemeral")
         });
         match found {
             Ok(ino) => ino.is_some(),
@@ -3141,7 +3158,7 @@ impl Executor for MicroVm {
             let img = self.stage_image(fs)?;
             self.verify_snapshot(&img, &format!("snapshot of {key} (before upload)"))?;
             let (data, holes, total_size) = {
-                let mut q = crate::qcow2::Qcow2::open(&img)?;
+                let mut q = crate::qcow2::Qcow2::open_held(&img, &self.held_dirs())?;
                 let (data, zero) = q.own_extents()?;
                 (data, zero, q.virtual_size())
             };
@@ -3172,7 +3189,7 @@ impl Executor for MicroVm {
                 let session = self.session.as_ref().unwrap();
                 let (written, discarded) = session.drain_dirty()?;
                 let image = session.image().to_path_buf();
-                let mut q = crate::qcow2::Qcow2::open(&image)?;
+                let mut q = crate::qcow2::Qcow2::open_held(&image, &self.held_dirs())?;
                 // The overlay's allocated clusters — ground truth for what the guest wrote,
                 // since a write cannot reach the disk without allocating its cluster.
                 let cumulative = q.data_extents()?;
@@ -3230,6 +3247,7 @@ impl Executor for MicroVm {
         // the content-addressed store publishes temporary files by atomic rename.
         // A `FROM <stage>` fork calls `join_pending` before fetching the parent's chunks.
         let snap_push = snap.clone();
+        let dirs = self.held_dirs();
         let key_s = key.to_string();
         let timings = Arc::clone(&self.timings);
         let handle = std::thread::spawn(move || -> PushOutput {
@@ -3240,6 +3258,7 @@ impl Executor for MicroVm {
                     CACHE_REPO,
                     &key_s,
                     &snap_push,
+                    &dirs,
                     &boot_kind,
                     parent_total,
                     &delta,
@@ -3252,6 +3271,7 @@ impl Executor for MicroVm {
                     CACHE_REPO,
                     &key_s,
                     &snap_push,
+                    &dirs,
                     &boot_kind,
                     parent_total,
                     &delta,
@@ -4028,6 +4048,139 @@ mod tests {
         drop(pool);
         assert_eq!(told.recv(), Ok(1), "while the pool waited for it");
         assert_eq!(leases(), 0);
+    }
+
+    /// Copy the store `from` to `to`, every byte its blobs decode to another one: same names,
+    /// same lengths, nothing a reader of chunks can tell.
+    fn copy_altered(from: &Path, to: &Path) {
+        std::fs::create_dir(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_altered(&entry.path(), &to);
+            } else {
+                let mut bytes = std::fs::read(entry.path()).unwrap();
+                let zstd = bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
+                if zstd {
+                    bytes = zstd::decode_all(&bytes[..]).unwrap();
+                }
+                bytes.iter_mut().for_each(|b| *b ^= 0x5a);
+                if zstd {
+                    bytes = vk_registry::zstd_with_size(&bytes).unwrap();
+                }
+                std::fs::write(&to, bytes).unwrap();
+            }
+        }
+    }
+
+    /// The host reads a stage's image from the store the build restored it from, as its guests
+    /// do, when another has its path by then: what is exported, pushed or looked up in it is
+    /// what was built.
+    #[test]
+    fn the_host_reads_the_store_a_stage_was_restored_from() {
+        let dir = vk_testtmp::Scratch::dir("vk-exec-held-store");
+        let ext4 = dir.join("img.ext4");
+        let files = dir.join("files");
+        std::fs::create_dir(&files).unwrap();
+        // Noise, which the store keeps raw, and the filesystem around it, which it compresses.
+        let mut noise = 1u64;
+        let content: Vec<u8> = (0..4 << 20)
+            .map(|_| {
+                noise ^= noise << 13;
+                noise ^= noise >> 7;
+                noise ^= noise << 17;
+                noise.to_be_bytes()[0]
+            })
+            .collect();
+        std::fs::write(files.join("f"), content).unwrap();
+        // The marker of a stage saved before its end.
+        std::fs::create_dir(files.join(".virtkit-ephemeral")).unwrap();
+        crate::ext4::build_from_dir_root_owned(&files, &ext4).unwrap();
+        let bytes = std::fs::read(&ext4).unwrap();
+        let last = bytes.len() - 4096;
+        let (root, away) = (dir.join("store"), dir.join("away"));
+        std::fs::create_dir(&root).unwrap();
+        let registry = crate::config::Registry::for_share(
+            root.to_str().unwrap().into(),
+            false,
+            None,
+            String::new(),
+            None,
+            None,
+            None,
+        );
+        crate::registry::push_ext4(&registry, CACHE_REPO, "held", &ext4, "generic").unwrap();
+        let mut ex = MicroVm::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            dir.to_path_buf(),
+            BuildCpus::Fixed(1),
+            "1G".into(),
+            Some(registry.clone()),
+            crate::build::BuildNet::None,
+            false,
+            false,
+            None,
+            dir.join(crate::run::NET_BYTES),
+            None,
+            Arc::new(Timings::new()),
+        );
+        let fs = Rootfs { label: "s".into() };
+        // Each export takes the stage's image: restored for each, before the store goes.
+        for (n, (format, written)) in [
+            (ImageFormat::Raw, false),
+            (ImageFormat::Raw, true),
+            (ImageFormat::Qcow2, false),
+            (ImageFormat::Qcow2, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ex.cache_restore(&fs, "held").unwrap();
+            let image = ex.stage_image(&fs).unwrap();
+            let mut want = bytes.clone();
+            if written {
+                // The overlay then holds something of its own, and is flattened.
+                let ok = std::process::Command::new("qemu-io")
+                    .args(["-c", &format!("write -P 119 {last} 4096")])
+                    .arg(&image)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success();
+                assert!(ok, "qemu-io write");
+                want[last..].fill(119);
+            }
+            std::fs::rename(&root, &away).unwrap();
+            copy_altered(&away, &root);
+            let whole = [(0, want.len() as u64)];
+            let raw = dir.join("ref.raw");
+            std::fs::write(&raw, &want).unwrap();
+            let reference = dir.join(format!("ref{n}.qcow2"));
+            crate::qcow2::create_overlay(&reference, &raw).unwrap();
+            let differ = content_diff(&reference, &image, &whole, &ex.held_dirs()).unwrap();
+            assert!(differ.is_empty(), "{differ:?}");
+            // Read by path, the image is the other store's: the test's own check.
+            let by_path = content_diff(&reference, &image, &whole, &ChunkDirs::default());
+            assert!(!by_path.unwrap().is_empty());
+            assert!(ex.restored_mid_stage(&fs));
+            assert!(
+                crate::ext4_read::Ext4Reader::open(&image).is_err(),
+                "not an ext4 by path"
+            );
+            let out = dir.join(format!("out{n}"));
+            ex.export_ext4(&fs, &out, format).unwrap().finish().unwrap();
+            let mut got = vec![0; want.len()];
+            vk_disk::diskimg::DiskImage::open(&out)
+                .unwrap()
+                .read_exact_at(&mut got, 0)
+                .unwrap();
+            // The export resets the superblock's times and counters, which this leaves alone.
+            assert!(got[4096..] == want[4096..], "{format:?} written={written}");
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::rename(&away, &root).unwrap();
+        }
     }
 
     #[test]
@@ -4918,7 +5071,7 @@ mod tests {
 
         let whole = [(0u64, 1024 * 1024u64)];
         // Full compare: only the two blocks that actually differ, at 256 KiB granularity.
-        let full = content_diff(&prev, &cur, &whole).unwrap();
+        let full = content_diff(&prev, &cur, &whole, &ChunkDirs::default()).unwrap();
         assert_eq!(
             full,
             vec![(0, 262144), (524288, 262144)],
@@ -4927,13 +5080,13 @@ mod tests {
         // A cluster both overlays allocate with the same bytes is clean.
         write(&cur, "write -P 0xBB 131072 65536");
         assert_eq!(
-            content_diff(&prev, &cur, &whole).unwrap(),
+            content_diff(&prev, &cur, &whole, &ChunkDirs::default()).unwrap(),
             vec![(524288, 262144)]
         );
         // An in-place rewrite is caught by the bytes alone.
         write(&cur, "write -P 0xEE 131072 65536");
         assert_eq!(
-            content_diff(&prev, &cur, &whole).unwrap(),
+            content_diff(&prev, &cur, &whole, &ChunkDirs::default()).unwrap(),
             vec![(0, 262144), (524288, 262144)]
         );
         let _ = std::fs::remove_dir_all(&dir);

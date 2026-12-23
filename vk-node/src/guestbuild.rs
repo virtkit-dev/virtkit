@@ -548,7 +548,7 @@ const BUNDLE: &str = "bundle";
 /// its ext4 flattened raw, its runtime config beside it, and its boot kind.
 fn export_bundle(rootfs: &Path, bundle: &Path) -> Result<()> {
     let ext4 = bundle.join("runner.ext4");
-    crate::qcow2::flatten_to_raw(rootfs, &ext4)
+    crate::qcow2::flatten_to_raw(rootfs, &ext4, &Default::default())
         .with_context(|| format!("exporting {}", rootfs.display()))?;
     let sidecar = crate::build::config_sidecar(rootfs);
     std::fs::copy(&sidecar, crate::build::config_sidecar(&ext4))

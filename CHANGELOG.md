@@ -49,7 +49,8 @@ All notable changes to virtkit will be documented in this file.
   takes them (`POST /artifacts/pack`), instead of one request per chunk. Against an older
   registry, or one whose pack route is gone, it uploads chunk by chunk.
 - **A VM on a lazy image keeps reading the cache it was started from** when another directory
-  takes the cache's path meanwhile, and refuses to read its chunks through a symlink.
+  takes the cache's path meanwhile, and refuses to read its chunks through a symlink. What a
+  build exports or pushes of such an image is read from that same cache.
 - **The registry takes more small artifact chunk uploads at once, and gives up one that
   stalls.** It bounds the memory chunk uploads hold by their sizes rather than their number;
   an upload whose body sends nothing for 30 seconds once the registry is reading it is

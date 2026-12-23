@@ -8,6 +8,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use crate::qcow2::ChunkDirs;
+
 pub struct DiskImage {
     inner: Inner,
     /// Where the window starts in the logical image.
@@ -23,14 +25,22 @@ enum Inner {
 
 impl DiskImage {
     /// Open the whole image, detecting qcow2 by its header. Read `.vk_ro_img` chunk
-    /// manifests as raw bytes so filesystem validation rejects them.
+    /// manifests as raw bytes so filesystem validation rejects them. A lazy view under a qcow2
+    /// reads the chunk cache now at the path it names: a caller that holds that cache uses
+    /// [`DiskImage::open_held`].
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_held(path, &ChunkDirs::default())
+    }
+
+    /// [`DiskImage::open`], each lazy view under a qcow2 read from the directory `dirs` holds
+    /// for it, if any.
+    pub fn open_held(path: &Path, dirs: &ChunkDirs) -> Result<Self> {
         let file =
             std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let (inner, len) = match crate::qcow2::sniff_kind(&file) {
             crate::qcow2::ImageKind::Qcow2 => {
                 // Reopening the path after a rename could select a different image.
-                let q = crate::qcow2::Qcow2::open_file(file, path)?;
+                let q = crate::qcow2::Qcow2::open_file(file, path, dirs)?;
                 let len = q.virtual_size();
                 (Inner::Qcow2(RefCell::new(q)), len)
             }
