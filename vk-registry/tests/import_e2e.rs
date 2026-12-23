@@ -42,12 +42,12 @@ fn tmp(tag: &str) -> PathBuf {
     p
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Keep the first listener open so the kernel cannot reuse its port for the second.
+fn free_ports() -> (u16, u16) {
+    let hold = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (a, b) = (hold(), hold());
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+    (port(&a), port(&b))
 }
 
 /// Reproducible pseudorandom bytes that compress poorly.
@@ -111,8 +111,7 @@ impl Registry {
             format!("sha256:{} e2e\n", sha256(MAINTENANCE_KEY.as_bytes())),
         )
         .unwrap();
-        let port = free_port();
-        let dist_port = free_port();
+        let (port, dist_port) = free_ports();
         let artifacts = dir.join("artifacts");
         let config = etc.join("registry.toml");
         std::fs::write(
