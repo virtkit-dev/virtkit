@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::dirs::CURRENT;
 use super::durable::SyncRun;
@@ -44,6 +44,26 @@ pub enum FoldRefused {
     /// The blob with this digest is not stored, or has another length, or is a damaged file
     /// object.
     Missing(String),
+}
+
+/// The error of an unfolding that finds the stored chunk `digest` damaged: the bytes of the chunk
+/// do not match this digest.
+pub(super) fn damaged_chunk(digest: &str) -> anyhow::Error {
+    anyhow!(
+        "the stored chunk {digest} of the file is damaged, so the file's fold was not removed. Run \
+         a gc: once the chunk is older than the gc's grace period, the gc removes it, unless \
+         another file needs it. Then unfold the file again"
+    )
+}
+
+/// The error for the stored chunk `digest`, which could not be read because of `e`. If the system
+/// read the blob without an error, the blob does not decompress, so it is damaged.
+pub(super) fn unread_chunk(e: anyhow::Error, digest: &str) -> anyhow::Error {
+    let of_system = |e: &std::io::Error| e.raw_os_error().is_some();
+    match e.chain().any(|c| c.downcast_ref().is_some_and(of_system)) {
+        true => e,
+        false => damaged_chunk(digest),
+    }
 }
 
 /// An error with `NotDurable` in its chain means that the change was made but may not survive a
@@ -414,6 +434,11 @@ impl Artifacts {
 }
 
 impl<'a> FoldChange<'a> {
+    /// The file's size and sha256.
+    pub(super) fn info(&self) -> &FileInfo {
+        &self.info
+    }
+
     /// The file's own chunks, stored or not.
     pub fn chunks(&self) -> &[Chunk] {
         &self.chunks
@@ -421,7 +446,7 @@ impl<'a> FoldChange<'a> {
 
     /// Lease the blobs `hexes`. `shared` is the store lock under which the caller found these
     /// blobs, or is about to write them.
-    fn hold<'h>(
+    pub(super) fn hold<'h>(
         &mut self,
         shared: &LockGuard,
         hexes: impl IntoIterator<Item = &'h String>,
@@ -498,7 +523,7 @@ impl<'a> FoldChange<'a> {
     /// Build the fold of `spans` for the file. Returns the fold and its objects, the root last. The
     /// spans must cover the file exactly, and this release must have the engine of each folded
     /// span.
-    fn fold_of_spans(&self, spans: Vec<Span>) -> Result<(Fold, Vec<objects::Object>)> {
+    pub(super) fn fold_of_spans(&self, spans: Vec<Span>) -> Result<(Fold, Vec<objects::Object>)> {
         let fold = Fold {
             file: self.file.clone(),
             info: self.info.clone(),
@@ -548,10 +573,7 @@ impl<'a> FoldChange<'a> {
         patient: &dyn Fn() -> bool,
     ) -> Result<std::result::Result<String, FoldRefused>> {
         let a = self.artifacts;
-        let small = MAX_SUMS;
-        #[cfg(test)]
-        let small = if tests::FOLD_SMALL.get() { 0 } else { small };
-        if self.info.size <= small {
+        if self.info.size <= smallest() {
             return Ok(Err(FoldRefused::Small));
         }
         let (fold, objects) = self.fold_of_spans(spans)?;
@@ -677,17 +699,16 @@ impl<'a> FoldChange<'a> {
             let missing = || Ok(Err(FoldRefused::Missing(c.digest.clone())));
             // Check the length first, so that a blob larger than a chunk is never read into
             // memory.
-            if c.size > MAX_CHUNK as u64 || a.store.blob_len(hex)? != Some(c.size) {
+            let unread = |e| unread_chunk(e, &c.digest);
+            if c.size > MAX_CHUNK as u64 || a.store.blob_len(hex).map_err(unread)? != Some(c.size) {
                 return missing();
             }
-            let Some(raw) = a.store.get_blob(hex)? else {
+            let Some(raw) = a.store.get_blob(hex).map_err(unread)? else {
                 return missing();
             };
-            ensure!(
-                crate::sha256_hex_raw(&raw) == hex,
-                "the chunk {} of the file is damaged, so the file's fold was not removed",
-                c.digest
-            );
+            if crate::sha256_hex_raw(&raw) != hex {
+                return Err(damaged_chunk(&c.digest));
+            }
             let Some((blob, zstd)) = a.store.locate_blob(hex)? else {
                 return missing();
             };
@@ -781,6 +802,15 @@ impl<'a> FoldChange<'a> {
     }
 }
 
+/// A file of at most this many bytes gets no fold.
+pub(super) fn smallest() -> u64 {
+    #[cfg(test)]
+    if tests::FOLD_SMALL.get() {
+        return 0;
+    }
+    MAX_SUMS
+}
+
 /// What [`FoldChange::lock`] holds. Fields are dropped in this order, so the locks are released in
 /// the reverse of the order in which they were taken.
 struct Locks<'a> {
@@ -795,7 +825,7 @@ fn not_stored(hex: &str) -> String {
 
 /// What the tag at `tag` holds, or `None` if there is no tag there. A tag that is there but cannot
 /// be read is an error.
-fn tag_at(tag: &vk_fs::At<'_>) -> Result<Option<Vec<u8>>> {
+pub(super) fn tag_at(tag: &vk_fs::At<'_>) -> Result<Option<Vec<u8>>> {
     match tag.read() {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -805,7 +835,7 @@ fn tag_at(tag: &vk_fs::At<'_>) -> Result<Option<Vec<u8>>> {
 
 /// Make it durable that there is no tag at `tag`, whose directory is gone too: a gc removes empty
 /// directories and does not sync that. Syncs the nearest directory above the tag that still exists.
-fn sync_absence(tag: &vk_fs::At<'_>) -> Result<()> {
+pub(super) fn sync_absence(tag: &vk_fs::At<'_>) -> Result<()> {
     for dir in tag.rel().ancestors().skip(1) {
         let dir = match dir.as_os_str().is_empty() {
             true => tag.base().try_clone(),
@@ -850,7 +880,7 @@ pub(crate) mod tests {
 
     std::thread_local! {
         /// Whether files of up to [`MAX_SUMS`] may be folded, as most of these tests do.
-        pub(super) static FOLD_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        pub(crate) static FOLD_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
         /// Hooks that run once on this thread, before the tag of a fold is read: `BEFORE_TAG` in
         /// `Artifacts::has_fold`, `BEFORE_FOLD` in `Artifacts::fold_of`.
         pub(crate) static BEFORE_TAG: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -891,13 +921,13 @@ pub(crate) mod tests {
 
     /// Publish a fold of the file object `file`, whose content is `bytes`, and return the digest of
     /// the fold.
-    fn fold(a: &Artifacts, file: &str, bytes: &[u8]) -> String {
+    pub(crate) fn fold(a: &Artifacts, file: &str, bytes: &[u8]) -> String {
         let mut change = a.change_fold(file).unwrap().unwrap();
         let span = span_of(&mut change, bytes);
         change.publish(vec![span], &|| true).unwrap().unwrap()
     }
 
-    fn has(a: &Artifacts, digest: &str) -> bool {
+    pub(crate) fn has(a: &Artifacts, digest: &str) -> bool {
         a.store.find_blob(digest_hex(digest).unwrap()).is_some()
     }
 
@@ -1696,7 +1726,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn gc(a: &Artifacts) -> GcReport {
+    pub(crate) fn gc(a: &Artifacts) -> GcReport {
         pass(a, false, &|_| {})
     }
 

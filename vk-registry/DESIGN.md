@@ -1574,7 +1574,65 @@ it saved no space on the files measured.
 The registry writes the answer to a file without a name. It checks that the answer has the length
 that the child announced, and that the recipe and the leaves are within the limits of a fold. It
 does not trust the answer beyond that: a fold may be published only after the file has been rebuilt
-from it. Nothing in the registry uses this child yet.
+from it.
+
+### Folding and unfolding a file
+
+Folding a file has these steps:
+
+1. Leave the file as it is if it already has a fold, if it is revoked, if it is too small or too
+   large, or if it does not start like a ZIP or a gzip file.
+2. Take a lease on the file's objects and chunks, and have a child process [take the file
+   apart](#taking-a-file-apart). The registry checks the SHA-256 of the file while it sends the file
+   to the child. The child's answer goes to a temporary file, which counts in the same room as the
+   rebuilt copies.
+3. Cut the leaves into blobs, with the smallest class of the
+   [content-defined chunking](../vk-core/src/cdc.rs). Each leaf of 16 KiB or more is cut by itself.
+   The smaller leaves between two such leaves are put end to end and cut together. So two versions
+   of an archive share their members of 16 KiB or more, even if the members are in another order.
+   Smaller members are shared only where their neighbours are the same too. The class does not
+   depend on the size of the file, so two versions of different sizes are cut in the same way.
+4. Compare two amounts of disk space: what the fold adds to the store, and the chunks of the file
+   that the fold does not use. If the first amount is over 80% of the second, leave the file as it
+   is. The second amount is the most that a gc can free: a gc keeps a chunk that another file also
+   uses. Nothing has been stored at this point.
+5. Reserve room under the cap for all the new blobs, then store them. The room that a gc will free
+   later is not deducted.
+6. Check that the fold [rebuilds the file](#publishing-and-removing-a-fold).
+7. Publish the fold, after waiting for any running gc to end.
+
+To unfold a file, the registry first checks whether the file has a fold. If it has none, the
+registry only syncs the directory where the tag of the fold would be, because an earlier unfolding
+may have crashed before this sync.
+
+If all the chunks of the file are stored, the registry removes the fold, even if the fold is
+damaged. Otherwise it reserves room for the missing chunks, rebuilds the file as for a reader, and
+cuts the rebuilt file into the chunks that the file object lists. It stores the missing chunks, each
+checked against its digest, then removes the fold. A revoked file can be unfolded too, because an
+older release may have to read the store.
+
+The work can stop or crash at any point, and the file stays whole. The file is read from its chunks
+until the fold is published, and from its chunks or its fold until the fold is removed. The next try
+uses the blobs that are already stored. If there is no next try, a gc frees the blobs that nothing
+needs.
+
+If the child runs out of time, the file is left as it is, and the caller is told that another try is
+likely to fail in the same way. If something other than the registry kills the child, the caller is
+told to try again, because the file may not be the cause.
+
+A gc of a release without folds removes a file that nothing names any more, but leaves the fold of
+that file. There is then no file left to unfold. A gc of this release removes such a fold.
+
+| | |
+|---|---|
+| size of a file that is folded | over 1 MiB, at most 256 MiB |
+| the child that takes a file apart | 4 GiB of address space, 10 minutes of elapsed time and of CPU time |
+
+The memory of the child that takes a file apart sets the largest size. A file of 256 MiB that holds
+488 MiB of content took 4.0 GiB of address space as one gzip stream, and 1.8 GiB as a ZIP of members
+of 8 MiB. A gzip file of 343 MiB exceeded the limit.
+
+Nothing in the registry folds or unfolds a file yet.
 
 ### Reading a folded file
 
@@ -1636,11 +1694,11 @@ for that very room. The registry looks for room again every 200 ms, because read
 If the filesystem would have too little space for a job even without any copy, only something
 outside the registry can free enough space. The job then holds back no other reader.
 
-No reader waits for the rebuild that checks a fold before it is published. Only one such rebuild
-runs at a time, so a reader can have the other turn. It starts only while no reader waits for a
-rebuild. A job that waits for space on the filesystem also counts as a reader that waits. Once this
-rebuild has its turn, it fails at once if there is no room for the file, or if a job is known to
-lack room.
+No reader waits for the work of [folding or unfolding](#folding-and-unfolding-a-file) a file: taking
+the file apart, and rebuilding it. Only one such piece of work runs at a time, so a reader can have
+the other turn. It starts only while no reader waits for a rebuild. A job that waits for space on
+the filesystem also counts as a reader that waits. Once this work has its turn, it fails at once if
+there is no room for its temporary file, or if a job is known to lack room.
 
 A job or a maintenance key gets a 507 at once for a file that is too large for the room or for the
 filesystem. On the distribution surfaces, the answer for such a file is a 500.

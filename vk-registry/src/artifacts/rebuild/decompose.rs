@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail, ensure};
 use vk_bitfold::{Formats, Limits as Scan, Outcome, Stream};
 
-use super::worker::{Limits, Program, Until, converse, long, serve_with, take};
+use super::worker::{Limits, Program, Until, converse, long, serve_with, take, unfit};
 use crate::artifacts::objects::fold::{MAX_FILE, MAX_LEAVES, MAX_RECIPE, recipe_blob};
 
 /// The subcommand of `vk-registry` that runs [`serve`].
@@ -40,10 +40,10 @@ impl Sizes {
         let leaves = leaves.first_chunk().context("a length")?;
         let (recipe, leaves) = (u64::from_le_bytes(*recipe), u64::from_le_bytes(*leaves));
         if recipe > MAX_RECIPE || leaves > MAX_LEAVES || (recipe == 0 && leaves > 0) {
-            bail!(
+            return Err(unfit(format!(
                 "the child announced a recipe of {recipe} bytes and {leaves} bytes of leaves, \
                  which no fold may have"
-            );
+            )));
         }
         Ok(Sizes { recipe, leaves })
     }
@@ -95,7 +95,7 @@ pub(crate) fn run(
                 return Ok(());
             };
             if bytes.len() as u64 > sizes.total() - got {
-                bail!("the child wrote more bytes than it announced");
+                return Err(unfit("the child wrote more bytes than it announced".into()));
             }
             if let Some(file) = file {
                 let written = file.write_all_at(bytes, got);
@@ -123,7 +123,7 @@ pub fn serve() -> ExitCode {
     serve_with(answer)
 }
 
-fn answer(mut socket: File) -> Result<()> {
+pub(super) fn answer(mut socket: File) -> Result<()> {
     let size = long(&mut socket)?;
     ensure!(
         size <= MAX_FILE,

@@ -5,10 +5,6 @@
 
 pub(crate) mod body;
 pub(crate) mod copies;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a later change folds files with this module")
-)]
 pub mod decompose;
 pub mod worker;
 
@@ -22,7 +18,7 @@ use sha2::{Digest, Sha256};
 use super::objects::Chunk;
 use super::objects::fold::{self, Fold, MAX_LEAF_BLOB, MAX_RECIPE, Span};
 use crate::{Store, digest_hex};
-use worker::{Limits, Program, Until};
+use worker::{Limits, Program, Until, unfit};
 
 /// What a reader is told when a file is not rebuilt for now. `BUSY`: there is no turn or no room.
 /// `CHANGED`: the way the store holds the file changed meanwhile, or the registry is being
@@ -87,11 +83,12 @@ pub(crate) fn rebuild(
                 )
                 .with_context(|| format!("rebuilding span {i}"))?;
                 let sha256 = crate::hex_of(&std::mem::take(&mut out.span).finalize());
-                ensure!(
-                    sha256 == output.sha256,
-                    "span {i} rebuilds to sha256 {sha256}, not {}",
-                    output.sha256
-                );
+                if sha256 != output.sha256 {
+                    return Err(unfit(format!(
+                        "span {i} rebuilds to sha256 {sha256}, not {}",
+                        output.sha256
+                    )));
+                }
             }
         }
         ensure!(
@@ -117,7 +114,7 @@ pub(crate) fn rebuild(
 }
 
 /// Read the blob `c`, which may have at most `most` bytes, and check its size and digest.
-fn sound_blob(store: &Store, c: &Chunk, most: u64) -> Result<Vec<u8>> {
+pub(super) fn sound_blob(store: &Store, c: &Chunk, most: u64) -> Result<Vec<u8>> {
     let hex = digest_hex(&c.digest).context("a blob has an invalid digest")?;
     let cap = usize::try_from(c.size.min(most))?;
     let bytes = store
@@ -217,7 +214,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// `len` bytes of words, which compress well. The same `seed` always gives the same bytes.
-    pub(super) fn words(seed: u64, len: usize) -> Vec<u8> {
+    pub(crate) fn words(seed: u64, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len + 16);
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         while out.len() < len {
@@ -230,14 +227,14 @@ pub(crate) mod tests {
         out
     }
 
-    pub(super) fn gzip(content: &[u8]) -> Vec<u8> {
+    pub(crate) fn gzip(content: &[u8]) -> Vec<u8> {
         let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
         w.write_all(content).unwrap();
         w.finish().unwrap()
     }
 
     /// A ZIP of `files`, each deflated.
-    pub(super) fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let (mut out, mut directory) = (Vec::new(), Vec::new());
         for (name, content) in files {
             let mut w = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));

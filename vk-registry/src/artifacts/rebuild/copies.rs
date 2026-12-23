@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use tokio::sync::watch;
 
 use super::worker::{Limits, OverLimit, Program, Stopped, TooLong, Until};
@@ -232,7 +232,7 @@ pub(crate) struct Room {
 impl Room {
     /// Record that the whole file is written. The filesystem now counts the file's bytes as used,
     /// so they no longer have to be kept free for it.
-    fn made(&self) {
+    pub(crate) fn made(&self) {
         let mut used = lock(&self.used);
         if self.making.swap(false, Ordering::Relaxed) {
             used.making.give(self.bytes);
@@ -299,6 +299,9 @@ struct State {
     joined: usize,
     #[cfg(test)]
     looked: usize,
+    /// Turns given to work that no reader waits for.
+    #[cfg(test)]
+    turns: usize,
 }
 
 impl State {
@@ -344,7 +347,9 @@ enum Lack {
 /// The copies of a store.
 pub(crate) struct Copies {
     bounds: Bounds,
-    program: Program,
+    pub(crate) program: Program,
+    /// The program that takes a file apart.
+    pub(crate) taker: Program,
     limits: Limits,
     /// When both `state` and `used` are locked, `state` is locked first.
     state: Mutex<State>,
@@ -405,6 +410,7 @@ impl Copies {
         Copies {
             bounds,
             program,
+            taker: Program::taker(),
             limits,
             state: Mutex::default(),
             used: Arc::default(),
@@ -724,10 +730,10 @@ impl Copies {
         }
     }
 
-    /// Wait for a turn for a rebuild that no reader waits for. Fails if `until` ends before the
-    /// turn comes, or if the rebuilds are stopped. At most one such rebuild runs at a time. It
-    /// starts only while no reader waits for a rebuild.
-    /// `until.stop` is called while the state is locked, so it must not use these copies.
+    /// Wait for a turn for work that no reader waits for: taking a file apart, or a rebuild. Fails
+    /// if `until` ends before the turn comes, or if the rebuilds are stopped. At most one such turn
+    /// is given at a time, and only while no reader waits for a rebuild. `until.stop` is called
+    /// while the state is locked, so it must not lock the state.
     pub(crate) fn turn(&self, until: &Until<'_>) -> Result<Turn<'_>> {
         let mut s = self.state();
         loop {
@@ -747,6 +753,10 @@ impl Copies {
         let number = s.clock;
         s.running.insert(number, Turn::BY);
         s.maintaining = true;
+        #[cfg(test)]
+        {
+            s.turns += 1;
+        }
         Ok(Turn {
             copies: self,
             number,
@@ -863,7 +873,7 @@ impl Copies {
     }
 
     /// Whether the rebuilds are told to stop.
-    fn stopping(&self) -> bool {
+    pub(crate) fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
@@ -905,19 +915,31 @@ impl Copies {
     }
 }
 
-/// The error of a [`Turn`] whose rebuild finds no room for its file.
+/// The error of a [`Turn`] whose work finds no room for its file.
 #[derive(Debug)]
-pub(crate) struct NoRoom;
+pub(crate) enum NoRoom {
+    /// Readers need the room that the copies may take.
+    Copies,
+    /// The filesystem has too little free space.
+    Filesystem,
+}
 
 impl std::fmt::Display for NoRoom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("there is no room to rebuild the file now: try again")
+        f.write_str(match self {
+            NoRoom::Copies => "readers need all the room for temporary files now: try again later",
+            NoRoom::Filesystem => {
+                "there is too little free disk space for a temporary file: free some space, then \
+                 try again"
+            }
+        })
     }
 }
 
 impl std::error::Error for NoRoom {}
 
-/// The turn of a rebuild that no reader waits for. Dropping it ends the turn.
+/// The turn of work that no reader waits for: taking a file apart, or a rebuild. Dropping it ends
+/// the turn.
 pub(crate) struct Turn<'a> {
     copies: &'a Copies,
     number: u64,
@@ -931,15 +953,25 @@ impl Turn<'_> {
 
     /// Room for a file of `bytes` on the filesystem of `root`. This room counts with the room of
     /// the copies until it is dropped, even if the turn ends first. If there is no room, or if a
-    /// job is known to lack room, the error is [`NoRoom`].
+    /// job is known to lack room, the error is [`NoRoom`]. If the filesystem is too small for such
+    /// a file, the error says so instead, because trying again is no use.
     pub(crate) fn room(&self, bytes: u64, root: &vk_fs::Dir) -> Result<Arc<Room>> {
         let mut s = self.copies.state();
         s.forget_unwanted();
+        ensure!(
+            !self.copies.never_fits(bytes, root)?,
+            "this work needs a temporary file of {bytes} bytes, and the filesystem of the store is \
+             too small for it"
+        );
         if s.lacking {
-            return Err(NoRoom.into());
+            return Err(NoRoom::Copies.into());
         }
         let room = self.copies.room(&mut s, bytes, Self::BY, root, false)?;
-        room.map_err(|_| NoRoom.into())
+        let lacks = |lack| match lack {
+            Lack::Copies => NoRoom::Copies,
+            Lack::Filesystem => NoRoom::Filesystem,
+        };
+        room.map_err(|lack| lacks(lack).into())
     }
 
     /// Call `work` with an [`Until`] that ends when `until` does, when the wall time of `limits` is
@@ -966,6 +998,16 @@ impl Turn<'_> {
     /// The program that rebuilds a span.
     pub(crate) fn program(&self) -> &Program {
         &self.copies.program
+    }
+
+    /// The program that takes a file apart.
+    pub(crate) fn taker(&self) -> &Program {
+        &self.copies.taker
+    }
+
+    /// The limits of a rebuild for a reader.
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.copies.limits
     }
 }
 
@@ -1092,7 +1134,7 @@ impl Drop for Ticket {
 }
 
 /// Whether `e` comes from a filesystem that is full, or from a disk quota that is used up.
-fn is_full(e: &anyhow::Error) -> bool {
+pub(crate) fn is_full(e: &anyhow::Error) -> bool {
     let full = |e: &std::io::Error| {
         use std::io::ErrorKind::{QuotaExceeded, StorageFull};
         matches!(e.kind(), StorageFull | QuotaExceeded)
@@ -1172,6 +1214,11 @@ impl Copies {
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
         let s = self.state();
         (s.begun, s.waiting.len(), s.running.len())
+    }
+
+    /// How many turns were given to work that no reader waits for.
+    pub(crate) fn turns(&self) -> usize {
+        self.state().turns
     }
 
     /// How many readers joined a rebuild asked for by another.

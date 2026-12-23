@@ -20,9 +20,10 @@ use std::process::{Child, ChildStderr, Command, ExitCode, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use vk_bitfold::{RebuildLimits, Recipe};
 
+use super::decompose;
 use crate::artifacts::objects::fold::{MAX_FILE, MAX_LEAVES, MAX_RECIPE, split_recipe};
 
 /// The subcommand of `vk-registry` that runs [`serve`].
@@ -89,16 +90,34 @@ impl Default for Program {
     /// The binary this process is running, even if another file has replaced it at its path.
     #[cfg(not(test))]
     fn default() -> Self {
-        Program {
-            exe: "/proc/self/exe".into(),
-            args: vec![SUBCOMMAND.into()],
-            env: Vec::new(),
-        }
+        Program::of(SUBCOMMAND)
     }
 
     #[cfg(test)]
     fn default() -> Self {
         tests::program("rebuild")
+    }
+}
+
+impl Program {
+    #[cfg(not(test))]
+    fn of(subcommand: &str) -> Self {
+        Program {
+            exe: "/proc/self/exe".into(),
+            args: vec![subcommand.into()],
+            env: Vec::new(),
+        }
+    }
+
+    /// The program that takes a file apart ([`decompose::serve`]).
+    #[cfg(not(test))]
+    pub(crate) fn taker() -> Self {
+        Program::of(decompose::SUBCOMMAND)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn taker() -> Self {
+        tests::program("decompose")
     }
 }
 
@@ -141,6 +160,28 @@ impl std::fmt::Display for OverLimit {
 }
 
 impl std::error::Error for OverLimit {}
+
+/// The error of a child that did not answer as it should.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    /// Whether something other than the registry killed the child. A machine short of memory may
+    /// kill any child, and so may an administrator, so the file may not be the cause.
+    pub(crate) killed: bool,
+    pub(crate) why: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// The error [`Failed`] that says `why`, for a child that nothing killed.
+pub(crate) fn unfit(why: String) -> anyhow::Error {
+    Failed { killed: false, why }.into()
+}
 
 /// When the work on a file must end, even unfinished: at `deadline`, or once `stop` returns true.
 #[derive(Clone, Copy)]
@@ -205,7 +246,7 @@ pub(crate) fn run(
         &mut |bytes| {
             got += bytes.len() as u64;
             if got > size {
-                bail!("the child wrote more than {size} bytes");
+                return Err(unfit(format!("the child wrote more than {size} bytes")));
             }
             out(bytes)
         },
@@ -226,8 +267,9 @@ pub(super) struct Ended {
 }
 
 impl Ended {
-    /// The error of this child, whose answer was too short. It says what the child `did`, how the
-    /// child ended, and what the child wrote to its standard error.
+    /// The error of this child, whose answer was too short. If the child stopped on an error of its
+    /// own, this is that error, as the child wrote it to its standard error. Otherwise the error
+    /// says what the child `did`, how the child ended, and what the child wrote.
     pub(super) fn failure(mut self, until: &Until<'_>, did: &str) -> Result<anyhow::Error> {
         let patience = Instant::now() + LAST_WORDS;
         while self.listening && Instant::now() < patience {
@@ -237,13 +279,13 @@ impl Ended {
             }
         }
         // The child's socket closes a moment before the child exits.
-        let status = loop {
+        let (status, by_us) = loop {
             if let Some(status) = self.worker.0.try_wait().context("waiting for the child")? {
-                break status;
+                break (status, false);
             }
             if Instant::now() >= patience {
                 let _ = self.worker.0.kill();
-                break self.worker.0.wait().context("waiting for the child")?;
+                break (self.worker.0.wait().context("waiting for the child")?, true);
             }
             std::thread::sleep(until.left()?.min(Duration::from_millis(5)));
         };
@@ -251,10 +293,17 @@ impl Ended {
             return Ok(OverLimit.into());
         }
         let said = String::from_utf8_lossy(&self.said);
-        Ok(match said.trim() {
-            "" => anyhow!("the child {did} ({status})"),
-            said => anyhow!("the child {did} ({status}): {}", said.escape_debug()),
-        })
+        let why = match said.trim() {
+            "" => format!("the child {did} ({status})"),
+            // The status that [`serve_with`] gives an error. A panic has another status.
+            said if status.code() == Some(1) => said.escape_debug().to_string(),
+            said => format!("the child {did} ({status}): {}", said.escape_debug()),
+        };
+        // Nothing in the child raises these signals. A program that frees memory may send SIGTERM
+        // before SIGKILL.
+        let from_outside = [libc::SIGKILL, libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+        let killed = !by_us && status.signal().is_some_and(|n| from_outside.contains(&n));
+        Ok(Failed { killed, why }.into())
     }
 }
 
@@ -665,7 +714,6 @@ pub(super) fn take(from: &mut impl Read, n: u64) -> Result<Vec<u8>> {
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::super::decompose;
     use super::*;
 
     /// The environment variable that tells [`the_child`] what to do.
@@ -718,6 +766,44 @@ pub(crate) mod tests {
                     true => 0,
                     false => 1,
                 });
+            }
+            // Ignores the file it is given, and takes another file apart.
+            "another" => {
+                read();
+                let (ours, mut theirs) = UnixStream::pair().unwrap();
+                let bytes = super::super::tests::gzip(&super::super::tests::words(1, 20_000));
+                theirs
+                    .write_all(&(bytes.len() as u64).to_le_bytes())
+                    .unwrap();
+                theirs.write_all(&bytes).unwrap();
+                decompose::answer(std::fs::File::from(OwnedFd::from(ours))).unwrap();
+                std::io::copy(&mut theirs, &mut socket).unwrap();
+            }
+            // Answers as `decompose` does, but with more leaves than the bytes that it announces.
+            "lengths" => {
+                read();
+                let recipe =
+                    crate::artifacts::objects::fold::recipe_blob(&[1 << 20; 1000], b"").unwrap();
+                for size in [recipe.len() as u64, 1] {
+                    socket.write_all(&size.to_le_bytes()).unwrap();
+                }
+                socket.write_all(&recipe).unwrap();
+                socket.write_all(b"a").unwrap();
+            }
+            "kill" | "term" => {
+                read();
+                let signal = match mode.as_str() {
+                    "term" => libc::SIGTERM,
+                    _ => libc::SIGKILL,
+                };
+                // SAFETY: takes no pointers, and ends this process.
+                unsafe { libc::raise(signal) };
+            }
+            // Ends as the kernel ends a child that has used up its CPU time.
+            "overtime" => {
+                read();
+                // SAFETY: takes no pointers, and ends this process.
+                unsafe { libc::raise(libc::SIGXCPU) };
             }
             "crash" => {
                 read();
@@ -921,17 +1007,34 @@ pub(crate) mod tests {
         assert!(why.contains("more than 10 bytes"), "{why}");
         // The blob ends before the lengths of its leaves.
         let why = failed("rebuild", 10);
-        assert!(why.contains("a recipe blob is too short"), "{why}");
+        assert!(why.starts_with("a recipe blob is too short"), "{why}");
     }
 
-    /// If a child uses more CPU time than its limit, the rebuild fails with [`OverLimit`].
+    /// A child that uses more CPU time than its limit gets a different error from a child that
+    /// something else killed.
     #[test]
     fn a_child_past_its_cpu_time_is_told_apart() {
         let limits = Limits { cpu: 1, ..LIMITS };
-        let (none, out) = (&mut || Ok(None), &mut |_: &[u8]| Ok(()));
-        let until = patiently();
-        let ran = run(&program("spin"), &limits, &until, 1, Vec::new(), none, out);
-        assert!(ran.unwrap_err().is::<OverLimit>());
+        let ended = |mode: &str| {
+            let (none, out) = (&mut || Ok(None), &mut |_: &[u8]| Ok(()));
+            run(
+                &program(mode),
+                &limits,
+                &patiently(),
+                1,
+                Vec::new(),
+                none,
+                out,
+            )
+            .unwrap_err()
+        };
+        assert!(ended("spin").is::<OverLimit>());
+        for mode in ["kill", "term"] {
+            assert!(
+                ended(mode).downcast_ref::<Failed>().unwrap().killed,
+                "{mode}"
+            );
+        }
     }
 
     /// A child that runs past its time is killed and reaped, whether it read everything it was sent
