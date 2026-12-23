@@ -809,12 +809,18 @@ impl Vmm {
     pub fn stop(&mut self, exit_code: i32) {
         info!("Vmm is stopping.");
 
+        let mut kept = true;
         for observer in &self.exit_observers {
-            observer
+            kept &= observer
                 .lock()
                 .expect("Poisoned mutex for exit observer")
                 .on_vmm_exit();
         }
+        let exit_code = if kept || exit_code != i32::from(FC_EXIT_CODE_OK) {
+            exit_code
+        } else {
+            i32::from(FC_EXIT_CODE_GENERIC_ERROR)
+        };
 
         // Exit from Firecracker using the provided exit code. Safe because we're terminating
         // the process anyway.

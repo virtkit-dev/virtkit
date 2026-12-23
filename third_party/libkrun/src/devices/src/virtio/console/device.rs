@@ -407,9 +407,10 @@ impl VirtioDevice for Console {
 }
 
 impl VmmExitObserver for Console {
-    fn on_vmm_exit(&mut self) {
+    fn on_vmm_exit(&mut self) -> bool {
         self.reset();
         log::trace!("Console on_vmm_exit finished");
+        true
     }
 }
 

@@ -224,7 +224,8 @@ hosts only: elsewhere the socket is ignored with a warning. The setter is Rust-o
 `src/devices/src/virtio/block/device.rs` + `src/libkrun/src/api/device_builders.rs` —
 `VmmExitObserver for Block` flushes a write-back cache on a clean power-off, and `BlockDevice`
 registers it: the VMM `_exit`s, so without it imago's cached metadata could stay unwritten and
-the image end truncated (an L2 entry past EOF).
+the image end truncated (an L2 entry past EOF). When that flush fails, or the disk had failed,
+`Vmm::stop` exits with 1 instead of 0: the guest can no longer be told.
 
 `src/devices/src/virtio/block/{lazy_chunk_storage.rs (new),device.rs,mod.rs}` — read a cached
 build-stage image lazily out of its compressed chunks. A `.vk_ro_img` manifest (written by

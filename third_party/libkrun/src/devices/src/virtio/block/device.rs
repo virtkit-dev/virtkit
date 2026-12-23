@@ -1347,20 +1347,22 @@ impl VmmExitObserver for Block {
     /// again. A power-off means the guest has stopped issuing I/O, so it waits on nothing. A
     /// failed disk (see [`image_failed`]) is left alone: not flushed, and its poisoned lock not
     /// unwrapped, as a panic here would skip the other devices' exit flushes and the exit itself.
-    fn on_vmm_exit(&mut self) {
+    ///
+    /// The guest is past learning that its last writes were lost: the VMM's exit code says it.
+    fn on_vmm_exit(&mut self) -> bool {
         if self.cache_type != CacheType::Writeback {
-            return;
+            return true;
         }
         let disk = match self.disk_image.write() {
             Ok(disk) if !image_failed(&self.failed, &self.disk_image) => disk,
             _ => {
                 error!("block: not flushing image on VMM exit: the disk failed");
-                return;
+                return false;
             }
         };
-        if let Err(e) = flush_sync(&disk) {
-            error!("block: failed to flush image on VMM exit: {e}");
-        }
+        flush_sync(&disk)
+            .inspect_err(|e| error!("block: failed to flush image on VMM exit: {e}"))
+            .is_ok()
     }
 }
 
@@ -2426,7 +2428,7 @@ mod tests {
         assert!(block.reset());
         assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), calls);
 
-        block.on_vmm_exit();
+        assert!(!block.on_vmm_exit());
         drop(block);
         assert_eq!(probe.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
@@ -2594,6 +2596,35 @@ mod tests {
         });
     }
 
+    /// The VMM's exit tells whether the last flush stored the guest's writes.
+    #[test]
+    fn a_failed_exit_flush_is_reported() {
+        use super::super::worker::tests::{probe_image, setup};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let s = setup();
+        let mut block = Block::new(
+            "exit-flush".into(),
+            None,
+            CacheType::Writeback,
+            s.path.to_str().unwrap().into(),
+            DiskFormat::Raw,
+            false,
+            false,
+            SyncMode::Full,
+            None,
+            ChunkDirs::default(),
+        )
+        .unwrap();
+        let (image, probe) = probe_image(&s.path);
+        block.disk = None;
+        block.disk_image = image;
+        assert!(block.on_vmm_exit());
+        probe.fail_flushes.store(true, SeqCst);
+        assert!(!block.on_vmm_exit());
+        probe.fail_flushes.store(false, SeqCst);
+    }
+
     /// The BIOS's view of a read-only disk reads it and refuses writes without touching the
     /// image or marking a write lost; a failed disk answers errors.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -2666,7 +2697,7 @@ mod tests {
             std::io::Read::read_exact(&mut conn, &mut reply).unwrap();
             assert_eq!(reply, [1]);
         }
-        block.on_vmm_exit();
+        assert!(!block.on_vmm_exit());
         drop(block);
     }
 }
