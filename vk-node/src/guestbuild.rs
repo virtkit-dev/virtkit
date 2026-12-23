@@ -1,7 +1,7 @@
 //! The host half of `vk-agent build`: [`request`] parses the guest's `vk build` request over
 //! the host command channel; its wrapper calls [`serve`]. The context tar on stdin follows
 //! [`vk_core::guest_build`], is unpacked under the job's directory, built as a `dockerfile:`
-//! image and published in the job's pipeline namespace ([`crate::pipeline::publish_build`]).
+//! image and published in the job's pipeline namespace ([`crate::pipeline::publish`]).
 //! See `docs/pipeline-images-design.md`.
 
 use std::cell::Cell;
@@ -423,12 +423,12 @@ fn build_and_publish(
     vk_fs::create_dir_in(root.fd.as_fd(), OsStr::new(BUNDLE), 0o700)?;
     let bundle = root_path.join(BUNDLE);
     build(sources, &bundle)?;
-    crate::pipeline::publish_build(
+    crate::pipeline::publish(
         &ctx.cfg,
         ctx.job_registry.as_ref(),
         &ctx.job_id,
         &req.name,
-        &bundle,
+        crate::registry::Pushed::Bundle(&bundle),
     )
 }
 

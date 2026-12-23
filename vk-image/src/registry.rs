@@ -160,8 +160,9 @@ struct BundleConfig {
         deserialize_with = "vk_core::runcfg::RunConfig::image_field"
     )]
     run_config: Option<vk_core::runcfg::RunConfig>,
-    /// Build-cache metadata: a Windows layer's Administrator password and licensing
-    /// (`bundle::build`). Absent elsewhere.
+    /// What the disk was pushed with: a build-cache layer's administrator password and Windows
+    /// licensing (`bundle::build`), or the record of a service captured in a job's pipeline, which
+    /// tells it from a built image. Absent elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     meta: Option<serde_json::Value>,
 }
@@ -343,57 +344,76 @@ pub fn tag_digest_of(rg: &Registry, name: &str, tag: &str) -> Result<Option<Stri
     })
 }
 
-/// Pull+cache the bundle `<name>:<tag>`, asking the registry for the tag even when the bundle
-/// is cached: reading a tag is what dates its last use there. `expect`, when given, must be
-/// the tag's digest. `Ok(None)` when the registry has no such tag.
-pub fn resolve_tag(
+/// Pull+cache the bundle `<name>@<digest>`.
+pub fn resolve_bundle(
     cfg: &Config,
     state_dir: &Path,
     rg: &Registry,
     name: &str,
-    tag: &str,
-    expect: Option<&str>,
-) -> Result<Option<ResolvedImage>> {
-    block_on(async {
-        let (client, auth) = client(rg)?;
-        let Some(digest) = tag_digest(&client, &auth, rg, name, tag).await? else {
-            return Ok(None);
-        };
-        if let Some(want) = expect
-            && want != digest
-        {
-            bail!("{}/{name}:{tag} is {digest}, not {want}", rg.repo);
-        }
-        let (resolved, _) =
-            resolve_async(cfg, state_dir, rg, name, Reference::Digest(digest)).await?;
-        Ok(Some(resolved))
-    })
+    digest: String,
+) -> Result<ResolvedImage> {
+    let reference = Reference::Digest(digest);
+    let (resolved, _) = block_on(resolve_async(cfg, state_dir, rg, name, reference))?;
+    Ok(resolved)
 }
 
-/// Push the bundle `dir` as `<name>:<first>`, then move `<name>:<then>` onto it. Refused
+/// What [`push_once_then_tag`] pushes.
+#[derive(Clone, Copy)]
+pub enum Pushed<'a> {
+    /// The bundle in this directory.
+    Bundle(&'a Path),
+    /// The whole contents of a qcow2 chain, its backing images included.
+    Disk {
+        disk: &'a Path,
+        /// The directories the chunk views in the chain are read from.
+        dirs: &'a ChunkDirs,
+        /// Kept with it, for [`fetch_bundle`].
+        meta: &'a serde_json::Value,
+    },
+}
+
+/// Push `what` as `<name>:<first>`, then move `<name>:<then>` onto it. Refused
 /// before anything is pushed when `<name>:<first>` exists, so what `first` names never
 /// changes; a concurrent push of the same `first` is the caller's to prevent. Returns the
 /// manifest digest; when `then` cannot be moved, the error names what `first` holds, which
 /// stays published.
 pub fn push_once_then_tag(
     rg: &Registry,
-    dir: &Path,
+    what: Pushed<'_>,
     name: &str,
     first: &str,
     then: &str,
 ) -> Result<String> {
-    block_on(async {
-        let (client, auth) = client(rg)?;
-        if let Some(digest) = tag_digest(&client, &auth, rg, name, first).await? {
-            bail!("{}/{name}:{first} already exists ({digest})", rg.repo);
+    if let Some(digest) = tag_digest_of(rg, name, first)? {
+        bail!("{}/{name}:{first} already exists ({digest})", rg.repo);
+    }
+    let digest = match what {
+        Pushed::Bundle(dir) => block_on(with_upload_retry("push", |force| {
+            push_async(rg, dir, name, first, force)
+        }))?,
+        Pushed::Disk { disk, dirs, meta } => {
+            let total_size = crate::qcow2::Qcow2::open_held(disk, dirs)?.virtual_size();
+            // With no parent layers, the push reads the whole chain and uploads only the chunks
+            // the registry lacks.
+            let (_, _, digest) = push_disk_diff(
+                rg,
+                name,
+                first,
+                disk,
+                dirs,
+                crate::image::boot_kind_tag(crate::image::BootKind::GenericDisk),
+                total_size,
+                &[],
+                &[],
+                &[],
+                Some(meta.clone()),
+            )?;
+            digest
         }
-        let digest =
-            with_upload_retry("push", |force| push_async(rg, dir, name, first, force)).await?;
-        retag_async(rg, name, &digest, then)
-            .await
-            .with_context(|| format!("{}/{name}:{first} is published as {digest}", rg.repo))?;
-        Ok(digest)
-    })
+    };
+    block_on(retag_async(rg, name, &digest, then))
+        .with_context(|| format!("{}/{name}:{first} is published as {digest}", rg.repo))?;
+    Ok(digest)
 }
 
 /// True if `<name>:<tag>` resolves in the registry — a cheap manifest HEAD, no pull.
@@ -1007,7 +1027,7 @@ pub struct FetchedBundle {
     pub meta: Option<serde_json::Value>,
 }
 
-/// [`fetch_chunks`], with the `meta` the bundle was pushed with.
+/// [`fetch_chunks`], with the `meta` the bundle was pushed with. `tag` may be a digest.
 pub fn fetch_bundle(rg: &Registry, name: &str, tag: &str) -> Result<Option<FetchedBundle>> {
     if let Some(root) = rg.local_root() {
         return local::fetch_bundle(&root, name, tag);
@@ -1025,8 +1045,10 @@ async fn fetch_bundle_async(rg: &Registry, name: &str, tag: &str) -> Result<Opti
     } else {
         make_ref(rg, name, tag)?
     };
-    let Ok(digest) = resolve_digest(&client, &image, &auth).await else {
-        return Ok(None);
+    let digest = match resolve_digest(&client, &image, &auth).await {
+        Ok(digest) => digest,
+        Err(e) if is_manifest_unknown(&e) => return Ok(None),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("resolving {image}"))),
     };
     let dref = make_digest_ref(rg, name, &digest)?;
     let (manifest, _) =
@@ -1245,7 +1267,7 @@ fn is_manifest_unknown(e: &OciDistributionError) -> bool {
         OciDistributionError::RegistryError { envelope, .. } => envelope.errors.iter().any(|e| {
             matches!(
                 e.code,
-                OciErrorCode::ManifestUnknown | OciErrorCode::NameUnknown
+                OciErrorCode::ManifestUnknown | OciErrorCode::NameUnknown | OciErrorCode::NotFound
             )
         }),
         _ => false,
@@ -3889,7 +3911,7 @@ async fn resolve_digest(
     manifest_digest(client, image, auth).await
 }
 
-/// `fetch_manifest_digest`, retried like every other pull. Its callers read a failure
+/// `fetch_manifest_digest`, retried like every other pull. Some callers read a failure
 /// as "the registry does not have it" — the right reading of a 404, and the wrong one
 /// of a connection that was not made, which would otherwise turn into a rebuild of
 /// what the registry holds.
@@ -5669,6 +5691,41 @@ pub mod testutil {
             tokens: Default::default(),
             handover: Default::default(),
         }))
+    }
+
+    /// A registry that answers every manifest request with the HTTP `status` alone, and any
+    /// other with 200. Returns its `host:port` and the request lines it got.
+    pub fn serve_manifest_status(
+        status: u16,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, Write};
+        let _ = vk_tls::install_default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+                let Some(Ok(request)) = lines.next() else {
+                    continue;
+                };
+                while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                let status = if request.contains("/manifests/") {
+                    status
+                } else {
+                    200
+                };
+                log.lock().unwrap().push(request);
+                // The client may be gone.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        (addr, asked)
     }
 }
 
@@ -7648,6 +7705,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A bundle is absent only when the registry says so; any other answer is an error that
+    /// keeps its cause.
+    #[test]
+    fn a_refused_bundle_lookup_is_not_an_absent_bundle() {
+        let digest = format!("sha256:{}", "0".repeat(64));
+        for by in ["t", digest.as_str()] {
+            let answered = |status| {
+                let (authority, _) = serve_manifest_status(status);
+                let rg =
+                    Registry::for_share(authority, true, None, String::new(), None, None, None);
+                fetch_bundle(&rg, "img", by)
+            };
+            assert!(answered(404).unwrap().is_none(), "{by}");
+            let e = format!("{:#}", answered(500).err().unwrap());
+            assert!(e.contains("resolving ") && e.contains("500"), "{by}: {e}");
+            let e = format!("{:#}", answered(401).err().unwrap());
+            assert!(e.contains("Not authorized"), "{by}: {e}");
+        }
+    }
+
     /// Only the registry saying it has no such manifest reads as an absent file: an
     /// unauthorized pull or a server failure is an error.
     #[test]
@@ -7671,6 +7748,7 @@ mod tests {
             OciErrorCode::ManifestUnknown
         )));
         assert!(is_manifest_unknown(&envelope(OciErrorCode::NameUnknown)));
+        assert!(is_manifest_unknown(&envelope(OciErrorCode::NotFound)));
         assert!(is_manifest_unknown(&server(404)));
         assert!(!is_manifest_unknown(&envelope(OciErrorCode::Denied)));
         assert!(!is_manifest_unknown(&server(500)));
