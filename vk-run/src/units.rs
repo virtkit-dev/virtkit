@@ -623,6 +623,12 @@ pub fn boot_unit(
             svc.name
         );
     }
+    // Its disks are opened by path: not what was put since in the place of an image resolved.
+    for guard in &svc.guards {
+        guard
+            .check_path()
+            .with_context(|| format!("service {}: its image", svc.name))?;
+    }
     let kernel = unit_kernel(&svc.kernel, kernel);
     if matches!(svc.kernel, crate::run::KernelSource::Path(_)) && !kernel.is_file() {
         bail!(
@@ -1287,6 +1293,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A service started again does not boot what took the place of its image meanwhile.
+    #[test]
+    fn a_unit_refuses_an_image_put_in_the_place_of_its_own() {
+        let dir = tmpdir("replaced");
+        let unit = crate::compose::parse(
+            "services:\n  app:\n    image: local/app\n",
+            Path::new("."),
+            &|_| None,
+            None,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let cfg = Config {
+            state_dir: Some(dir.clone()),
+            local: crate::config::Local {
+                dir: Some(dir.join("registry/img")),
+            },
+            ..Config::default()
+        };
+        let base = dir.join("registry/img/app");
+        let make = || {
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(base.join("runner.ext4"), "disk").unwrap();
+            std::fs::write(base.join("boot.kind"), "generic-disk").unwrap();
+        };
+        make();
+        let siting = Siting {
+            gateway: Ipv4Addr::LOCALHOST,
+            prefix: 24,
+            slot: 1,
+            extra_ips: Vec::new(),
+        };
+        let svc = provision(&cfg, &dir, &[], &unit, siting).unwrap();
+        std::fs::rename(dir.join("registry"), dir.join("away")).unwrap();
+        make();
+        let none = Path::new("/nonexistent");
+        let err = boot_unit(&svc, &dir, none, none, 0, Ipv4Addr::LOCALHOST).unwrap_err();
+        assert!(format!("{err:#}").contains("was replaced"), "{err:#}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

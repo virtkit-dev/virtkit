@@ -79,6 +79,8 @@ All notable changes to virtkit will be documented in this file.
   dir` names that cache through a link. A cleanup could remove it under the VM.
 - **`vk gc` cleans the chunks of the image cache whose images it cleaned**, also when another
   directory takes the cache's place meanwhile.
+- **A service of `vk run` started again after its image's cache was replaced is refused**
+  instead of booted from what is there now with the settings of the image it had.
 - **A failed or killed pull of a `virtkit/` image no longer keeps its disk space.** What it had
   pulled stayed until the same image was pulled again. The cleanups, `vk gc` included, now take
   it as they do other images'.
