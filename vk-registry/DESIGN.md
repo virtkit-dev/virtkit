@@ -1291,6 +1291,44 @@ to 16 MiB.
 | tree | index, `…tree.v1`: one descriptor per entry sorted by name (name, mode, mtime, set, size, and the owning ref, the order and, for a copied subtree, the tree it was copied from and the copy made of it, where set, in annotations), then the sets they name; size, entry count and depth (at most 32) of everything below annotated. Past 1 MiB it is an index of shards packed to up to 512 KiB, each a name range with its own sets and totals |
 | record | index, `…dir.v1`: the current tree first, then history shards (`…history.v1`) of the trees superseded within 24 hours, each annotated with its oldest and newest; `org.virtkit.retention=keep` or `org.virtkit.expires`, and a space's or an export's owning pipeline, an export's sealer, or the ref owning a whole publication directory. The current tree, and each tree in a history shard, carries the stamp of who made it current (`org.virtkit.published`, below) |
 
+A **fold** is a second form of a file: its decompressed content, and the recipe that turns that
+back into the file. Trees, histories and exports go on naming the file object, which does not
+change. The fold is the tag `current` of a repository of its own,
+`folds/<hex of the file object>`; directories, staging areas and lists are under other
+top-level names. Nothing makes one yet.
+
+| Object | Shape |
+|---|---|
+| fold | manifest, `…fold.v1`, `org.virtkit.retention=keep`, annotated with the digest of its file object and the file's size and sha256. Its layers are the blobs of its spans, in the file's order. Past 1 MiB, an index lists its parts (`…fold.part.v1`), whose layers follow each other |
+
+A span is a contiguous range of the file's bytes; together the spans cover it exactly, raw and
+folded ones in any number and order. Annotations on its first layer say what it is
+(`org.virtkit.fold.span`):
+
+- `raw`: consecutive whole chunks of the file object, with the span's length and where it
+  starts in the first of them (`org.virtkit.fold.skip`). Its last byte is in the last;
+- `folded`: a recipe blob (`…fold.recipe.v1`), then the leaf blobs it rebuilds the span from
+  (`…fold.leaf.v1`), with the span's size and sha256, and the engine and recipe version it
+  takes. A reader refuses an engine it does not have without reading the recipe.
+
+The engine names its own leaves by index, and they may be of any length, empty ones included;
+the leaf blobs only cut up what these make end to end. So the recipe blob starts with their
+lengths: their count, then the length of each in order, 64-bit little endian. The engine's
+recipe is the rest. The lengths add up to the sizes of the span's leaf blobs.
+
+Every release that reads folds accepts these, and no writer goes past them. They may only grow:
+a store may hold a fold at any of them.
+
+| What | At most |
+|---|---|
+| file | 1 GiB |
+| leaves of a fold, over all its spans | 1 GiB |
+| leaf blob | 16 MiB |
+| recipe blob, one per folded span | 64 MiB |
+
+Every blob a rebuild needs is a layer of the manifest or of a part, so a gc that knows nothing
+of folds keeps them all.
+
 A change to a sharded tree rewrites only the shards it touches: existing name ranges are
 kept, a shard grown past 1 MiB splits into shards of up to 512 KiB, and an emptied one goes.
 Superseding a tree drops history shards wholly past the window, rewrites the one crossing it,

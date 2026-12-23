@@ -12,6 +12,8 @@ use vk_hub_proto::token::CiClaims;
 
 use crate::{EXPIRES_ANNOTATION, RETENTION_ANNOTATION, RETENTION_KEEP, digest_hex};
 
+pub mod fold;
+
 /// The most bytes any serialized object takes, far under what gc follows; larger is refused.
 pub const MAX_OBJECT: usize = 1 << 20;
 
@@ -298,7 +300,7 @@ fn number<T: std::str::FromStr>(a: &Annotations, key: &str) -> Result<T> {
 }
 
 /// A chunk of a file: a blob of the store, `size` bytes uncompressed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Chunk {
     pub digest: String,
     pub size: u64,
