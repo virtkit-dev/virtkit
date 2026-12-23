@@ -69,6 +69,7 @@ All notable changes to virtkit will be documented in this file.
   SSH session's `PATH` at login. Set `x-virtkit.login_env: all` or `vk run --login-env all` to
   keep the previous behaviour, or list the variables to restore. `vk exec` and guests using
   the default init are unchanged.
+- Update the guest kernel to Linux 6.18.71 LTS.
 
 ### Fixed
 
