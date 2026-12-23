@@ -12,6 +12,8 @@ use vk_hub_proto::token::CiClaims;
 
 use crate::{EXPIRES_ANNOTATION, RETENTION_ANNOTATION, RETENTION_KEEP, digest_hex};
 
+pub mod fold;
+
 /// The most bytes any serialized object takes, far under what gc follows; larger is refused.
 pub const MAX_OBJECT: usize = 1 << 20;
 

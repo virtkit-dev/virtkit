@@ -1307,6 +1307,62 @@ Resolution stops after eight links or at an attempt to climb above the root. Pub
 records retain history. Spaces do not, and one whose `expires` has passed is absent at once:
 reads and writes find nothing there before gc removes it.
 
+### Folds
+
+A **fold** is a second form of a file: the decompressed content of the file, and the recipe that
+turns this content back into the exact file. Trees, histories and exports go on naming the file
+object, which does not change. The tag `current` of the repository `folds/<hex>` names the fold,
+where `<hex>` is the sha256 of the file object. Directories, staging areas and the revocation list
+are under other top-level names. No release makes folds yet.
+
+| Object | Shape |
+|---|---|
+| fold | manifest, `…fold.v1`, `org.virtkit.retention=keep`, annotated with the digest of its file object (`org.virtkit.fold.file`) and the file's `org.virtkit.size` and `org.virtkit.sha256`. Its layers are the blobs of its spans, in the file's order. Past 1 MiB, the fold is an index with the same annotations. The index lists parts (`…fold.part.v1`), and the layers of these parts follow each other: a span may continue in the next part |
+
+A span is a contiguous range of the file's bytes. Together the spans cover the file exactly. Raw
+and folded spans may come in any number and order. The first layer of
+a span has the annotation `org.virtkit.fold.span`, which says what the span is. The span ends before
+the next layer that has this annotation, or at the last layer:
+
+- `raw`: consecutive whole chunks of the file object. The first layer also gives the span's length
+  (`org.virtkit.size`) and where the span starts in the first of these chunks
+  (`org.virtkit.fold.skip`). The span ends in the last of these chunks.
+- `folded`: a recipe blob (`…fold.recipe.v1`), then the leaf blobs that the span is rebuilt from
+  (`…fold.leaf.v1`). The first layer also gives the span's `org.virtkit.size` and
+  `org.virtkit.sha256`, and the engine and recipe version that the rebuild needs
+  (`org.virtkit.fold.engine`, `org.virtkit.fold.recipe_version`). A reader refuses an engine it does
+  not have without reading the recipe.
+
+The engine names its own leaves by index. A leaf may have any length, and may be empty. The leaves
+are joined end to end, then cut into leaf blobs, so a leaf blob may hold part of a leaf or several
+leaves. The recipe blob therefore starts with the lengths of the leaves: their count, then the
+length of each in order, 64-bit little endian. The engine's recipe is the rest. The lengths add up
+to the sizes of the span's leaf blobs.
+
+A release never writes a fold over its own limits, and reads every fold within them. This release
+has the limits below. A later release may raise a limit but never lower it, because a store may
+already hold a fold of that size.
+
+| What | At most |
+|---|---|
+| file | 1 GiB |
+| leaf blob | 16 MiB, and at least 1 byte |
+| leaf blobs of a fold, in total | 1 GiB |
+| recipe blob, one per folded span | 64 MiB, and at least the 8 bytes of the count |
+| recipe blobs of a fold, in total | 1 GiB |
+| chunk of a raw span | 16 MiB. The first and last chunks of the span have at least 1 byte |
+| blobs that the spans of a fold name, counted each time | 524,288 |
+| parts of a fold | 256 |
+
+A reader ignores the annotations it does not know. A change in how a span is rebuilt therefore
+needs a new span kind, a new engine or recipe version, or a new media type: a reader refuses those
+it does not know. Before a release writes folds that are over the old limits or that use one of
+these additions, an earlier release must already be able to read them. Otherwise a rollback leaves
+files that cannot be read.
+
+Every blob a rebuild needs is a layer of the manifest or of a part. So a gc that knows nothing of
+folds keeps all these blobs.
+
 ### Durable writes
 
 Writers hold an exclusive `flock` under `dirlocks/` for the directory and a shared store
