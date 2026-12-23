@@ -1,8 +1,8 @@
-//! A hub-placed job's pipeline scope: the images the pipeline's jobs built, named
-//! `pipeline/<name>[:job-<id>][@sha256:…]`, which live in the pipeline namespace the
-//! hub named in the job's start ([`JobRegistry::pipeline_prefix`]) under
-//! `<prefix>/images/<name>`, and the refusal of any reference written straight into that
-//! namespace. See `docs/pipeline-images-design.md`.
+//! A hub-placed job's pipeline scope: the images the pipeline's jobs made, built ones and
+//! captured services alike, named `pipeline/<name>[:job-<id>][@sha256:…]`. They live in the
+//! pipeline namespace the hub named in the job's start ([`JobRegistry::pipeline_prefix`]) under
+//! `<prefix>/images/<name>`. Any reference written straight into that namespace is refused.
+//! See `docs/pipeline-images-design.md` and `docs/disk-images-design.md`.
 
 use std::path::Path;
 
@@ -160,27 +160,54 @@ pub fn resolve_ref(
     crate::image::resolve_ref(cfg, state_dir, image)
 }
 
-/// The image `r`, pulled with the job's token ([`pull_registry`]), always by tag.
+/// The built image `r`, pulled with the job's token ([`pull_registry`]).
 fn resolve_own(
     cfg: &Config,
     state_dir: &Path,
     job: Option<&JobRegistry>,
     r: &PipelineRef,
 ) -> Result<ResolvedImage> {
-    let rg = pull_registry(cfg, job)?;
-    let found =
-        crate::registry::resolve_tag(cfg, state_dir, &rg, &r.name, &r.tag(), r.digest.as_deref())
-            .with_context(|| format!("image {r}"))?;
-    match (found, &r.job) {
-        (Some(image), _) => Ok(image),
-        (None, Some(id)) => bail!(
-            "image {r} is not in this pipeline: it expired or was never published; rerun job {id}, \
-             which publishes it"
-        ),
-        (None, None) => {
-            bail!("image {r} is not in this pipeline: it expired or was never published")
-        }
+    let found = find(cfg, job, r)?;
+    if found.capture.is_some() {
+        bail!("image {r} is a captured service, not supported here");
     }
+    crate::registry::resolve_bundle(cfg, state_dir, &found.registry, &r.name, found.digest)
+        .with_context(|| format!("image {r}"))
+}
+
+/// What a [`PipelineRef`] names in the job's pipeline.
+pub struct Found {
+    pub registry: crate::config::Registry,
+    /// Its manifest's.
+    pub digest: String,
+    /// What a captured service was published with; `None` for a built image.
+    pub capture: Option<serde_json::Value>,
+}
+
+/// Find `r` in the job's pipeline, always by tag: reading a tag is what dates its last use.
+pub fn find(cfg: &Config, job: Option<&JobRegistry>, r: &PipelineRef) -> Result<Found> {
+    let registry = pull_registry(cfg, job)?;
+    let digest = crate::registry::tag_digest_of(&registry, &r.name, &r.tag())
+        .with_context(|| format!("image {r}"))?
+        .with_context(|| {
+            let why =
+                format!("image {r} is not in this pipeline: it expired or was never published");
+            match &r.job {
+                Some(id) => format!("{why}; rerun job {id}, which publishes it"),
+                None => why,
+            }
+        })?;
+    if let Some(want) = r.digest.as_ref().filter(|want| **want != digest) {
+        bail!("image {r}: {} is {digest}, not {want}", r.tag());
+    }
+    let bundle = crate::registry::fetch_bundle(&registry, &r.name, &digest)
+        .with_context(|| format!("image {r}"))?
+        .with_context(|| format!("image {r}: {digest} cannot be read from the registry"))?;
+    Ok(Found {
+        registry,
+        digest,
+        capture: bundle.meta,
+    })
 }
 
 /// Pull from the pipeline's `images/` with its job token, scoped by the hub to that pipeline,
@@ -291,19 +318,18 @@ fn host_and_path(repo: &str, insecure: bool) -> Option<(String, &str)> {
     Some((host.to_ascii_lowercase(), path.trim_matches('/')))
 }
 
-/// Publish the bundle `dir` as the image `name` of the job `job_id`'s pipeline: pushed to
-/// `<prefix>/images/<name>` with the job's token, tagged `job-<job id>`, then `current` moved
-/// onto it. Refused when the job already published `name`. Returns the reference to it,
-/// `pipeline/<name>:job-<job id>@<digest>`.
-pub fn publish_build(
+/// Publish `what` as `name` in the job `job_id`'s pipeline: pushed with the job's token, tagged
+/// `job-<job id>`, then `current` moved onto it. Refused when the job already published `name`.
+/// Returns the full reference to it, `pipeline/<name>:job-<job id>@<digest>`.
+pub fn publish(
     cfg: &Config,
     job: Option<&JobRegistry>,
     job_id: &str,
     name: &str,
-    dir: &Path,
+    what: crate::registry::Pushed<'_>,
 ) -> Result<PipelineRef> {
     let rg = publication(cfg, job, job_id, name)?;
-    let digest = crate::registry::push_once_then_tag(&rg, dir, name, &job_tag(job_id), CURRENT)
+    let digest = crate::registry::push_once_then_tag(&rg, what, name, &job_tag(job_id), CURRENT)
         .with_context(|| format!("publishing {PIPELINE_REF}{name}:{}", job_tag(job_id)))?;
     Ok(PipelineRef {
         name: name.to_string(),
@@ -312,7 +338,7 @@ pub fn publish_build(
     })
 }
 
-/// Refuse, before anything is built, what [`publish_build`] would: a job without a pipeline
+/// Refuse, before anything is made, what [`publish`] would: a job without a pipeline
 /// namespace or a live token, and a name the job already published. `Ok(Err(why))` when
 /// refused, `Err` when the registry could not say.
 pub fn check_publishable(
@@ -358,6 +384,7 @@ fn publication(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::Pushed;
 
     fn job(prefix: Option<&str>) -> JobRegistry {
         JobRegistry {
@@ -646,6 +673,16 @@ mod tests {
         b
     }
 
+    fn publish_build(
+        cfg: &Config,
+        job: Option<&JobRegistry>,
+        job_id: &str,
+        name: &str,
+        dir: &Path,
+    ) -> Result<PipelineRef> {
+        publish(cfg, job, job_id, name, Pushed::Bundle(dir))
+    }
+
     fn tmpdir(tag: &str) -> std::path::PathBuf {
         let p = crate::testtmp::root().join(format!("vk-pipeline-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
@@ -800,6 +837,61 @@ mod tests {
         // Another pipeline's job resolves in its own namespace only.
         let other = job(Some("ci-pipeline/gl/42/8"));
         assert!(resolve_ref(&c, &state, Some(&other), "pipeline/runner").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole contents of the disk, readable without the image it stands on. It shares its
+    /// name with the pipeline's builds: the last published is `current`.
+    #[test]
+    fn a_captured_disk_is_published_whole() {
+        let dir = tmpdir("capture");
+        let c = Config {
+            registry: Some(crate::registry::testutil::served_store(&dir.join("store"))),
+            ..Default::default()
+        };
+        let own = job(Some("ci-pipeline/gl/42/7"));
+        // The service's own overlay, empty as after a run that wrote nothing, over its image.
+        let (base, disk) = (dir.join("base.raw"), dir.join("disk0.qcow2"));
+        let bytes: Vec<u8> = (0..4u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&base, &bytes).unwrap();
+        crate::qcow2::create_overlay(&disk, &base).unwrap();
+        let meta = serde_json::json!({"cpus": 4});
+        let publish_disk = |id: &str| {
+            let what = Pushed::Disk {
+                disk: &disk,
+                dirs: &Default::default(),
+                meta: &meta,
+            };
+            publish(&c, Some(&own), id, "runner", what)
+        };
+        let built = publish_build(&c, Some(&own), "11", "runner", &bundle(&dir, 1)).unwrap();
+        let clash = publish_disk("11").unwrap_err();
+        assert!(format!("{clash:#}").contains("already exists"), "{clash:#}");
+        let r = publish_disk("12").unwrap();
+        let digest = r.digest.clone().unwrap();
+        assert_eq!(r.to_string(), format!("pipeline/runner:job-12@{digest}"));
+
+        std::fs::remove_file(&base).unwrap();
+        let current = find(&c, Some(&own), &parsed("pipeline/runner")).unwrap();
+        assert_eq!(
+            (&current.digest, &current.capture),
+            (&digest, &Some(meta.clone()))
+        );
+        assert!(find(&c, Some(&own), &built).unwrap().capture.is_none());
+        let msg = refusal(resolve_ref(
+            &c,
+            &dir.join("state"),
+            Some(&own),
+            "pipeline/runner",
+        ));
+        assert!(msg.contains("captured service"), "{msg}");
+        let pulled = dir.join("pulled");
+        assert!(
+            crate::registry::try_pull_ext4(&current.registry, "runner", CURRENT, &pulled, "x")
+                .unwrap()
+                .is_some()
+        );
+        assert!(std::fs::read(&pulled).unwrap() == bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

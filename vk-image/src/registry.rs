@@ -343,57 +343,76 @@ pub fn tag_digest_of(rg: &Registry, name: &str, tag: &str) -> Result<Option<Stri
     })
 }
 
-/// Pull+cache the bundle `<name>:<tag>`, asking the registry for the tag even when the bundle
-/// is cached: reading a tag is what dates its last use there. `expect`, when given, must be
-/// the tag's digest. `Ok(None)` when the registry has no such tag.
-pub fn resolve_tag(
+/// Pull+cache the bundle `<name>@<digest>`.
+pub fn resolve_bundle(
     cfg: &Config,
     state_dir: &Path,
     rg: &Registry,
     name: &str,
-    tag: &str,
-    expect: Option<&str>,
-) -> Result<Option<ResolvedImage>> {
-    block_on(async {
-        let (client, auth) = client(rg)?;
-        let Some(digest) = tag_digest(&client, &auth, rg, name, tag).await? else {
-            return Ok(None);
-        };
-        if let Some(want) = expect
-            && want != digest
-        {
-            bail!("{}/{name}:{tag} is {digest}, not {want}", rg.repo);
-        }
-        let (resolved, _) =
-            resolve_async(cfg, state_dir, rg, name, Reference::Digest(digest)).await?;
-        Ok(Some(resolved))
-    })
+    digest: String,
+) -> Result<ResolvedImage> {
+    let reference = Reference::Digest(digest);
+    let (resolved, _) = block_on(resolve_async(cfg, state_dir, rg, name, reference))?;
+    Ok(resolved)
 }
 
-/// Push the bundle `dir` as `<name>:<first>`, then move `<name>:<then>` onto it. Refused
+/// What [`push_once_then_tag`] pushes.
+#[derive(Clone, Copy)]
+pub enum Pushed<'a> {
+    /// The bundle in this directory.
+    Bundle(&'a Path),
+    /// The whole contents of a qcow2 chain, whatever it stands on.
+    Disk {
+        disk: &'a Path,
+        /// The directories its chunk views are read from, as in [`push_disk_diff`].
+        dirs: &'a ChunkDirs,
+        /// Kept with it, for [`fetch_bundle`].
+        meta: &'a serde_json::Value,
+    },
+}
+
+/// Push `what` as `<name>:<first>`, then move `<name>:<then>` onto it. Refused
 /// before anything is pushed when `<name>:<first>` exists, so what `first` names never
 /// changes; a concurrent push of the same `first` is the caller's to prevent. Returns the
 /// manifest digest; when `then` cannot be moved, the error names what `first` holds, which
 /// stays published.
 pub fn push_once_then_tag(
     rg: &Registry,
-    dir: &Path,
+    what: Pushed<'_>,
     name: &str,
     first: &str,
     then: &str,
 ) -> Result<String> {
-    block_on(async {
-        let (client, auth) = client(rg)?;
-        if let Some(digest) = tag_digest(&client, &auth, rg, name, first).await? {
-            bail!("{}/{name}:{first} already exists ({digest})", rg.repo);
+    if let Some(digest) = tag_digest_of(rg, name, first)? {
+        bail!("{}/{name}:{first} already exists ({digest})", rg.repo);
+    }
+    let digest = match what {
+        Pushed::Bundle(dir) => block_on(with_upload_retry("push", |force| {
+            push_async(rg, dir, name, first, force)
+        }))?,
+        Pushed::Disk { disk, dirs, meta } => {
+            let total_size = crate::qcow2::Qcow2::open_held(disk, dirs)?.virtual_size();
+            // With no parent, the push reads the whole chain; the registry then lacks only the
+            // chunks no earlier push of these contents left there.
+            let (_, _, digest) = push_disk_diff(
+                rg,
+                name,
+                first,
+                disk,
+                dirs,
+                crate::image::boot_kind_tag(crate::image::BootKind::GenericDisk),
+                total_size,
+                &[],
+                &[],
+                &[],
+                Some(meta.clone()),
+            )?;
+            digest
         }
-        let digest =
-            with_upload_retry("push", |force| push_async(rg, dir, name, first, force)).await?;
-        retag_async(rg, name, &digest, then)
-            .await
-            .with_context(|| format!("{}/{name}:{first} is published as {digest}", rg.repo))?;
-        Ok(digest)
-    })
+    };
+    block_on(retag_async(rg, name, &digest, then))
+        .with_context(|| format!("{}/{name}:{first} is published as {digest}", rg.repo))?;
+    Ok(digest)
 }
 
 /// True if `<name>:<tag>` resolves in the registry — a cheap manifest HEAD, no pull.
