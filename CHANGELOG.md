@@ -20,6 +20,9 @@ All notable changes to virtkit will be documented in this file.
 - **`vk cp` copies files as root to and from Linux guests running vk-agent.**
 - **`vk snapshot --offline` powers a bundle VM off and saves its disks as a new bundle.** It also
   works for Linux guests running vk-agent.
+- **`vk-agent snapshot SERVICE --offline --as pipeline/NAME` captures a `FROM iso:` service in a
+  CI job.** Later jobs of the pipeline run it with `image: pipeline/NAME` in their compose file.
+  The service is powered off; the job goes on.
 
 ### Changed
 

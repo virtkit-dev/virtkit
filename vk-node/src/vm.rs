@@ -1423,7 +1423,7 @@ fn capture_bundle(
 /// Bundle directory for service `name` in the job directory. Linux and Windows layers and
 /// captured services use the host's Windows cache; layers can also be shared through the build
 /// cache registry.
-fn windows_bundle_dir(job_dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn windows_bundle_dir(job_dir: &Path, name: &str) -> PathBuf {
     job_dir.join(format!("win-{name}"))
 }
 
@@ -1612,7 +1612,7 @@ fn remove_windows_scope_with(root: &Path, mut trying: impl FnMut()) {
 
 /// The supervisor marks an ISO service ready in its runtime directory after provisioning
 /// succeeds. On failure it writes the reason to [`PROVISION_FAILED`].
-const PROVISIONED: &str = "provisioned";
+pub(crate) const PROVISIONED: &str = "provisioned";
 const PROVISION_FAILED: &str = "provision-failed";
 /// Prepare's deadline covers boot and provisioning, including Windows restarts. The supervisor
 /// allows `bundle::service::START_TIMEOUT` per boot, which could keep prepare waiting for hours.
@@ -2132,6 +2132,16 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
                     );
                     let pid = child.id();
                     helpers.children.push(child);
+                    helpers
+                        .captures
+                        .services
+                        .push(crate::guestcapture::Service {
+                            name: svc.name.clone(),
+                            pid,
+                            cpus: svc.cpus.context("a service sized to nothing")?,
+                            mem: svc.mem.clone().context("a service sized to nothing")?,
+                            chunk_dirs: svc.chunk_dirs.clone(),
+                        });
                     std::thread::spawn(move || {
                         let running = &mut || crate::spawn::pid_running(pid);
                         let (marker, body) = match provisioning.run(running) {
@@ -2231,6 +2241,12 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         build: guest_build_offered(ctx),
     };
     let host_channel = host_forms.any();
+    // Without it the job still runs, as below.
+    if host_forms.build
+        && let Err(e) = helpers.captures.listen(&ctx.job_dir)
+    {
+        eprintln!("virtkit: warning: the job's services cannot be captured: {e:#}");
+    }
     if host_channel {
         cmdline.push_str(&format!(
             " VIRTKIT_HOST_EXEC_PORT={}",
@@ -2359,9 +2375,11 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
     // the explicit kills below just make teardown prompt instead of lazy.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing the SIGTERM handler")?;
+    let in_job = crate::guestcapture::InJob::new(ctx);
     loop {
         tokio::select! {
             _ = term.recv() => {
+                helpers.captures.give_up();
                 graceful_vmm_stop(ctx, &mut vmm_child);
                 drop(helpers);
                 return Ok(());
@@ -2375,11 +2393,15 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
                 // broken job: fail loudly rather than limp.
                 for c in &mut helpers.children {
                     if let Some(status) = c.try_wait()? {
+                        helpers.captures.give_up();
                         graceful_vmm_stop(ctx, &mut vmm_child);
                         drop(helpers);
                         bail!("a supervised helper exited ({status}) — job torn down");
                     }
                 }
+                // After that scan: a service it takes to capture was running, and is no helper
+                // any more.
+                helpers.captures.step(&ctx.job_dir, &mut helpers.children, &in_job);
             }
         }
     }
@@ -2391,6 +2413,8 @@ struct Helpers {
     children: Vec<std::process::Child>,
     /// Set only for `net.mode = "switch"`.
     switch_pid: Option<u32>,
+    /// The installed systems among the services, and the one `vk-agent snapshot` is capturing.
+    captures: crate::guestcapture::Captures,
 }
 
 /// After the primary stops, cut power to service VMs and idle helpers. Their disks expire
@@ -2400,6 +2424,7 @@ impl Drop for Helpers {
         let (switch, mut others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.children)
             .into_iter()
             .partition(|c| Some(c.id()) == self.switch_pid);
+        self.captures.end();
         crate::shutdown::cut_power_all(&mut others);
         for switch in switch {
             crate::run::stop_switch(switch);
@@ -2450,7 +2475,7 @@ fn spawn_service_exec_serve(
     spawn_service_exec_serve_at(&ctx.vsock_sock(), &ctx.job_dir, agent, forms, config)
 }
 
-/// Whether the job's guest may ask for `vk-agent build`: the node offers it
+/// Whether the job's guest may ask for `vk-agent build` and `snapshot`: the node offers them
 /// ([`crate::config::Config::guest_build`]) with a remote `[registry]` to publish to, and the
 /// job's start names a pipeline namespace, with a registry token to publish there.
 fn guest_build_offered(ctx: &JobCtx) -> bool {
@@ -2527,8 +2552,8 @@ struct ServiceRequest {
 
 /// `vk service-exec <dir> --allow <forms> [--config <file>] -- vk …`: what a VM's agent asked,
 /// run when `forms` allow it and it is an exec into one of the `svc-<name>` services under
-/// `dir` (a CI job's dir, a compose run's) or a `vk-agent build` of the CI job in `dir` with
-/// the config at `config`, refused with exit 2 otherwise.
+/// `dir` (a CI job's dir, a compose run's), or a `vk-agent build` or `snapshot` of the CI job
+/// in `dir` with the config at `config`; refused with exit 2 otherwise.
 pub async fn service_exec(
     dir: &Path,
     forms: HostForms,
@@ -2537,6 +2562,14 @@ pub async fn service_exec(
 ) -> std::process::ExitCode {
     let req = match host_request(dir, forms, argv) {
         Ok(HostRequest::Exec(req)) => req,
+        Ok(HostRequest::Capture(req)) => {
+            let (dir, config) = (dir.to_path_buf(), config.map(Path::to_path_buf));
+            return tokio::task::spawn_blocking(move || {
+                crate::guestcapture::serve(&dir, config.as_deref(), &req)
+            })
+            .await
+            .unwrap_or(std::process::ExitCode::FAILURE);
+        }
         Ok(HostRequest::Build(req)) => {
             let (dir, config) = (dir.to_path_buf(), config.map(Path::to_path_buf));
             return tokio::task::spawn_blocking(move || {
@@ -2575,26 +2608,29 @@ pub async fn service_exec(
 enum HostRequest {
     Exec(ServiceRequest),
     Build(crate::guestbuild::BuildRequest),
+    Capture(crate::guestcapture::CaptureRequest),
 }
 
 /// [`service_exec`]'s decision: the request when `forms` allow it and `argv` is the guest
-/// agent's `vk exec --service` into a service under `dir` or its `vk build`, else the exit
-/// status, the reason already on stderr.
+/// agent's `vk exec --service` into a service under `dir`, its `vk build` or its `vk snapshot`,
+/// else the exit status, the reason already on stderr.
 fn host_request(
     dir: &Path,
     forms: HostForms,
     argv: &[String],
 ) -> Result<HostRequest, std::process::ExitCode> {
-    // `vk build …` is a `vk-agent build`; anything else is taken for an exec request.
-    let words = (argv.first(), argv.get(1));
-    if words.0.map(String::as_str) == Some("vk") && words.1.map(String::as_str) == Some("build") {
-        if !forms.build {
-            eprintln!("vk: this VM's host does not allow `vk-agent build`");
-            return Err(std::process::ExitCode::from(2));
+    // `vk build …` is a `vk-agent build`, `vk snapshot …` a `vk-agent snapshot`, both publishing
+    // in the job's pipeline; anything else is taken for an exec request.
+    let words: Vec<&str> = argv.iter().take(2).map(String::as_str).collect();
+    match words[..] {
+        ["vk", verb @ ("build" | "snapshot")] if !forms.build => {
+            eprintln!("vk: this VM's host does not allow `vk-agent {verb}`");
+            Err(std::process::ExitCode::from(2))
         }
-        return crate::guestbuild::request(argv).map(HostRequest::Build);
+        ["vk", "build"] => crate::guestbuild::request(argv).map(HostRequest::Build),
+        ["vk", "snapshot"] => crate::guestcapture::request(argv).map(HostRequest::Capture),
+        _ => service_request(dir, forms, argv).map(HostRequest::Exec),
     }
-    service_request(dir, forms, argv).map(HostRequest::Exec)
 }
 
 /// [`host_request`]'s decision on an exec: the request when `forms` allow exec and `argv` is
@@ -5353,6 +5389,7 @@ mod tests {
         drop(Helpers {
             children: vec![keeper],
             switch_pid: None,
+            captures: Default::default(),
         });
         assert_eq!(out.read_to_end(&mut Vec::new()).unwrap(), 0);
     }
@@ -5683,6 +5720,7 @@ mod tests {
         let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let exec = argv(&["vk", "exec", "--service", "db", "--", "true"]);
         let build = argv(&["vk", "build", "--as", "runner"]);
+        let capture = argv(&["vk", "snapshot", "--offline", "--as", "lab", "--", "db"]);
         let refused = Err(std::process::ExitCode::from(2));
         let exec_only: HostForms = "exec".parse().unwrap();
         let build_only: HostForms = "build".parse().unwrap();
@@ -5690,15 +5728,24 @@ mod tests {
         assert_eq!(exec_only, HostForms::EXEC);
         let is_exec = |r: Result<HostRequest, _>| matches!(r, Ok(HostRequest::Exec(_)));
         let is_build = |r: Result<HostRequest, _>| matches!(r, Ok(HostRequest::Build(_)));
+        let is_capture = |r: Result<HostRequest, _>| matches!(r, Ok(HostRequest::Capture(_)));
         assert!(is_exec(host_request(&job.0, exec_only, &exec)));
         assert!(is_exec(host_request(&job.0, both, &exec)));
         assert_eq!(host_request(&job.0, build_only, &exec).map(|_| ()), refused);
         assert_eq!(host_request(&job.0, exec_only, &build).map(|_| ()), refused);
         assert!(is_build(host_request(&job.0, build_only, &build)));
         assert!(is_build(host_request(&job.0, both, &build)));
-        // A build request that does not parse is refused, never taken for an exec.
-        let bad = argv(&["vk", "build", "--as", "Runner"]);
-        assert_eq!(host_request(&job.0, both, &bad).map(|_| ()), refused);
+        let denied = host_request(&job.0, exec_only, &capture).map(|_| ());
+        assert_eq!(denied, refused);
+        assert!(is_capture(host_request(&job.0, build_only, &capture)));
+        assert!(is_capture(host_request(&job.0, both, &capture)));
+        // One of those that does not parse is refused, never taken for an exec.
+        for bad in [
+            argv(&["vk", "build", "--as", "Runner"]),
+            argv(&["vk", "snapshot", "--as", "lab", "--", "db"]),
+        ] {
+            assert_eq!(host_request(&job.0, both, &bad).map(|_| ()), refused);
+        }
         // What `service_exec_command` passes is what the wrapper reads back.
         for forms in [exec_only, build_only, both] {
             assert_eq!(forms.to_string().parse::<HostForms>(), Ok(forms));

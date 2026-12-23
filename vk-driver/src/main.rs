@@ -1445,13 +1445,14 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
-    /// plumbing: a guest's `vk-agent exec --service` or `build`, over its host channel
+    /// plumbing: a guest's `vk-agent` exec, build or snapshot, over its host channel
     ///
     /// A CI job VM's or a `vk run --compose` primary's channel runs every request through
     /// this: a form `--allow` names runs — `vk exec --service NAME … -- CMD` into one of
-    /// that VM's own services for `exec`, `vk build … --as NAME` with a context on stdin for
-    /// `build`, under the `--config` given before the `--` — and anything else is refused
-    /// with exit 2. The name, like `service-exec.log`, predates `build`.
+    /// that VM's own services for `exec`; for `build`, `vk build … --as NAME` with a context on
+    /// stdin, or `vk snapshot … --as NAME`, which powers off one of a CI job's services and
+    /// publishes its disk, both under the `--config` given before the `--` — and anything else
+    /// is refused with exit 2. The name, like `service-exec.log`, predates `build`.
     #[command(name = "service-exec", hide = true)]
     ServiceExec {
         /// the job's or run's directory, whose `svc-<name>` dirs are its services

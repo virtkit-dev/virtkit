@@ -326,9 +326,11 @@
 #                        # process per request; false gives the job VM no host channel
 # guest_build = true     # a job the hub placed with a pipeline namespace builds an image from
 #                        # a context of its own: `vk-agent build --as NAME CONTEXT`, built on
-#                        # the host and published as pipeline/NAME. Unset: on, unless
-#                        # [registry] proxy_guests lends this node's credential (refused
-#                        # beside one when set to true)
+#                        # the host and published as pipeline/NAME. It may also stop and
+#                        # publish its `FROM iso:` services, with `vk-agent snapshot
+#                        # SERVICE --offline --as NAME`. Unset: on, unless [registry]
+#                        # proxy_guests lends this node's credential (refused beside one
+#                        # when set to true)
 # guest_build_max_context = "8G"  # the most a context may take on the wire, per job: concurrent
 #                        # jobs' contexts, and the image each exports, share state_dir with
 #                        # no node-wide cap

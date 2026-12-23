@@ -3874,7 +3874,7 @@ fn service_exec(cmdline: &HashMap<String, String>) -> bool {
 }
 
 /// Whether the guest's commands find the agent on their `PATH`: when its host serves the VM's
-/// compose services ([`service_exec`]) or `vk-agent build`
+/// compose services ([`service_exec`]) or `vk-agent build` and `snapshot`
 /// ([`vk_core::guest_build::CMDLINE_KEY`]) over the host command channel, or the job has a
 /// pipeline space for `vk-agent artifact` ([`vk_core::pipeline_artifacts::CMDLINE_KEY`]).
 fn agent_on_path(cmdline: &HashMap<String, String>) -> bool {

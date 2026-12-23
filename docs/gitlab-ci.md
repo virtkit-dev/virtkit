@@ -304,6 +304,35 @@ every pipeline's images included. `true` beside one is refused when the config l
 lend job tokens or run no proxy; see the
 [pipeline images design](pipeline-images-design.md#host-side).
 
+### Services captured for later jobs
+
+A job that installs or provisions a compose service built `FROM iso:` can keep its disk, so that
+later jobs of the pipeline start from that state:
+
+```sh
+vk-agent snapshot appliance --offline --as pipeline/appliance    # the compose service `appliance`
+```
+
+```yaml
+# compose file of a later job
+services:
+  appliance:
+    image: pipeline/appliance
+```
+
+- The service is powered off, which may take up to 3 minutes, and stays down; the job goes on.
+  Stdout is one line, the full reference, as for a built image. A name is published once per
+  job, by a build or a capture, and a job makes one of them at a time.
+- Exit status 2: refused, the service left as it was (not a `FROM iso:` system, still starting, a
+  name already published). 1: failed, the service down: the guest did not power off cleanly, a
+  disk write failed on the host, or the push failed. Also 1 when the host gives no answer: the
+  service may then still run. After a failed push the disk is kept until the job ends: run the
+  command again to publish it, under another name if this one is refused as already published.
+- The later job runs the service with the CPUs, memory and firmware it was captured with, and its
+  image's `CMD`; compose sizing and `command:` override them. The command runs at each start.
+- Only compose services boot a capture, not a job's own image nor GitLab's `services:`.
+- The node offers it with `vk-agent build`: `[executor] guest_build` above.
+
 ### Build caches of placed jobs
 
 A node announces `job_build_cache` unless its guests' registry proxy lends its own credential.

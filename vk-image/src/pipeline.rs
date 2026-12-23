@@ -110,7 +110,8 @@ pub fn valid_name(name: &str) -> bool {
     name.len() <= MAX_PREFIX_LEN && valid_component(name) && !RESERVED_COMPONENTS.contains(&name)
 }
 
-/// The NAME of `--as pipeline/NAME` or `--as NAME`; `None` unless it is a [`valid_name`].
+/// The NAME a build or a capture is given, `--as pipeline/NAME` or `--as NAME`; `None` unless it
+/// is a [`valid_name`].
 pub fn name_given(as_name: &str) -> Option<&str> {
     let name = as_name.strip_prefix(PIPELINE_REF).unwrap_or(as_name);
     valid_name(name).then_some(name)

@@ -10,6 +10,6 @@ pub const CONTEXT: &str = "context";
 /// The tar entry holding the Dockerfile: a regular file, beside [`CONTEXT`].
 pub const DOCKERFILE: &str = "Dockerfile";
 
-/// The guest kernel cmdline setting, `=1` when the VM's host serves `vk-agent build` over its
-/// host command channel.
+/// The guest kernel cmdline setting, `=1` when the VM's host serves `vk-agent build` and
+/// `snapshot` over its host command channel.
 pub const CMDLINE_KEY: &str = "VIRTKIT_GUEST_BUILD";

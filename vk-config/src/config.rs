@@ -768,6 +768,10 @@ pub struct Executor {
     /// unless a guest registry proxy lends this node's credential (`[registry] proxy_guests`
     /// without `guest_credential = "job"`), which reaches every pipeline's images; `true`
     /// beside such a proxy is refused when the config loads. `false` turns it off.
+    ///
+    /// On the same terms the job may capture its `FROM iso:` compose services:
+    /// `vk-agent snapshot SERVICE --offline --as NAME` powers one off and publishes its disk as
+    /// `pipeline/<NAME>`.
     pub guest_build: Option<bool>,
     /// The most a `vk-agent build` context may take on the wire, tar headers included: a size
     /// with a binary suffix (`"8G"`, the default; `"512M"`). Crossing it stops the transfer.
@@ -1626,8 +1630,8 @@ impl Config {
         load_resolved(named, fallbacks, layer)
     }
 
-    /// Whether a job may ask for `vk-agent build` (`[executor] guest_build`): unset, unless
-    /// the guests' registry proxy lends this node's credential.
+    /// Whether a job may ask for `vk-agent build` and `snapshot` (`[executor] guest_build`):
+    /// unset, unless the guests' registry proxy lends this node's credential.
     pub fn guest_build(&self) -> bool {
         self.executor.guest_build.unwrap_or(true)
             && !self

@@ -49,8 +49,8 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 /// where it was rather than boots.
 const RESUME_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// How long a bundle service has to power off before it is ended: a domain controller can
-/// take minutes to shut down.
+/// How long a bundle service has to power off before it is ended, whether its run stops or it is
+/// being captured: a domain controller can take minutes to shut down.
 pub const STOP_GRACE: Duration = Duration::from_secs(3 * 60);
 
 /// The provisioning's output, in the unit's runtime dir.

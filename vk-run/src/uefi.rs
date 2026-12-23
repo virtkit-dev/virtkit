@@ -1193,10 +1193,19 @@ pub fn tap_net(tap: Option<&TapNet>) -> Net {
 /// request shutdown through vk-agent or qemu-ga after [`BUTTON_GRACE`]. Return the elapsed time
 /// since the button, or `None` if still running after `grace` or
 /// [`crate::shutdown::end_now`]; the caller then ends it ([`force_off`]).
-async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Duration> {
+pub async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Duration> {
     tokio::select! {
         off = power_off_within(ch, work, grace) => off,
         () = crate::shutdown::ended_now() => None,
+    }
+}
+
+/// Why [`power_off`] gave up on a guest it allowed `grace`.
+pub fn still_up(grace: Duration) -> String {
+    if crate::shutdown::ending_now() {
+        "stopped again before the guest powered off".to_string()
+    } else {
+        format!("guest still up {}s after the power button", grace.as_secs())
     }
 }
 
@@ -1846,14 +1855,7 @@ pub async fn run(
                     )
                 }
                 None => {
-                    let why = if crate::shutdown::ending_now() {
-                        "stopped again before the guest powered off".to_string()
-                    } else {
-                        format!(
-                            "guest still up {}s after the power button",
-                            crate::bundle::service::STOP_GRACE.as_secs()
-                        )
-                    };
+                    let why = still_up(crate::bundle::service::STOP_GRACE);
                     eprintln!("virtkit: {why}; ending the VM");
                     ended = Some(why);
                 }
@@ -1877,9 +1879,9 @@ pub async fn run(
     result
 }
 
-/// Check that the VMM `ch`, which this run did not end, exited as it does when its guest powers
+/// Check that the VMM `ch`, which vk did not end, exited as it does when its guest powers
 /// off, and that the host wrote the guest's disks. `console` is the guest's serial log.
-fn powered_off(ch: &mut Child, console: &Path) -> Result<()> {
+pub fn powered_off(ch: &mut Child, console: &Path) -> Result<()> {
     let status = ch.wait().context("waiting for the VMM")?;
     // First: a disk that failed its last flush fails the exit too.
     check_disks(console)?;

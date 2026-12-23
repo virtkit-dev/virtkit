@@ -127,6 +127,8 @@ and cannot name them. The comparison is by host name: another name for the regis
 is not refused, and pulls anonymously or through the relay under its origin's name. The
 node refuses everything under its `[registry] pipeline_root` (default `ci-pipeline`), which the operator sets to the root of
 the namespace's path, for every job, and under the first component of a job's prefix.
+A capture is told from a built image by what was recorded with it: only the services of a
+compose file boot one (disk images §3).
 
 Releases up to 0.142 named an image `pipeline/build/<name>` and published it to
 `<pipeline prefix>/builds/<name>`. That form still resolves, with a warning: to

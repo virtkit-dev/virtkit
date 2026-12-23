@@ -1,6 +1,6 @@
 //! A service of a CI job captured for its pipeline: what is published with its disk
 //! ([`Capture`]), and the bundle another job starts it from. `vk-image`'s `pipeline` publishes
-//! and resolves captures.
+//! and resolves captures; the job's side is `vk-node`'s `guestcapture`.
 
 use std::path::Path;
 
@@ -126,6 +126,34 @@ impl Capture {
         };
         write_bundle(&layer, self.cpus, &self.mem, Default::default(), out)?;
         Ok(refs.into_held())
+    }
+}
+
+/// Power off the compose service in the runtime directory `dir`, whose VMM is `child`, so that
+/// its disks can be copied: an error unless the guest did it by itself and the host wrote all of
+/// its disks. After an error the VM may still run, as when `given_up` comes first.
+pub fn power_off_service(
+    child: &mut std::process::Child,
+    dir: &Path,
+    given_up: impl Future<Output = ()>,
+) -> Result<()> {
+    let grace = crate::bundle::service::STOP_GRACE;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting a runtime to stop the guest")?;
+    let off = rt.block_on(async {
+        tokio::select! {
+            off = crate::uefi::power_off(child, dir, grace) => Some(off),
+            () = given_up => None,
+        }
+    });
+    // Do not wait for a pending request to its agent.
+    rt.shutdown_background();
+    match off {
+        Some(Some(_)) => crate::uefi::powered_off(child, &dir.join(crate::run::CONSOLE_LOG)),
+        Some(None) => bail!(crate::uefi::still_up(grace)),
+        None => bail!("the job is ending"),
     }
 }
 
@@ -280,5 +308,49 @@ mod tests {
         assert!(Capture::parse(serde_json::Value::Null).is_err());
         Capture::parse(good).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A service's disk is copied after a clean power-off ([`crate::uefi::powered_off`]), never
+    /// while its guest runs.
+    #[test]
+    fn a_service_is_captured_only_after_a_clean_power_off() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let dir = crate::testtmp::Scratch::dir("capture-service");
+        let dir: &Path = &dir;
+        let off = |script: &str, log: &str| {
+            std::fs::write(dir.join("console.vmm.log"), log).unwrap();
+            let mut child = Command::new("sh").args(["-c", script]).spawn().unwrap();
+            child.wait().unwrap();
+            power_off_service(&mut child, dir, std::future::pending())
+        };
+        off("exit 0", "").unwrap();
+        let lost = "[x ERROR devices::virtio::block] write failed: No space left on device";
+        for (script, log, why) in [
+            ("exit 0", lost, "failed disk requests"),
+            // The last flush failed.
+            ("exit 1", "", "did not power off cleanly"),
+        ] {
+            let e = off(script, log).unwrap_err();
+            assert!(format!("{e:#}").contains(why), "{e:#}");
+        }
+
+        // The job ends while the guest ignores its power button.
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo deaf; exec sleep 600"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut deaf = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut deaf)
+            .unwrap();
+        let given_up = power_off_service(&mut child, dir, std::future::ready(()));
+        let still = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        let e = given_up.unwrap_err();
+        assert!(format!("{e:#}").contains("the job is ending"), "{e:#}");
+        assert!(still);
     }
 }

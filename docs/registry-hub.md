@@ -1104,9 +1104,10 @@ though within them it can claim protection.
   `policy`, `when` and `fallback_keys` behave as for other caches, and a job may mix both
   kinds. Under gitlab-runner, off the fleet, the same entry is an ordinary cache, so a
   pipeline keeps working there.
-- **Captures.** `vk-agent snapshot <service> --offline --as <name>` pushes to
-  `<prefix>/images/<name>` with the job's token, and `pipeline/<name>` names the `current`
-  capture in a later job's images. The disk images design covers capture and publication;
+- **Captures.** `vk-agent snapshot <service> --offline --as pipeline/<name>` pushes to
+  `<prefix>/images/<name>` with the job's token. In a later job's compose services,
+  `pipeline/<name>` names `current`, the last build or capture published under the name. The
+  disk images design covers capture and publication;
   this step gives them a namespace and a credential.
 - **From inside the guest.** The same namespace is reachable through `$VK_REGISTRY`, as OCI
   content, files or locks, for tools that want more than one archive per key.
@@ -1124,12 +1125,9 @@ though within them it can claim protection.
   `[hub] min_retention_days` is longer. Such a registry sets it in its own config,
   `[[gc.prefix]] path = "ci-pipeline", retention_days = 2`, a prefix that must follow the
   namespace's path if the operator changes it; the hub may then only lengthen it.
-- **Without the hub.** A node run by gitlab-runner, with no hub, keeps the same layout for
-  captures under its own `[registry] repo`: `ci-pipeline/<gitlab>/<project id>/<pipeline
-  id>`. It pushes with its own credential: there is no job token, so the registry enforces
-  no namespace and the isolation is the node's alone. Where the node takes the job's
-  identity, and the resolver rules that keep a job inside its pipeline, are in
-  [the disk images design](disk-images-design.md) (§3).
+- **Without the hub.** A job the hub did not place has no pipeline namespace and no token for
+  one: the node offers it neither `vk-agent build` nor `vk-agent snapshot`, and refuses
+  `pipeline/<name>`.
 
 ### 4d: node tokens
 

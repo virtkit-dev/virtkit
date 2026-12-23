@@ -5,8 +5,10 @@ the installer directly from the unmodified ISO. The stage must name `--kernel` a
 `--initrd` and supply the distribution's answers and hooks ([examples](../examples/iso)).
 The hooks call `finish`, which installs the launcher and reports success on the console.
 The installed system starts vk-agent as in §1 (`diskagent.rs`) for `vk run`, `vk exec`,
-`vk cp` and compose services, including those built in CI. The capture described in §3
-remains unimplemented.
+`vk cp` and compose services, including those built in CI. Capture (§3) is implemented for
+these compose services, in jobs a hub placed (`guestcapture.rs`). It publishes the whole disk,
+so a capture does not depend on the build cache's retention, and what the service's image
+recorded, but not the UEFI variables. OCI services cannot be captured yet.
 
 Two CI needs, one mechanism:
 
@@ -132,50 +134,41 @@ builder node, and trusted through its provenance ([the trust model](trust-model.
 
 ### 3. Service capture, scoped to a pipeline
 
-A CI job captures a stopped compose service's disk as a bundle:
+A CI job stops one of its compose services and captures its disk:
 
 ```sh
-vk-agent snapshot cypress-runner --offline --as runner    # in the job VM
+vk-agent snapshot appliance --offline --as pipeline/appliance    # in the job VM
 ```
 
-- **Host side.** The request goes over the job's host command channel, so the executor does
-  the work: it asks the service's guest for a clean power-off, waits for the VMM to exit (a
-  timeout or a kill fails the commit), then pushes the root overlay as a diff over the
-  service image's chunks (the build stage's diff push: no flatten), together with the boot
-  descriptor the service ran with (kernel, init, cmdline for an OCI service; firmware,
-  agent and UEFI variables for a disk guest).
-- **Scope.** `pipeline/<name>` is a reference the executor resolves from the job's own
-  identity as the node received it, never from the guest. A pipeline's captures live in
-  its pipeline namespace, laid out as in
-  [the registry hub design](registry-hub.md#4c-pipeline-caches-and-captures):
-  `ci-pipeline/<gitlab>/<project id>/<pipeline id>/images/<name>`. Where the identity
-  and the credential come from depends on how the job reached the node:
-  - **Placed by the hub.** The job's start names its pipeline namespace, and the push uses
-    the job's registry token, which only reaches that pipeline's namespace and those the
-    hub grants it. The registry enforces the isolation on pushes. Pulls keep the node's
-    credential until image pulls use the job's token; until then, the resolver is a
-    consumer's only guard.
-  - **Run by gitlab-runner, without a hub.** The executor builds the same path under its
-    `[registry] repo` and pushes with the node's credential. It takes the GitLab URL from
-    the runner's config and the project ID from the job response, never from
-    `CUSTOM_ENV_CI_SERVER_URL` or `CUSTOM_ENV_CI_PROJECT_ID`, which a pipeline's own
-    variables can override. The pipeline ID comes only from `CUSTOM_ENV_CI_PIPELINE_ID`,
-    which they can override too, and cannot be verified off the hub. The isolation is then
-    the executor's alone: it holds between projects, and is best effort between pipelines
-    of one project.
+It applies to Linux systems installed with `FROM iso:`, without a TPM or Secure Boot. A service
+that runs an OCI image is refused.
 
-  In both cases the resolver refuses any reference into `ci-pipeline/` written directly,
-  by tag or by digest, so a job reaches captures only through `pipeline/`, and another
-  pipeline's are out of reach within the limits above.
-- **Publication** is atomic and immutable per job: the commit pushes under the tag
-  `job-<job id>` and moves the tag `current`, which `pipeline/<name>` names, last. A retried
-  producer job publishes a new capture; consumers started before see the old one whole.
+- **Host side.** The request goes over the job's host command channel to the job's supervisor,
+  which checks it while the service runs: a refusal (exit 2) leaves the service as it was. The
+  supervisor then takes the VM over, powers the guest off and publishes the disk. It publishes
+  nothing (exit 1) unless the guest powered off by itself and the host wrote all of its disk.
+  The service stays down and the job goes on. When only the publication fails, the disk is kept
+  and another request publishes it. A job that ends before the power-off takes the VM with it.
+- **Contents.** The whole disk is published, so a capture does not depend on the layers of the
+  image it started from; only the chunks the registry lacks are uploaded. The machine is
+  recorded with it (CPUs, memory, firmware), with the shell, the environment, the working
+  directory and the start command (`CMD`) of the service's image.
+- **Scope.** `pipeline/<name>` is a reference the node resolves from the job's start, which names
+  the pipeline namespace
+  ([the registry hub design](registry-hub.md#4c-pipeline-caches-and-captures)); a job the hub did
+  not place has none. Pushes and pulls use the job's registry token, which only reaches that
+  pipeline's namespace and those the hub grants it. A reference written straight into the
+  namespace, by tag or by digest, is refused.
+- **Publication** is as for a built image: once per job and name, under the tag `job-<job id>`,
+  then `current`, which `pipeline/<name>` names: the last image published under the name, a
+  build or a capture. A job runs one build or capture at a time.
 - **Lifetime.** Captures expire when they sit idle past the registry's window for
   `ci-pipeline` (2 days by default, `[[gc.prefix]]` in the registry's config, which the hub
   may lengthen), and go with gc; a job that boots one keeps it alive. A job starting after
-  expiry fails with a message naming the producer job to rerun.
-- **Consumers** name it like any bundle: `image: virtkit/pipeline/runner` in a compose
-  service, or `MICROVM_IMAGE`.
+  expiry fails with a message naming the producer job to rerun, when the reference names it.
+- **Consumers** are compose services: `image: pipeline/appliance`. The digest found when the job is
+  prepared holds until the service boots. A capture is refused as a job's own image
+  (`MICROVM_IMAGE`) and in GitLab's `services:`.
 
 What makes a captured state valid to reboot belongs to the image, not to vk: a one-off
 provisioning step separate from a per-boot adaptation (addresses, DNS, keys handed to the
@@ -194,8 +187,8 @@ Each phase ships on its own.
 | --- | --- | --- |
 | 0 | Prototype by hand: the oldest ISO to support, medium as virtio-blk, startup and finish-install hooks, install, boot without medium | an old release installs and reboots on its own under vk; the modules it lacks, if any, are known |
 | 1 | vk-agent in disk guests: agent disk, launcher, `"agent"` in `vm.json`, vsock in the UEFI spec, readiness/exec/stop through the agent | `vk run`, `vk exec` and a compose service work on a bundle from phase 0, with reboots |
-| 2 | Capture and publication: stopped-disk capture, diff push with the boot descriptor, atomic tag move | `vk` captures a stopped run into a bundle that boots the same |
-| 3 | Pipeline scope: `vk-agent snapshot --offline`, `pipeline/` resolution and refusal of `ci-pipeline/`, the registry's window on `ci-pipeline`, the expiry message; under the hub, the job's token (registry hub step 4c) | two jobs of one pipeline share a capture; a job of another project cannot reach it, with or without the hub, nor, under the hub, one of another pipeline |
+| 2 | Capture and publication: stopped-disk capture, push of the whole disk with the boot descriptor, atomic tag move | `vk` captures a stopped run into a bundle that boots the same |
+| 3 | Pipeline scope: `vk-agent snapshot --offline`, `pipeline/` resolution and refusal of `ci-pipeline/`, the registry's window on `ci-pipeline`, the expiry message; the token of a job the hub placed (registry hub step 4c) | two jobs of one pipeline share a capture; a job of another pipeline or project cannot reach it |
 | 4 | `FROM iso:`: medium, install, success checks, layers through vk-agent, cache keys | the phase 0 image builds from a Dockerfile, cached across hosts |
 | 5 | Measure: capture size and push time after a chatty initialization; boot time of a capture | numbers recorded here; memory snapshots of disk guests only if boot time warrants them |
 
@@ -221,5 +214,5 @@ Each phase ships on its own.
 ## Open questions
 
 - The oldest release to support, and so the oldest installer kernel and initrd (phase 0).
-- Whether the capture's boot descriptor needs the base image's digest only, or the
+- Whether an OCI service's boot descriptor needs the base image's digest only, or the
   materialized disk's identity as well, when the base image is rebuilt with equal content.

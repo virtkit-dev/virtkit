@@ -1,6 +1,7 @@
 //! The host command channel of a VM: `vk-agent serve` on the guest's host-exec port, every
 //! request forced through `vk service-exec`, which allows only the forms it was given — an
-//! exec into one of the VM's services, an image build — and the log it keeps of them.
+//! exec into one of the VM's services, an image build, a service's capture — and the log it
+//! keeps of them.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,8 @@ use anyhow::{Context, Result};
 pub struct HostForms {
     /// `vk-agent exec --service`: an exec into one of the VM's services.
     pub exec: bool,
-    /// `vk-agent build`: an image built from a context the guest sends.
+    /// `vk-agent build`: an image built from a context the guest sends; `vk-agent snapshot`: the
+    /// disk of one of the VM's services. Both are published in the job's pipeline.
     pub build: bool,
 }
 
