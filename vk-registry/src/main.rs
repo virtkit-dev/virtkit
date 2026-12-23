@@ -114,8 +114,9 @@ enum Cmd {
     /// Generates the registry's key under <store>/hub/ and enrolls it with a single-use token
     /// from `vk-hub token create --kind registry`. Nothing about how the registry serves
     /// changes: its mode, database, keys and UI stay as they are, and it serves whether the hub
-    /// is reachable or not. A running `serve` connects within a minute. The hub may only do
-    /// what the config's `[hub] allow` lists. `vk-registry leave` undoes it.
+    /// is reachable or not. A running `serve` connects within a minute; after --replace, restart
+    /// it. The hub may only do what the config's `[hub] allow` lists. `vk-registry leave` undoes
+    /// it.
     Join {
         /// The hub's URL: https, or http to a hub on loopback
         hub: String,
@@ -933,13 +934,10 @@ async fn run(cli: Cli) -> Result<()> {
                     anyhow::bail!("pass the token: --token - to read it on stdin, or --token-file")
                 }
             };
-            let id = vk_registry::hub::join(&root, &hub, &token, ca.as_deref(), replace).await?;
-            println!("{id}");
-            eprintln!(
-                "vk-registry: enrolled as registry {id}; `serve` on {} reports to the hub \
-                 within a minute. The hub may do only what [hub] allow lists.",
-                root.display()
-            );
+            let joined =
+                vk_registry::hub::join(&root, &hub, &token, ca.as_deref(), replace).await?;
+            println!("{}", joined.registry_id);
+            eprintln!("vk-registry: {}", enrolled(&joined, &root));
             Ok(())
         }
         Cmd::Leave { root, config } => {
@@ -1073,6 +1071,19 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// What `join` tells of the store at `root`, enrolled as `joined`: when `serve` reports to its
+/// hub.
+fn enrolled(joined: &vk_registry::hub::Joined, root: &Path) -> String {
+    let (id, root) = (&joined.registry_id, root.display());
+    let serves = match joined.replaced {
+        true => format!(
+            "restart `serve` on {root}, which goes on under the previous enrollment until then"
+        ),
+        false => format!("`serve` on {root} reports to the hub within a minute"),
+    };
+    format!("enrolled as registry {id}; {serves}. The hub may do only what [hub] allow lists.")
 }
 
 fn run_accounts(store: StoreArgs, cmd: AccountsCmd) -> Result<()> {
@@ -2030,6 +2041,20 @@ mod tests {
         assert!(!err.contains("as root"), "the wrong advice: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `serve` running on the enrollment replaced keeps to it: only a first one is taken up.
+    #[test]
+    fn a_replaced_enrollment_asks_for_a_restart() {
+        for replaced in [false, true] {
+            let joined = vk_registry::hub::Joined {
+                registry_id: "1".repeat(32),
+                replaced,
+            };
+            let said = enrolled(&joined, Path::new("/srv/registry"));
+            assert_eq!(said.contains("restart `serve`"), replaced, "{said}");
+            assert_eq!(said.contains("within a minute"), !replaced, "{said}");
+        }
     }
 
     /// Neither path available: the error has to name both, since "stop the server" and

@@ -145,17 +145,26 @@ pub struct Enrollment {
     pub ca: bool,
 }
 
+/// What [`join`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Joined {
+    /// The ID the hub gave the registry.
+    pub registry_id: String,
+    /// Whether it took the place of another enrollment, which a running `serve` keeps to until
+    /// it is restarted.
+    pub replaced: bool,
+}
+
 /// `vk-registry join`: generate the registry's key under `<root>/hub/` and enroll it with
 /// `hub` using `token`. Refused on a registry already enrolled unless `replace`, which
 /// enrolls it anew, the old enrollment moved aside, and put back if the new one fails.
-/// Returns the registry's ID.
 pub async fn join(
     root: &Path,
     hub: &str,
     token: &vk_peer::net::TokenSource,
     ca: Option<&Path>,
     replace: bool,
-) -> Result<String> {
+) -> Result<Joined> {
     let hub = vk_peer::net::normalize_hub_url(hub)?;
     let look = || -> Result<_> {
         let state = state_dir_at(root)?;
@@ -223,12 +232,15 @@ pub async fn join(
     let dir = made.into_dir();
     let enrolled = enroll(&dir, &hub, token, ca_pem.as_deref()).await;
     match (enrolled, aside) {
-        (Ok(id), Some(aside)) => {
+        (Ok(registry_id), Some(aside)) => {
             eprintln!(
                 "vk-registry: the previous enrollment is kept in {}",
                 aside.display()
             );
-            Ok(id)
+            Ok(Joined {
+                registry_id,
+                replaced: true,
+            })
         }
         (Err(e), Some(aside)) => {
             put_back(&place, &dir, &aside).with_context(|| {
@@ -239,7 +251,10 @@ pub async fn join(
             })?;
             Err(e)
         }
-        (enrolled, None) => enrolled,
+        (enrolled, None) => Ok(Joined {
+            registry_id: enrolled?,
+            replaced: false,
+        }),
     }
 }
 
@@ -1905,7 +1920,7 @@ mod tests {
     }
 
     /// [`join`] `root` anew with the hub at `at`, on a thread of its own.
-    fn joining(root: &Path, at: std::net::SocketAddr) -> std::thread::JoinHandle<Result<String>> {
+    fn joining(root: &Path, at: std::net::SocketAddr) -> std::thread::JoinHandle<Result<Joined>> {
         // As `main` does, for the enrollment's client.
         let _ = vk_tls::install_default();
         let root = root.to_path_buf();
@@ -3010,7 +3025,8 @@ mod tests {
             answer(asked, None);
             assert!(first.join().unwrap().is_err());
             answer(hub.accept().unwrap().0, Some(&id));
-            assert_eq!(second.join().unwrap().unwrap(), id);
+            let joined = second.join().unwrap().unwrap();
+            assert!(joined.registry_id == id && joined.replaced, "{joined:?}");
             let registry_id = |dir: &Path| {
                 read_enrollment(&Dir::open(dir).unwrap())
                     .unwrap()

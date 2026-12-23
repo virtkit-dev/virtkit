@@ -68,6 +68,8 @@ All notable changes to virtkit will be documented in this file.
 - **`vk-registry accounts` never makes an accounts database.** Run as a registry starting for
   the first time after an upgrade moved it, it could make an empty one in its place and list
   no users.
+- **`vk-registry join --replace` says to restart `serve`**, which keeps to its previous hub until
+  then, instead of that it reports to the new one within a minute.
 - **`vk-registry gc` caps the flat stores as the hub of the store it sweeps asked**, also when
   another store took its path as it started.
 
