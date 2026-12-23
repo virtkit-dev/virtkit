@@ -11,17 +11,22 @@
 //!
 //! Callers own where the sidecars live and what removing an entry means; everything else about
 //! the protocol is here, so the caches on it cannot drift apart from each other.
+//!
+//! The `_in` forms are for a cache worked through a pinned directory ([`vk_fs::Dir`]) that
+//! holds the sidecars too: both are reached from that directory, on release as on acquisition,
+//! whatever its path names by then.
 
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
-use vk_fs::LockFile;
+use vk_fs::{Dir, Held, LockFile, Open};
 
 /// A held reference to a cache entry: the shared lock lives exactly as long as this guard, so
 /// a reclaim can never remove the entry underneath its user. Released on drop, which re-dates
@@ -33,15 +38,32 @@ use vk_fs::LockFile;
 pub struct Guard {
     /// `None` only from [`acquire_shared_or_read_only`].
     _file: Option<LockFile>,
-    used: PathBuf,
+    used: Used,
+}
+
+/// Where the marker a [`Guard`] dates is.
+#[derive(Debug)]
+enum Used {
+    Path(PathBuf),
+    /// In a pinned directory, which this holds.
+    In(Held),
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         // Best-effort, like every other stamp: an entry with no marker is one `try_reclaim`
         // leaves alone. Runs before `_file`, so the shared lock still holds off a reclaim.
-        let _ = std::fs::File::create(&self.used);
+        let _ = match &self.used {
+            Used::Path(used) => std::fs::File::create(used).map(drop),
+            Used::In(used) => date(used),
+        };
     }
+}
+
+/// Date an entry to now by its marker `used`, made if missing.
+fn date(used: &Held) -> std::io::Result<()> {
+    used.open_with(Open::new().create(0o666).truncate())
+        .map(drop)
 }
 
 /// How many times [`acquire_shared`] re-opens the lock file before giving up on ever seeing a
@@ -106,7 +128,7 @@ fn acquire(
         let Some(file) = open()? else {
             return Ok(Guard {
                 _file: None,
-                used: used.to_path_buf(),
+                used: Used::Path(used.to_path_buf()),
             });
         };
         let file = LockFile::new(file);
@@ -124,7 +146,7 @@ fn acquire(
             let _ = std::fs::File::create(used);
             return Ok(Guard {
                 _file: Some(file),
-                used: used.to_path_buf(),
+                used: Used::Path(used.to_path_buf()),
             });
         }
     }
@@ -132,6 +154,59 @@ fn acquire(
         "{} was replaced under every attempt to reference it",
         lock.display()
     )
+}
+
+/// [`acquire_shared`] on the sidecars named `lock` and `used` in `dir`. Neither is followed
+/// through a symlink.
+pub fn acquire_shared_in(dir: &Arc<Dir>, lock: &str, used: &str) -> Result<Guard> {
+    let (lock, used) = (dir.hold(lock.as_ref()), dir.hold(used.as_ref()));
+    for _ in 0..ACQUIRE_ATTEMPTS {
+        let file = open_lock_in(&lock)?;
+        lock_shared(&file, dir).with_context(|| format!("shared-locking {lock}"))?;
+        // As in `acquire_shared`.
+        if lock
+            .binds(&*file)
+            .with_context(|| format!("looking at {lock}"))?
+        {
+            let _ = date(&used);
+            return Ok(Guard {
+                _file: Some(file),
+                used: Used::In(used),
+            });
+        }
+    }
+    anyhow::bail!("{lock} was replaced under every attempt to reference it")
+}
+
+/// Lock the open sidecar `file`, of an entry in `dir`, shared, waiting behind an exclusive lock.
+fn lock_shared(file: &std::fs::File, dir: &Dir) -> std::io::Result<()> {
+    // SAFETY: the fd is owned by `file`, which outlives the call.
+    let lock = |how| match unsafe { libc::flock(file.as_raw_fd(), how) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    };
+    match lock(libc::LOCK_SH | libc::LOCK_NB) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            waits(dir)?;
+            lock(libc::LOCK_SH)
+        }
+        done => done,
+    }
+}
+
+/// The point where a reference found its entry locked, and waits. Run by the entry's directory.
+#[cfg(any(test, feature = "test-util"))]
+pub const WAITS: &str = "vk-host.reference-waits";
+
+#[cfg(any(test, feature = "test-util"))]
+fn waits(dir: &Dir) -> std::io::Result<()> {
+    dir.hooks().fire(WAITS).map(drop)
+}
+
+#[cfg(not(any(test, feature = "test-util")))]
+#[inline(always)]
+fn waits(_dir: &Dir) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Whether the open `file` is still the file `path` names — `false` once a reclaim has
@@ -158,6 +233,13 @@ pub fn stamp(lock: &Path, used: &Path) {
     let _ = std::fs::File::create(used);
 }
 
+/// [`stamp`] on the sidecars named `lock` and `used` in `dir`, neither followed through a
+/// symlink.
+pub fn stamp_in(dir: &Arc<Dir>, lock: &str, used: &str) {
+    let _ = open_lock_in(&dir.hold(lock.as_ref()));
+    let _ = date(&dir.hold(used.as_ref()));
+}
+
 /// Reclaim the entry named by `lock`/`used` when nobody holds it and it has been idle at least
 /// `idle`, by running `remove` while still holding the exclusive lock — a would-be new user
 /// blocks on it, then finds the entry gone and rebuilds it. Returns whether `remove` ran. Pass
@@ -174,6 +256,25 @@ pub fn try_reclaim(
         return false;
     };
     reclaim_opened(&LockFile::new(file), lock, used, idle, now, remove)
+}
+
+/// [`try_reclaim`] on the sidecars named `lock` and `used` in `dir`.
+pub fn try_reclaim_in(
+    dir: &Arc<Dir>,
+    lock: &str,
+    used: &str,
+    idle: Duration,
+    now: SystemTime,
+    remove: impl FnOnce(),
+) -> bool {
+    let Ok(Some(_held)) = try_exclusive_in(dir, lock) else {
+        return false;
+    };
+    if !is_idle_in(dir, used, idle, now) {
+        return false;
+    }
+    remove();
+    true
 }
 
 /// [`try_reclaim`] with `lock` already open as `file`.
@@ -195,7 +296,20 @@ fn reclaim_opened(
 /// Whether the entry dated by `used` has been idle at least `idle` at `now`. A missing or
 /// unreadable marker is an entry mid-setup, never idle.
 pub fn is_idle(used: &Path, idle: Duration, now: SystemTime) -> bool {
-    match std::fs::metadata(used).and_then(|m| m.modified()) {
+    idle_since(
+        std::fs::metadata(used).and_then(|m| m.modified()),
+        idle,
+        now,
+    )
+}
+
+/// [`is_idle`] by the marker named `used` in `dir`, a symlink there being no marker.
+pub fn is_idle_in(dir: &Dir, used: &str, idle: Duration, now: SystemTime) -> bool {
+    idle_since(dir.at(used).metadata().map(|st| st.modified()), idle, now)
+}
+
+fn idle_since(used: std::io::Result<SystemTime>, idle: Duration, now: SystemTime) -> bool {
+    match used {
         // A `.used` timestamp can read microseconds *ahead* of `now`: the filesystem stamps
         // mtime from a coarse clock while `now` is precise, so under load the marker can appear
         // to be in the future. Treat that as "used just now" (zero elapsed) rather than "keep
@@ -233,6 +347,27 @@ pub fn try_exclusive(lock: &Path) -> Option<Exclusive> {
     lock_exclusive(&file, lock).then_some(Exclusive { _file: file })
 }
 
+/// Lock the entry whose sidecar is named `lock` in `dir` exclusively, without waiting and never
+/// through a symlink. `None` if held or replaced; one that cannot be opened or locked is an
+/// error. Unlike [`try_reclaim`], keeps new references blocked across steps.
+pub fn try_exclusive_in(dir: &Arc<Dir>, lock: &str) -> Result<Option<Exclusive>> {
+    let lock = dir.hold(lock.as_ref());
+    let file = open_lock_in(&lock)?;
+    // SAFETY: the fd is owned by `file`, which outlives the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return match e.kind() {
+            std::io::ErrorKind::WouldBlock => Ok(None),
+            _ => Err(e).with_context(|| format!("locking {lock}")),
+        };
+    }
+    // As in `lock_exclusive`.
+    let named = lock
+        .binds(&*file)
+        .with_context(|| format!("looking at {lock}"))?;
+    Ok(named.then_some(Exclusive { _file: file }))
+}
+
 /// Lock `lock` exclusively, waiting up to `wait` behind whoever holds it: for a step one
 /// process on the host takes at a time. `None` once `wait` is out. Polled rather than blocked
 /// on, so the wait has an end. Created 0600 as every sidecar here is.
@@ -266,6 +401,13 @@ fn open_lock(lock: &Path) -> Result<std::fs::File> {
         .mode(0o600)
         .open(lock)
         .with_context(|| format!("opening {}", lock.display()))
+}
+
+/// [`open_lock`] of a sidecar in a pinned directory.
+fn open_lock_in(lock: &Held) -> Result<LockFile> {
+    lock.open_with(Open::new().read().write().create(0o600))
+        .map(LockFile::new)
+        .with_context(|| format!("opening {lock}"))
 }
 
 #[cfg(test)]
@@ -433,6 +575,99 @@ mod tests {
             removed = true
         }));
         assert!(removed, "a zero idle window reclaims despite the skew");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `dir` renamed to `held`, and a directory holding only `mark` put at its path.
+    fn displace(dir: &Path, held: &Path) {
+        std::fs::rename(dir, held).unwrap();
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("mark"), b"decoy").unwrap();
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// With another directory at its path, on acquisition and on release, the sidecars are
+    /// those of the directory held.
+    #[test]
+    fn a_reference_in_a_pinned_directory_stays_in_it() {
+        let (dir, _, _) = sidecars("pinned");
+        let (tier, held) = (dir.join("tier"), dir.join("held"));
+        std::fs::create_dir(&tier).unwrap();
+        // Displaced before the first sidecar is opened: both are made in the directory held.
+        let hooks = vk_fs::Hooks::new();
+        let (from, to) = (tier.clone(), held.clone());
+        hooks.once(vk_fs::dir::hook::PARENT, move || {
+            displace(&from, &to);
+            Ok(())
+        });
+        let pin = Arc::new(Dir::open(&tier).unwrap().with_hooks(hooks));
+        let guard = acquire_shared_in(&pin, ".inuse", ".used").unwrap();
+        assert_eq!(names(&held), [".inuse", ".used"]);
+        assert_eq!(names(&tier), ["mark"]);
+        assert!(try_exclusive_in(&pin, ".inuse").unwrap().is_none());
+        // The directory at the path has a lock of its own, which nobody holds.
+        let decoy = Arc::new(Dir::open(&tier).unwrap());
+        drop(try_exclusive_in(&decoy, ".inuse").unwrap().unwrap());
+        std::fs::remove_file(tier.join(".inuse")).unwrap();
+        // The stamp on release is made where the reference was taken.
+        std::fs::remove_file(held.join(".used")).unwrap();
+        drop(guard);
+        assert_eq!(names(&held), [".inuse", ".used"]);
+        assert_eq!(names(&tier), ["mark"]);
+        assert_eq!(std::fs::read(tier.join("mark")).unwrap(), b"decoy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lock file replaced before it is locked is no reference: the one there now is taken.
+    /// A sidecar that is a symlink is refused, its target left alone.
+    #[test]
+    fn a_pinned_sidecar_is_the_file_its_name_binds() {
+        let (dir, lock, used) = sidecars("pinned-name");
+        let hooks = vk_fs::Hooks::new();
+        let pin = Arc::new(Dir::open(&dir).unwrap().with_hooks(hooks.clone()));
+        std::fs::write(&lock, b"first").unwrap();
+        // The first look after the lock file is opened finds another file at its name.
+        let (from, fresh) = (lock.clone(), dir.join("fresh"));
+        let mut calls = 0;
+        hooks.on(vk_fs::dir::hook::PARENT, move || {
+            calls += 1;
+            if calls == 2 {
+                std::fs::write(&fresh, b"second")?;
+                std::fs::rename(&fresh, &from)?;
+            }
+            Ok(())
+        });
+        let guard = acquire_shared_in(&pin, ".inuse", ".used").unwrap();
+        assert!(same_file(guard._file.as_ref().unwrap(), &lock).unwrap());
+        assert_eq!(std::fs::read(&lock).unwrap(), b"second");
+        drop(guard);
+        hooks.clear(vk_fs::dir::hook::PARENT);
+
+        let outside = dir.join("outside");
+        std::fs::write(&outside, b"kept").unwrap();
+        let link = |sidecar: &Path| {
+            std::fs::remove_file(sidecar).unwrap();
+            std::os::unix::fs::symlink(&outside, sidecar).unwrap();
+        };
+        // The stamp alone, as it is taken and as it is released: dating it empties it.
+        link(&used);
+        let guard = acquire_shared_in(&pin, ".inuse", ".used").unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"kept");
+        drop(guard);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"kept");
+        link(&lock);
+        assert!(acquire_shared_in(&pin, ".inuse", ".used").is_err());
+        assert!(try_exclusive_in(&pin, ".inuse").is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

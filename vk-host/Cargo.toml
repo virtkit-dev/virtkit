@@ -8,8 +8,9 @@ license.workspace = true
 publish = false
 
 [features]
-# Test stand-ins (`detach::set_parent`, `activity::Sink::heard`), for vk-driver's tests.
-test-util = []
+# Test stand-ins (`detach::set_parent`, `activity::Sink::heard`), for vk-driver's tests, and the
+# point where a reference waits (`cachelock::WAITS`).
+test-util = ["vk-fs/test-util"]
 
 [dependencies]
 anyhow.workspace = true
@@ -24,4 +25,5 @@ vk-fs = { path = "../vk-fs" }
 vk-hub-proto = { path = "../vk-hub-proto" }
 
 [dev-dependencies]
+vk-fs = { path = "../vk-fs", features = ["test-util"] }
 vk-testchild = { path = "../vk-testchild" }
