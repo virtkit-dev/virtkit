@@ -1413,7 +1413,11 @@ A fold is published only if all of this holds:
 - the fold's own objects read back from the store.
 
 These checks do not prove that the fold rebuilds the file. Whoever publishes a fold must first
-rebuild the file from the stored blobs and check the result.
+rebuild the file from the stored blobs, and compare the size and digest of the result with those of
+the original. This rebuild has lower limits than a
+[rebuild for a reader](#rebuilding-a-folded-file): 5 minutes for the whole file, and 5 minutes of
+CPU time and 3 GiB of address space for each child process. A reader on a somewhat slower or busier
+machine can then still rebuild the file. The rebuilt copy is not kept.
 
 Once all the checks pass, the tag is renamed into place and its directory is synced.
 
@@ -1549,7 +1553,8 @@ registry's process, therefore starts every child.
 A child holds the leaves and the output of its span in memory at the same time. In measurements, a
 ZIP of 160 MiB takes 0.4 GiB of memory and 14 seconds. A single stream of 1000 MiB, about the
 largest that a fold may hold, takes a minute and a half and 3.3 GiB, which is nearly all of the
-child's address space.
+child's address space. A fold with such a stream cannot be published, because the check before
+publishing allows only 3 GiB.
 
 The engine is linked at a fixed commit. The build fails if the engine's recipe version is not the
 version that folds name: a release with another recipe version could not rebuild the files folded so
@@ -1629,7 +1634,13 @@ A job that lacks room holds back the jobs after it, so that smaller files do not
 waits for. It does not hold back a rebuild that already has its room, because the job may be waiting
 for that very room. The registry looks for room again every 200 ms, because readers may have ended.
 If the filesystem would have too little space for a job even without any copy, only something
-outside the registry can free enough space. The job then holds back nobody.
+outside the registry can free enough space. The job then holds back no other reader.
+
+No reader waits for the rebuild that checks a fold before it is published. Only one such rebuild
+runs at a time, so a reader can have the other turn. It starts only while no reader waits for a
+rebuild. A job that waits for space on the filesystem also counts as a reader that waits. Once this
+rebuild has its turn, it fails at once if there is no room for the file, or if a job is known to
+lack room.
 
 A job or a maintenance key gets a 507 at once for a file that is too large for the room or for the
 filesystem. On the distribution surfaces, the answer for such a file is a 500.

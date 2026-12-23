@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::sync::watch;
 
-use super::worker::{Limits, Program, Stopped, Until};
+use super::worker::{Limits, OverLimit, Program, Stopped, TooLong, Until};
 use crate::Lease;
 use crate::artifacts::Artifacts;
 use crate::artifacts::objects::fold::{Fold, MAX_FILE};
@@ -56,8 +56,9 @@ const CLIENT_SHARE: usize = 2;
 /// get a copy of any file that has a fold.
 const _: () = assert!(MAX_FILE <= Bounds::ROOM / (PUBLIC_SHARE * CLIENT_SHARE) as u64);
 
-/// How often the registry looks for room again for a job that lacks room. Room appears when readers
-/// end, and when something else frees space on the filesystem.
+/// How often the registry looks for room again for a job that lacks room, and how often work that
+/// waits for a [`Turn`] checks whether it can start. Room appears when readers end, and when
+/// something else frees space on the filesystem.
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
 
 impl Bounds {
@@ -275,9 +276,11 @@ struct State {
     slots: HashMap<String, Slot>,
     clock: u64,
     /// The rebuilds that wait for their turn or for room, and those under way, by the number of
-    /// their [`Ticket`].
+    /// their [`Ticket`]. The work of a [`Turn`] is in `running` too, by the number of that turn.
     waiting: HashMap<u64, Asker>,
     running: HashMap<u64, Asker>,
+    /// Whether the work of a [`Turn`] is under way. There is at most one turn at a time.
+    maintaining: bool,
     /// In the order they were asked for.
     queue: VecDeque<Job>,
     /// Whether a job in the queue lacked room when the queue was last looked at.
@@ -305,6 +308,7 @@ impl State {
             slots,
             waiting,
             queue,
+            lacking,
             ..
         } = self;
         queue.retain_mut(|job| {
@@ -319,6 +323,11 @@ impl State {
             slots.remove(&ticket.sha256);
             false
         });
+        // With no job left, no job lacks room. Clear `lacking` here: [`Copies::next`] may not look
+        // at the queue again before a rebuild ends.
+        if queue.is_empty() {
+            *lacking = false;
+        }
     }
 }
 
@@ -342,7 +351,7 @@ pub(crate) struct Copies {
     used: Arc<Mutex<Used>>,
     /// Tells the rebuilds under way to stop.
     stop: AtomicBool,
-    /// Woken when a rebuild ends.
+    /// Woken when a rebuild or the work of a [`Turn`] ends, and when the rebuilds are stopped.
     ended: Condvar,
     /// The bytes that the filesystem would have free without the copies, if a test sets this.
     /// Otherwise the filesystem is asked.
@@ -715,6 +724,35 @@ impl Copies {
         }
     }
 
+    /// Wait for a turn for a rebuild that no reader waits for. Fails if `until` ends before the
+    /// turn comes, or if the rebuilds are stopped. At most one such rebuild runs at a time. It
+    /// starts only while no reader waits for a rebuild.
+    /// `until.stop` is called while the state is locked, so it must not use these copies.
+    pub(crate) fn turn(&self, until: &Until<'_>) -> Result<Turn<'_>> {
+        let mut s = self.state();
+        loop {
+            // Another program may be about to be executed in this process, so no work may start.
+            if s.closed {
+                return Err(Stopped.into());
+            }
+            let left = until.left()?;
+            s.forget_unwanted();
+            if !s.maintaining && s.waiting.is_empty() && self.may_run(&s, true) {
+                break;
+            }
+            let woken = self.ended.wait_timeout(s, left.min(LOOK_AGAIN));
+            s = woken.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        s.clock += 1;
+        let number = s.clock;
+        s.running.insert(number, Turn::BY);
+        s.maintaining = true;
+        Ok(Turn {
+            copies: self,
+            number,
+        })
+    }
+
     /// Start the rebuilds whose turn it is.
     fn pump(&self) {
         while let Some((job, room)) = self.next() {
@@ -735,8 +773,9 @@ impl Copies {
     ///
     /// A job that lacks room holds back the jobs after it, because they would take the room it
     /// waits for. It does not hold back a rebuild that already has its room: the job may be waiting
-    /// for that very room. It holds back nobody if the filesystem would have too little space for
-    /// it even without any copy: then only something outside this process can free enough space.
+    /// for that very room. It holds back no other reader if the filesystem would have too little
+    /// space for it even without any copy: then only something outside this process can free enough
+    /// space.
     fn next(&self) -> Option<(Job, Result<()>)> {
         let mut s = self.state();
         s.forget_unwanted();
@@ -841,6 +880,8 @@ impl Copies {
         for job in queued {
             job.ticket.end(Err(Refused::HandingOver));
         }
+        // Wake those who wait for a [`Turn`]: their wait then fails with [`Stopped`].
+        self.ended.notify_all();
         let (s, _) = self
             .ended
             .wait_timeout_while(self.state(), patience, |s| !s.running.is_empty())
@@ -861,6 +902,82 @@ impl Copies {
         s.retired = true;
         s.slots
             .retain(|_, slot| matches!(slot, Slot::Making { .. }));
+    }
+}
+
+/// The error of a [`Turn`] whose rebuild finds no room for its file.
+#[derive(Debug)]
+pub(crate) struct NoRoom;
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("there is no room to rebuild the file now: try again")
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+/// The turn of a rebuild that no reader waits for. Dropping it ends the turn.
+pub(crate) struct Turn<'a> {
+    copies: &'a Copies,
+    number: u64,
+}
+
+impl Turn<'_> {
+    const BY: Asker = Asker {
+        client: None,
+        job: true,
+    };
+
+    /// Room for a file of `bytes` on the filesystem of `root`. This room counts with the room of
+    /// the copies until it is dropped, even if the turn ends first. If there is no room, or if a
+    /// job is known to lack room, the error is [`NoRoom`].
+    pub(crate) fn room(&self, bytes: u64, root: &vk_fs::Dir) -> Result<Arc<Room>> {
+        let mut s = self.copies.state();
+        s.forget_unwanted();
+        if s.lacking {
+            return Err(NoRoom.into());
+        }
+        let room = self.copies.room(&mut s, bytes, Self::BY, root, false)?;
+        room.map_err(|_| NoRoom.into())
+    }
+
+    /// Call `work` with an [`Until`] that ends when `until` does, when the wall time of `limits` is
+    /// up, or when the rebuilds are told to stop, whichever comes first. If the wall time of
+    /// `limits` ends the work, the error is [`OverLimit`].
+    pub(crate) fn bounded<T>(
+        &self,
+        limits: &Limits,
+        until: &Until<'_>,
+        work: impl FnOnce(&Until<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let within = Until {
+            deadline: until.deadline.min(Instant::now() + limits.wall),
+            stop: &|| (until.stop)() || self.copies.stopping(),
+        };
+        match work(&within) {
+            Err(e) if e.is::<TooLong>() && within.deadline < until.deadline => {
+                Err(OverLimit.into())
+            }
+            done => done,
+        }
+    }
+
+    /// The program that rebuilds a span.
+    pub(crate) fn program(&self) -> &Program {
+        &self.copies.program
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        {
+            let mut s = self.copies.state();
+            s.running.remove(&self.number);
+            s.maintaining = false;
+        }
+        self.copies.ended.notify_all();
+        self.copies.pump();
     }
 }
 

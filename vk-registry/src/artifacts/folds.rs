@@ -14,6 +14,10 @@ use super::files::MAX_CHUNK;
 use super::import::sums::MAX_SUMS;
 use super::objects::fold::{self, Fold, Span};
 use super::objects::{self, Chunk, FileBody, FileInfo, MAX_OBJECT, ObjectRef};
+use super::rebuild::{
+    self,
+    worker::{Limits, Until},
+};
 use super::{Artifacts, Reservation, WriteRefused, durable};
 use crate::{GC_LOCK, Hex, Lease, LockGuard, STORE_LOCK, Store, Wait, digest_hex};
 
@@ -491,10 +495,45 @@ impl<'a> FoldChange<'a> {
         }))
     }
 
+    /// Build the fold of `spans` for the file. Returns the fold and its objects, the root last. The
+    /// spans must cover the file exactly, and this release must have the engine of each folded
+    /// span.
+    fn fold_of_spans(&self, spans: Vec<Span>) -> Result<(Fold, Vec<objects::Object>)> {
+        let fold = Fold {
+            file: self.file.clone(),
+            info: self.info.clone(),
+            spans,
+        };
+        let mut objects = vec![objects::empty_config()];
+        objects.extend(fold.build()?);
+        fold.check_against(&self.info, &self.chunks)?;
+        if let Some(engine) = fold.unknown_engine() {
+            bail!("the fold needs {engine}, which this release does not have");
+        }
+        Ok((fold, objects))
+    }
+
+    /// Check that `spans` rebuild the file: read their blobs from the store, rebuild the file as a
+    /// reader would, and compare its size and sha256. The rebuild has lower limits than the rebuild
+    /// for a reader ([`Limits::CHECK`]), and waits for its turn. The check fails if `until` ends
+    /// before the rebuild does, or if there is no room for the rebuilt file. It may take minutes,
+    /// and holds no store lock.
+    pub fn check_rebuild(&self, spans: &[Span], until: &Until<'_>) -> Result<()> {
+        let (fold, _) = self.fold_of_spans(spans.to_vec())?;
+        let store = &self.artifacts.store;
+        let turn = self.artifacts.copies.turn(until)?;
+        let _room = turn.room(fold.info.size, store.root.as_ref())?;
+        let to = rebuild::private_file(store)?;
+        let limits = Limits::CHECK;
+        turn.bounded(&limits, until, |until| {
+            rebuild::rebuild(store, &fold, &to, turn.program(), &limits, until)
+        })
+    }
+
     /// Publish the fold of `spans` for the file, and return the digest of the fold. The file must
-    /// have no fold yet. Before calling `publish`, the caller must read these blobs back from the
-    /// store, rebuild the file from them, and check its size and sha256. `publish` checks only that
-    /// the blobs have the right lengths and fit together.
+    /// have no fold yet. The caller must first check that these spans rebuild the file
+    /// ([`FoldChange::check_rebuild`]). `publish` checks only that the blobs have the right lengths
+    /// and fit together.
     ///
     /// The blobs are durable before the tag names the fold. The tag is durable before `publish`
     /// returns; if the tag was changed but could not be made durable, the error says
@@ -515,17 +554,7 @@ impl<'a> FoldChange<'a> {
         if self.info.size <= small {
             return Ok(Err(FoldRefused::Small));
         }
-        let fold = Fold {
-            file: self.file.clone(),
-            info: self.info.clone(),
-            spans,
-        };
-        let mut objects = vec![objects::empty_config()];
-        objects.extend(fold.build()?);
-        fold.check_against(&self.info, &self.chunks)?;
-        if let Some(engine) = fold.unknown_engine() {
-            bail!("the fold needs {engine}, which this release does not have");
-        }
+        let (fold, objects) = self.fold_of_spans(spans)?;
         let digest = objects.last().context("a fold has a root")?.digest.clone();
         let mut seen = HashSet::new();
         let mut blobs: Vec<&Chunk> = fold.blobs().filter(|b| seen.insert(*b)).collect();

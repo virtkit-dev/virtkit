@@ -66,6 +66,17 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The limits of the rebuild that checks a fold before the fold is published. They are lower
+    /// than the limits of a reader's rebuild, so that a reader can still rebuild the file on a
+    /// machine that is somewhat slower or busier.
+    pub(crate) const CHECK: Limits = Limits {
+        wall: Duration::from_secs(300),
+        cpu: 300,
+        memory: 3 << 30,
+    };
+}
+
 /// The command a child runs.
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
@@ -115,14 +126,17 @@ impl std::fmt::Display for TooLong {
 
 impl std::error::Error for TooLong {}
 
-/// The error of a child that used up the CPU time of its [`Limits`]. If the caller's deadline has
-/// passed, the error is [`TooLong`] instead.
+/// The error of a child that used up the CPU time of its [`Limits`], and of the work of a
+/// [`Turn`](super::copies::Turn) that used up the elapsed time of its limits. If the caller's
+/// deadline has passed, the error is [`TooLong`] instead.
 #[derive(Debug)]
 pub(crate) struct OverLimit;
 
 impl std::fmt::Display for OverLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the child process used more CPU time than its limit allows")
+        f.write_str(
+            "the work on this file took longer, or used more CPU time, than its limits allow",
+        )
     }
 }
 
@@ -130,10 +144,10 @@ impl std::error::Error for OverLimit {}
 
 /// When the work on a file must end, even unfinished: at `deadline`, or once `stop` returns true.
 #[derive(Clone, Copy)]
-pub(crate) struct Until<'a> {
-    pub(crate) deadline: Instant,
+pub struct Until<'a> {
+    pub deadline: Instant,
     /// Whether the work is told to stop.
-    pub(crate) stop: &'a dyn Fn() -> bool,
+    pub stop: &'a dyn Fn() -> bool,
 }
 
 impl Until<'_> {

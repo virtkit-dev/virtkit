@@ -11,9 +11,10 @@ use reqwest::header::{ETAG, IF_NONE_MATCH, RANGE, RETRY_AFTER};
 use vk_hub_proto::token::{Claims, DirGrant};
 
 use super::body::{Charge, Opened, Wanted, open};
-use super::copies::{Asker, Bounds, Copies, Refused};
+use super::copies::{Asker, Bounds, Copies, NoRoom, Refused};
 use super::tests::{gzip, span_of, words, zip};
-use super::worker::{Limits, tests::program};
+use super::worker::tests::{patiently, program};
+use super::worker::{Limits, OverLimit, Stopped, TooLong, Until};
 use crate::artifacts::capabilities::Origin;
 use crate::artifacts::dirs::Directory;
 use crate::artifacts::dirs::tests::{age, job};
@@ -1084,7 +1085,7 @@ fn a_copy_needs_its_bytes() {
 /// The first job that lacks room is the first to get some, before the jobs that ask for smaller
 /// files after it. A rebuild that already has its room runs meanwhile, because the job may be
 /// waiting for that very room. If only something other than the copies can free space for a job,
-/// that job holds back nobody.
+/// that job holds back no other reader.
 #[test]
 fn a_job_that_lacks_room_is_not_passed() {
     let mut f = Fixture::new("order", Bounds::default(), "rebuild");
@@ -1110,6 +1111,13 @@ fn a_job_that_lacks_room_is_not_passed() {
     f.looked_again();
     assert_eq!(f.a.copies.counts(), (4, 2, 0));
     assert!(!waits.is_finished() && !small.is_finished());
+    // No rebuild runs, but the work that no reader waits for gets no turn while the jobs wait.
+    let soon = Until {
+        deadline: Instant::now() + Duration::from_millis(50),
+        ..patiently()
+    };
+    let refused = f.a.copies.turn(&soon).err().unwrap();
+    assert!(refused.is::<TooLong>());
     drop(first);
     assert!(waits.join().unwrap().unwrap() == large_bytes);
     assert!(small.join().unwrap().unwrap() == files[1].1);
@@ -1332,6 +1340,142 @@ fn a_retired_process_keeps_no_copy() {
 /// Whether a read was refused because the rebuilds are stopped.
 fn is_stopped(opened: anyhow::Result<Opened>) -> bool {
     matches!(opened.unwrap(), Opened::Refused(Refused::HandingOver))
+}
+
+/// If there is no room for a rebuild that no reader waits for, or if a job waits for room, this
+/// rebuild is refused at once. When its room and its turn are given back, the job gets both.
+#[test]
+fn a_turn_leaves_its_room_first() {
+    let bounds = Bounds {
+        files: 1,
+        ..Bounds::default()
+    };
+    let f = Fixture::new("turn-room", bounds, "gated");
+    let (file, bytes) = f.folded("one", 20_000);
+    let root = || f.a.store.root.as_ref();
+    let turn = f.a.copies.turn(&patiently()).unwrap();
+    let room = turn.room(1000, root()).unwrap();
+    assert!(turn.room(1000, root()).err().unwrap().is::<NoRoom>());
+    let waits = f.open(&file, a_job(1));
+    assert_eq!(f.a.copies.counts(), (1, 1, 1));
+    drop(room);
+    // The room was given back, but a job is waiting for it.
+    assert!(turn.room(1000, root()).err().unwrap().is::<NoRoom>());
+    drop(turn);
+    assert_eq!(f.a.copies.counts(), (1, 0, 1));
+    f.go();
+    assert!(runtime().block_on(bytes_of(waits)).unwrap() == bytes);
+}
+
+/// If a job that lacked room leaves, the rebuild that has the turn can have that room at once.
+#[test]
+fn a_job_that_left_holds_back_no_turn() {
+    let bounds = Bounds {
+        files: 1,
+        ..Bounds::default()
+    };
+    let f = Fixture::new("turn-left", bounds, "gated");
+    let (file, _) = f.folded("one", 20_000);
+    let root = || f.a.store.root.as_ref();
+    let turn = f.a.copies.turn(&patiently()).unwrap();
+    let room = turn.room(1000, root()).unwrap();
+    // The job waits for its room, which the turn has. The job must leave before the turn gives the
+    // room back: otherwise the job could take it.
+    let lacks = f.open(&file, a_job(1));
+    assert_eq!(f.a.copies.counts(), (1, 1, 1));
+    drop(lacks);
+    drop(room);
+    assert!(turn.room(1000, root()).is_ok());
+}
+
+/// A rebuild that no reader waits for fails with [`OverLimit`] if it uses up the time of its own
+/// limits, and with [`TooLong`] if the time that its caller gives it ends first.
+#[test]
+fn a_turn_tells_whose_time_is_up() {
+    let f = Fixture::new("turn-time", Bounds::default(), "rebuild");
+    let turn = f.a.copies.turn(&patiently()).unwrap();
+    let ended = |wall: u64, waits: u64| {
+        let wall = Duration::from_millis(wall);
+        let limits = Limits {
+            wall,
+            ..Limits::default()
+        };
+        let until = Until {
+            deadline: Instant::now() + Duration::from_millis(waits),
+            ..patiently()
+        };
+        let work = |until: &Until<'_>| -> anyhow::Result<()> {
+            loop {
+                std::thread::sleep(until.left()?.min(Duration::from_millis(5)));
+            }
+        };
+        turn.bounded(&limits, &until, work).unwrap_err()
+    };
+    assert!(ended(20, 60_000).is::<OverLimit>());
+    assert!(ended(60_000, 20).is::<TooLong>());
+}
+
+/// A rebuild that no reader waits for has at most one of the two turns, so a reader can have the
+/// other one. It starts only once no reader waits. Its wait for a turn ends when its caller tells
+/// it to stop, or when its time is up.
+#[test]
+fn work_that_nobody_waits_for_lets_readers_go_first() {
+    let f = Fixture::new("turn-order", Bounds::default(), "gated");
+    let files = several(&f, 4);
+    let copies = &f.a.copies;
+    let refused = |stop: bool| {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let stop: &dyn Fn() -> bool = &|| stop;
+        copies.turn(&Until { deadline, stop }).err().unwrap()
+    };
+    let turn = copies.turn(&patiently()).unwrap();
+    assert!(refused(false).is::<TooLong>());
+    assert!(refused(true).is::<Stopped>());
+    let readers = [0, 1, 2].map(|i| f.open(&files[i].0, a_job(i as u8)));
+    assert_eq!(copies.counts(), (3, 2, 2), "a reader has the other turn");
+
+    let took: Mutex<Vec<usize>> = Mutex::default();
+    std::thread::scope(|s| {
+        let next = s.spawn(|| {
+            let turn = copies.turn(&patiently()).unwrap();
+            took.lock().unwrap().push(copies.counts().1);
+            drop(turn);
+        });
+        drop(turn);
+        // Readers have both turns now. The work cannot have a turn before a reader ends.
+        assert_eq!(copies.counts(), (3, 1, 2));
+        assert!(!next.is_finished());
+        f.go();
+        next.join().unwrap();
+    });
+    assert_eq!(*took.lock().unwrap(), [0], "no reader waited");
+    for reader in readers {
+        assert!(runtime().block_on(bytes_of(reader)).is_ok());
+    }
+}
+
+/// Before another program is executed in the registry's process, the rebuild that checks a fold is
+/// stopped like any other rebuild, and no such rebuild starts.
+#[test]
+fn a_hand_over_stops_the_check_of_a_fold() {
+    let f = Fixture::new("check", Bounds::default(), "gated");
+    let (file, _) = f.folded("one", 20_000);
+    let named = std::fs::read_to_string(tag(&f.a, &file)).unwrap();
+    let fold = f.a.store.stored_fold(digest_hex(&named).unwrap()).unwrap();
+    let spans = fold.unwrap().fold.spans;
+    let change = f.a.change_fold(&file).unwrap().unwrap();
+    std::thread::scope(|s| {
+        let check = s.spawn(|| change.check_rebuild(&spans, &patiently()));
+        f.until("it runs", |c| c.counts().2 == 1);
+        assert!(f.a.stop_rebuilds(PATIENCE));
+        assert_eq!(f.a.copies.counts().2, 0);
+        assert!(check.join().unwrap().unwrap_err().is::<Stopped>());
+    });
+    let refused = change.check_rebuild(&spans, &patiently()).unwrap_err();
+    assert!(refused.is::<Stopped>());
+    f.a.resume_rebuilds();
+    f.go();
+    change.check_rebuild(&spans, &patiently()).unwrap();
 }
 
 /// Before another program is executed in the registry's process, the rebuilds under way and the

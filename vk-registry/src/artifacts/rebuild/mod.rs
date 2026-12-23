@@ -383,6 +383,29 @@ pub(crate) mod tests {
         };
         fold.check_against(&info(&whole), change.chunks()).unwrap();
         assert!(rebuilt(&a.store, &fold).unwrap() == whole);
+        let until = worker::tests::patiently();
+        change.check_rebuild(&fold.spans, &until).unwrap();
+        let refused = change.check_rebuild(&fold.spans[1..], &until).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("a fold covers"),
+            "{refused:#}"
+        );
+        let mut newer = fold.spans.clone();
+        let Span::Folded { engine, .. } = &mut newer[1] else {
+            unreachable!()
+        };
+        engine.version += 1;
+        let refused = change.check_rebuild(&newer, &until).unwrap_err();
+        assert!(refused.to_string().contains("this release does not have"));
+        // These spans have the right lengths, but one of them gives a wrong sha256 for its output.
+        let mut wrong = fold.spans.clone();
+        let Span::Folded { output, .. } = &mut wrong[1] else {
+            unreachable!()
+        };
+        output.sha256 = "0".repeat(64);
+        let refused = change.check_rebuild(&wrong, &until).unwrap_err();
+        assert!(format!("{refused:#}").contains("rebuilds to sha256"));
+
         // The whole file is checked too: every span may be right in a file that is not the expected
         // one.
         let mut other = fold.clone();
