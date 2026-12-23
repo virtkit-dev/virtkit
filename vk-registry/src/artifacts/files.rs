@@ -1,7 +1,7 @@
 //! Chunks are staged per pipeline. Completion computes the file's size and SHA-256 outside
 //! directory locks. Probes refresh staged chunks' gc grace period.
 
-use std::path::Path;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -445,17 +445,21 @@ impl Artifacts {
     /// or renewed it may not have synced it yet, or may have crashed before it did.
     pub(crate) fn mark(&self, repository: &str, hex: &str) -> Result<Option<u64>> {
         let path = self.store.repo_blob_path(repository, hex);
-        let markers = Path::new("repos").join(repository).join("blobs");
+        // Its directory, the shard of a sharded store included.
+        let markers = path
+            .parent()
+            .and_then(|d| d.strip_prefix(&self.store.root).ok())
+            .context("a marker outside its store")?;
         let now = vk_peer::now_secs();
         let made = match self.marked(repository, hex, now) {
             Some(true) => {
-                durable::mkdirs(&self.store.root, &markers)?;
+                durable::mkdirs(&self.store.root, markers)?;
                 durable::sync_existing(&path)?;
                 false
             }
             Some(false) => {
                 let _renewing = self.renewing.lock().unwrap_or_else(|e| e.into_inner());
-                durable::mkdirs(&self.store.root, &markers)?;
+                durable::mkdirs(&self.store.root, markers)?;
                 if self.marked(repository, hex, now) != Some(false) {
                     durable::sync_existing(&path)?;
                     return Ok(None);
@@ -471,7 +475,7 @@ impl Artifacts {
                 true
             }
             None => {
-                durable::mkdirs(&self.store.root, &markers)?;
+                durable::mkdirs(&self.store.root, markers)?;
                 durable::create(&path)?
             }
         };
@@ -487,21 +491,13 @@ impl Artifacts {
     /// `now`: a retry of its completion, which charges nothing.
     fn completed_lately(&self, completed: &str, digests: &[String], now: u64) -> Result<bool> {
         let markers = self.store.root.join("repos").join(completed).join("blobs");
-        let entries = match std::fs::read_dir(&markers) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e).with_context(|| format!("listing {}", markers.display())),
-        };
-        for e in entries {
-            let e = e.with_context(|| format!("listing {}", markers.display()))?;
+        let mut found = false;
+        self.store.each_marker(&markers, true, |hex, e| {
             if !quota::recent(mtime(&e.metadata()?), now) {
-                continue;
+                return Ok(ControlFlow::Continue(()));
             }
-            let Some(hex) = e.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let Some(bytes) = self.store.read_blob_capped(&hex, objects::MAX_OBJECT)? else {
-                continue;
+            let Some(bytes) = self.store.read_blob_capped(hex, objects::MAX_OBJECT)? else {
+                return Ok(ControlFlow::Continue(()));
             };
             let chunks = match objects::parse_file(&bytes)?.1 {
                 objects::FileBody::Chunks(c) => c,
@@ -520,13 +516,14 @@ impl Artifacts {
                     all
                 }
             };
-            if chunks.len() == digests.len()
-                && chunks.iter().zip(digests).all(|(c, d)| c.digest == *d)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+            found = chunks.len() == digests.len()
+                && chunks.iter().zip(digests).all(|(c, d)| c.digest == *d);
+            Ok(match found {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            })
+        })?;
+        Ok(found)
     }
 
     /// The size of the file the registry completed as object `hex`, `None` if the store does

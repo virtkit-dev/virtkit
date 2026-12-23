@@ -1620,7 +1620,7 @@ async fn a_blob_head_agrees_with_the_get_for_a_compressed_blob() {
     let bdigest = store.put_blob(&blob).unwrap();
     let hex = bdigest.trim_start_matches("sha256:").to_string();
     assert!(
-        dir.join("blobs").join("zstd").join(&hex).is_file(),
+        vk_registry::shard_path(&dir.join("blobs/zstd"), &hex).is_file(),
         "this test is about the compressed branch"
     );
     let url = spawn(Arc::new(ServerState {
@@ -1714,15 +1714,16 @@ async fn a_blob_larger_than_one_chunk_streams_back_intact() {
     let aligned_digest = store.put_blob(&aligned).unwrap();
     let hex = |d: &str| d.trim_start_matches("sha256:").to_string();
     assert!(
-        dir.join("blobs/zstd").join(hex(&packed_digest)).is_file()
-            && dir.join("blobs/sha256").join(hex(&plain_digest)).is_file()
-            && dir
-                .join("blobs/sha256")
-                .join(hex(&aligned_digest))
-                .is_file(),
+        vk_registry::shard_path(&dir.join("blobs/zstd"), &hex(&packed_digest)).is_file()
+            && vk_registry::shard_path(&dir.join("blobs/sha256"), &hex(&plain_digest)).is_file()
+            && vk_registry::shard_path(&dir.join("blobs/sha256"), &hex(&aligned_digest)).is_file(),
         "this test needs one blob of each storage form"
     );
-    let frame = std::fs::read(dir.join("blobs/zstd").join(hex(&packed_digest))).unwrap();
+    let frame = std::fs::read(vk_registry::shard_path(
+        &dir.join("blobs/zstd"),
+        &hex(&packed_digest),
+    ))
+    .unwrap();
     assert!(
         frame.len() > CHUNK && frame.len() < packed.len(),
         "the stored frame must be smaller than the blob and still several chunks long"
@@ -1828,8 +1829,8 @@ async fn a_zstd_stored_blob_varies_on_accept_encoding() {
     let plain_digest = store.put_blob(&plain).unwrap();
     let hex = |d: &str| d.trim_start_matches("sha256:").to_string();
     assert!(
-        dir.join("blobs/zstd").join(hex(&packed_digest)).is_file()
-            && dir.join("blobs/sha256").join(hex(&plain_digest)).is_file(),
+        vk_registry::shard_path(&dir.join("blobs/zstd"), &hex(&packed_digest)).is_file()
+            && vk_registry::shard_path(&dir.join("blobs/sha256"), &hex(&plain_digest)).is_file(),
         "this test needs one blob of each storage form"
     );
 

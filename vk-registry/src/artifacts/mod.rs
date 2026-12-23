@@ -150,6 +150,9 @@ pub struct Artifacts {
     /// Slots shared by capability and `/public/` downloads on the registry listener
     /// ([`dist::REGISTRY_BODY_SLOTS`]).
     registry_body_slots: std::sync::Arc<dist::BodySlots>,
+    /// The blob directories, shards or pools, whose entries this handle synced, by identity:
+    /// a blob published into one needs no directory synced on its way ([`Artifacts::durable_dir`]).
+    durable_dirs: Mutex<std::collections::HashSet<(u64, u64)>>,
 }
 
 /// What a probe's answer tells an agent this registry does, beside what it holds.
@@ -244,6 +247,11 @@ impl Artifacts {
         // Again, now that the root exists to be resolved.
         check_roots(image_root, &spec.root)?;
         durable::sync_chain(&store.root)?;
+        let mut durable_dirs = std::collections::HashSet::new();
+        if store.is_sharded() {
+            durable::sync_existing(&store.root.join(crate::layout::LAYOUT_FILE))?;
+            durable_dirs = make_shards(&store.root)?;
+        }
         for dir in ["blobs/sha256", "blobs/zstd", "repos", "uploads"] {
             durable::sync_existing(&store.root.join(dir))?;
         }
@@ -297,6 +305,7 @@ impl Artifacts {
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
             registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
+            durable_dirs: Mutex::new(durable_dirs),
         };
         artifacts.recount()?;
         Ok(artifacts)
@@ -337,7 +346,44 @@ impl Artifacts {
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
             registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
+            durable_dirs: Mutex::default(),
         })
+    }
+
+    /// Make the blob directory `dir` (under the store root) durable if this handle has not
+    /// synced its entry: made at open, or by a writer since, which may not have synced it yet
+    /// when another finds it there.
+    pub(crate) fn durable_dir(&self, dir: &Path) -> Result<()> {
+        let id = |m: std::fs::Metadata| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        };
+        let known = |dir: &Path| {
+            std::fs::symlink_metadata(dir)
+                .ok()
+                .filter(std::fs::Metadata::is_dir)
+                .map(id)
+        };
+        let durable = |i| {
+            self.durable_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&i)
+        };
+        if known(dir).is_some_and(durable) {
+            return Ok(());
+        }
+        let rel = dir
+            .strip_prefix(&self.store.root)
+            .context("a blob directory outside its store")?;
+        durable::mkdirs(&self.store.root, rel)?;
+        if let Some(i) = known(dir) {
+            self.durable_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(i);
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -551,7 +597,10 @@ impl Artifacts {
         let stamp = gc_stamp(self.root());
         let mut used = 0u64;
         for sub in ["blobs/sha256", "blobs/zstd"] {
-            used = used.saturating_add(allocated(&self.store.root.join(sub))?);
+            used = used.saturating_add(allocated(
+                &self.store.root.join(sub),
+                self.store.is_sharded(),
+            )?);
         }
         let mut u = self.usage();
         u.used = used;
@@ -561,24 +610,48 @@ impl Artifacts {
     }
 }
 
-/// The bytes the files directly in `dir` take on disk; 0 for a missing `dir`.
-fn allocated(dir: &Path) -> Result<u64> {
+/// Every shard of both pools of the sharded store at `root`, made if missing and its entry
+/// synced: a blob published into one then needs no directory made or synced on its way.
+/// Returns their identities.
+fn make_shards(root: &Path) -> Result<std::collections::HashSet<(u64, u64)>> {
     use std::os::unix::fs::MetadataExt;
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
-    };
+    let mut made = std::collections::HashSet::new();
+    for sub in ["blobs/sha256", "blobs/zstd"] {
+        let pool = root.join(sub);
+        for b in 0..=u8::MAX {
+            let shard = pool.join(format!("{b:02x}"));
+            match std::fs::create_dir(&shard) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).with_context(|| format!("creating {}", shard.display())),
+            }
+            let m = std::fs::symlink_metadata(&shard)
+                .with_context(|| format!("reading {}", shard.display()))?;
+            if !m.is_dir() {
+                bail!("{} is not a directory", shard.display());
+            }
+            made.insert((m.dev(), m.ino()));
+        }
+        durable::sync_dir(&pool)?;
+    }
+    Ok(made)
+}
+
+/// The bytes the files of the pool directory `dir` take on disk, its shards' when `sharded`;
+/// 0 for a missing `dir`.
+fn allocated(dir: &Path, sharded: bool) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
     let mut bytes = 0u64;
-    for e in entries {
-        let e = e.with_context(|| format!("listing {}", dir.display()))?;
+    crate::layout::each_entry(dir, crate::layout::Pool::Blobs, sharded, true, |e| {
         let m = e
+            .dirent
             .metadata()
-            .with_context(|| format!("reading {}", e.path().display()))?;
+            .with_context(|| format!("reading {}", e.dirent.path().display()))?;
         if m.is_file() {
             bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
         }
-    }
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     Ok(bytes)
 }
 

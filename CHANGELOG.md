@@ -9,6 +9,13 @@ All notable changes to virtkit will be documented in this file.
 - **A registry batch adding a file where the same bytes already are, however they were
   cut, is a retry** instead of a conflict: the entry stays as it is, unless the batch claims
   it for its ref. An import finds such a file present.
+- **New registry and `vk` local stores spread their blobs over subdirectories**, so a
+  large store stays within the entries an ext4 directory holds. A store from before keeps
+  its layout and is served as it is. A release up to 0.141.x finds no blob of a new store:
+  upgrade every binary sharing a store first. A `vk` up to 0.141.x used afterwards on a local
+  cache of this release leaves blobs outside its subdirectories: `vk gc` then says so and skips
+  that cache, until it is removed for `vk` to fill again. A store whose layout is unknown or
+  being changed refuses to open instead of waiting or guessing.
 - **Artifact uploads can deduplicate better between builds.** `vk-agent artifact put` cuts
   most files into smaller chunks than before, so a small change in a rebuilt file can cost
   less to upload and store. Against a registry older than this release it cuts files as

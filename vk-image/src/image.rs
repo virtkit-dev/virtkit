@@ -2603,10 +2603,14 @@ mod tests {
         let base = root.join("img").join("d1");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("runner.ext4"), b"x").unwrap();
+        // In a store from before shards and in its shards.
         let blobs = root.join("blobs").join("sha256");
-        std::fs::create_dir_all(&blobs).unwrap();
         for i in 0..8 {
-            std::fs::write(blobs.join(format!("{i:064x}")), b"blob").unwrap();
+            let hex = format!("{i:064x}");
+            for blob in [blobs.join(&hex), vk_registry::shard_path(&blobs, &hex)] {
+                std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+                std::fs::write(blob, b"blob").unwrap();
+            }
         }
         std::fs::write(root.join("runner.ext4.not-a-dir"), b"x").unwrap();
         let outside = tmp.join("outside").join("d2");

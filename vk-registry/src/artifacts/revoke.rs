@@ -265,16 +265,16 @@ impl Artifacts {
                         .join(&project)
                         .join(&pipeline)
                         .join("blobs");
-                    for hex in marker_names(&markers)? {
-                        if files.contains_key(&format!("sha256:{hex}")) {
-                            continue;
-                        }
-                        if let Some((info, chunks)) = self.completion(&hex)?
+                    // Strict: a marker out of its place would leave a completion unread.
+                    self.store.each_marker(&markers, true, |hex, _| {
+                        if !files.contains_key(&format!("sha256:{hex}"))
+                            && let Some((info, chunks)) = self.completion(hex)?
                             && info.sha256 == sha256
                         {
                             held.extend(chunks.into_iter().map(|c| c.digest));
                         }
-                    }
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    })?;
                 }
             }
         }
@@ -330,26 +330,6 @@ impl Artifacts {
         }
         Ok(())
     }
-}
-
-/// The names of the markers in `dir`, none if it does not exist; a listing that fails is an
-/// error, not a shorter list.
-fn marker_names(dir: &Path) -> Result<Vec<String>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
-    };
-    let mut names = Vec::new();
-    for e in entries {
-        let e = e.with_context(|| format!("listing {}", dir.display()))?;
-        if let Some(n) = e.file_name().to_str()
-            && digest_hex(&format!("sha256:{n}")).is_some()
-        {
-            names.push(n.to_string());
-        }
-    }
-    Ok(names)
 }
 
 #[cfg(test)]
@@ -641,9 +621,14 @@ mod tests {
         a.put_objects(&big, &mut a.past_cap()).unwrap();
         let root = digest_hex(&big.last().unwrap().digest).unwrap().to_string();
         let completed = staging(&job(1)).completed_repository().unwrap();
-        let markers = Path::new("repos").join(&completed).join("blobs");
-        durable::mkdirs(&a.store.root, &markers).unwrap();
-        durable::create(&a.store.root.join(&markers).join(&root)).unwrap();
+        let marker = a.store.repo_blob_path(&completed, &root);
+        let markers = marker
+            .parent()
+            .unwrap()
+            .strip_prefix(&a.store.root)
+            .unwrap();
+        durable::mkdirs(&a.store.root, markers).unwrap();
+        durable::create(&marker).unwrap();
         let day = std::time::Duration::from_secs(86_400);
         super::super::dirs::tests::age(&a.store.root.join("blobs"), 2 * day);
 

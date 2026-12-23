@@ -144,6 +144,9 @@ impl Artifacts {
         if held.bytes < need {
             held.grow(need - held.bytes)?;
         }
+        // Made at open, durably; one gone since, or never synced by this handle, is made
+        // or synced now.
+        self.durable_dir(path.parent().context("a blob path with no directory")?)?;
         if !durable::publish_new(path, bytes)? {
             // Another writer published it meanwhile; it is charged there.
             return durable::sync_existing(path);
@@ -2196,6 +2199,17 @@ pub(crate) mod tests {
         content: &[u8],
         published: Stamp,
     ) -> Result<String> {
+        change_at(a, dir, content, published, now())
+    }
+
+    /// [`change_by`], committed at `at`, which the record's history keeps.
+    fn change_at(
+        a: &Artifacts,
+        dir: &Directory,
+        content: &[u8],
+        published: Stamp,
+        at: u64,
+    ) -> Result<String> {
         let (info, digest) = store_file(a, content)?;
         let txn = a.begin(dir)?;
         let sets = txn.put_sets(&provenance(&["sub/new.iso", "latest"]))?;
@@ -2225,7 +2239,7 @@ pub(crate) mod tests {
             Retention::Keep,
             (None, None),
             Some(released),
-            now(),
+            at,
             published,
         )
     }
@@ -2271,6 +2285,13 @@ pub(crate) mod tests {
     fn crash_everywhere(first: bool) {
         let base = crate::testtmp::root().join(format!("artifact-dirs-crash-{first}"));
         let dir = publish("delivery");
+        // One time for every change: a record's history keeps it, so the record's digest, and
+        // with it the shard a sharded store files it in, would otherwise differ from the run
+        // that counted the crash points.
+        let at = now();
+        let change = |a: &Artifacts, dir: &Directory, content: &[u8]| {
+            change_at(a, dir, content, Stamp::None, at)
+        };
         // A directory of its own for each run: the directories this process synced are
         // remembered by path and inode, and one made again at a path a run before used may
         // get that inode back, which would skip its sync.
@@ -2343,9 +2364,8 @@ pub(crate) mod tests {
                 }
             }
             // Nothing else is left: what the change wrote and nothing named went.
-            let mut left: Vec<String> = ["blobs/sha256", "blobs/zstd"]
-                .iter()
-                .flat_map(|sub| crate::dir_files(&a.root().join(sub)))
+            let mut left: Vec<String> = crate::pooled_files(a.root())
+                .into_iter()
                 .map(|p| format!("sha256:{}", p.file_name().unwrap().to_str().unwrap()))
                 .filter(|d| !reached.contains(d))
                 .collect();
@@ -2663,7 +2683,10 @@ pub(crate) mod tests {
                 String::from_utf8_lossy(&out.stdout).trim()
             );
         };
+        // A release from before shards collects an unsharded store only.
+        let _unsharded = crate::layout::NewUnsharded::set();
         let a = open("gc-previous");
+        assert!(!a.store.is_sharded());
         let f = GcFixture::new(&a);
         let before = f.reached(&a);
         age(a.root(), 60 * DAY);

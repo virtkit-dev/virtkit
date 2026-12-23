@@ -459,24 +459,15 @@ impl Artifacts {
                     continue;
                 };
                 let markers = base.join(&pipeline).join("blobs");
-                let entries = match std::fs::read_dir(&markers) {
-                    Ok(e) => e,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                for e in entries {
-                    let e = e?;
+                self.store.each_marker(&markers, true, |hex, e| {
                     let at = super::files::mtime(&e.metadata()?);
                     if !recent(at, now) {
-                        continue;
+                        return Ok(std::ops::ControlFlow::Continue(()));
                     }
-                    let Some(hex) = e.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
                     let len = if completed {
-                        self.completed_size(&hex)?
+                        self.completed_size(hex)?
                     } else {
-                        self.store.blob_len(&hex)?
+                        self.store.blob_len(hex)?
                     };
                     if let Some(len) = len {
                         *pipelines
@@ -486,7 +477,8 @@ impl Artifacts {
                             .entry(at / HOUR)
                             .or_default() += len;
                     }
-                }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                })?;
             }
         }
         Ok(pipelines)

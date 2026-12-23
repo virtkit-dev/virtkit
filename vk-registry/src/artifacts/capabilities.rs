@@ -612,15 +612,10 @@ pub(crate) mod tests {
         run(&a, &dir, "", &ci, &grants, &[remove("build/a.iso")]).unwrap();
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
         let mut aged = 0;
-        for sub in ["blobs/sha256", "blobs/zstd"] {
-            let Ok(entries) = std::fs::read_dir(a.root().join(sub)) else {
-                continue;
-            };
-            for e in entries {
-                let f = std::fs::File::options().write(true).open(e.unwrap().path());
-                f.unwrap().set_modified(past).unwrap();
-                aged += 1;
-            }
+        for blob in crate::pooled_files(a.root()) {
+            let f = std::fs::File::options().write(true).open(blob);
+            f.unwrap().set_modified(past).unwrap();
+            aged += 1;
         }
         assert!(aged > 0);
         a.gc(

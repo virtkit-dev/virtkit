@@ -589,7 +589,7 @@ async fn a_get_refreshes_an_idle_objects_mtime_and_a_head_does_not() {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let blob = root.join("blobs/sha256").join(layer);
+    let blob = vk_registry::shard_path(&root.join("blobs/sha256"), &layer);
     std::fs::File::open(&blob)
         .unwrap()
         .set_modified(long_ago)
@@ -852,7 +852,8 @@ async fn a_nested_key_needs_a_grant_on_its_own_repository() {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    std::fs::remove_file(dir.join("store/repos/files/sccache/a/b/blobs").join(&layer)).unwrap();
+    let markers = dir.join("store/repos/files/sccache/a/b/blobs");
+    std::fs::remove_file(markers.join(&layer[..1]).join(&layer)).unwrap();
     assert_eq!(status("GET", "/files/sccache/a/b/lone", &tree_r).await, 404);
     assert_eq!(status("GET", "/s3/sccache/a/b/lone", &tree_r).await, 404);
 

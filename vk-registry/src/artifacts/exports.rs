@@ -426,17 +426,9 @@ pub(crate) mod tests {
         run(&a, &space(&ci), "", &ci, &[], &[remove("out/f")]).unwrap();
         let age = |a: &Artifacts| {
             let past = std::time::SystemTime::now() - Duration::from_secs(30 * 86_400);
-            for sub in ["blobs/sha256", "blobs/zstd"] {
-                let Ok(entries) = std::fs::read_dir(a.root().join(sub)) else {
-                    continue;
-                };
-                for e in entries {
-                    let f = std::fs::File::options()
-                        .write(true)
-                        .open(e.unwrap().path())
-                        .unwrap();
-                    f.set_modified(past).unwrap();
-                }
+            for blob in crate::pooled_files(a.root()) {
+                let f = std::fs::File::options().write(true).open(blob).unwrap();
+                f.set_modified(past).unwrap();
             }
         };
         let held = |a: &Artifacts| {

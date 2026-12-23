@@ -41,11 +41,13 @@ Repository names and tags are metadata over that shared blob pool.
 
 ```text
 <root>/
-  blobs/sha256/<hex>            canonical bytes
-  blobs/zstd/<hex>              zstd frame of the canonical bytes
+  .layout                       "sharded-v1": the layout below (see "Store layout")
+  .layout.lock                  held shared by every open store, exclusive to change the layout
+  blobs/sha256/<hh>/<hex>       canonical bytes
+  blobs/zstd/<hh>/<hex>         zstd frame of the canonical bytes
   repos/<name>/tags/<tag>       manifest digest referenced by the tag
   repos/<name>/manifests/<hex>  manifest media type and repository membership
-  repos/<name>/blobs/<hex>      blob membership marker
+  repos/<name>/blobs/<h>/<hex>  blob membership marker
   uploads/<id>                  in-progress upload, or a request body being staged
   uploads/owners/<id>           repository that opened the upload
   flat/<prefix, / as +>/        a flat store bound with [[flat]] (see "Flat stores")
@@ -65,6 +67,29 @@ Writes are staged under the store root, verified, and renamed into place. Stagin
 destination paths are on the same filesystem, so the rename is atomic. Store operations
 also use an advisory lock so the in-process `vk` cache, `vk-registry`, `status`, and `gc`
 can safely share a root.
+
+### Store layout
+
+`<hh>` and `<h>` are the first two and the first hex digit of the digest: 256 shards per
+blob pool keep a pool of tens of millions of blobs far below the entries an ext4 directory
+holds without `large_dir`, and 16 per repository keep the markers of a large repository
+apart. A store without `.layout` is unsharded, as every vk-registry and vk up to 0.141.x
+made it: its blobs and markers are directly in their directories. It is served as it is;
+a new store is sharded. `.layout` is read strictly: a value this binary does not know, or
+`migrating-v1` left by a layout change cut short, keeps the store from opening rather than
+read it as another layout.
+
+Opening a store takes `.layout.lock` shared, without waiting, for as long as the handle
+lives; a user who may only read the store takes it on the file opened read-only. A store
+whose layout is changing does not open. The first opens of a new root record its layout
+under the store lock, so they agree on it.
+
+Every listing of a pool, for gc, quota, revocation or statistics, follows the layout. In a
+sharded pool, gc sweeps a `.tmp.*` staging file past its grace period, keeps and reports
+any other file it does not know, and refuses to sweep at all on a digest outside its
+shard, which no lookup would find: what holds the store's bytes is never left uncounted.
+Lazy images name a chunk by the store root and the digest, so their manifests are the same
+in either layout; readers before this release find no chunk of a sharded store.
 
 Repository path components named `tags`, `manifests`, or `blobs` are rejected. Those names
 are structural delimiters in the layout; accepting them would make repository discovery
@@ -210,7 +235,7 @@ The blob pool is global, but knowledge of a digest is not authorization to read 
 Accounts mode records repository membership explicitly:
 
 ```text
-repos/<name>/blobs/<hex>
+repos/<name>/blobs/<h>/<hex>      (repos/<name>/blobs/<hex> in an unsharded store)
 repos/<name>/manifests/<hex>
 ```
 
@@ -1121,13 +1146,14 @@ Version 0.131.1 and earlier cannot serve the artifact store. Remove `[artifacts]
 `[[publish.root]]` before downgrading to them. For versions that support artifacts, remove
 any keys they reject in those tables, such as `maintenance_keys` or `quota`.
 
-Older registries can still run `vk-registry gc --root <artifact root>`. This preserves
-everything reachable from retained directories. Expired history stays reachable until
+Older registries can still run `vk-registry gc --root <artifact root>` on an unsharded
+store; a sharded one they refuse to sweep. This preserves everything reachable from
+retained directories. Expired history stays reachable until
 the current registry compacts it.
 
 The ignored test `the_previous_release_gc_keeps_every_reachable_object` checks the
 0.131.1 binary in `target/previous-release/` against its published SHA-256. It simulates
-60 idle days by aging files in a store written by the current registry. The old collector
+60 idle days by aging files in an unsharded store written by the current registry. The old collector
 must preserve the publication graph and, after compaction, reclaim objects reachable
 only from expired history.
 

@@ -1419,6 +1419,7 @@ async fn uploads_share_the_cap() {
     let on_disk: u64 = ["blobs/sha256", "blobs/zstd"]
         .iter()
         .flat_map(|sub| std::fs::read_dir(artifacts.root().join(sub)).unwrap())
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
         .map(|e| {
             use std::os::unix::fs::MetadataExt;
             e.unwrap().metadata().unwrap().blocks() * 512

@@ -6,8 +6,23 @@ use std::sync::OnceLock;
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
+/// [`root`] for a test run with unsharded stores ([`crate::in_both_layouts`]): a directory of
+/// its own, so the test's paths do not meet those of its sharded twin.
+static UNSHARDED: OnceLock<PathBuf> = OnceLock::new();
+
 /// Create the process's private directory on first use. mkdtemp(3) avoids PID-reuse collisions.
 pub(crate) fn root() -> &'static Path {
+    if crate::layout::NEW_UNSHARDED.get() {
+        return UNSHARDED.get_or_init(|| {
+            let dir = process_root().join("unsharded");
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        });
+    }
+    process_root()
+}
+
+fn process_root() -> &'static Path {
     ROOT.get_or_init(|| {
         let template = std::env::temp_dir().join("vk-registry-test-XXXXXX");
         let mut template = std::ffi::CString::new(template.as_os_str().as_bytes())

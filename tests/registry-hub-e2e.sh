@@ -483,7 +483,7 @@ touch -d '7 hours ago' "$WORK/store3/repos/e2e-hourly/gone/tags/t"
 # The registry keeps a blob it could compress under zstd/, any other under sha256/.
 for hex in "$gone_config_sha" "$gone_manifest_sha"; do
   blob=
-  for f in "$WORK/store3/blobs/zstd/$hex" "$WORK/store3/blobs/sha256/$hex"; do
+  for f in "$WORK/store3/blobs/zstd/${hex:0:2}/$hex" "$WORK/store3/blobs/sha256/${hex:0:2}/$hex"; do
     [ -f "$f" ] && blob=$f
   done
   [ -n "$blob" ] || fail "no blob $hex"
@@ -655,7 +655,7 @@ curl -sf -o /dev/null "http://127.0.0.1:$REG4_PORT/v2/e2e-del/app/child/manifest
 # The deleted repository's blob goes with the next gc past its grace, and no empty directory
 # is left.
 app_sha=$(printf '%s' '{"e2e":"app"}' | sha256sum | awk '{print $1}')
-app_blob() { [ -e "$WORK/store4/blobs/sha256/$app_sha" ] || [ -e "$WORK/store4/blobs/zstd/$app_sha" ]; }
+app_blob() { [ -e "$WORK/store4/blobs/sha256/${app_sha:0:2}/$app_sha" ] || [ -e "$WORK/store4/blobs/zstd/${app_sha:0:2}/$app_sha" ]; }
 app_blob || fail "no blob $app_sha"
 find "$WORK/store4/blobs" -type f -exec touch -d '2 days ago' {} +
 hub registries gc "$id" --retention-days 7 --grace-days 1

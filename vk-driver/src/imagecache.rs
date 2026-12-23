@@ -301,9 +301,10 @@ mod tests {
         let pinned = crate::build::pinned_base_key(IMAGE).unwrap();
         let other = format!("base-g{BUILD_CACHE_GENERATION}-{}", "c".repeat(64));
         let snap = format!("snap-g{BUILD_CACHE_GENERATION}-{}", "d".repeat(64));
-        let gone = root
-            .join("blobs/sha256")
-            .join(put(&store, &pinned, b"only the pinned base").trim_start_matches("sha256:"));
+        let gone = vk_registry::shard_path(
+            &root.join("blobs/sha256"),
+            put(&store, &pinned, b"only the pinned base").trim_start_matches("sha256:"),
+        );
         put(&store, &other, b"the other base");
         put(&store, &snap, b"a snapshot");
         // Simulate a base pulled before the grace window.
@@ -312,8 +313,10 @@ mod tests {
             .unwrap()
             .as_secs()
             - 2 * GRACE.as_secs();
-        for e in std::fs::read_dir(root.join("blobs/sha256")).unwrap() {
-            set_mtime(&e.unwrap().path(), past);
+        for shard in std::fs::read_dir(root.join("blobs/sha256")).unwrap() {
+            for e in std::fs::read_dir(shard.unwrap().path()).unwrap() {
+                set_mtime(&e.unwrap().path(), past);
+            }
         }
 
         assert!(remove(Some(&store), std::slice::from_ref(&snap)).is_err());
@@ -339,7 +342,8 @@ mod tests {
         assert!(remove(None, &[IMAGE.into()]).unwrap().tags.is_empty());
 
         // With no tags removed, even an orphan past the grace period survives.
-        let orphan = root.join("blobs/sha256").join(
+        let orphan = vk_registry::shard_path(
+            &root.join("blobs/sha256"),
             store
                 .put_blob(b"an orphan")
                 .unwrap()

@@ -4601,13 +4601,11 @@ mod local {
     /// adaptively per blob (whichever form is smaller), independent of the manifest layer's
     /// `media_type` (this codebase's local pushes always tag `CHUNK_MEDIA_TYPE_RAW`, so the
     /// media type alone can't tell us which directory a chunk landed in).
-    fn local_blob_codec(root: &Path, hex: &str) -> Result<u8> {
-        if root.join("blobs/zstd").join(hex).is_file() {
-            Ok(VK_RO_IMG_CODEC_ZSTD)
-        } else if root.join("blobs/sha256").join(hex).is_file() {
-            Ok(VK_RO_IMG_CODEC_RAW)
-        } else {
-            bail!("cached chunk sha256:{hex} missing from {}", root.display())
+    fn local_blob_codec(store: &Store, root: &Path, hex: &str) -> Result<u8> {
+        match store.find_blob(hex) {
+            Some((_, true)) => Ok(VK_RO_IMG_CODEC_ZSTD),
+            Some((_, false)) => Ok(VK_RO_IMG_CODEC_RAW),
+            None => bail!("cached chunk sha256:{hex} missing from {}", root.display()),
         }
     }
 
@@ -4659,7 +4657,7 @@ mod local {
             chunks.push(LazyChunk {
                 offset,
                 length: u32::try_from(length).context("chunk length")?,
-                codec: local_blob_codec(root, hex)?,
+                codec: local_blob_codec(&store, root, hex)?,
                 digest: digest_bytes(&layer.digest)?,
             });
         }
@@ -5250,11 +5248,27 @@ mod local {
         /// `local_blob_codec`) — decompresses back to the matching slice of the source data.
         #[test]
         fn lazy_manifest_describes_exactly_what_an_eager_pull_would_reassemble() {
-            let dir =
-                crate::testtmp::root().join(format!("vk-lazy-manifest-{}", std::process::id()));
+            for unsharded in [false, true] {
+                lazy_manifest_matches_an_eager_pull(unsharded);
+            }
+        }
+
+        /// [`lazy_manifest_describes_exactly_what_an_eager_pull_would_reassemble`] over a
+        /// sharded store, or over one a `vk` from before shards made when `unsharded`.
+        fn lazy_manifest_matches_an_eager_pull(unsharded: bool) {
+            let dir = crate::testtmp::root().join(format!(
+                "vk-lazy-manifest-{unsharded}-{}",
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let root = dir.join("store");
+            if unsharded {
+                // What a store from before shards has: its directories, and no layout file.
+                for sub in ["blobs/sha256", "blobs/zstd", "uploads/owners", "repos"] {
+                    std::fs::create_dir_all(root.join(sub)).unwrap();
+                }
+            }
             let mib = 1 << 20;
             let data = filler(10 * mib, 0xa5a5);
             let ext4 = dir.join("runner.ext4");
@@ -5325,8 +5339,12 @@ mod local {
                 } else {
                     "blobs/sha256"
                 };
-                let stored = std::fs::read(root.join(sub).join(&hex))
-                    .unwrap_or_else(|e| panic!("chunk {hex} in {sub}: {e}"));
+                let path = match unsharded {
+                    true => root.join(sub).join(&hex),
+                    false => vk_registry::shard_path(&root.join(sub), &hex),
+                };
+                let stored =
+                    std::fs::read(&path).unwrap_or_else(|e| panic!("chunk {hex} in {sub}: {e}"));
                 let raw = if codec == VK_RO_IMG_CODEC_ZSTD {
                     zstd::decode_all(&stored[..]).unwrap()
                 } else {
@@ -7431,12 +7449,12 @@ mod tests {
         let bare = |digest: &str| digest.trim_start_matches("sha256:").to_string();
         let kernel_hex = bare(&sha256_hex(b"kernel bytes"));
         for sub in ["blobs/sha256", "blobs/zstd"] {
-            let _ = std::fs::remove_file(store_root.join(sub).join(&kernel_hex));
+            let _ = std::fs::remove_file(stored_blob(&store_root, sub, &kernel_hex));
         }
 
         let present = |hex: &str| {
-            store_root.join("blobs/sha256").join(hex).is_file()
-                || store_root.join("blobs/zstd").join(hex).is_file()
+            stored_blob(&store_root, "blobs/sha256", hex).is_file()
+                || stored_blob(&store_root, "blobs/zstd", hex).is_file()
         };
         assert!(!present(&kernel_hex), "the fixture deleted it");
 
@@ -7783,14 +7801,23 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Where the store at `root` keeps the blob `hex` in its pool `sub`: in its shard, unless
+    /// the store is one from before shards, which has no layout file.
+    fn stored_blob(root: &Path, sub: &str, hex: &str) -> PathBuf {
+        match root.join(".layout").exists() {
+            true => vk_registry::shard_path(&root.join(sub), hex),
+            false => root.join(sub).join(hex),
+        }
+    }
+
     /// Store `body` as `<name>:<tag>` in `root`'s store the way the registry lays a manifest
     /// out, past `Store::put_manifest`'s refusals: what the relay keeps of an upstream's
     /// manifest, or a store written before them. Returns its digest.
     fn plant_manifest(root: &Path, name: &str, tag: &str, body: &[u8]) -> String {
         let digest = sha256_hex(body);
-        let blobs = root.join("blobs/sha256");
-        std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join(&digest[7..]), body).unwrap();
+        let blob = stored_blob(root, "blobs/sha256", &digest[7..]);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(blob, body).unwrap();
         let tags = root.join("repos").join(name).join("tags");
         std::fs::create_dir_all(&tags).unwrap();
         std::fs::write(tags.join(tag), &digest).unwrap();
@@ -8011,11 +8038,9 @@ mod tests {
         let frame = zstd_chunk_frame(&raw).unwrap();
         let frame_digest = sha256_hex(&frame);
         if again {
-            std::fs::write(
-                root.join("blobs/zstd").join(&frame_digest[7..]),
-                zstd_with_size(&frame).unwrap(),
-            )
-            .unwrap();
+            let blob = stored_blob(&root, "blobs/zstd", &frame_digest[7..]);
+            std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+            std::fs::write(blob, zstd_with_size(&frame).unwrap()).unwrap();
         } else {
             assert_eq!(store.put_blob(&frame).unwrap(), frame_digest);
             let (_, compressed) = store.find_blob(&frame_digest[7..]).unwrap();
@@ -8483,13 +8508,16 @@ mod tests {
             // Each chunk as the registry stores it, and the cache directory it belongs in.
             let stored: Vec<(u8, Vec<u8>)> = hexes
                 .iter()
-                .map(|h| match std::fs::read(root.join("blobs/zstd").join(h)) {
-                    Ok(frame) => (VK_RO_IMG_CODEC_ZSTD, frame),
-                    Err(_) => {
-                        let blob = std::fs::read(root.join("blobs/sha256").join(h)).unwrap();
-                        (received_codec(&bundle.chunks[0]), blob)
-                    }
-                })
+                .map(
+                    |h| match std::fs::read(stored_blob(&root, "blobs/zstd", h)) {
+                        Ok(frame) => (VK_RO_IMG_CODEC_ZSTD, frame),
+                        Err(_) => {
+                            let blob =
+                                std::fs::read(stored_blob(&root, "blobs/sha256", h)).unwrap();
+                            (received_codec(&bundle.chunks[0]), blob)
+                        }
+                    },
+                )
                 .collect();
             let frames = stored
                 .iter()
@@ -8678,7 +8706,7 @@ mod tests {
                 // The store keeps an incompressible chunk raw.
                 true => distinct
                     .iter()
-                    .filter(|h| root.join("blobs/zstd").join(h).exists())
+                    .filter(|h| stored_blob(&root, "blobs/zstd", h).exists())
                     .count() as u64,
                 // Every blob is a frame.
                 false => distinct.len() as u64,
