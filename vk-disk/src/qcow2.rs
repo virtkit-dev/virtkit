@@ -17,9 +17,11 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, bail};
+use vk_fs::Dir;
+use vk_ro_img::{ChunkDirs, Chunks};
 
 const MAGIC: u32 = 0x5146_49fb; // "QFI\xfb"
 // Cluster-offset mask (bits 9..55): both L1 and standard-L2 entries store the host offset
@@ -239,7 +241,7 @@ impl Qcow2 {
             // as zero. Treat those ranges as data without reading the chunks. Keep all-zero
             // chunks because detecting them requires decompression; push paths drop their zero
             // buffers anyway.
-            Backing::Lazy(b) => all.extend(b.chunk_extents()),
+            Backing::Lazy(b) => all.extend(b.manifest.chunk_extents()),
         }
         Ok(merge_extents(all))
     }
@@ -331,7 +333,7 @@ fn write_overlay(
                         backing.display()
                     );
                 }
-                ("raw", VkRoImg::open(backing)?.total_size)
+                ("raw", ViewManifest::read(backing)?.total_size)
             }
             ImageKind::Qcow2 => ("qcow2", Qcow2::open(backing)?.virtual_size()),
             ImageKind::Raw => ("raw", f.metadata()?.len()),
@@ -1101,7 +1103,7 @@ impl Qcow2Writer {
 pub fn materialize_lazy_parallel(view: &Path, out: &Path) -> Result<()> {
     let outf = File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let img = VkRoImg::open(view)?;
-    outf.set_len(img.total_size)
+    outf.set_len(img.manifest.total_size)
         .with_context(|| format!("sizing {}", out.display()))?;
     img.materialize_parallel(&mut |off, data| {
         outf.write_all_at(data, off)
@@ -1391,18 +1393,24 @@ fn open_backing(path: &Path) -> Result<Backing> {
 }
 
 /// A parsed `.vk_ro_img` manifest (see [`crate::vk_ro_img::write_vk_ro_img`] for the exact
-/// byte layout — this is the second of two independent readers, alongside
-/// `third_party/libkrun`'s `LazyChunkStorage`, which the guest's virtio-blk uses instead).
-/// This one exists so a stage that never boots (or a diff-push instruction snapshot) can be
-/// exported/diffed straight from the host, without booting a guest just to decompress a
-/// chunk cache this process can read directly, and so the Windows cache sweep knows which
-/// chunks a view reads ([`VkRoImg::digests`]).
-pub struct VkRoImg {
+/// byte layout), which opened nothing of the cache it names: enough for the Windows cache
+/// sweep, which asks only what chunks a view reads ([`Self::digests`]).
+pub struct ViewManifest {
     total_size: u64,
     layout: u8,
     cache_dir: PathBuf,
     chunks: Vec<VkRoChunk>,
-    /// Index into `chunks` of the chunk `last_data` holds — `read_at` is driven by
+}
+
+/// A `.vk_ro_img` view attached to the directory its chunks are in. It is the second of two
+/// readers: the guest's virtio-blk uses `third_party/libkrun`'s `LazyChunkStorage`. This one exists so a stage that never boots (or a
+/// diff-push instruction snapshot) can be exported/diffed straight from the host, without
+/// booting a guest just to decompress a chunk cache this process can read directly.
+pub struct VkRoImg {
+    manifest: ViewManifest,
+    /// In the directory opened when the view was, whatever its path names since.
+    chunks: Chunks,
+    /// Index into the manifest's chunks of the one `last_data` holds — `read_at` is driven by
     /// `Qcow2::read_at`'s cluster-at-a-time loop, so consecutive calls usually land in the
     /// same or the next chunk; without this, a single 16 MiB chunk would be re-decompressed
     /// once per 64 KiB cluster. `None` while `last_data` holds nothing valid.
@@ -1421,15 +1429,15 @@ struct VkRoChunk {
 /// What one chunk takes in a manifest: its offset, length, codec and digest.
 const CHUNK_ENTRY_SIZE: usize = 8 + 4 + 1 + 32;
 
-impl VkRoImg {
-    pub fn open(path: &Path) -> Result<VkRoImg> {
+impl ViewManifest {
+    /// The manifest at `path`.
+    pub fn read(path: &Path) -> Result<ViewManifest> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         Self::parse(&bytes, path)
     }
 
-    /// The view the manifest `bytes`, named `path` in errors, describes. Opens nothing of the
-    /// cache it names.
-    pub fn parse(bytes: &[u8], path: &Path) -> Result<VkRoImg> {
+    /// The manifest `bytes`, named `path` in errors.
+    pub fn parse(bytes: &[u8], path: &Path) -> Result<ViewManifest> {
         let mut p = 0usize;
         let mut take = |n: usize| -> Result<&[u8]> {
             let end = p
@@ -1510,14 +1518,17 @@ impl VkRoImg {
                 path.display()
             );
         }
-        Ok(VkRoImg {
+        Ok(ViewManifest {
             total_size,
             layout,
             cache_dir,
             chunks,
-            last: None,
-            last_data: Vec::new(),
         })
+    }
+
+    /// The path of the cache directory the view was made over.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     /// The digests of the chunks this view reads, in offset order.
@@ -1534,66 +1545,34 @@ impl VkRoImg {
             .map(|c| (c.offset, u64::from(c.length)))
             .collect()
     }
+}
 
-    /// Where `chunk` is. Under a store root, in the shard directory named by the digest's
-    /// first two hex digits when `sharded`, else directly in its codec directory, as in a
-    /// store from before shards; a legacy cache is never sharded.
-    fn chunk_path(&self, chunk: &VkRoChunk, sharded: bool) -> PathBuf {
-        use std::os::unix::ffi::OsStrExt;
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut hex = [[0u8; 2]; 32];
-        for (pair, b) in hex.iter_mut().zip(chunk.digest) {
-            *pair = [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0xf)]];
-        }
-        let hex = hex.as_flattened();
-        let sub = if chunk.codec == crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD {
-            "blobs/zstd"
-        } else {
-            "blobs/sha256"
-        };
-        let mut path = PathBuf::with_capacity(
-            self.cache_dir.as_os_str().len() + "/blobs/sha256/00/".len() + hex.len(),
-        );
-        path.push(&self.cache_dir);
-        if self.layout == crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT {
-            path.push(sub);
-            if sharded {
-                path.push(OsStr::from_bytes(&hex[..2]));
-            }
-        }
-        path.push(OsStr::from_bytes(hex));
-        path
+impl VkRoImg {
+    /// The view at `path`, attached to the directory its manifest names, opened now.
+    pub fn open(path: &Path) -> Result<VkRoImg> {
+        let manifest = ViewManifest::read(path)?;
+        let dir = ChunkDirs::default()
+            .open(path, &manifest.cache_dir)
+            .with_context(|| format!("attaching {}", path.display()))?;
+        Ok(Self::attach(manifest, dir))
     }
 
-    /// Open `chunk`: in its shard, else at its unsharded name. Sharding a store moves a
-    /// file from the second name to the first, maybe between the two looks, so a miss at
-    /// both looks in the shard again.
-    fn open_chunk(&self, chunk: &VkRoChunk) -> (PathBuf, std::io::Result<File>) {
-        let tries: &[bool] = match self.layout {
-            crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT => &[true, false, true],
-            _ => &[false],
-        };
-        let mut missed = None;
-        for &sharded in tries {
-            let path = self.chunk_path(chunk, sharded);
-            match File::open(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    #[cfg(test)]
-                    tests::after_miss(&path);
-                    missed = Some((path, Err(e)));
-                }
-                r => return (path, r),
-            }
+    /// The view `manifest` describes, its chunks read from `dir`.
+    fn attach(manifest: ViewManifest, dir: Arc<Dir>) -> VkRoImg {
+        VkRoImg {
+            chunks: Chunks::new(dir, manifest.layout),
+            manifest,
+            last: None,
+            last_data: Vec::new(),
         }
-        missed.expect("at least one look")
     }
 
     /// Read chunk `idx` from the cache directory into `buf` and check its length.
     /// Decode zstd and read raw chunks as stored. Concurrent callers supply their
     /// own buffers, which are reused when large enough.
     fn load_chunk(&self, idx: usize, buf: &mut Vec<u8>) -> Result<()> {
-        let chunk = &self.chunks[idx];
-        let (path, file) = self.open_chunk(chunk);
+        let chunk = &self.manifest.chunks[idx];
+        let (path, file) = self.chunks.open(chunk.codec, &chunk.digest);
         let reading = || format!("reading chunk {}", path.display());
         let file = file.with_context(reading)?;
         let zstd = chunk.codec == crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD;
@@ -1662,7 +1641,7 @@ impl VkRoImg {
         const BLOCK: usize = 64 << 10;
         let next = AtomicUsize::new(0);
         let decode_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
-        let workers = crate::vk_ro_img::chunk_workers(self.chunks.len());
+        let workers = crate::vk_ro_img::chunk_workers(self.manifest.chunks.len());
         // Bounded: at most the channel's `workers` queued plus one blocked mid-`send` in
         // each decoder, so roughly twice that many buffers are in flight. The writer returns
         // buffers for reuse, with at most `ChunkBuffers::MAX_IDLE_BYTES` idle.
@@ -1677,14 +1656,15 @@ impl VkRoImg {
                 s.spawn(move || {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= self.chunks.len() {
+                        if i >= self.manifest.chunks.len() {
                             break;
                         }
-                        let mut data = buffers.take(chunk_buffer_size(self.chunks[i].length));
+                        let mut data =
+                            buffers.take(chunk_buffer_size(self.manifest.chunks[i].length));
                         match self.load_chunk(i, &mut data) {
                             // A closed channel means the writer gave up: stop too.
                             Ok(()) => {
-                                if tx.send((self.chunks[i].offset, data)).is_err() {
+                                if tx.send((self.manifest.chunks[i].offset, data)).is_err() {
                                     break;
                                 }
                             }
@@ -1694,7 +1674,7 @@ impl VkRoImg {
                                     *slot = Some(e);
                                 }
                                 // stop the other decoders from starting new chunks.
-                                next.store(self.chunks.len(), Ordering::Relaxed);
+                                next.store(self.manifest.chunks.len(), Ordering::Relaxed);
                                 break;
                             }
                         }
@@ -1747,7 +1727,8 @@ impl VkRoImg {
     /// chunk covering `pos`, or (if `pos` falls in a gap) the next chunk after the gap, or
     /// `chunks.len()` if `pos` is at or past the last chunk's end (a trailing gap to EOF).
     fn chunk_at(&self, pos: u64) -> usize {
-        self.chunks
+        self.manifest
+            .chunks
             .partition_point(|c| c.offset + c.length as u64 <= pos)
     }
 
@@ -1757,26 +1738,28 @@ impl VkRoImg {
             .context("read offset overflow")?;
         let mut pos = offset;
         while pos < end {
-            if pos >= self.total_size {
+            if pos >= self.manifest.total_size {
                 dst[(pos - offset) as usize..].fill(0);
                 break;
             }
             let idx = self.chunk_at(pos);
-            let in_gap = idx >= self.chunks.len() || self.chunks[idx].offset > pos;
+            let in_gap =
+                idx >= self.manifest.chunks.len() || self.manifest.chunks[idx].offset > pos;
             let copy_end = if in_gap {
                 // A gap (dropped by a diff push because it went back to zero) reads as
                 // zero, up to wherever the next chunk starts (or EOF).
                 let gap_end = self
+                    .manifest
                     .chunks
                     .get(idx)
                     .map(|c| c.offset)
-                    .unwrap_or(self.total_size)
+                    .unwrap_or(self.manifest.total_size)
                     .min(end);
                 dst[(pos - offset) as usize..(gap_end - offset) as usize].fill(0);
                 gap_end
             } else {
                 let (chunk_offset, chunk_length) = {
-                    let c = &self.chunks[idx];
+                    let c = &self.manifest.chunks[idx];
                     (c.offset, c.length as u64)
                 };
                 let chunk_end = chunk_offset + chunk_length;
@@ -1985,75 +1968,160 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    /// What [`after_miss`] runs.
-    type Hook = Box<dyn FnMut(&Path)>;
-
-    thread_local! {
-        /// What [`after_miss`] runs on this thread.
-        static AFTER_MISS: std::cell::RefCell<Option<Hook>> =
-            const { std::cell::RefCell::new(None) };
+    /// A view at `dir/<name>.vk_ro_img` of raw `chunks`, 64 KiB each one after the other, under
+    /// the store root `cache`, each chunk in its shard or not as `sharded` says; and the
+    /// digests, the first two hex digits of each `ab`.
+    fn store_view(
+        dir: &Path,
+        name: &str,
+        cache: &Path,
+        chunks: &[&[u8]],
+        sharded: bool,
+    ) -> (PathBuf, Vec<[u8; 32]>) {
+        let pool = cache.join("blobs/sha256");
+        let mut entries = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut digest = fake_digest(i as u8);
+            digest[0] = 0xab;
+            let at = match sharded {
+                true => pool.join("ab"),
+                false => pool.clone(),
+            };
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join(digest_hex(&digest)), chunk).unwrap();
+            entries.push(crate::vk_ro_img::LazyChunk {
+                offset: (i << 16) as u64,
+                length: chunk.len() as u32,
+                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
+                digest,
+            });
+        }
+        let view = dir.join(format!("{name}.vk_ro_img"));
+        crate::vk_ro_img::write_vk_ro_img(
+            &view,
+            (chunks.len() << 16) as u64,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT,
+            cache,
+            &entries,
+        )
+        .unwrap();
+        (view, entries.iter().map(|e| e.digest).collect())
     }
 
-    /// Called by [`VkRoImg::open_chunk`] each time a look finds no file at `path`.
-    pub(super) fn after_miss(path: &Path) {
-        AFTER_MISS.with(|h| {
-            if let Some(f) = h.borrow_mut().as_mut() {
-                f(path);
-            }
-        });
+    /// The view at `path`, attached to the directory it names, which runs `hooks`.
+    fn open_hooked(path: &Path, hooks: vk_fs::Hooks) -> VkRoImg {
+        let manifest = ViewManifest::read(path).unwrap();
+        let dir = Dir::open(&manifest.cache_dir).unwrap().with_hooks(hooks);
+        VkRoImg::attach(manifest, Arc::new(dir))
     }
 
     /// A chunk moved into its shard while a read looks for it, as sharding the store does,
     /// after the look in the shard and before the look at its unsharded name, is found by
-    /// the look in the shard after that.
+    /// the look in the shard after that: whether the chunk is moved, or its whole codec
+    /// directory exchanged for a sharded one, as `migrate-layout` does.
     #[test]
     fn a_chunk_sharded_between_two_looks_is_found() {
-        let dir = crate::testtmp::Scratch::dir(format!("vk-ro-img-moved-{}", std::process::id()));
-        let chunk: Vec<u8> = (0..1200u32).map(|i| (i % 241) as u8).collect();
-        let mut digest = fake_digest(5);
-        digest[0] = 0xab;
-        let hex = digest_hex(&digest);
-        let pool = dir.join("blobs/sha256");
-        std::fs::create_dir_all(&pool).unwrap();
-        std::fs::write(pool.join(&hex), &chunk).unwrap();
-        let manifest = dir.join("moved.vk_ro_img");
-        crate::vk_ro_img::write_vk_ro_img(
-            &manifest,
-            chunk.len() as u64,
-            crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT,
-            &dir,
-            &[crate::vk_ro_img::LazyChunk {
-                offset: 0,
-                length: chunk.len() as u32,
-                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
-                digest,
-            }],
-        )
-        .unwrap();
-        let view = VkRoImg::open(&manifest).unwrap();
-        let (unsharded, shard) = (pool.join(&hex), pool.join(&hex[..2]));
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let log = std::rc::Rc::clone(&seen);
-        let moved = shard.join(&hex);
-        AFTER_MISS.with(|h| {
-            *h.borrow_mut() = Some(Box::new(move |missed: &Path| {
-                if log.borrow().is_empty() {
-                    std::fs::create_dir(&shard).unwrap();
-                    std::fs::rename(&unsharded, &moved).unwrap();
+        for exchanged in [false, true] {
+            let dir = crate::testtmp::Scratch::dir(format!("vk-ro-img-sharded-{exchanged}"));
+            let chunk: Vec<u8> = (0..1200u32).map(|i| (i % 241) as u8).collect();
+            let (view, digests) = store_view(&dir, "moved", &dir, &[&chunk], false);
+            let hex = digest_hex(&digests[0]);
+            let blobs = Dir::open(&dir.join("blobs")).unwrap();
+            let hooks = vk_fs::Hooks::new();
+            hooks.once(::vk_ro_img::hook::MISSED, move || {
+                let (from, to) = (blobs.at("sha256").join(&hex), Path::new("ab").join(&hex));
+                if !exchanged {
+                    blobs.dir_or_create("sha256/ab".as_ref(), 0o777)?;
+                    return from.rename(&blobs.at("sha256").join(to));
                 }
-                log.borrow_mut().push(missed.to_path_buf());
-            }));
-        });
-        let mut got = Vec::new();
-        let loaded = view.load_chunk(0, &mut got);
-        AFTER_MISS.with(|h| *h.borrow_mut() = None);
-        loaded.unwrap();
-        assert!(got == chunk);
-        assert_eq!(
-            *seen.borrow(),
-            [pool.join("ab").join(&hex), pool.join(&hex)],
-            "missed in the shard, then at the unsharded name"
+                blobs.dir_or_create("sharded/ab".as_ref(), 0o777)?;
+                from.rename(&blobs.at("sharded").join(to))?;
+                blobs.at("sharded").exchange(&blobs.at("sha256"))
+            });
+            let mut got = Vec::new();
+            let view = open_hooked(&view, hooks);
+            view.load_chunk(0, &mut got).unwrap();
+            assert!(got == chunk);
+            assert!(
+                !dir.join("blobs/sha256")
+                    .join(digest_hex(&digests[0]))
+                    .exists()
+            );
+        }
+    }
+
+    /// An image whose first bytes cannot be read may have a backing; one too short for a magic
+    /// has none.
+    #[test]
+    fn an_unreadable_image_is_not_the_end_of_a_chain() {
+        let dir = crate::testtmp::Scratch::dir("vk-qcow2-unreadable");
+        // A directory opens as a file does, and fails each read.
+        assert!(backing_name(&dir).is_err());
+        let short = dir.join("short.img");
+        std::fs::write(&short, b"QFI").unwrap();
+        assert_eq!(backing_name(&short).unwrap(), None);
+    }
+
+    /// Neither reader checks a chunk's digest, so the bytes a chain reads have to come from the
+    /// cache directory it was opened over: one put in its place under the same path, holding
+    /// other bytes of the same length under the same names, is never read.
+    #[test]
+    fn a_chain_reads_the_cache_directory_it_was_opened_over() {
+        let dir = crate::testtmp::Scratch::dir("vk-ro-img-replaced");
+        let cache = dir.join("cache");
+        let (one, two) = (vec![1u8; 1 << 16], vec![2u8; 1 << 16]);
+        let (view, digests) = store_view(&dir, "base", &cache, &[&one, &two], true);
+        let (lower, upper) = (dir.join("lower.qcow2"), dir.join("upper.qcow2"));
+        create_overlay(&lower, &view).unwrap();
+        create_overlay(&upper, &lower).unwrap();
+        let mut chain = Qcow2::open(&upper).unwrap();
+        let mut got = vec![0u8; 1 << 16];
+        chain.read_at(0, &mut got).unwrap();
+        assert!(got == one);
+
+        std::fs::rename(&cache, dir.join("away")).unwrap();
+        let shard = cache.join("blobs/sha256/ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        for digest in &digests {
+            std::fs::write(shard.join(digest_hex(digest)), vec![9u8; 1 << 16]).unwrap();
+        }
+        // The second chunk was not loaded yet.
+        chain.read_at(1 << 16, &mut got).unwrap();
+        assert!(got == two);
+        chain.read_at(0, &mut got).unwrap();
+        assert!(got == one);
+    }
+
+    /// The chunk at its unsharded name is not read in place of one behind a symlink.
+    #[test]
+    fn a_shard_that_is_a_symlink_is_no_miss() {
+        let dir = crate::testtmp::Scratch::dir("vk-ro-img-linked");
+        let (view, digests) = store_view(&dir, "linked", &dir, &[&[7u8; 100]], false);
+        let outside = dir.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join(digest_hex(&digests[0])), [8u8; 100]).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("blobs/sha256/ab")).unwrap();
+        let view = VkRoImg::open(&view).unwrap();
+        let err = view.load_chunk(0, &mut Vec::new()).unwrap_err();
+        let io = err.downcast_ref::<std::io::Error>().expect("an I/O error");
+        assert!(vk_fs::is_refused_link(io), "{err:#}");
+    }
+
+    #[test]
+    fn a_view_over_a_missing_cache_is_refused_when_opened() {
+        let dir = crate::testtmp::Scratch::dir("vk-ro-img-gone");
+        let (view, _) = store_view(&dir, "gone", &dir.join("cache"), &[&[7u8; 100]], false);
+        std::fs::remove_dir_all(dir.join("cache")).unwrap();
+        let Err(err) = VkRoImg::open(&view) else {
+            panic!("a view over no cache opened");
+        };
+        assert!(
+            format!("{err:#}").contains("opening the chunk cache"),
+            "{err:#}"
         );
+        // What only reads the manifest needs no cache.
+        assert_eq!(ViewManifest::read(&view).unwrap().digests().count(), 1);
+        create_overlay(&dir.join("over.qcow2"), &view).unwrap();
     }
 
     /// A look that fails other than by finding nothing fails the read: the chunk at its
@@ -3088,7 +3156,7 @@ mod tests {
         .unwrap();
 
         let mut img = VkRoImg::open(&manifest).unwrap();
-        assert_eq!(img.total_size, total_size);
+        assert_eq!(img.manifest.total_size, total_size);
         let mut got = vec![0xFFu8; total_size as usize];
         img.read_at(0, &mut got).unwrap();
 
@@ -3361,7 +3429,7 @@ mod tests {
             write_chunked_view(&dir, crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT, &chunks, 0);
         let mut img = VkRoImg::open(&manifest).unwrap();
         let read = |img: &mut VkRoImg, idx: usize| {
-            let c = &img.chunks[idx];
+            let c = &img.manifest.chunks[idx];
             let (off, len) = (c.offset as usize, c.length as usize);
             let mut got = vec![0xEEu8; len];
             img.read_at(off as u64, &mut got)
@@ -3561,7 +3629,7 @@ mod tests {
         )
         .unwrap();
         match open_backing(&manifest).unwrap() {
-            Backing::Lazy(img) => assert_eq!(img.total_size, 100),
+            Backing::Lazy(img) => assert_eq!(img.manifest.total_size, 100),
             _ => panic!("expected Backing::Lazy for a .vk_ro_img manifest"),
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -3868,8 +3936,7 @@ mod tests {
     /// the count would ask for.
     #[test]
     fn a_chunk_count_past_the_manifests_end_is_refused() {
-        let dir = crate::testtmp::Scratch::dir("vk-ro-img-count");
-        let manifest = dir.join("base.vk_ro_img");
+        let layout = crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT;
         let chunk = crate::vk_ro_img::LazyChunk {
             offset: 0,
             length: 1,
@@ -3878,38 +3945,17 @@ mod tests {
         };
         // Longer than the entry of a chunk, which it is not to be counted as.
         let cache = PathBuf::from(format!("/{}", "c".repeat(CHUNK_ENTRY_SIZE)));
-        crate::vk_ro_img::write_vk_ro_img(
-            &manifest,
-            1 << 20,
-            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT,
-            &cache,
-            &[chunk],
-        )
-        .unwrap();
-        let good = std::fs::read(&manifest).unwrap();
+        let good = crate::vk_ro_img::vk_ro_img(1 << 20, layout, &cache, &[chunk]).unwrap();
         let count = good.len() - CHUNK_ENTRY_SIZE - 8;
         for (n, whole) in [(1, true), (2, false), (1 << 40, false), (u64::MAX, false)] {
             let mut bytes = good.clone();
             bytes[count..count + 8].copy_from_slice(&u64::to_le_bytes(n));
-            std::fs::write(&manifest, &bytes).unwrap();
-            let parsed = VkRoImg::open(&manifest);
+            let parsed = ViewManifest::parse(&bytes, Path::new("view"));
             assert_eq!(parsed.is_ok(), whole, "{n}");
             if let Err(e) = parsed {
                 assert!(format!("{e:#}").contains(&format!("{n} chunks")), "{e:#}");
             }
         }
-    }
-
-    /// An image whose first bytes cannot be read may have a backing; one too short for a magic
-    /// has none.
-    #[test]
-    fn an_unreadable_image_is_not_the_end_of_a_chain() {
-        let dir = crate::testtmp::Scratch::dir("vk-qcow2-unreadable");
-        // A directory opens as a file does, and fails each read.
-        assert!(backing_name(&dir).is_err());
-        let short = dir.join("short.img");
-        std::fs::write(&short, b"QFI").unwrap();
-        assert_eq!(backing_name(&short).unwrap(), None);
     }
 
     /// `vk run --state-dir ./rel` hands the overlay a cwd-relative backing, which a reader

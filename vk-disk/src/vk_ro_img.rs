@@ -15,27 +15,16 @@ pub const CDC_MAX: usize = 16 << 20;
 // `.vk_ro_img` writer: a lazy, chunk-decompressing view of a cached image, restored instead
 // of a fully reassembled ext4 when the executor's backend supports it (libkrun, via
 // `LazyChunkStorage` in `third_party/libkrun`'s virtio-blk device — see its module doc for
-// the exact byte layout, which this mirrors independently; there is no crate shared between
-// the two workspaces, so a format change here must be mirrored there and vice versa).
+// the exact byte layout, which this mirrors independently: only the constants and the lookup
+// of a chunk are shared, in the `vk-ro-img` crate, so a format change here must be mirrored
+// there and vice versa).
 // The registry writes these manifests; `qcow2` reads them when a `.vk_ro_img` shows up as a
 // backing file during export/diff-push.
-pub const VK_RO_IMG_MAGIC: &[u8; 8] = b"VKROIMG1";
-/// The file extension a manifest must carry, without the leading dot. Part of the same
-/// cross-workspace contract as the byte layout above, and just as load-bearing: libkrun's
-/// `LazyAwareOpenGate` resolves a manifest backing file by this extension alone (never by
-/// sniffing its magic, so a guest-writable image can't be promoted into one).
-pub const VK_RO_IMG_EXT: &str = "vk_ro_img";
-pub const VK_RO_IMG_CODEC_ZSTD: u8 = 0;
-pub const VK_RO_IMG_CODEC_RAW: u8 = 1;
-/// Legacy flat layout. New lazy views use the store-root layout.
-pub const VK_RO_IMG_LAYOUT_FLAT: u8 = 0;
-/// Chunks under a store root, in `blobs/zstd/` or `blobs/sha256/` by codec: in the shard
-/// directory named by the digest's first two hex digits (`<hh>/<hex>`), or directly in the
-/// codec directory in a store from before shards. A reader looks in the shard, then at the
-/// unsharded name, then in the shard again, for a store sharded while it reads. Readers up
-/// to virtkit 0.141.x know only the unsharded name: the manifest is the same, but they find
-/// no chunk of a sharded store.
-pub const VK_RO_IMG_LAYOUT_STORE_ROOT: u8 = 1;
+pub use ::vk_ro_img::{
+    CODEC_RAW as VK_RO_IMG_CODEC_RAW, CODEC_ZSTD as VK_RO_IMG_CODEC_ZSTD, EXT as VK_RO_IMG_EXT,
+    LAYOUT_FLAT as VK_RO_IMG_LAYOUT_FLAT, LAYOUT_STORE_ROOT as VK_RO_IMG_LAYOUT_STORE_ROOT,
+    MAGIC as VK_RO_IMG_MAGIC,
+};
 
 /// One chunk's placement + where to find it, as written into a `.vk_ro_img` manifest.
 pub struct LazyChunk {

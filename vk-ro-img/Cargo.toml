@@ -1,0 +1,21 @@
+[package]
+name = "vk-ro-img"
+description = "Where the chunks of a .vk_ro_img lazy image view are, below a held cache directory"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+# Shared with third_party/libkrun, a workspace of its own whose lockfile locks what this one
+# needs too: nothing but vk-fs.
+[dependencies]
+vk-fs = { path = "../vk-fs" }
+
+[features]
+# The point at which a test's hooks, carried by the cache directory, act between two looks.
+test-util = ["vk-fs/test-util"]
+
+[dev-dependencies]
+vk-fs = { path = "../vk-fs", features = ["test-util"] }
+vk-testtmp = { path = "../vk-testtmp" }

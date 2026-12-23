@@ -17,6 +17,7 @@ members = [
     "vk-guest",
     "vk-agent",
     "vk-fs",
+    "vk-ro-img",
     "vk-registry",
     "vk-hub-proto",
     "vk-peer",

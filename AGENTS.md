@@ -32,7 +32,7 @@ The same codebase powers local compose-service VMs and a GitLab custom executor.
 
 ## Architecture
 
-The edition 2024 workspace in `Cargo.toml` has 31 members, including the benchmark crate.
+The edition 2024 workspace in `Cargo.toml` has 32 members, including the benchmark crate.
 
 - **`vk-core/`** — the shared host↔guest library: the wire protocol (`messages`,
   `framing`, `addr`, `net`, `status`, `fleetctl`), the formats both sides speak (`atop`,
@@ -110,6 +110,10 @@ The edition 2024 workspace in `Cargo.toml` has 31 members, including the benchma
   leads nowhere, a directory resolved once and worked through its descriptor, and a name
   acted on only where it cannot have become another user's. A leaf with no dependencies but
   `libc` and `anyhow`, so every crate here can use it — `vk-runnerctl` included.
+- **`vk-ro-img/`** — what the host's and the guest's readers of a `.vk_ro_img` lazy view share:
+  the constants of the manifest format, the lookup of a chunk below a held cache directory,
+  and the directories held for the views of a boot. On `vk-fs` alone, as the vendored libkrun
+  depends on it by path.
 - **`vk-hub-proto/`** — what `vk` tells other programs on its host, such as `vk-hub`:
   the list of the host's VMs `vk workloads` prints; and what `vk node` and `vk-hub` exchange
   in fleet mode: enrollment, the session's messages, protocol version negotiation, and the

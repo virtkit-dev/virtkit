@@ -1814,7 +1814,7 @@ fn read_chunks(kind: &Dir, live: &mut std::collections::HashSet<String>) -> Resu
             Err(e) if gone(&e) => continue,
             Err(e) => return Err(e).with_context(|| format!("reading {view}")),
         };
-        let view = crate::qcow2::VkRoImg::parse(&bytes, Path::new(&view.to_string()))?;
+        let view = crate::qcow2::ViewManifest::parse(&bytes, Path::new(&view.to_string()))?;
         live.extend(view.digests().map(|d| crate::build::hex(d)));
     }
     Ok(())
@@ -2115,7 +2115,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let view = crate::qcow2::VkRoImg::open(&pulled.join(PULLED_DISK)).unwrap();
+        let view = crate::qcow2::ViewManifest::read(&pulled.join(PULLED_DISK)).unwrap();
         assert_eq!(
             view.digests().collect::<Vec<_>>(),
             [&[0x07; 32], &[0x0a; 32], &[0x0e; 32]]

@@ -19,8 +19,11 @@ tar.workspace = true
 vk-core = { path = "../vk-core" }
 # qcow2 decodes `.vk_ro_img` chunks through the store's zstd context pool.
 vk-registry = { path = "../vk-registry" }
+vk-fs = { path = "../vk-fs" }
+vk-ro-img = { path = "../vk-ro-img" }
 
 [dev-dependencies]
-vk-fs = { path = "../vk-fs" }
+vk-fs = { path = "../vk-fs", features = ["test-util"] }
+vk-ro-img = { path = "../vk-ro-img", features = ["test-util"] }
 vk-testtmp = { path = "../vk-testtmp" }
 zstd.workspace = true
