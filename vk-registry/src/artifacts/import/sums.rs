@@ -11,8 +11,9 @@ use anyhow::Result;
 use super::{Class, Line, PKind, Run, View, Walked};
 use crate::digest_hex;
 
-/// The largest checksum file read; a larger one is unrecognized.
-const MAX_SUMS: u64 = 1 << 20;
+/// The largest checksum file read; a larger one is unrecognized. A file up to this size always
+/// keeps its chunks, which are read here directly: it is given no fold.
+pub(in crate::artifacts) const MAX_SUMS: u64 = 1 << 20;
 
 /// Limit both file count and bytes. Each checksum file is read once per run, but
 /// every round under the directory lock resolves its paths again.

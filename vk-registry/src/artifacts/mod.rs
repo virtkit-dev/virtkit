@@ -20,6 +20,7 @@ pub(crate) mod durable;
 mod edit;
 pub mod exports;
 pub mod files;
+pub mod folds;
 mod handles;
 pub mod handoffs;
 pub(crate) mod import;

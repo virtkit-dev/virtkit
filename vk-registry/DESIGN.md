@@ -1358,6 +1358,21 @@ returning. At startup the registry syncs the store root and every ancestor it ca
 Acknowledged writes survive power loss. A crash before the tag rename leaves unreferenced
 objects for gc to collect after the grace window.
 
+While a file's fold is made, replaced or removed, what the file is made of and all that is
+stored for it are leased. The tag itself changes under `.gc.lock`, then the store lock shared, so
+no fold changes while a gc runs; a change that meets a gc is refused, or waits, and can be tried
+again.
+
+A fold is tagged only once it covers the file exactly, each of its blobs is stored, of the length
+it says and synced, each recipe blob matches its span's leaves, and its own objects read back
+from the store. The tag is then renamed into place and its directory synced. That the fold
+rebuilds the file is for whoever publishes it to check first. Removing a fold first reads every
+chunk of the file back, checks its digest and syncs it, then removes the tag and syncs its
+directory. At any crash the file is whole as chunks or as its tagged fold.
+
+A file of 1 MiB or less is given no fold: it may be a checksum file, whose chunks imports read
+directly.
+
 During [hand-over](../docs/registry-hub.md), the old process continues serving reads and
 returns 503 with `Retry-After: 1` for new artifact writes. Hand-over fails if active writes
 do not finish within 30 seconds.

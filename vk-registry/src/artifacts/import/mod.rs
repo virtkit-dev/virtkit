@@ -25,7 +25,7 @@ use vk_hub_proto::token::CiClaims;
 mod identity;
 pub(crate) mod ingest;
 pub(crate) mod source;
-mod sums;
+pub(super) mod sums;
 
 pub(crate) use identity::{Identity, MAX_IDENTITY, parse as parse_identity};
 pub(crate) use ingest::{Control, Stop};
