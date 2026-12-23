@@ -42,7 +42,10 @@ pub fn snapshot_vm(
 ) -> Result<()> {
     let work = control.parent().context("the VM's run directory")?;
     if crate::diskagent::addr_if_any(work).is_some() {
-        bail!("the VM runs Linux with vk-agent: it cannot be snapshotted yet");
+        bail!(
+            "the VM runs Linux with vk-agent, whose memory cannot be saved: `--offline` stops it \
+             and saves its disks"
+        );
     }
     let disks: Vec<PathBuf> = (0..)
         .map(|i| work.join(format!("disk{i}.qcow2")))
@@ -58,6 +61,7 @@ pub fn snapshot_vm(
         bail!("the VM's disks are not in {}", work.display());
     }
     let vars = Some(work.join(crate::uefi::UEFI_VARS)).filter(|p| p.is_file());
+    let _lock = lock(work)?;
     create_private_dir(out)?;
     let result = save(
         control,
@@ -88,18 +92,7 @@ fn save(
     let manifest_tmp = manifest.with_extension("tmp");
     let prepare = || -> Result<()> {
         let out = std::fs::canonicalize(out)?;
-        // Linked first: an `out` on another filesystem fails before the VM is touched.
-        let mut names = Vec::new();
-        for (i, disk) in disks.iter().enumerate() {
-            let name = format!("disk{i}.qcow2");
-            std::fs::hard_link(disk, out.join(&name)).with_context(|| {
-                format!(
-                    "linking {} into the snapshot (it must be on the run's filesystem)",
-                    disk.display()
-                )
-            })?;
-            names.push(name);
-        }
+        let names = link_disks(disks, &out)?;
         // Keep the UEFI variable store with the disks: the snapshot's memory holds what the
         // guest read from it. A TPM's state is in the snapshot's own state.
         if let Some(vars) = vars {
@@ -179,9 +172,32 @@ fn save(
         .with_context(|| format!("writing {}", manifest.display()))
 }
 
+/// Keep other snapshots of the VM run in `work` out, while the returned file is held.
+pub fn lock(work: &Path) -> Result<std::fs::File> {
+    crate::run::lock_beside(&work.join(".virtkit-snapshot"), |_| {
+        anyhow::anyhow!("another snapshot of this VM is being taken")
+    })
+}
+
+/// Link the overlays `disks` of a running VM into `out`; return their names there. Done before
+/// anything else: an `out` on another filesystem fails before the VM is touched.
+pub fn link_disks(disks: &[PathBuf], out: &Path) -> Result<Vec<String>> {
+    let link = |(i, disk): (usize, &PathBuf)| {
+        let name = format!("disk{i}.qcow2");
+        std::fs::hard_link(disk, out.join(&name)).with_context(|| {
+            format!(
+                "linking {} into the snapshot (it must be on the run's filesystem)",
+                disk.display()
+            )
+        })?;
+        Ok(name)
+    };
+    disks.iter().enumerate().map(link).collect()
+}
+
 /// Create the new directory `dir`, and its missing parents, readable by its owner only: a
 /// snapshot holds the guest's RAM. An existing `dir` is refused.
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub fn create_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {

@@ -1615,6 +1615,7 @@ pub async fn run(
     )?;
     let usb = usb_devices(&bundle.manifest, &args.usb)?;
     record_tap(work, args.tap.as_ref())?;
+    crate::capture::clear(work)?;
     // A snapshot's memory goes with its disks, variable store and TPM state as they were:
     // never with a previous run's.
     let MachineFiles {
@@ -1780,12 +1781,14 @@ pub async fn run(
         stale_recipe: None,
         services: Vec::new(),
         guest_agent: Some(work.join(GUEST_AGENT_SOCKET)),
+        bundle: Some(bundle.dir.clone()),
         control: Some(crate::vmm::vm_control_socket(work)),
         created_by: Some(crate::version::own_version()),
     });
 
     let agent = vk_agent.then(|| crate::diskagent::addr(work));
     let result = hold(&mut ch, &console, agent.as_ref(), args).await;
+    let mut ended = None;
     // If vk-agent never answered, skip the shutdown request and end the VM immediately.
     if (result.is_ok() || !vk_agent) && ch.try_wait().ok().flatten().is_none() {
         // Stopped: the power button, then qemu-ga's shutdown; the VM ended ([`force_off`]) once
@@ -1799,19 +1802,44 @@ pub async fn run(
                         "virtkit: guest powered off ({after:.0?} after the power button)"
                     )
                 }
-                None => eprintln!(
-                    "virtkit: guest still up {}s after the power button; ending the VM",
-                    crate::winsvc::STOP_GRACE.as_secs()
-                ),
+                None => {
+                    let why = format!(
+                        "guest still up {}s after the power button",
+                        crate::winsvc::STOP_GRACE.as_secs()
+                    );
+                    eprintln!("virtkit: {why}; ending the VM");
+                    ended = Some(why);
+                }
             },
-            _ = tokio::signal::ctrl_c() => eprintln!("virtkit: Ctrl-C again; ending the VM"),
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("virtkit: Ctrl-C again; ending the VM");
+                ended = Some("Ctrl-C ended the VM".to_string());
+            }
         }
     }
     force_off(&mut ch, work).await;
+    let off = match (&result, ended) {
+        (Err(e), _) => Err(anyhow::anyhow!("{e:#}")),
+        (Ok(()), Some(why)) => Err(anyhow::anyhow!(why)),
+        (Ok(()), None) => powered_off(&mut ch, &console),
+    };
+    crate::capture::answer(work, &bundle, cpus, &mem, off);
     if let Some(child) = switch.take() {
         crate::run::stop_switch(child);
     }
     result
+}
+
+/// Check that the VMM `ch`, which this run did not end, exited as it does when its guest powers
+/// off, and that the host wrote the guest's disks. `console` is the guest's serial log.
+fn powered_off(ch: &mut Child, console: &Path) -> Result<()> {
+    let status = ch.wait().context("waiting for the VMM")?;
+    // First: a disk that failed its last flush fails the exit too.
+    check_disks(console)?;
+    if !status.success() {
+        bail!("the guest did not power off cleanly: the VMM ended with {status}");
+    }
+    Ok(())
 }
 
 /// Whether the VMM `ch` exits by `deadline`. An unreadable status is taken as alive: the

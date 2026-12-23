@@ -1105,7 +1105,7 @@ though within them it can claim protection.
   `policy`, `when` and `fallback_keys` behave as for other caches, and a job may mix both
   kinds. Under gitlab-runner, off the fleet, the same entry is an ordinary cache, so a
   pipeline keeps working there.
-- **Captures.** `vk-agent service commit <service> --as <name>` pushes to
+- **Captures.** `vk-agent snapshot <service> --offline --as <name>` pushes to
   `<prefix>/services/<name>` with the job's token, and `pipeline/<name>` names the `current`
   capture in a later job's images. The disk images design covers capture and publication;
   this step gives them a namespace and a credential.

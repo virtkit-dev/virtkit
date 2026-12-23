@@ -12,6 +12,7 @@
 pub mod atop_attach;
 pub mod autogc;
 pub mod build;
+pub mod capture;
 pub mod check;
 pub mod columns;
 pub mod console;

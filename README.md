@@ -268,7 +268,8 @@ Control, bulk and interrupt transfers are relayed; isochronous ones (audio, vide
 Hubs are refused: pass the devices behind them. A device that is unplugged disappears from
 the guest and is found again when the guest next boots (`vk reboot`), as is one that changes
 identity on reset, such as a device loading firmware. After the run the device stays without
-a host driver until it is plugged in again. A VM with a USB device cannot be snapshotted.
+a host driver until it is plugged in again. A VM with a USB device cannot be snapshotted with
+its memory.
 
 #### Kernel modules
 
@@ -1364,6 +1365,12 @@ services without provisioning (the AD lab in 8 s). Each needs its original addre
 vCPUs and memory. Kerberos may fail until qemu-ga sets the restored guest's clock.
 A snapshot depends on its source bundle and must be written on the run's filesystem.
 
+With `--offline`, `vk snapshot` powers the VM off and saves its disks alone. The bundle boots
+like the one the VM came from, with the disks as the guest left them, on any number of VMs. It
+is the only snapshot of a Linux guest with vk-agent. If the guest does not power off by itself
+or the host failed to write a disk, there is no snapshot. The guest's own identity (host keys,
+machine id) is in every VM started from it. Machines with a TPM are refused.
+
 **Persistent bundles.** With `"persistent": true` in its `vm.json`, a bundle is its machine: a
 run writes the bundle's disks themselves instead of overlays, so they hold what the guest
 wrote and a guest's trims (`fstrim`) give the space back to the host. A run holds each disk
@@ -1466,8 +1473,8 @@ Server stages.
 - `COPY` preserves only the executable bit and skips empty directories. End the destination
   with `/` to copy a file into an existing directory.
 - As with Windows, vk shares the installed base and layers through the build cache registry.
-  `vk build --reinstall` repeats the installation. These guests do not support
-  `vk snapshot`.
+  `vk build --reinstall` repeats the installation. `vk snapshot` saves these guests only
+  with `--offline`.
 
 **Networking.** With `vk run --net` or as a compose service, the guest gets its address
 at every boot, even without DHCP. vk configures the interface after `network.target`.

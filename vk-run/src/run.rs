@@ -3911,6 +3911,7 @@ async fn build_and_boot(
             stale_recipe,
             services: service_entries,
             guest_agent: None,
+            bundle: None,
             control: Some(crate::vmm::vm_control_socket(work)),
             created_by: Some(crate::version::own_version()),
         })
@@ -5234,6 +5235,7 @@ async fn compose_up(
             stale_recipe: None,
             services,
             guest_agent: None,
+            bundle: None,
             control: None,
             created_by: Some(crate::version::own_version()),
         })

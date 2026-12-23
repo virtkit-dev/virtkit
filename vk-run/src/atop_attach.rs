@@ -361,6 +361,7 @@ mod tests {
             stale_recipe: None,
             services: Vec::new(),
             guest_agent: None,
+            bundle: None,
             control: None,
             created_by: None,
         }

@@ -133,7 +133,7 @@ builder node, and trusted through its provenance ([the trust model](trust-model.
 A CI job captures a stopped compose service's disk as a bundle:
 
 ```sh
-vk-agent service commit cypress-runner --as runner    # in the job VM
+vk-agent snapshot cypress-runner --offline --as runner    # in the job VM
 ```
 
 - **Host side.** The request goes over the job's host command channel, so the executor does
@@ -193,7 +193,7 @@ Each phase ships on its own.
 | 0 | Prototype by hand: the oldest ISO to support, medium as virtio-blk, startup and finish-install hooks, install, boot without medium | an old release installs and reboots on its own under vk; the modules it lacks, if any, are known |
 | 1 | vk-agent in disk guests: agent disk, launcher, `"agent"` in `vm.json`, vsock in the UEFI spec, readiness/exec/stop through the agent | `vk run`, `vk exec` and a compose service work on a bundle from phase 0, with reboots |
 | 2 | Capture and publication: stopped-disk capture, diff push with the boot descriptor, atomic tag move | `vk` captures a stopped run into a bundle that boots the same |
-| 3 | Pipeline scope: `vk-agent service commit`, `pipeline/` resolution and refusal of `ci-pipeline/`, the registry's window on `ci-pipeline`, the expiry message; under the hub, the job's token (registry hub step 4c) | two jobs of one pipeline share a capture; a job of another project cannot reach it, with or without the hub, nor, under the hub, one of another pipeline |
+| 3 | Pipeline scope: `vk-agent snapshot --offline`, `pipeline/` resolution and refusal of `ci-pipeline/`, the registry's window on `ci-pipeline`, the expiry message; under the hub, the job's token (registry hub step 4c) | two jobs of one pipeline share a capture; a job of another project cannot reach it, with or without the hub, nor, under the hub, one of another pipeline |
 | 4 | `FROM iso:`: medium, install, success checks, layers through vk-agent, cache keys | the phase 0 image builds from a Dockerfile, cached across hosts |
 | 5 | Measure: capture size and push time after a chatty initialization; boot time of a capture | numbers recorded here; memory snapshots of disk guests only if boot time warrants them |
 
