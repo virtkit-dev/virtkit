@@ -1370,7 +1370,10 @@ lock. They sync each new object before renaming it into place without replacemen
 sync its directory. They sync existing objects again in case a crash interrupted that step.
 Before publishing the record, writers check and touch everything the tree adds so gc gives
 it a fresh grace period. This covers sets and their provenance, files, parts, chunks, links,
-subtrees and shards.
+subtrees and shards. If some chunks of a file are missing, the file is still accepted if it has a
+complete [fold](#publishing-and-removing-a-fold) whose engine this release knows. Writers check that
+the fold's objects and blobs are stored, but do not touch them: gc keeps them as long as the fold's
+tag exists. Without such a fold, the commit is refused, and the error names the first missing chunk.
 
 Writers stage and sync the tag in `uploads/` so a crash leaves no second tag in `tags/`.
 After renaming it, they sync both directories. A retry syncs the existing tag before

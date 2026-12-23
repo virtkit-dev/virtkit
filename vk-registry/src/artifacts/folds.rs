@@ -12,7 +12,7 @@ use super::durable::SyncRun;
 use super::files::MAX_CHUNK;
 use super::import::sums::MAX_SUMS;
 use super::objects::fold::{self, Fold, Span};
-use super::objects::{self, Chunk, FileBody, FileInfo, MAX_OBJECT};
+use super::objects::{self, Chunk, FileBody, FileInfo, MAX_OBJECT, ObjectRef};
 use super::{Artifacts, Reservation, WriteRefused, durable};
 use crate::{GC_LOCK, Hex, Lease, LockGuard, STORE_LOCK, Store, Wait, digest_hex};
 
@@ -181,6 +181,43 @@ impl Store {
         })
     }
 
+    /// Read the fold object `named` and the file object `file`, and check that the fold can replace
+    /// the chunks of the file. Both must match their digests, the fold must be a fold of this
+    /// file, this release must have the engine of the fold, and every blob of the fold must be
+    /// stored. The content of the blobs is not checked. Whoever published the fold checked that the
+    /// blobs rebuild the file.
+    pub(crate) fn check_fold(&self, file: &str, named: &str) -> Result<Held<Fold>> {
+        let StoredFold { fold, objects } = match self.stored_fold(named)? {
+            Ok(fold) => fold,
+            Err(why) => return Ok(Err(why)),
+        };
+        if digest_hex(&fold.file) != Some(file) {
+            return Ok(Err(format!(
+                "the fold is the fold of another file, {}",
+                fold.file
+            )));
+        }
+        if let Some(engine) = fold.unknown_engine() {
+            return Ok(Err(format!(
+                "the fold needs {engine}, which this release does not have"
+            )));
+        }
+        let stored = match self.stored_file(file)? {
+            Ok(stored) => stored,
+            Err(why) => return Ok(Err(why)),
+        };
+        if let Err(e) = fold.check_against(&stored.info, &stored.chunks) {
+            return Ok(Err(format!("{e:#}")));
+        }
+        let objects = stored.objects.iter().chain(&objects).map(String::as_str);
+        // A fold may name a blob many times.
+        let needed: HashSet<&str> = objects.chain(hexes(fold.blobs())).collect();
+        if let Some(hex) = self.first_missing(needed)? {
+            return Ok(Err(not_stored(hex)));
+        }
+        Ok(Ok(fold))
+    }
+
     /// The first blob of `hexes` that is stored in neither form, compressed or uncompressed.
     pub(crate) fn first_missing<'h>(
         &self,
@@ -220,6 +257,31 @@ pub struct FoldChange<'a> {
 }
 
 impl Artifacts {
+    /// The fold of the file object `file`, or `None` if the file has no fold. `Err` says why the
+    /// fold cannot replace the file's chunks ([`Store::check_fold`]).
+    ///
+    /// The caller must hold the store lock shared from before it looks for the chunks, so that no
+    /// gc frees a chunk or a blob of the fold meanwhile. The file can still be unfolded meanwhile.
+    /// Unfolding stores the chunks before it removes the fold. So a caller that gets no usable fold
+    /// must look for the chunks again.
+    pub(crate) fn fold_of(&self, file: &ObjectRef) -> Result<Held<Option<Fold>>> {
+        #[cfg(test)]
+        if let Some(meanwhile) = tests::BEFORE_FOLD.take() {
+            meanwhile();
+        }
+        let tag = self
+            .store
+            .tag_path(&fold::repository(&file.digest)?, CURRENT);
+        let Some(tag) = tag_at(&tag)? else {
+            return Ok(Ok(None));
+        };
+        let Some(named) = fold_named(&tag) else {
+            return Ok(Err("the tag of the fold does not hold a digest".into()));
+        };
+        let file = digest_hex(&file.digest).context("a file's digest")?;
+        Ok(self.store.check_fold(file, named)?.map(Some))
+    }
+
     /// Start changing the fold of the file object `file`. Returns `None` if the file object or one
     /// of its parts is missing or damaged. The chunks of the file may be missing.
     pub fn change_fold(&self, file: &str) -> Result<Option<FoldChange<'_>>> {
@@ -606,6 +668,10 @@ struct Locks<'a> {
     _gc: LockGuard,
 }
 
+fn not_stored(hex: &str) -> String {
+    format!("sha256:{hex}, which the fold needs, is not stored")
+}
+
 /// What the tag at `tag` holds, or `None` if there is no tag there. A tag that is there but cannot
 /// be read is an error.
 fn tag_at(tag: &vk_fs::At<'_>) -> Result<Option<Vec<u8>>> {
@@ -646,10 +712,15 @@ fn hexes_of(objects: &[objects::Object]) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use super::super::dirs::tests::{Durability, age, open, open_at, store_file};
+    use super::super::dirs::MissingObject;
+    use super::super::dirs::tests::{
+        Durability, age, entry, open, open_at, publish, set, store_file,
+    };
     use super::super::durable::log::{self, Event};
+    use super::super::objects::Retention;
     use super::super::objects::fold::Engine;
     use super::*;
 
@@ -658,6 +729,10 @@ mod tests {
     std::thread_local! {
         /// Whether files of up to [`MAX_SUMS`] may be folded, as most of these tests do.
         pub(super) static FOLD_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        /// If set, `Artifacts::fold_of` runs this hook once on this thread, before it reads the
+        /// fold's tag.
+        pub(super) static BEFORE_FOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// The recipe of these tests. It means: drop the first byte of each leaf.
@@ -1217,11 +1292,7 @@ mod tests {
             let (_, file) = store_file(&a, BYTES).unwrap();
             if change == Change::Unfold {
                 fold(&a, &file, BYTES);
-                for chunk in a.change_fold(&file).unwrap().unwrap().chunks() {
-                    let blob = a.store.find_blob(digest_hex(&chunk.digest).unwrap());
-                    std::fs::remove_file(crate::path_of(blob.unwrap().0)).unwrap();
-                }
-                assert_eq!(forms(&a, &file), (false, true));
+                drop_chunks(&a, &file);
             }
             (a, file)
         };
@@ -1312,6 +1383,123 @@ mod tests {
         drop(change);
         gc();
         assert!(!has(&a, &recipe.digest) && !has(&a, &file));
+    }
+    }
+
+    /// The digests of the chunks of the file object `file`, in order.
+    fn chunks_of(a: &Artifacts, file: &str) -> Vec<String> {
+        let stored = a.store.stored_file(digest_hex(file).unwrap()).unwrap();
+        stored
+            .ok()
+            .unwrap()
+            .chunks
+            .into_iter()
+            .map(|c| c.digest)
+            .collect()
+    }
+
+    /// Delete the chunks of the file object `file`. The file must have a fold, which is then its
+    /// only complete form.
+    fn drop_chunks(a: &Artifacts, file: &str) {
+        for chunk in chunks_of(a, file) {
+            if let Some((blob, _)) = a.store.find_blob(digest_hex(&chunk).unwrap()) {
+                std::fs::remove_file(crate::path_of(blob)).unwrap();
+            }
+        }
+        assert_eq!(forms(a, file), (false, true));
+    }
+
+    in_both_layouts! {
+    /// A file whose chunks are not stored can be published, as long as its fold is complete.
+    /// Otherwise the commit is refused, and the error names the first missing chunk so that the
+    /// caller can store that chunk again.
+    fn a_commit_takes_a_folded_file() {
+        let a = Arc::new(open("fold-commit"));
+        let (info, file) = store_file(&a, BYTES).unwrap();
+        let good = fold(&a, &file, BYTES);
+        let commit = |top: &str| {
+            let txn = a.begin(&publish(top)).unwrap();
+            let entry = entry("f", info.clone(), &file, &set(&txn, &["f"]));
+            let tree = txn.put_tree(&objects::tree(vec![entry]).unwrap()).unwrap();
+            txn.commit(&tree, Retention::Keep, None, false, vk_peer::now_secs())
+        };
+        let refused = || MissingObject::of(&commit("refused").unwrap_err()).map(|m| m.0.clone());
+        let chunks = chunks_of(&a, &file);
+        drop_chunks(&a, &file);
+        commit("folded").unwrap();
+
+        // Each of these tags names something that cannot replace the chunks.
+        let stored = a.store.stored_fold(digest_hex(&good).unwrap()).unwrap();
+        let changed = |change: &dyn Fn(&mut Fold)| {
+            let mut fold = stored.as_ref().unwrap().fold.clone();
+            change(&mut fold);
+            let built = fold.build().unwrap();
+            for o in &built {
+                a.store.put_blob(&o.bytes).unwrap();
+            }
+            built.last().unwrap().digest.clone()
+        };
+        let (_, other) = store_file(&a, b"another file, folded as well").unwrap();
+        let other = fold(&a, &other, b"another file, folded as well");
+        let unusable = [
+            ("another file's fold", other),
+            ("the fold is missing", format!("sha256:{}", "0".repeat(64))),
+            ("no digest", "none".to_string()),
+            (
+                "another engine",
+                changed(&|fold| {
+                    let Span::Folded { engine, .. } = &mut fold.spans[0] else {
+                        unreachable!()
+                    };
+                    engine.version += 1;
+                }),
+            ),
+            (
+                "another file size",
+                changed(&|fold| {
+                    let Span::Folded { output, .. } = &mut fold.spans[0] else {
+                        unreachable!()
+                    };
+                    fold.info.size += 1;
+                    output.size += 1;
+                }),
+            ),
+        ];
+        // The first chunk is stored, so the first missing chunk is the second one.
+        a.store.put_blob(&BYTES[..4]).unwrap();
+        let tag = tag(&a, &file);
+        for (why, named) in unusable {
+            std::fs::write(&tag, named).unwrap();
+            assert_eq!(refused().as_ref(), Some(&chunks[1]), "{why}");
+        }
+        std::fs::write(&tag, &good).unwrap();
+        for (why, blob) in [("a leaf", &blobs_of(&a, &good)[2]), ("the fold", &good)] {
+            let path = a.store.find_blob(digest_hex(blob).unwrap()).unwrap().0;
+            let path = crate::path_of(path);
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(refused().as_ref(), Some(&chunks[1]), "{why} missing");
+            if blob == &good {
+                std::fs::write(&path, &bytes[1..]).unwrap();
+                assert_eq!(refused().as_ref(), Some(&chunks[1]), "{why} damaged");
+            }
+            std::fs::write(&path, bytes).unwrap();
+        }
+        std::fs::remove_file(&tag).unwrap();
+        assert_eq!(refused().as_ref(), Some(&chunks[1]));
+
+        // The file is unfolded after the commit finds a chunk missing, but before the commit looks
+        // for the fold. The chunks are stored again by then, so the commit succeeds.
+        std::fs::write(&tag, &good).unwrap();
+        let unfolded = Arc::clone(&a);
+        BEFORE_FOLD.set(Some(Box::new(move || {
+            for c in BYTES.chunks(4) {
+                unfolded.store.put_blob(c).unwrap();
+            }
+            std::fs::remove_file(tag).unwrap();
+        })));
+        commit("meanwhile").unwrap();
+        assert_eq!(forms(&a, &file), (true, false));
     }
     }
 

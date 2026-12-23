@@ -1132,9 +1132,10 @@ impl MissingObject {
     }
 }
 
-/// Checks, under the store lock shared, that everything a new tree reaches is stored,
-/// touching it so gc's grace counts from now: what it shares with the tree it replaces was
-/// checked when that one was committed.
+/// Checks, under the store lock shared, that everything a new tree reaches is stored, and touches
+/// it so that gc's grace period starts again. The chunks of a file may be missing if the file has a
+/// complete fold. What the new tree shares with the tree it replaces is not checked again: it was
+/// checked when the old tree was committed.
 struct Verifier<'a> {
     artifacts: &'a Artifacts,
     checked: HashSet<String>,
@@ -1264,10 +1265,42 @@ impl<'a> Verifier<'a> {
                 all
             }
         };
-        for c in chunks {
-            self.present(&c.digest)?;
+        if self.first_gone(&chunks)?.is_none() {
+            return Ok(());
         }
-        Ok(())
+        // Some chunks are missing. The file can still be rebuilt if it has a complete fold. The
+        // fold does not need to be touched: gc keeps everything that the fold's tag names.
+        let why_not = match self.artifacts.fold_of(file)? {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => None,
+            Err(why) => Some(why),
+        };
+        // The file may have been unfolded after the first check of its chunks. Unfolding stores the
+        // chunks again before it removes the fold, so check the chunks a second time.
+        match self.first_gone(&chunks)? {
+            Some(gone) => {
+                if let Some(why) = why_not {
+                    eprintln!(
+                        "vk-registry: refusing a commit of the file {}: some of its chunks are not \
+                         stored, and its fold cannot replace them: {why}",
+                        file.digest
+                    );
+                }
+                Err(gone.into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The first of `chunks` that is not stored, or `None` if all are stored. The chunks before
+    /// the missing chunk are touched, so that gc's grace period for them starts again.
+    fn first_gone(&mut self, chunks: &[Chunk]) -> Result<Option<MissingObject>> {
+        for c in chunks {
+            if let Err(e) = self.present(&c.digest) {
+                return e.downcast().map(Some);
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1383,7 +1416,7 @@ pub(crate) mod tests {
         entry(name, info, &digest, set)
     }
 
-    fn entry(name: &str, info: FileInfo, digest: &str, set: &ObjectRef) -> Entry {
+    pub(crate) fn entry(name: &str, info: FileInfo, digest: &str, set: &ObjectRef) -> Entry {
         Entry {
             name: name.into(),
             kind: Kind::File(info),
