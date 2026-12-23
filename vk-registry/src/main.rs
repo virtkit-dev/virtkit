@@ -211,6 +211,30 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Shard a store's blob directories, offline and for good
+    ///
+    /// Moves each blob and membership marker of an unsharded store into the shard of its
+    /// directory named by its digest's first hex digits, so a large store stays within the
+    /// entries a directory holds. There is no way back: releases up to 0.141.x find no blob of
+    /// a sharded store. Upgrade every vk-registry and vk using the store first, back it up,
+    /// stop them all, then run this as the store's owner. To go back, restore the backup, or
+    /// for a cache, remove it and let it fill again. A run cut short is finished by the next;
+    /// until then the store does not open. vk's own local cache is left as it is: a new one is
+    /// sharded already. With --repair, it puts back into its shard each blob and marker a
+    /// sharded store holds outside it: gc refuses to sweep past such a blob, a repository
+    /// delete past such a marker.
+    #[command(group(clap::ArgGroup::new("store").required(true).args(["root", "config"])))]
+    MigrateLayout {
+        /// The store to change
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// The `serve` config file whose stores to change: its `root` and `[artifacts] root`
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+        /// Put back in place what a sharded store holds outside its shards
+        #[arg(long)]
+        repair: bool,
+    },
     /// Import a directory of this host into a publication directory of the running registry
     ///
     /// Strictly additive: adds what the destination lacks and changes nothing that is
@@ -926,6 +950,73 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             } else {
                 eprintln!("vk-registry: {} is not enrolled with a hub", root.display());
+            }
+            Ok(())
+        }
+        Cmd::MigrateLayout {
+            root,
+            config,
+            repair,
+        } => {
+            // Only the store typed: one a variable names as well may be another.
+            for var in ["VK_REGISTRY_ROOT", "VK_REGISTRY_CONFIG"] {
+                if std::env::var_os(var).is_some() {
+                    anyhow::bail!("{var} is set: unset it, so the store changed is the one typed");
+                }
+            }
+            use vk_registry::migrate::Root;
+            let roots = match (root, config) {
+                (Some(root), _) => vec![Root::alone(root)],
+                // The artifact store with its registry's image store, whose update state is its.
+                (None, Some(config)) => {
+                    let store = vk_registry::ServerConfig::gc_store_of(Some(&config), None)?;
+                    let artifacts = store.artifacts.map(|path| Root {
+                        path,
+                        registry: Some(store.root.clone()),
+                    });
+                    std::iter::once(Root::alone(store.root))
+                        .chain(artifacts)
+                        .collect()
+                }
+                (None, None) => unreachable!("clap requires one"),
+            };
+            // Where vk's own cache is not to be told, the store may be it.
+            let builtin = vk_registry::located_default_root()
+                .context("locating vk's own local cache, which this refuses")?;
+            let sel = vk_registry::migrate::Selected {
+                roots: &roots,
+                builtin: &builtin,
+            };
+            let changed = if repair {
+                vk_registry::migrate::repair(&sel)?
+            } else {
+                vk_registry::migrate::migrate(&sel)?
+            };
+            for c in changed {
+                match (c.already, repair) {
+                    _ if c.kept => {
+                        println!("{}: vk's own local cache, left as it is", c.root.display())
+                    }
+                    _ if c.unsharded => {
+                        println!("{}: unsharded, nothing out of place", c.root.display())
+                    }
+                    (true, _) if c.files > 0 => println!(
+                        "{}: sharded already, {} file(s) put back into their shards",
+                        c.root.display(),
+                        c.files
+                    ),
+                    (true, _) => println!("{}: sharded already", c.root.display()),
+                    (false, false) => println!(
+                        "{}: sharded, {} file(s) moved into their shards",
+                        c.root.display(),
+                        c.files
+                    ),
+                    (false, true) => println!(
+                        "{}: {} file(s) put back into their shards",
+                        c.root.display(),
+                        c.files
+                    ),
+                }
             }
             Ok(())
         }
@@ -1689,6 +1780,26 @@ mod tests {
             ..store
         };
         assert_eq!(store.socket_config(), None);
+    }
+
+    /// `migrate-layout` changes exactly the store typed: by `--root` or `--config`, never
+    /// both, never neither.
+    #[test]
+    fn migrate_layout_takes_one_store() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("vk-registry").chain(args.iter().copied()))
+        };
+        assert!(parse(&["migrate-layout"]).is_err());
+        assert!(parse(&["migrate-layout", "--root", "/s", "--config", "/c"]).is_err());
+        let Cmd::MigrateLayout { root, repair, .. } =
+            parse(&["migrate-layout", "--root", "/s", "--repair"])
+                .unwrap()
+                .cmd
+        else {
+            panic!("expected Cmd::MigrateLayout")
+        };
+        assert_eq!((root.as_deref(), repair), (Some(Path::new("/s")), true));
+        assert!(parse(&["migrate-layout", "--config", "/c"]).is_ok());
     }
 
     // The page an operator looking for `--config` lands on. Declaring the flags on

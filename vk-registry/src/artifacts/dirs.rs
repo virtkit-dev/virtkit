@@ -21,7 +21,7 @@ use crate::{LockGuard, digest_hex};
 pub const CURRENT: &str = "current";
 
 /// Where directory locks live, by the sha256 of the directory's repository name.
-pub(super) const DIR_LOCKS: &str = "dirlocks";
+pub(crate) const DIR_LOCKS: &str = "dirlocks";
 
 /// The most links one path resolution follows.
 pub const MAX_HOPS: usize = 8;

@@ -102,6 +102,32 @@ shard, which no lookup would find: what holds the store's bytes is never left un
 Lazy images name a chunk by the store root and the digest, so their manifests are the same
 in either layout; readers before this release find no chunk of a sharded store.
 
+`vk-registry migrate-layout --root DIR` (or `--config FILE`, for its image and artifact
+stores) shards an unsharded store offline, for good. The order is: upgrade every
+vk-registry and vk using the store, back it up, stop them all, then run it as the store's
+owner. It refuses a store in use (its layout, gc or store lock held), one a live lease
+reads (a `vk` build or a VM's lazy image), one whose registry has an update under way or on
+trial, one another user owns, an artifact store named without its registry's `--config`,
+and `vk`'s own local cache, which it never changes: an unsharded one stays so, a new one
+being sharded, and as a config's image store either is checked and left as it is,
+beside its artifact store; it checks every store it was given, including that each
+directory to shard holds only plain files and no tree of a change, before it marks any.
+Each directory, a pool or a repository's markers, is rebuilt beside itself as
+`<name>+sharding` by hard links, then exchanged with it in one
+`renameat2(RENAME_EXCHANGE)`, and the old tree of links removed once each of its files is
+found in the new one: the directory never gains an entry, a blob is at one of its two names
+at every point, and a lazy image reading it meanwhile finds it. `+` is in no repository
+name, so no repository is taken for a tree of a change. Shards get the mode and group of
+their directory, setgid included, those a repair or a resumed run makes too. A file of
+other bytes where a blob goes is refused, never replaced; one of the same bytes is taken
+for a run before's. `.layout` says `migrating-v1` from the first change to the last; a run
+cut short is finished by the next, and the store opens only then. A store of the same run
+already sharded meanwhile gets back into its shards what a release from before wrote to it
+since. Going back is restoring the backup, or, for a cache, removing it. `--repair` puts
+back into its shard each blob and marker a sharded store holds outside it, once every copy
+of one digest agrees: gc refuses to sweep past such a blob, a repository delete past such a
+marker, and each names the command.
+
 Repository path components named `tags`, `manifests`, or `blobs` are rejected. Those names
 are structural delimiters in the layout; accepting them would make repository discovery
 and garbage collection ambiguous.

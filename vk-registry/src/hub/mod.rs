@@ -60,6 +60,43 @@ const UNSENT_COUNTS: usize = 8;
 
 /// Hub enrollment lives at `<root>/hub` except where [`crate::cachehome::server_dir`]
 /// selects the default store's enrollment directory.
+/// Whether the registry serving the store at `root` has an update under way or on trial:
+/// its release may be one that cannot read what a change of the layout makes.
+pub(crate) fn update_pending(root: &Path) -> Result<bool> {
+    let dir = dir(root);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("looking at {}", dir.display())),
+    }
+    let p = state::Persisted::load(&dir)
+        .with_context(|| format!("reading the update state in {}", dir.display()))?;
+    Ok(p.trial.is_some() || p.update_under_way())
+}
+
+/// Leave the registry serving the store at `root` with an update on trial.
+#[cfg(test)]
+pub(crate) fn put_on_trial(root: &Path) {
+    let dir = dir(root);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = state::Persisted {
+        trial: Some(state::Trial {
+            command: "u".into(),
+            version: "9.9.9".into(),
+            sha256: "0".repeat(64),
+            exe: dir.join("exe"),
+            exe_id: (0, 0),
+            next: dir.join("next"),
+            previous: "1".repeat(64),
+            attempts: 1,
+            deadline: 1 << 40,
+            confirmed: false,
+        }),
+        ..state::Persisted::default()
+    };
+    p.save(&dir).unwrap();
+}
+
 pub fn dir(root: &Path) -> PathBuf {
     crate::cachehome::server_dir(root, "hub")
 }

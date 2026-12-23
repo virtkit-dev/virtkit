@@ -134,12 +134,58 @@ pub(crate) fn check_sharded(root: &Path) -> Result<()> {
     match settled(root)? {
         None | Some(Layout::Sharded) => Ok(()),
         Some(Layout::Unsharded) => bail!("{} is an unsharded store", root.display()),
-        Some(Layout::Migrating) => bail!(
-            "{}: a change of the store's layout was cut short; finish it before using the \
-             store",
-            root.display()
-        ),
+        Some(Layout::Migrating) => Err(cut_short(root)),
     }
+}
+
+/// The error for a store whose sharding was cut short.
+fn cut_short(root: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}: its sharding was cut short; `vk-registry migrate-layout {}` finishes it",
+        root.display(),
+        selector(root)
+    )
+}
+
+/// How `vk-registry migrate-layout` is told the store at `root`: an artifact store by its
+/// registry's config file, which names its registry with it.
+fn selector(root: &Path) -> String {
+    match std::fs::symlink_metadata(root.join(crate::artifacts::dirs::DIR_LOCKS)) {
+        Ok(_) => "--config <its registry's config file>".to_string(),
+        Err(_) => format!("--root {}", root.display()),
+    }
+}
+
+/// Say once that `store`, being served, is unsharded and how to shard it, unless it is vk's own
+/// local cache, which stays so.
+pub(crate) fn note_unsharded(store: &crate::Store) {
+    if store.is_sharded() || is_builtin(&store.root) {
+        return;
+    }
+    eprintln!(
+        "vk-registry: the store at {} is unsharded; offline, `vk-registry migrate-layout` shards \
+         it for good, once every vk-registry and vk using it is of this release or later",
+        store.root.display()
+    );
+}
+
+/// Whether the store at `root` is `vk`'s own local cache, which `migrate-layout` refuses.
+fn is_builtin(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let builtin = crate::located_default_root().ok().and_then(|b| id(&b));
+    builtin.is_some() && builtin == id(root)
+}
+
+/// What puts back in place what the store at `root` holds outside its shards.
+pub(crate) fn repair_hint(root: &Path) -> String {
+    if is_builtin(root) {
+        return "it is vk's own local cache: remove it, and vk fills it again".to_string();
+    }
+    format!(
+        "`vk-registry migrate-layout --repair {}` puts it in place",
+        selector(root)
+    )
 }
 
 /// The first release that reads a sharded store ([`Layout::Sharded`]): an update of a
@@ -161,11 +207,7 @@ pub(crate) fn opens_sharded(root: &Path, layout: Layout) -> Result<bool> {
     match layout {
         Layout::Unsharded => Ok(false),
         Layout::Sharded => Ok(true),
-        Layout::Migrating => bail!(
-            "{}: a change of the store's layout was cut short; finish it before using the \
-             store",
-            root.display()
-        ),
+        Layout::Migrating => Err(cut_short(root)),
     }
 }
 
@@ -509,12 +551,13 @@ fn classify(
 
 /// The error for a pool entry no lookup of this layout reaches, or that is not a file:
 /// what stops a gc or an exact count, rather than leave it out.
-pub(crate) fn stray(entry: &Entry<'_>) -> anyhow::Error {
+pub(crate) fn stray(entry: &Entry<'_>, root: &Path) -> anyhow::Error {
     let path = entry.dirent.path();
     match entry.found {
         Found::Misplaced => anyhow::anyhow!(
-            "{} is not where the store's layout puts it, so no lookup finds it",
-            path.display()
+            "{} is not where the store's layout puts it, so no lookup finds it; {}",
+            path.display(),
+            repair_hint(root)
         ),
         _ => anyhow::anyhow!("{} is not a plain file", path.display()),
     }
@@ -592,6 +635,7 @@ mod tests {
             message(Store::open(&root)),
         ] {
             assert!(err.contains("was cut short"), "{err}");
+            assert!(err.contains("migrate-layout --root"), "{err}");
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::write(root.join("elsewhere"), b"sharded-v1\n").unwrap();

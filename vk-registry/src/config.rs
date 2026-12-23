@@ -1828,6 +1828,7 @@ impl ServerConfig {
         if self.require_sharded && !store.is_sharded() {
             return Err(unsharded(&store.root));
         }
+        crate::layout::note_unsharded(&store);
         store.set_prefix_windows(
             self.gc_prefixes
                 .iter()
@@ -1843,6 +1844,7 @@ impl ServerConfig {
             if self.require_sharded && !artifacts.is_sharded() {
                 return Err(unsharded(artifacts.root()));
             }
+            crate::layout::note_unsharded(artifacts.store());
             store.bind_artifacts(Arc::new(artifacts))?;
         }
 

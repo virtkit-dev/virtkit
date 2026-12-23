@@ -16,6 +16,10 @@ All notable changes to virtkit will be documented in this file.
   cache of this release leaves blobs outside its subdirectories: `vk gc` then says so and skips
   that cache, until it is removed for `vk` to fill again. A store whose layout is unknown or
   being changed refuses to open instead of waiting or guessing.
+- **`vk-registry migrate-layout` shards an existing store**, offline and for good, after
+  every `vk-registry` and `vk` using it is upgraded and stopped; `--repair` puts back what
+  a sharded store holds outside its shards. `serve` names it for an unsharded store. It
+  refuses `vk`'s own local cache, which stays as it is.
 - **`store_layout = "sharded-v1"` in a registry's config file** makes it refuse to serve an
   unsharded image or artifact store, and makes releases 0.43.0 to 0.141.x refuse the config.
   A registry or node using a sharded store refuses a hub update to a release older than

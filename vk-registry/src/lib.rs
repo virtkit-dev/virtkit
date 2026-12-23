@@ -100,6 +100,7 @@ pub(crate) mod keys;
 pub mod layout;
 pub use layout::shard_path;
 pub mod lock;
+pub mod migrate;
 pub(crate) mod objects;
 pub(crate) mod objindex;
 pub mod oidc;
@@ -710,7 +711,9 @@ impl Store {
             |e| match e.found {
                 layout::Found::Placed => each(e.hex, e.dirent),
                 // A symlink or a directory may stand for markers no listing reads.
-                layout::Found::Misplaced | layout::Found::Odd if strict => Err(layout::stray(e)),
+                layout::Found::Misplaced | layout::Found::Odd if strict => {
+                    Err(layout::stray(e, &self.root))
+                }
                 _ => Ok(ControlFlow::Continue(())),
             },
         )
@@ -743,7 +746,7 @@ impl Store {
                     each(e, false)?;
                 }
                 layout::Found::Misplaced | layout::Found::Odd => {
-                    return Err(layout::stray(e)
+                    return Err(layout::stray(e, &self.root)
                         .context("refusing to sweep on marks that would be incomplete"));
                 }
             }
@@ -1801,7 +1804,8 @@ impl Store {
                         }) {
                             bail!(
                                 "{name}/{sub}/{shard}/{n:?} is a marker in another digest's \
-                                 shard; refusing to delete {name}"
+                                 shard; refusing to delete {name}: {}",
+                                layout::repair_hint(&self.root)
                             );
                         }
                         shards.push((shard.into(), sfd, files));
@@ -1810,7 +1814,8 @@ impl Store {
                     if n.to_str().is_some_and(is_blob_hex) {
                         bail!(
                             "{name}/{sub}/{n:?} is a marker outside its shard; refusing to \
-                             delete {name}"
+                             delete {name}: {}",
+                            layout::repair_hint(&self.root)
                         );
                     }
                     names.push(n);
@@ -3912,7 +3917,7 @@ const TRY_PATIENCE: Duration = Duration::from_millis(1500);
 const TRY_PATIENCE: Duration = Duration::from_millis(50);
 /// Held by the [`Store::gc_with`] pass that runs, so a second one waits or gives up rather than
 /// read the whole store alongside it.
-const GC_LOCK: &str = ".gc.lock";
+pub(crate) const GC_LOCK: &str = ".gc.lock";
 /// The store lock: see [`Store::lock_shared`].
 pub(crate) const STORE_LOCK: &str = ".lock";
 /// Serializes [`Store::put_manifest`]'s sidecar/tag writes with
@@ -4396,6 +4401,61 @@ fn each_root_dir_file(
         each(&e)?;
     }
     Ok(())
+}
+
+/// How many leases of the store at `root` a live reader holds ([`Store::lease`]): each a
+/// reader that may open a blob by its path at any time, which a change of the layout
+/// would move.
+pub(crate) fn live_leases(root: &Path) -> Result<usize> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let dir = root.join(LEASES_DIR);
+    // Only a missing directory is none; a lease released while listed is skipped alone.
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut names = Vec::new();
+    for e in entries {
+        names.push(
+            e.with_context(|| format!("reading {}", dir.display()))?
+                .file_name(),
+        );
+    }
+    crate::migrate::step("listed leases")?;
+    let mut live = 0;
+    for name in names {
+        let path = dir.join(&name);
+        let ft = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m.file_type(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("looking at {}", path.display())),
+        };
+        if !ft.is_file() {
+            bail!("{} is not a plain file", path.display());
+        }
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        };
+        // SAFETY: the fd is owned by `file`, open for the call; LOCK_NB never waits.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            drop(vk_fs::LockFile::new(file));
+            continue;
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+        live += 1;
+    }
+    Ok(live)
 }
 
 /// List every entry of `dir` with its `lstat` type. Return any read error, including a
