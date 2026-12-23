@@ -26,17 +26,32 @@ pub fn resolve(cfg: &Config, state_dir: &Path, name: &str) -> Result<ResolvedIma
         );
     }
     let dir = cfg.local_dir_under(state_dir).join(name);
-    if !dir.join("runner.ext4").is_file() {
-        bail!(
+    let missing = || {
+        format!(
             "local image {name:?} not found at {} — build it with vk build or pull it",
             dir.display()
-        );
+        )
+    };
+    let unsupported = || {
+        format!(
+            "local image {name:?}: unsupported boot.kind (legacy systemd and unmarked bundles are retired) — rebuild with vk build"
+        )
+    };
+    if !dir.join("runner.ext4").is_file() {
+        bail!(missing());
     }
-    // One kept in a managed cache is evicted as the bases there are.
-    let guard = image::acquire_use_lock_for(state_dir, &dir.join("runner.ext4"))?;
-    let boot_kind = image::read_boot_kind(&dir).with_context(|| {
-        format!("local image {name:?}: unsupported boot.kind (legacy systemd and unmarked bundles are retired) — rebuild with vk build")
-    })?;
+    let (boot_kind, resolved) = match image::open_in_tier(state_dir, &dir)? {
+        // Evicted as the bases there are, so referenced as they are.
+        Some(base) => {
+            let guard = image::reference_base(&base)?.with_context(missing)?;
+            let boot_kind = image::read_boot_kind_in(&base).with_context(unsupported)?;
+            (boot_kind, image::resolved_in(&base, guard)?)
+        }
+        None => {
+            let boot_kind = image::read_boot_kind(&dir).with_context(unsupported)?;
+            (boot_kind, image::resolved_from_dir(&dir))
+        }
+    };
     crate::quiet::note!("virtkit: image local/{name} ({boot_kind:?})");
-    Ok(image::resolved_from_dir(&dir, boot_kind, guard))
+    Ok(resolved)
 }

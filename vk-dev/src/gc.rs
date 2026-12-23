@@ -76,11 +76,17 @@ pub fn run(cfg: &Config, state_dir: &Path, req: &Request) -> Summary {
     let mut sum = Summary::new(req.dry_run, &roots);
     sum.lazy = req.auto;
 
+    // Opened once: its chunks are swept from where its images and dead pulls were.
+    let registry = crate::image::registry_tier(&tiers[0]);
     // Each tier's bytes on its own filesystem: one may be a link to another.
     let mut images = crate::image::Evicted::default();
     let mut freed = Vec::new();
-    for tier in &tiers {
-        let got = crate::image::collect_idle(tier, req.image_idle, req.dry_run);
+    let pulled = registry
+        .as_ref()
+        .map(|tier| crate::image::collect_idle_in(tier, req.image_idle, req.dry_run));
+    let idle = |tier: &PathBuf| crate::image::collect_idle(tier, req.image_idle, req.dry_run);
+    let got = [pulled.unwrap_or_default(), idle(&tiers[1]), idle(&tiers[2])];
+    for (tier, got) in tiers.iter().zip(got) {
         images.bases += got.bases;
         images.bytes = images.bytes.saturating_add(got.bytes);
         images.would_evict.extend(got.would_evict);
@@ -93,8 +99,9 @@ pub fn run(cfg: &Config, state_dir: &Path, req: &Request) -> Summary {
         state_dir,
         unused_for(req.image_idle),
     );
-    let (chunks, chunk_bytes) =
-        crate::image::collect_chunks(&tiers[0], req.dry_run, &images.would_evict);
+    let (chunks, chunk_bytes) = registry.as_ref().map_or((0, 0), |tier| {
+        crate::image::collect_chunks_in(tier, req.dry_run, &images.would_evict)
+    });
     sum.row(
         "chunks",
         chunks,

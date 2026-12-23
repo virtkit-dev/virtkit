@@ -75,6 +75,10 @@ All notable changes to virtkit will be documented in this file.
   then, instead of that it reports to the new one within a minute.
 - **`vk-registry gc` caps the flat stores as the hub of the store it sweeps asked**, also when
   another store took its path as it started.
+- **A `local/` image kept in one of `vk`'s own caches stays while it is used**, also when `[local]
+  dir` names that cache through a link. A cleanup could remove it under the VM.
+- **`vk gc` cleans the chunks of the image cache whose images it cleaned**, also when another
+  directory takes the cache's place meanwhile.
 
 ## [0.141.2] - 2026-12-23
 

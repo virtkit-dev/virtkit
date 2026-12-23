@@ -79,15 +79,6 @@ impl ChunkCache {
             .with_context(|| format!("opening {}", tier.display()))
     }
 
-    /// The cache of the registry tier at `tier`, `None` if there is no such directory.
-    pub fn open_if_any(tier: &Path) -> Result<Option<ChunkCache>> {
-        match Dir::open(tier).and_then(|dir| Self::new_in(Arc::new(dir))) {
-            Ok(cache) => Ok(Some(cache)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("opening {}", tier.display())),
-        }
-    }
-
     /// The registry tier the cache is in.
     pub fn tier(&self) -> &Arc<Dir> {
         &self.0.tier

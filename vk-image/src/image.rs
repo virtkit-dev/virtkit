@@ -27,6 +27,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::Config;
 use crate::registry::ChunkCache;
+use vk_fs::{Dir, Named};
 use vk_hub_proto::dispatch::Activity;
 use vk_registry::hostlock;
 
@@ -79,21 +80,32 @@ pub fn resolve_ref(cfg: &Config, state_dir: &Path, image_ref: &str) -> Result<Re
     }
 }
 
-/// Resolve a supported bundle, which `guard` references if anything evicts it. The host
-/// supplies its kernel and agent at boot.
-pub fn resolved_from_dir(
-    dir: &Path,
-    _kind: BootKind,
-    guard: Option<crate::cachelock::Guard>,
-) -> ResolvedImage {
+/// Resolve a `[local]` bundle that nothing evicts. The host supplies its kernel and agent at
+/// boot.
+pub fn resolved_from_dir(dir: &Path) -> ResolvedImage {
     let config = std::fs::read(dir.join("runner.ext4.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
     ResolvedImage::Disk {
         rootfs: dir.join("runner.ext4"),
         config,
-        guard,
+        guard: None,
     }
+}
+
+/// Resolve the base open as `dir`, which `guard` references ([`reference_base`]).
+pub fn resolved_in(dir: &Dir, guard: crate::cachelock::Guard) -> Result<ResolvedImage> {
+    let sidecar = dir.at("runner.ext4.json");
+    let config = match sidecar.read() {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {sidecar}")),
+    };
+    Ok(ResolvedImage::Disk {
+        rootfs: dir.shown().join("runner.ext4"),
+        config,
+        guard: Some(guard),
+    })
 }
 
 /// Read the bundle marker. Missing and retired boot kinds are unsupported.
@@ -103,6 +115,11 @@ pub fn read_boot_kind(dir: &Path) -> Option<BootKind> {
             .ok()
             .as_deref(),
     )
+}
+
+/// [`read_boot_kind`] of the bundle open as `dir`.
+pub fn read_boot_kind_in(dir: &Dir) -> Option<BootKind> {
+    parse_boot_kind(dir.at("boot.kind").read_to_string().ok().as_deref())
 }
 
 pub fn parse_boot_kind(marker: Option<&str>) -> Option<BootKind> {
@@ -168,8 +185,8 @@ pub fn digest_hex(digest: &str) -> Result<&str> {
         .with_context(|| format!("digest {digest:?} is not sha256:<64 lowercase hex>"))
 }
 
-/// Binding an abstract Unix socket derived from the image directory serializes pulls: from
-/// its canonical path, so that a cache reached by two paths has one lock. The name stays bound until the last listener descriptor closes, including inherited
+/// Binding an abstract Unix socket derived from the image directory serializes pulls.
+/// The name stays bound until the last listener descriptor closes, including inherited
 /// copies. Removing `images/` during a pull cannot unlink the lock and let another prepare
 /// race it. A hash collision only serializes two unrelated pulls.
 ///
@@ -177,13 +194,19 @@ pub fn digest_hex(digest: &str) -> Result<&str> {
 /// user can bind it first. A waiter refuses a holder of a known foreign uid, or one that
 /// three queries in a row could not connect to (see [`hostlock::judge`]), which turns that
 /// into a failed pull rather than a hung one; it cannot stop it.
+///
+/// The name is that of the canonical path, so that every path of a cache through links takes
+/// one lock; a `vk` up to 0.141.x names it by the path it was given, and shares it given the
+/// canonical one. Pulls that reach one cache by two bind mounts, or from two network
+/// namespaces, do not exclude each other.
 fn pull_lock_addr(dir: &Path) -> std::io::Result<SocketAddr> {
-    hostlock::addr("virtkit-pull", canonical_entry(dir)?.as_os_str().as_bytes())
+    let dir = in_real_parent(dir)?;
+    hostlock::addr("virtkit-pull", dir.as_os_str().as_bytes())
 }
 
-/// `dir` made absolute, the directories above it resolved as far as they exist: a pull may make
-/// them yet. `dir` itself is not followed.
-fn canonical_entry(dir: &Path) -> std::io::Result<PathBuf> {
+/// `dir` in the canonical path of the directory it is in, or is to be made in: what does not
+/// exist yet is taken as spelled.
+fn in_real_parent(dir: &Path) -> std::io::Result<PathBuf> {
     let dir = std::path::absolute(dir)?;
     for above in dir.ancestors().skip(1) {
         match std::fs::canonicalize(above) {
@@ -381,13 +404,18 @@ pub fn mark_used(dir: &Path) {
     crate::cachelock::stamp(&dir.join(".inuse"), &dir.join(".used"));
 }
 
-/// Reference the base in `dir` for as long as the guard lives, and date it. `None` if an
+/// Reference the base open as `dir` for as long as the guard lives, and date it. `None` if an
 /// eviction took it first: the caller makes it again, up to [`REFERENCE_TRIES`] times. On a
 /// read-only mount, a base with no lock file to read is used unreferenced.
-pub fn reference_base(dir: &Path) -> Result<Option<crate::cachelock::Guard>> {
-    let (lock, used) = (dir.join(".inuse"), dir.join(".used"));
-    match crate::cachelock::acquire_shared_or_read_only(&lock, &used) {
-        Ok(guard) => Ok(dir.join("runner.ext4").is_file().then_some(guard)),
+pub fn reference_base(dir: &Arc<Dir>) -> Result<Option<crate::cachelock::Guard>> {
+    match crate::cachelock::acquire_shared_or_read_only(dir, INUSE, USED) {
+        Ok(guard) => {
+            let image = dir.at("runner.ext4");
+            let there = image
+                .is_file()
+                .with_context(|| format!("looking at {image}"))?;
+            Ok(there.then_some(guard))
+        }
         Err(e) if crate::cachelock::is_not_found(&e) => Ok(None),
         Err(e) => Err(e),
     }
@@ -395,6 +423,10 @@ pub fn reference_base(dir: &Path) -> Result<Option<crate::cachelock::Guard>> {
 
 /// How many times a resolve makes a base that is evicted before it is referenced.
 pub const REFERENCE_TRIES: u32 = 3;
+
+/// The [`crate::cachelock`] sidecars of a base, in its directory.
+const INUSE: &str = ".inuse";
+const USED: &str = ".used";
 
 /// The managed cache tiers under `state_dir`: pulled registry bundles, pulled docker
 /// images, and built `build:` stages. A base in any of these is reference-counted and
@@ -405,6 +437,22 @@ pub fn cache_tiers(state_dir: &Path) -> [PathBuf; 3] {
         state_dir.join("docker"),
         state_dir.join("build"),
     ]
+}
+
+/// The base at `dir`, open, if it is in one of the [`cache_tiers`], by whatever path: told by the
+/// directories it is in, up to the root.
+pub fn open_in_tier(state_dir: &Path, dir: &Path) -> Result<Option<Arc<Dir>>> {
+    let opening = || format!("opening {}", dir.display());
+    let base = Dir::open(dir).map(Arc::new).with_context(opening)?;
+    let tiers = cache_tiers(state_dir);
+    let mut above = base.above().with_context(opening)?;
+    while let Some(up) = above {
+        if tiers.iter().any(|t| matches!(up.names(t), Named::Here)) {
+            return Ok(Some(base));
+        }
+        above = up.above().with_context(opening)?;
+    }
+    Ok(None)
 }
 
 /// Take a shared-lock reference on the materialized base backing `rootfs`, iff it lives in
@@ -420,20 +468,13 @@ pub fn acquire_use_lock_for(
     let Some(dir) = rootfs.parent() else {
         return Ok(None);
     };
-    // By where they are: a symlink may lead into a tier, or out of one. For a base that is gone,
-    // by its path, and the lock then fails.
-    let real = std::fs::canonicalize(dir);
-    let managed = cache_tiers(state_dir).iter().any(|tier| match &real {
-        Ok(dir) => std::fs::canonicalize(tier).is_ok_and(|tier| dir.starts_with(tier)),
-        Err(_) => dir.starts_with(tier),
-    });
-    if !managed {
+    if !cache_tiers(state_dir).iter().any(|t| dir.starts_with(t)) {
         return Ok(None);
     }
     // Date the entry from release, not from acquisition: these references are held for a whole
     // job now (a build's source, a running service's base), and dating from the moment it was
     // taken would leave a long job's base looking idle for the length of that job.
-    Ok(Some(crate::cachelock::acquire_shared_or_read_only(
+    Ok(Some(crate::cachelock::acquire_shared(
         &dir.join(".inuse"),
         &dir.join(".used"),
     )?))
@@ -447,7 +488,7 @@ pub struct Evicted {
     pub chunks: u64,
     /// The disk space they held.
     pub bytes: u64,
-    /// On a dry run of [`collect_idle`], the bases it would evict, for [`collect_chunks`] to
+    /// On a dry run of [`collect_idle`], the bases it would evict, for [`collect_chunks_in`] to
     /// count the chunks only they reference.
     pub would_evict: Vec<PathBuf>,
 }
@@ -458,12 +499,20 @@ pub struct Evicted {
 /// removed through descriptors (see [`vk_fs::remove_tree_in`]): no symlink inside followed,
 /// nothing mounted inside entered, nothing another user owns removed. Best-effort.
 pub fn gc_idle(root: &Path, idle: std::time::Duration) -> Evicted {
-    let evicted = collect_idle(root, idle, false);
+    match Dir::open(root) {
+        Ok(tier) => gc_idle_in(&tier, idle),
+        Err(_) => Evicted::default(),
+    }
+}
+
+/// [`gc_idle`] on the tier open as `tier`, whatever its path names by now.
+pub fn gc_idle_in(tier: &Dir, idle: std::time::Duration) -> Evicted {
+    let evicted = collect_idle_in(tier, idle, false);
     if evicted.bases > 0 {
         crate::quiet::note!(
             "virtkit: evicted {} idle image(s) under {}, {}",
             evicted.bases,
-            root.display(),
+            tier.shown().display(),
             crate::usage::fmt_bytes(evicted.bytes)
         );
     }
@@ -475,49 +524,89 @@ pub fn gc_idle(root: &Path, idle: std::time::Duration) -> Evicted {
 /// rule its removal counts by. Like a real pass, a dry one creates the `.inuse` sidecar of a
 /// base that has none, to lock it.
 pub fn collect_idle(root: &Path, idle: std::time::Duration, dry_run: bool) -> Evicted {
+    match Dir::open(root) {
+        Ok(tier) => collect_idle_in(&tier, idle, dry_run),
+        Err(_) => Evicted::default(),
+    }
+}
+
+/// [`collect_idle`] on the tier open as `tier`, whatever its path names by now.
+pub fn collect_idle_in(tier: &Dir, idle: std::time::Duration, dry_run: bool) -> Evicted {
     let now = std::time::SystemTime::now();
     let mut evicted = Evicted::default();
-    for base in base_dirs(root) {
-        let judged = crate::cachelock::try_reclaim(
-            &base.join(".inuse"),
-            &base.join(".used"),
-            idle,
-            now,
-            || {
-                if !dry_run {
-                    remove_counted(&base, &mut evicted);
-                }
-            },
-        );
+    for rel in base_dirs(tier) {
+        let Ok(base) = Base::open(tier, &rel) else {
+            continue;
+        };
+        let judged = crate::cachelock::try_reclaim_in(&base.dir, INUSE, USED, idle, now, || {
+            if !dry_run {
+                remove_counted(&base, &mut evicted);
+            }
+        });
         if judged && dry_run {
             evicted.bases += 1;
             // A tree that cannot be read counts as nothing, as its removal would fail.
-            let held = crate::usage::removable_bytes(&base).unwrap_or(0);
+            let held = crate::usage::removable_bytes(&base.fd_path()).unwrap_or(0);
             evicted.bytes = evicted.bytes.saturating_add(held);
-            evicted.would_evict.push(base);
+            evicted.would_evict.push(base.path().to_path_buf());
         }
     }
     evicted
 }
 
+/// A materialized base, open together with the directory it is in: it is locked, dated and
+/// removed there, whatever its path names meanwhile.
+struct Base {
+    parent: Dir,
+    name: std::ffi::OsString,
+    dir: Arc<Dir>,
+}
+
+impl Base {
+    /// The base at `rel` below the open `tier`.
+    fn open(tier: &Dir, rel: &Path) -> std::io::Result<Base> {
+        let (parent, name) = tier.at(rel).parent()?;
+        let dir = Arc::new(parent.dir(name.as_ref())?);
+        Ok(Base { parent, name, dir })
+    }
+
+    /// The path it was found by, for messages and to tell bases apart.
+    fn path(&self) -> &Path {
+        self.dir.shown()
+    }
+
+    /// A path naming the directory open, for a walk that takes one.
+    fn fd_path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
+    }
+}
+
 /// Evict `base` with [`gc_idle`]'s locking and removal rules but no idle delay.
 /// Only unused entries are removed. Best-effort; removal failures are reported.
 pub fn evict_unused(base: &Path) {
+    let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else {
+        return;
+    };
+    let Ok(base) = Dir::open(parent).and_then(|parent| Base::open(&parent, name.as_ref())) else {
+        return;
+    };
     let mut evicted = Evicted::default();
-    crate::cachelock::try_reclaim(
-        &base.join(".inuse"),
-        &base.join(".used"),
+    crate::cachelock::try_reclaim_in(
+        &base.dir,
+        INUSE,
+        USED,
         std::time::Duration::ZERO,
         std::time::SystemTime::now(),
         || {
-            remove_counted(base, &mut evicted);
+            remove_counted(&base, &mut evicted);
         },
     );
 }
 
 /// Remove `base` under the caller's exclusive lock and add its space to `evicted`.
 /// Return whether removal succeeded.
-fn remove_counted(base: &Path, evicted: &mut Evicted) -> bool {
+fn remove_counted(base: &Base, evicted: &mut Evicted) -> bool {
     match remove_base(base) {
         Ok(bytes) => {
             evicted.bases += 1;
@@ -525,7 +614,7 @@ fn remove_counted(base: &Path, evicted: &mut Evicted) -> bool {
             true
         }
         Err(e) => {
-            eprintln!("virtkit: evicting {}: {e:#}", base.display());
+            eprintln!("virtkit: evicting {}: {e:#}", base.path().display());
             false
         }
     }
@@ -533,41 +622,33 @@ fn remove_counted(base: &Path, evicted: &mut Evicted) -> bool {
 
 /// Remove `base` and return the space it held. Remove its image first so interrupted removal
 /// leaves a cache miss, never a hit on a half-removed image.
-fn remove_base(base: &Path) -> Result<u64> {
-    use std::os::fd::{AsFd, AsRawFd};
+fn remove_base(base: &Base) -> Result<u64> {
+    use std::os::fd::AsFd;
 
-    let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else {
-        bail!("{} names no entry", base.display());
-    };
-    let parent = vk_fs::open_dir(parent)?;
-    let dir = vk_fs::open_dir_in(parent.as_fd(), name)?;
     let mut bytes = 0u64;
     // SAFETY: geteuid(2) has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
     for image in ["runner.ext4", UNIT_IMAGE] {
-        let image = std::ffi::OsStr::new(image);
+        let image = base.dir.at(image);
         // Another user's is left to the tree removal, which reports it.
-        let Some(st) = stat_in(dir.as_fd(), image).filter(|st| st.st_uid == me) else {
+        let Some(st) = image.stat().ok().filter(|st| st.uid == me) else {
             continue;
         };
-        let c_image = std::ffi::CString::new(image.as_bytes())?;
-        // SAFETY: the descriptor is live and the name NUL-terminated.
-        if unsafe { libc::unlinkat(dir.as_raw_fd(), c_image.as_ptr(), 0) } != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e).with_context(|| format!("removing {}", base.join(image).display()));
+        match image.unlink() {
+            Ok(()) if st.nlink <= 1 => {
+                bytes = bytes.saturating_add(st.blocks.saturating_mul(512));
             }
-        } else if st.st_nlink <= 1 {
-            let held = u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512);
-            bytes = bytes.saturating_add(held);
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {image}")),
         }
     }
-    let done = vk_fs::remove_tree_in(parent.as_fd(), name, dir.as_fd())?;
+    let done = vk_fs::remove_tree_in(base.parent.as_fd(), &base.name, base.dir.as_fd())?;
     if !done.skipped.is_empty() {
         let kept: Vec<_> = done
             .skipped
             .iter()
-            .map(|p| base.with_file_name(p).display().to_string())
+            .map(|p| base.path().with_file_name(p).display().to_string())
             .collect();
         bail!(
             "left in place (a mount, another filesystem or another user's): {}",
@@ -580,11 +661,12 @@ fn remove_base(base: &Path) -> Result<u64> {
 /// Run [`gc_idle`] on the job image tiers under `state_dir`: pulled `virtkit/` bundles,
 /// pulled docker images and built stages. Also remove chunks no bundle references.
 pub fn evict_idle_images(state_dir: &Path, idle: std::time::Duration) {
-    let registry = state_dir.join("registry");
-    let chunks = chunks_to_sweep(&registry);
-    gc_idle(&registry, idle);
-    if let Some(chunks) = chunks {
-        sweep_chunks(&chunks);
+    if let Ok(registry) = Dir::open(&state_dir.join("registry")).map(Arc::new) {
+        let chunks = chunks_to_sweep(&registry);
+        gc_idle_in(&registry, idle);
+        if let Some(chunks) = chunks {
+            sweep_chunks(&chunks);
+        }
     }
     for tier in ["docker", "build"] {
         gc_idle(&state_dir.join(tier), idle);
@@ -606,9 +688,35 @@ pub const EVICT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// counted toward the room is what is still there to remove.
 struct Candidate {
     used: std::time::SystemTime,
-    base: PathBuf,
+    base: Base,
+    /// In the registry tier, whose bundles hold chunks.
+    in_registry: bool,
     bytes: u64,
     _lock: crate::cachelock::Exclusive,
+}
+
+/// The most bases [`evict_for_room`] holds locked at once, the rest standing until a later one:
+/// what half of the descriptors this process may have open allow, each [`Candidate`] taking
+/// three.
+fn most_candidates() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes only into `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        limit.rlim_cur = 1024;
+    }
+    usize::try_from(limit.rlim_cur / 6).map_or(usize::MAX, |n| n.max(1))
+}
+
+/// Whether `e` is that this process, or the host, can open no more files.
+fn out_of_descriptors(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|e| matches!(e, libc::EMFILE | libc::ENFILE))
+    })
 }
 
 /// What [`evict_for_room`] did: what it evicted, and what taking everything it could would have
@@ -636,8 +744,9 @@ impl ForRoom {
 /// once `need` has come free. A base in use is never touched, on [`crate::cachelock`]'s
 /// protocol, nor one in `keep`: the bases the asking job is about to boot, which nothing
 /// references yet. All or nothing: when everything it could take falls short of `need`, it
-/// takes nothing, since a partial eviction would cost re-pulls without admitting anyone. Says
-/// once what went; best-effort, like [`gc_idle`].
+/// takes nothing, since a partial eviction would cost re-pulls without admitting anyone. With
+/// more idle bases than it may hold locked ([`most_candidates`]), the most recently used of them
+/// are not counted. Says once what went; best-effort, like [`gc_idle`].
 ///
 /// One at a time per state dir, behind `<state_dir>/.evict.lock`, waited for up to `wait`: two
 /// evictions scanning at once would each lock a share of the candidates, and each find its
@@ -664,9 +773,14 @@ pub fn evict_for_room(
     // By identity, not spelling: a state dir reached through a symlink names one base two ways.
     let id = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
     let keep: Vec<_> = keep.iter().filter_map(|k| id(k)).collect();
-    let tiers: Vec<PathBuf> = cache_tiers(state_dir)
+    let [registry, docker, build] = cache_tiers(state_dir).map(|t| {
+        (crate::usage::fs_id(&t) == Some(on_fs))
+            .then(|| Dir::open(&t).ok().map(Arc::new))
+            .flatten()
+    });
+    let tiers: Vec<(&Arc<Dir>, bool)> = [(&registry, true), (&docker, false), (&build, false)]
         .into_iter()
-        .filter(|t| crate::usage::fs_id(t) == Some(on_fs))
+        .filter_map(|(tier, in_registry)| Some((tier.as_ref()?, in_registry)))
         .collect();
     if tiers.is_empty() {
         return room;
@@ -702,39 +816,67 @@ pub fn evict_for_room(
             return room;
         }
     };
-    let registry = state_dir.join("registry");
-    let chunks = (tiers.contains(&registry))
-        .then(|| chunks_to_sweep(&registry))
-        .flatten();
+    let chunks = registry.as_ref().and_then(chunks_to_sweep);
     let grace = idle.min(EVICT_GRACE);
     let now = std::time::SystemTime::now();
-    let mut candidates: Vec<Candidate> = tiers
+    let bases = tiers
         .iter()
-        .flat_map(|t| base_dirs(t))
-        .filter(|b| id(b).is_none_or(|i| !keep.contains(&i)))
-        .filter_map(|base| {
-            let used = base.join(".used");
+        .flat_map(|&(tier, reg)| base_dirs(tier).into_iter().map(move |rel| (tier, reg, rel)));
+    // Dated first, so that the bases locked are those to go first, however many there are.
+    let mut dated: Vec<_> = bases
+        .filter_map(|(tier, in_registry, rel)| {
             // An undated base is mid-setup and never a candidate, as `try_reclaim` would refuse
             // it; checked before the lock, whose sidecar taking it would create.
-            std::fs::metadata(&used).ok()?;
-            let lock = crate::cachelock::try_exclusive(&base.join(".inuse"))?;
-            // Dated under the lock, as `cachelock::is_idle` dates them.
-            let at = std::fs::metadata(&used).and_then(|m| m.modified()).ok()?;
-            crate::cachelock::is_idle(&used, grace, now).then(|| Candidate {
-                used: at,
-                bytes: removable_bytes(&base),
-                base,
-                _lock: lock,
-            })
+            let used = tier.at(&rel).join(USED).metadata().ok()?.modified();
+            Some((used, tier, in_registry, rel))
         })
         .collect();
-    candidates.sort_by(|a, b| (a.used, &a.base).cmp(&(b.used, &b.base)));
+    dated.sort_by_cached_key(|(used, tier, _, rel)| (*used, tier.shown().join(rel)));
+    let candidate = |tier: &Dir, in_registry: bool, rel: &Path| -> Result<Option<Candidate>> {
+        let base = Base::open(tier, rel)?;
+        let st = base.dir.stat()?;
+        if keep.contains(&(st.dev, st.ino)) {
+            return Ok(None);
+        }
+        let Some(lock) = crate::cachelock::try_exclusive_in(&base.dir, INUSE)? else {
+            return Ok(None);
+        };
+        // Dated under the lock, as `cachelock::is_idle` dates them.
+        let used = base.dir.at(USED).metadata()?.modified();
+        if !crate::cachelock::is_idle_in(&base.dir, USED, grace, now) {
+            return Ok(None);
+        }
+        Ok(Some(Candidate {
+            used,
+            bytes: removable_bytes(&base.fd_path()),
+            base,
+            in_registry,
+            _lock: lock,
+        }))
+    };
+    let most = most_candidates();
+    let mut candidates = Vec::new();
+    for (_, tier, in_registry, rel) in dated {
+        if candidates.len() == most {
+            break;
+        }
+        match candidate(tier, in_registry, &rel) {
+            Ok(found) => candidates.extend(found),
+            // Nothing about this base: what is left of the descriptors is for the removals.
+            Err(e) if out_of_descriptors(&e) => {
+                candidates.truncate(candidates.len() / 2);
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+    candidates.sort_by(|a, b| (a.used, a.base.path()).cmp(&(b.used, b.base.path())));
     // What taking every candidate would free: their bases, and the chunks no other bundle names.
     let bases = candidates
         .iter()
         .map(|c| c.bytes)
         .fold(0, u64::saturating_add);
-    let taken = |b: &Path| candidates.iter().any(|c| c.base == b);
+    let taken = |b: &Path| candidates.iter().any(|c| c.base.path() == b);
     // Chunks whose bundles cannot be read count for nothing, and none is dropped.
     let dead = chunks.as_ref().and_then(|cache| {
         let now = dead_chunks(cache, |_| true);
@@ -777,7 +919,7 @@ pub fn evict_for_room(
         }
         // A registry bundle's chunks come free with the last bundle that used them.
         if remove_counted(&c.base, evicted)
-            && c.base.starts_with(&registry)
+            && c.in_registry
             && let Some(cache) = &chunks
         {
             drop_chunks(cache, evicted);
@@ -893,47 +1035,53 @@ pub fn remembered_bases(dir: &Path, key: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every materialized base under `root`: a directory directly holding a `runner.ext4`. The
-/// name between `root` and the digest can be multi-level (a `team/img` docker repo), so walk
+/// Every materialized base under the open `tier`, by its path there: a directory directly holding a `runner.ext4`. The
+/// name between the tier and the digest can be multi-level (a `team/img` docker repo), so walk
 /// down, treating any dir with a `runner.ext4` as a base and not descending into it. This
 /// also walks into a `.tmp` mid-build (it can already hold a `runner.ext4` before promotion)
 /// — harmless, since `gc_idle`'s `try_reclaim` bails out on that path's missing `.used`
 /// marker; a `.tmp`'s own cleanup is [`sweep_orphaned_build_tmp`]'s job, not this walk's.
-/// A promoted image: pulled-tier `runner.ext4` or the current or legacy build-tier name.
-fn is_base_dir(dir: &Path) -> bool {
-    dir.join("runner.ext4").is_file() || dir.join(UNIT_IMAGE).is_file()
-}
-
-fn base_dirs(root: &Path) -> Vec<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
+fn base_dirs(tier: &Dir) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    // Allow an operator's symlink to the root, but keep the walk on that filesystem.
-    let Ok(dev) = std::fs::metadata(root).map(|m| m.dev()) else {
+    // The walk stays on the tier's filesystem.
+    let Ok(dev) = tier.stat().map(|st| st.dev) else {
         return out;
     };
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if is_base_dir(&dir) {
-            out.push(dir);
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+    // By name rather than open, so that the walk holds one directory at a time.
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let opened;
+        let dir = if rel.as_os_str().is_empty() {
+            tier
+        } else {
+            let Ok(dir) = tier.dir(&rel) else {
+                continue;
+            };
+            if is_base_dir(&dir) {
+                out.push(rel);
+                continue;
+            }
+            opened = dir;
+            &opened
         };
-        for e in entries.flatten() {
+        for e in dir.entries().into_iter().flatten().flatten() {
             // The entry itself: a symlink is not walked into, nor another filesystem. The type
             // comes from the directory listing, so the files of a tier that shares its root with
             // the build-cache store (its blobs, by the hundred thousand) cost no stat each.
-            if !e.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            if e.metadata().is_ok_and(|m| m.dev() == dev) {
-                stack.push(e.path());
+            if e.kind() == vk_fs::Kind::Dir && dir.at(e.name()).stat().is_ok_and(|st| st.dev == dev)
+            {
+                stack.push(rel.join(e.name()));
             }
         }
     }
     out
+}
+
+/// A promoted image: pulled-tier `runner.ext4` or the current or legacy build-tier name.
+fn is_base_dir(dir: &Dir) -> bool {
+    ["runner.ext4", UNIT_IMAGE]
+        .iter()
+        .any(|image| dir.at(image).is_file().unwrap_or(false))
 }
 
 /// A tier's `.tmp` staging dir (a build stage under `ensure::ensure_build_tier`, or a
@@ -1099,9 +1247,10 @@ impl Swept {
 /// A dir is dead when nothing holds either of its locks: the pull lock of the dir it is
 /// promoted to (`acquire_pull_lock`, held from before the `.tmp` is created to after its
 /// promotion or removal) and the [`TmpGuard`] claim on the dir itself, held until it is
-/// renamed away. The pull lock is an abstract socket, so it alone misjudges a build in another
-/// network namespace; the claim is held by the open directory and alone misjudges a `vk` that predates it,
-/// or a filesystem without `flock`. Both are held across the removal, so a build of the same
+/// renamed away. The pull lock is an abstract socket named after the path, so it alone
+/// misjudges a build in another network namespace, or one that reached the tier by another
+/// bind mount; the claim is held by the open directory and alone misjudges a `vk` that predates
+/// it, or a filesystem without `flock`. Both are held across the removal, so a build of the same
 /// stage waits it out, and a dir that or an entry directly in it changed within
 /// [`DEAD_TMP_GRACE`] is left whatever they say. A dir another user owns is left.
 ///
@@ -1342,13 +1491,25 @@ pub fn staging_writer_is_gone(name: &str) -> bool {
         .is_some_and(|pid| !crate::spawn::pid_alive(pid))
 }
 
-/// The pulled-chunk cache of the registry tier at `registry_root`, to sweep; `None`, said on
-/// stderr, if it cannot be opened, and silently if the tier has none.
-fn chunks_to_sweep(registry_root: &Path) -> Option<ChunkCache> {
-    let cache = ChunkCache::open_if_any(registry_root).unwrap_or_else(|e| {
-        not_swept(&e);
-        None
-    })?;
+/// The registry tier at `root`, open for a cleanup of its images and then of their chunks;
+/// `None` if there is none, or, said on stderr, if it cannot be opened.
+pub fn registry_tier(root: &Path) -> Option<Arc<Dir>> {
+    match Dir::open(root).map(Arc::new) {
+        Ok(tier) => Some(tier),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            not_swept(&anyhow::Error::new(e).context(format!("opening {}", root.display())));
+            None
+        }
+    }
+}
+
+/// The pulled-chunk cache of the registry tier open as `tier`, to sweep; `None`, said on stderr,
+/// if it cannot be opened, and silently if the tier has none.
+fn chunks_to_sweep(tier: &Arc<Dir>) -> Option<ChunkCache> {
+    let cache = ChunkCache::new_in(Arc::clone(tier))
+        .map_err(|e| not_swept(&e.into()))
+        .ok()?;
     // One that cannot be opened is for the sweep to say.
     (!matches!(cache.dir_if_any(), Ok(None))).then_some(cache)
 }
@@ -1371,12 +1532,12 @@ pub fn sweep_chunks(cache: &ChunkCache) {
     }
 }
 
-/// [`sweep_chunks`] of the registry tier at `registry_root`, without the report: the number of
+/// [`sweep_chunks`] of the registry tier open as `tier`, without the report: the number of
 /// chunk files removed and the space they held. With `dry_run`, what it would remove, left in
 /// place, once the bases a dry [`collect_idle`] of the tier would evict (`would_evict`) are
 /// gone.
-pub fn collect_chunks(registry_root: &Path, dry_run: bool, would_evict: &[PathBuf]) -> (u64, u64) {
-    let Some(cache) = chunks_to_sweep(registry_root) else {
+pub fn collect_chunks_in(tier: &Arc<Dir>, dry_run: bool, would_evict: &[PathBuf]) -> (u64, u64) {
+    let Some(cache) = chunks_to_sweep(tier) else {
         return (0, 0);
     };
     if !dry_run {
@@ -1492,7 +1653,7 @@ const LIVE_ATTEMPTS: u32 = 3;
 /// The chunks named by the `chunks.list` of every bundle of the registry tier `tier` that
 /// `counts` accepts, by its path. A bundle, or a directory that may hold some, that cannot be
 /// read is an error, a symlink included: the chunks it names are not known.
-fn live_chunks(tier: &vk_fs::Dir, counts: impl Fn(&Path) -> bool) -> Result<HashSet<String>> {
+fn live_chunks(tier: &Dir, counts: impl Fn(&Path) -> bool) -> Result<HashSet<String>> {
     for _ in 0..LIVE_ATTEMPTS {
         if let Some(live) = read_live_chunks(tier, &counts)? {
             return Ok(live);
@@ -1507,7 +1668,7 @@ fn live_chunks(tier: &vk_fs::Dir, counts: impl Fn(&Path) -> bool) -> Result<Hash
 /// One pass of [`live_chunks`]; `None` if a directory went meanwhile: evicted, or a pull's
 /// staging renamed to its bundle, which the pass may not have seen under its new name.
 fn read_live_chunks(
-    tier: &vk_fs::Dir,
+    tier: &Dir,
     counts: &impl Fn(&Path) -> bool,
 ) -> Result<Option<HashSet<String>>> {
     use vk_fs::Kind;
@@ -1643,6 +1804,39 @@ mod tests {
         assert!(parse_boot_kind(Some("bogus")).is_none());
     }
 
+    /// Every path of a cache through links names one lock, that of its canonical path as a `vk`
+    /// up to 0.141.x names it, also before the directories above the image exist.
+    #[test]
+    fn a_pull_lock_is_one_by_any_path() {
+        use std::os::linux::net::SocketAddrExt;
+
+        let dir = crate::testtmp::Scratch::dir("vk-pull-lock-paths");
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let (state, alias) = (real.join("state"), real.join("alias"));
+        std::fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+        std::os::unix::fs::symlink(&real, state.join("up")).unwrap();
+        let image = "docker/team/img/0123-v1";
+        let name = |dir: &Path| {
+            let addr = pull_lock_addr(dir).unwrap();
+            addr.as_abstract_name().unwrap().to_vec()
+        };
+        let old = hostlock::addr("virtkit-pull", state.join(image).as_os_str().as_bytes()).unwrap();
+        for made in ["", "docker", "docker/team/img", image] {
+            std::fs::create_dir_all(state.join(made)).unwrap();
+            for by in [
+                &state,
+                &alias,
+                &state.join("up/alias"),
+                &alias.join("../state"),
+            ] {
+                let name = name(&by.join(image));
+                assert_eq!(Some(&*name), old.as_abstract_name(), "{by:?} with {made:?}");
+            }
+        }
+        assert_ne!(name(&state.join("a")), name(&state.join("b")));
+    }
+
     #[test]
     fn pull_lock_excludes_and_releases() {
         // In a process of its own: a child another test forks keeps a copy of the lock's
@@ -1712,34 +1906,6 @@ mod tests {
         assert_eq!(read_activity(&said), Some(Activity::Other));
         let _ = std::fs::remove_dir_all(&said);
         drop((held, squatter));
-    }
-
-    /// A cache reached through a symlink has the locks it has by its own path, whose names are
-    /// made of that path, before a pull made the directories as after.
-    #[test]
-    fn a_pull_lock_is_one_however_its_cache_is_reached() {
-        use std::os::linux::net::SocketAddrExt;
-        let root = crate::testtmp::Scratch::dir("vk-lock-alias");
-        let root = root.canonicalize().unwrap();
-        std::fs::create_dir(root.join("state")).unwrap();
-        std::os::unix::fs::symlink("state", root.join("link")).unwrap();
-        let entry = Path::new("registry/team/img/cafe");
-        let name = |state: &str| {
-            let addr = pull_lock_addr(&root.join(state).join(entry)).unwrap();
-            addr.as_abstract_name().unwrap().to_vec()
-        };
-        let path = root.join("state").join(entry);
-        let own = hostlock::addr("virtkit-pull", path.as_os_str().as_bytes()).unwrap();
-        for made in [false, true] {
-            assert_eq!(name("state"), own.as_abstract_name().unwrap(), "{made}");
-            assert_eq!(name("link"), name("state"), "{made}");
-            std::fs::create_dir_all(&path).unwrap();
-        }
-        // A tier of the state directory kept elsewhere.
-        std::fs::rename(root.join("state/registry"), root.join("tier")).unwrap();
-        std::os::unix::fs::symlink(root.join("tier"), root.join("state/registry")).unwrap();
-        let there = pull_lock_addr(&root.join("tier/team/img/cafe")).unwrap();
-        assert_eq!(name("link"), there.as_abstract_name().unwrap());
     }
 
     // Asking leaves the lock as it found it.
@@ -2278,49 +2444,47 @@ mod tests {
         }
     }
 
+    /// [`collect_chunks_in`] the registry tier at `root`.
+    fn collect_chunks(root: &Path, dry_run: bool, would_evict: &[PathBuf]) -> (u64, u64) {
+        registry_tier(root).map_or((0, 0), |t| collect_chunks_in(&t, dry_run, would_evict))
+    }
+
     /// Run `gc_idle`, which must evict `base`.
     fn evicted(root: &Path, base: &Path) {
         gc_idle(root, std::time::Duration::ZERO);
         assert!(!base.exists(), "base {} was not reclaimed", base.display());
     }
 
-    /// A `[local]` image of a directory in a managed cache is referenced from its resolve on.
+    /// A `[local]` image of a directory in a managed cache is referenced from its resolve on,
+    /// whatever path the directory is given by, and nothing is written outside of it.
     #[test]
     fn a_local_image_in_a_managed_cache_is_kept_from_eviction() {
         let state = crate::testtmp::Scratch::dir("vk-local-managed");
         let tier = state.join("registry");
         let mut cfg = Config::default();
-        cfg.local.dir = Some(tier.join("img"));
         let base = tier.join("img/app");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("runner.ext4"), b"x").unwrap();
         std::fs::write(base.join("boot.kind"), b"generic-disk\n").unwrap();
         mark_used(&base);
 
-        let image = resolve_ref(&cfg, &state, "local/app").unwrap();
-        gc_idle(&tier, std::time::Duration::ZERO);
-        assert!(base.exists(), "evicted while resolved");
-        drop(image);
-
-        // By a symlink from elsewhere.
-        cfg.local.dir = Some(state.join("alias"));
-        std::os::unix::fs::symlink(tier.join("img"), state.join("alias")).unwrap();
-        let image = resolve_ref(&cfg, &state, "local/app").unwrap();
-        gc_idle(&tier, std::time::Duration::ZERO);
-        assert!(base.exists(), "evicted while resolved by a symlink");
-        drop(image);
-
-        // One the tier only links to is no base of it.
-        cfg.local.dir = Some(tier.join("img"));
-        let out = state.join("out");
-        std::fs::create_dir(&out).unwrap();
-        for file in ["runner.ext4", "boot.kind"] {
-            std::fs::copy(base.join(file), out.join(file)).unwrap();
+        let alias = state.join("alias");
+        std::os::unix::fs::symlink(tier.join("img"), &alias).unwrap();
+        for dir in [&tier.join("img"), &alias] {
+            cfg.local.dir = Some(dir.clone());
+            let image = resolve_ref(&cfg, &state, "local/app").unwrap();
+            gc_idle(&tier, std::time::Duration::ZERO);
+            assert!(base.exists(), "{dir:?}: evicted while resolved");
+            drop(image);
         }
-        std::os::unix::fs::symlink(&out, tier.join("img/out")).unwrap();
-        drop(resolve_ref(&cfg, &state, "local/out").unwrap());
-        assert!(!out.join(".inuse").exists());
-
+        let other = state.join("other");
+        std::fs::write(&other, "kept").unwrap();
+        std::fs::remove_file(base.join(".used")).unwrap();
+        std::os::unix::fs::symlink(&other, base.join(".used")).unwrap();
+        drop(resolve_ref(&cfg, &state, "local/app").unwrap());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "kept");
+        std::fs::remove_file(base.join(".used")).unwrap();
+        mark_used(&base);
         evicted(&tier, &base);
     }
 
@@ -2634,6 +2798,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // More idle bases than there are descriptors to hold them locked: the least recently used go,
+    // whether the process has the rest of its descriptors free or not, and some are left to look
+    // for dead chunks.
+    #[test]
+    fn an_eviction_for_room_keeps_within_the_descriptor_limit() {
+        use std::time::Duration;
+        const CHILD: &str = "VK_TEST_EVICT_FEW_FDS";
+        const NAME: &str = "image::tests::an_eviction_for_room_keeps_within_the_descriptor_limit";
+        let Some(state) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
+            let state = crate::testtmp::Scratch::dir("vk-evict-few-fds");
+            let output = vk_testchild::child_test(NAME)
+                .env(CHILD, &*state)
+                .output()
+                .unwrap();
+            vk_testchild::ran_alone(NAME, &output);
+            return;
+        };
+        let base = |i: u64| state.join("build").join(format!("fp{i:03}"));
+        let now = std::time::SystemTime::now();
+        for i in 0..100 {
+            std::fs::create_dir_all(base(i)).unwrap();
+            std::fs::write(base(i).join("runner.ext4"), noise(64 * 1024)).unwrap();
+            mark_used(&base(i));
+            let used = std::fs::File::options()
+                .write(true)
+                .open(base(i).join(USED))
+                .unwrap();
+            // The first is the least recently used.
+            used.set_modified(now - Duration::from_secs(36_000 - i))
+                .unwrap();
+        }
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes only into `limit`, and setrlimit reads it.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = 120;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        let need = 3 * 64 * 1024;
+        let evict = |need| {
+            evict_for_room(
+                &state,
+                Duration::from_secs(3600),
+                &state,
+                need,
+                &[],
+                EVICT_WAIT,
+            )
+        };
+        let room = evict(need);
+        assert_eq!(room.evicted.bases, 3, "{room:?}");
+        tier_with_dead_chunks(&state.join("registry"));
+        // Fewer than the limit alone allows for.
+        let taken: Vec<_> = (0..80)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect();
+        let room = evict(need);
+        drop(taken);
+        let evicted = (room.evicted.bases, room.evicted.chunks);
+        assert_eq!(evicted, (3, 2), "{room:?}");
+        let left: Vec<_> = (0..100).filter(|i| base(*i).exists()).collect();
+        assert_eq!(left, (6..100).collect::<Vec<_>>());
+    }
+
     // The image goes first: a removal that stops part-way leaves a cache miss, not a base that
     // still looks whole. A dir this user cannot empty stops it, unless the test runs as root.
     #[test]
@@ -2647,7 +2878,8 @@ mod tests {
         std::fs::write(base.join("runner.ext4"), noise(64 * 1024)).unwrap();
         let locked = base.join("a-locked");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let result = remove_base(&base);
+        let result =
+            remove_base(&Base::open(&Dir::open(&tmp).unwrap(), "img/d1".as_ref()).unwrap());
         assert!(!base.join("runner.ext4").exists(), "{result:?}");
         if base.exists() {
             assert!(result.is_err());
@@ -2683,7 +2915,11 @@ mod tests {
         std::fs::write(outside.join("runner.ext4"), b"x").unwrap();
         std::os::unix::fs::symlink(tmp.join("outside"), root.join("link")).unwrap();
 
-        assert_eq!(base_dirs(&root), vec![base]);
+        assert!(base.is_dir());
+        assert_eq!(
+            base_dirs(&Dir::open(&root).unwrap()),
+            [PathBuf::from("img/d1")]
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -3037,7 +3273,7 @@ mod tests {
             std::fs::write(staging.join("chunks.list"), "a1dead")?;
             std::fs::write(staging.join("runner.ext4"), b"")
         });
-        let tier = vk_fs::Dir::open(&root).unwrap().with_hooks(hooks);
+        let tier = Dir::open(&root).unwrap().with_hooks(hooks);
         let cache = ChunkCache::new_in(Arc::new(tier)).unwrap();
         assert_eq!(drop_unreferenced_chunks(&cache).0, 1);
         assert_eq!(chunks_there(&root), [true, true, false]);
@@ -3057,7 +3293,7 @@ mod tests {
         let hooks = vk_fs::Hooks::new();
         let (from, to) = (old.clone(), shard.join("c3old"));
         hooks.once(DEAD_CONFIRMED, move || std::fs::hard_link(&from, &to));
-        let tier = vk_fs::Dir::open(&root).unwrap().with_hooks(hooks);
+        let tier = Dir::open(&root).unwrap().with_hooks(hooks);
         let cache = ChunkCache::new_in(Arc::new(tier)).unwrap();
         assert_eq!(drop_unreferenced_chunks(&cache).0, 3);
         assert!(!old.exists());
@@ -3091,6 +3327,35 @@ mod tests {
         assert!(bytes >= 2 * 8192);
         assert_eq!(chunks_there(&held), [true, false, false]);
         assert_eq!(chunks_there(&tier), [true; 3]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A tier replaced once an idle base is found in it: the base goes from the tier listed,
+    /// its lock there, and the one of the same name at the path stays.
+    #[test]
+    fn an_eviction_stays_in_the_tier_it_listed() {
+        let tmp = crate::testtmp::root().join(format!("vk-evict-displaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (tier, held, decoy) = (tmp.join("tier"), tmp.join("held"), tmp.join("decoy"));
+        for root in [&tier, &decoy] {
+            tier_with_dead_chunks(root);
+            mark_used(&root.join("img/deadbeef"));
+        }
+        // At the first look below it, before anything is locked or goes.
+        let hooks = vk_fs::Hooks::new();
+        let (from, to, other) = (tier.clone(), held.clone(), decoy.clone());
+        hooks.once(vk_fs::dir::hook::PARENT, move || {
+            std::fs::rename(&from, &to)?;
+            std::fs::rename(&other, &from)
+        });
+        let pin = Dir::open(&tier).unwrap().with_hooks(hooks);
+        let evicted = gc_idle_in(&pin, std::time::Duration::ZERO);
+        assert!(!decoy.exists(), "the tier was replaced");
+        assert_eq!(evicted.bases, 1);
+        assert!(!held.join("img/deadbeef").exists());
+        for file in ["runner.ext4", "chunks.list", ".inuse", ".used"] {
+            assert!(tier.join("img/deadbeef").join(file).exists(), "{file}");
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

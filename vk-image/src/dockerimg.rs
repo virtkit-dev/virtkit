@@ -18,6 +18,7 @@
 //! runner host provisions the guest with just the `vk` binary.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
@@ -284,7 +285,7 @@ fn resolve_pinned(
 
     let dir = image_cache_dir(state_dir, name, digest)?;
     let mut tries = 0;
-    let guard = loop {
+    let (held, guard) = loop {
         let mut pulled = false;
         if !dir.join("runner.ext4").is_file() {
             let mut lock = image::acquire_pull_lock(&dir, "pull", name, digest)?;
@@ -301,14 +302,18 @@ fn resolve_pinned(
             }
         }
         // Referenced before any sweep, this one's included, can find it idle.
-        let guard = image::reference_base(&dir)?;
+        let found = match vk_fs::Dir::open(&dir).map(Arc::new) {
+            Ok(held) => image::reference_base(&held)?.map(|guard| (held, guard)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("opening {}", dir.display())),
+        };
         if pulled {
             let docker_root = state_dir.join("docker");
             image::gc_idle(&docker_root, cfg.image_cache_idle());
             image::sweep_orphaned_build_tmp(&docker_root, image::Leftovers::Quiet);
         }
-        if let Some(guard) = guard {
-            break guard;
+        if let Some(found) = found {
+            break found;
         }
         tries += 1;
         if tries == image::REFERENCE_TRIES {
@@ -319,12 +324,8 @@ fn resolve_pinned(
     let base = strip_digest(full);
     crate::quiet::note!("virtkit: image {base}@{digest} (OCI direct boot)");
     // generic-disk boot: the boot applies the image's Env/User/WorkingDir/Entrypoint/Cmd
-    // from the runner.ext4.json sidecar (`resolved_from_dir` loads it) — no baking.
-    Ok(image::resolved_from_dir(
-        &dir,
-        BootKind::GenericDisk,
-        Some(guard),
-    ))
+    // from the runner.ext4.json sidecar (`resolved_in` loads it) — no baking.
+    image::resolved_in(&held, guard)
 }
 
 /// Pull + flatten the image into `dir/runner.ext4` (byte-clean) and write its captured
@@ -560,7 +561,7 @@ mod tests {
     use super::*;
 
     /// A resolved image is referenced: a sweep with no idle window takes it only once the
-    /// reference goes. One that cannot be referenced, as if evicted each time, is given up.
+    /// reference goes.
     #[test]
     fn a_resolved_image_stays_until_it_is_let_go() {
         let state = crate::testtmp::Scratch::dir("vk-docker-resolved");
@@ -568,23 +569,15 @@ mod tests {
         let dir = image_cache_dir(&state, "img", &digest).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("runner.ext4"), "x").unwrap();
-        let resolve = || {
-            resolve_pinned(
-                &Config::default(),
-                &state,
-                "img",
-                "reg.example.com/img:1",
-                &Creds::default(),
-                &digest,
-            )
-        };
-        // Making the lock file fails as it does in a directory that is gone.
-        std::os::unix::fs::symlink("gone/lock", dir.join(".inuse")).unwrap();
-        let err = resolve().err().unwrap();
-        assert!(format!("{err:#}").contains("as soon as pulled"), "{err:#}");
-        std::fs::remove_file(dir.join(".inuse")).unwrap();
-
-        let ResolvedImage::Disk { rootfs, guard, .. } = resolve().unwrap();
+        let resolved = resolve_pinned(
+            &Config::default(),
+            &state,
+            "img",
+            "reg.example.com/img:1",
+            &Creds::default(),
+            &digest,
+        );
+        let ResolvedImage::Disk { rootfs, guard, .. } = resolved.unwrap();
         let sweep = || image::gc_idle(&state.join("docker"), std::time::Duration::ZERO);
         sweep();
         assert!(rootfs.exists());

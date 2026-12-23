@@ -28,13 +28,10 @@ struct UnitState {
     /// How the last VMM exited, once reaped; cleared by the next start.
     exited: Option<std::process::ExitStatus>,
     aux: Vec<Child>,
-    /// Reference on the shared-cache base this unit overlays (image tier or build tier),
-    /// held while the unit runs so the idle GC never evicts a base under a live overlay.
-    /// Acquired at boot, dropped on stop.
+    /// Reference on the build-tier base a `build:` unit overlays, held while the unit runs so
+    /// the idle GC never evicts a base under a live overlay: its build's, dropped on stop. The
+    /// images provisioning resolved are held by it, or by what it handed the references to.
     guard: Option<crate::cachelock::Guard>,
-    /// The same reference on the image its kernel comes from (`kernel: {from}`), held while
-    /// the unit runs: a restart reads the kernel and its modules from it again.
-    kernel_guard: Option<crate::cachelock::Guard>,
     /// The UEFI firmware a bundle unit's VMM boots, held while it runs (an embedded copy is
     /// a memfd).
     firmware: Option<crate::embed::Resolved>,
@@ -185,7 +182,6 @@ impl Manager {
                                 exited: None,
                                 aux: Vec::new(),
                                 guard: None,
-                                kernel_guard: None,
                                 firmware: None,
                                 locks: Vec::new(),
                                 entries: Vec::new(),
@@ -407,35 +403,19 @@ impl Manager {
                 Err(e) => Reply::err(format!("starting {name}: {e:#}")),
             };
         }
-        // Reference the shared-cache base for the unit's running lifetime, so the idle GC
-        // never evicts a base under this live overlay. A `build:` unit carries its guard
-        // straight from the build that just promoted its entry (see `ensure_unit_build_sync`)
-        // — there is no gap, between that promotion and here, in which the entry sat
-        // unreferenced. An `image:` unit (never built here), which provisioning keeps
-        // referenced, takes another for as long as it runs; `None`
-        // for a rootfs outside the managed tiers (nothing to reference-count there). That
-        // acquisition blocks behind a reclaim of the same entry, which is the one way this
-        // path can hold the units lock across file I/O — bounded by that sweep's `remove`.
-        let guard = if let Some((ext4, config, guard)) = built_image {
+        // The base stays referenced for the unit's running lifetime, so the idle GC never
+        // evicts it under this live overlay. A `build:` unit carries its guard straight from
+        // the build that just promoted its entry (see `ensure_unit_build_sync`) — there is no
+        // gap, between that promotion and here, in which the entry sat unreferenced. An
+        // `image:` unit's is held since provisioning resolved it, as its kernel image's is.
+        let guard = built_image.map(|(ext4, config, guard)| {
             // Boot the entry the build reports, with the config it carries: both are known
             // only after the build, and the address provisioning predicted can key elsewhere
             // (see `ensure_unit_build_sync`).
             st.svc.ext4 = ext4;
             st.svc.config = config;
-            Some(guard)
-        } else {
-            match crate::image::acquire_use_lock_for(&self.dirs.cache, &st.svc.ext4) {
-                Ok(guard) => guard,
-                Err(e) => return Reply::err(format!("referencing {name} image: {e:#}")),
-            }
-        };
-        let kernel_guard = match st.svc.kernel_image.as_deref() {
-            Some(image) => match crate::image::acquire_use_lock_for(&self.dirs.cache, image) {
-                Ok(guard) => guard,
-                Err(e) => return Reply::err(format!("referencing {name} kernel image: {e:#}")),
-            },
-            None => None,
-        };
+            guard
+        });
         let booted = crate::units::boot_unit(
             &st.svc,
             &st.dir,
@@ -452,7 +432,6 @@ impl Manager {
                 st.healthy = false;
                 st.aux = aux;
                 st.guard = guard;
-                st.kernel_guard = kernel_guard;
                 Reply::ok(format!("started {name} ({ip})"))
             }
             Err(e) => Reply::err(format!("starting {name}: {e:#}")),
@@ -728,9 +707,8 @@ impl Manager {
             let _ = a.kill();
             let _ = a.wait();
         }
-        // release the shared-cache base reference now the overlay is gone
+        // release the built base's reference now the overlay is gone
         st.guard = None;
-        st.kernel_guard = None;
         st.firmware = None;
         st.locks.clear();
         st.entries.clear();
@@ -824,7 +802,6 @@ impl Manager {
                 let _ = a.wait();
             }
             st.guard = None;
-            st.kernel_guard = None;
             st.firmware = None;
             st.locks.clear();
             st.entries.clear();
@@ -1541,6 +1518,33 @@ mod tests {
         // An `image:` service carries no recipe, and an unknown name must not panic.
         assert!(entries[1].stale_recipe.is_none());
         mgr.refresh_service_images(&mut [entry("absent", true)]);
+    }
+
+    /// A start leaves the sidecars of the images it boots from to the references provisioning
+    /// holds: no link planted there is written through.
+    #[test]
+    fn a_start_follows_no_link_beside_its_images() {
+        let state = crate::testtmp::Scratch::dir("vk-start-linked");
+        let mut mgr = manager_over_two_units();
+        mgr.dirs.cache = state.to_path_buf();
+        let victim = state.join("victim");
+        std::fs::write(&victim, "theirs").unwrap();
+        let [ext4, kernel] = ["root", "kernel"].map(|name| {
+            let base = state.join("docker").join(name);
+            std::fs::create_dir_all(&base).unwrap();
+            std::os::unix::fs::symlink(&victim, base.join(".used")).unwrap();
+            base.join("runner.ext4")
+        });
+        {
+            let mut units = mgr.units_guard();
+            let st = units.get_mut("cache").unwrap();
+            st.svc.ext4 = ext4;
+            st.svc.kernel_image = Some(kernel);
+            st.dir = state.join("unit");
+        }
+        // There is nothing to boot.
+        assert!(!mgr.start("cache").ok);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "theirs");
     }
 
     #[tokio::test]

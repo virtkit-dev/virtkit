@@ -20,7 +20,9 @@
 //! a `ResolvedImage` returned from the cached dir keyed on `boot.kind`.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +37,7 @@ use oci_client::manifest::{OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageManifest
 use oci_client::secrets::RegistryAuth;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vk_fs::{Dir, Held, Named, Open};
 
 use crate::blockrt::block_on;
 use crate::config::{Config, Registry};
@@ -596,23 +599,36 @@ async fn try_pull_ext4_async(
     let Ok(digest) = resolve_digest(&client, &image, &auth).await else {
         return Ok(None);
     };
-    let bundle = staging_bundle(dest, ".vkpull-");
+    let staged = staging_bundle(dest, ".vkpull-");
+    let cache = ChunkCache::create(tier_above(&staged))?;
+    let at = dir_of(dest);
+    let scratch =
+        Dir::create_all(at, 0o777).with_context(|| format!("opening {}", at.display()))?;
+    let scratch = Arc::new(scratch);
+    let bundle = scratch.hold(
+        staged
+            .file_name()
+            .context("a staging bundle with no name")?,
+    );
     // Unconditionally, and before `pull_into` takes the lock: the name identifies the
     // artifact, not the digest, so a bundle left at this path by an earlier pull for a
     // different digest would otherwise satisfy `pull_into`'s `bundle_present` short-circuit
     // and be served as this pull's result.
-    let _ = std::fs::remove_dir_all(&bundle);
+    remove_bundle(&bundle)?;
     let dref = make_digest_ref(rg, name, &digest)?;
-    let cache = ChunkCache::create(tier_above(&bundle))?;
     pull_into(
         &client, &auth, &dref, name, &digest, &bundle, label, pool, &cache,
     )
     .await?;
-    let runner = bundle.join("runner.ext4");
-    let _ = std::fs::remove_file(dest);
-    std::fs::rename(&runner, dest)
-        .with_context(|| format!("placing pulled ext4 at {}", dest.display()))?;
-    let _ = std::fs::remove_dir_all(&bundle);
+    let placing = || format!("placing pulled ext4 at {}", dest.display());
+    let name = dest.file_name().with_context(placing)?;
+    scratch
+        .at(bundle.name())
+        .join("runner.ext4")
+        .rename(&scratch.at(name))
+        .with_context(placing)?;
+    let _ = remove_bundle(&bundle);
+    still_named(&scratch)?;
     Ok(Some(digest))
 }
 
@@ -818,7 +834,6 @@ async fn try_pull_ext4_lazy_async(
         Some(cache) => cache.clone(),
         None => ChunkCache::create(tier_above(&staging_bundle(dest, ".vkpull-")))?,
     };
-
     // The one directory the chunks are found and published in: there even for an image with none.
     cache
         .dir()
@@ -2063,10 +2078,48 @@ fn staging_bundle(artifact: &Path, prefix: &str) -> PathBuf {
 /// host inside an image-source name, a Dockerfile `AS node.20`), so replacing would map two
 /// bundles onto one directory — which neither one's pull lock, keyed on the bundle path,
 /// covers.
-fn staging_tmp(bundle: &Path) -> PathBuf {
-    let mut name = bundle.as_os_str().to_os_string();
+fn staging_tmp(bundle: &OsStr) -> OsString {
+    let mut name = bundle.to_os_string();
     name.push(".tmp");
-    PathBuf::from(name)
+    name
+}
+
+/// The directory `path` is in, as a path to open.
+fn dir_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// Remove the bundle directory `bundle` names, if there is one, in the directory held.
+fn remove_bundle(bundle: &Held) -> Result<()> {
+    let removing = || format!("removing {bundle}");
+    let dir = match bundle.dir().dir(bundle.name().as_ref()) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(removing),
+    };
+    let done = vk_fs::remove_tree_in(bundle.dir().as_fd(), bundle.name(), dir.as_fd())
+        .with_context(removing)?;
+    if !done.skipped.is_empty() {
+        bail!(
+            "left in place: {}",
+            done.kept(bundle.dir().shown()).join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// That the directory `dir` is still what its path names, for a caller about to hand out a
+/// path below it.
+fn still_named(dir: &Dir) -> Result<()> {
+    let path = dir.shown().display();
+    match dir.names(dir.shown()) {
+        Named::Here => Ok(()),
+        Named::Elsewhere | Named::Gone => bail!("{path} was replaced or removed during the pull"),
+        Named::Unknown(e) => Err(e).with_context(|| format!("looking at {path}")),
+    }
 }
 
 /// Build the `[registry]` client with anonymous, Basic or Bearer auth. For rustls trust
@@ -2286,19 +2339,27 @@ async fn push_file(
     })
 }
 
+/// A bundle in its digest-keyed cache dir, as [`ensure_bundle_pulled`] leaves it.
+struct CachedBundle {
+    dir: Arc<Dir>,
+    digest: String,
+    /// Whether the call pulled it, rather than finding it.
+    pulled: bool,
+}
+
 /// Resolve `reference` to its manifest digest and ensure the bundle is present in its
-/// digest-keyed cache dir (`state_dir/registry/<name>/<digest>/`), pulling it if absent.
-/// Returns the cache dir, the resolved digest, and, if this call performed the pull, the chunk
-/// cache it used (so the caller GCs only after a fresh pull). Called by `resolve_async`, which now serves both
-/// the primary `virtkit/` job image and a `virtkit/` service unit from one cache entry.
+/// digest-keyed cache dir (`<name>/<digest>/` in the tier of `cache`), pulling it if absent.
+/// Called by `resolve_async`, which now serves both the primary `virtkit/` job image and a
+/// `virtkit/` service unit from one cache entry. The bundle is found and made in the tier
+/// opened, which its path must still name in the end. `None` if an eviction took it meanwhile.
 async fn ensure_bundle_pulled(
     client: &oci_client::Client,
     auth: &RegistryAuth,
     rg: &Registry,
-    state_dir: &Path,
+    cache: &ChunkCache,
     name: &str,
     reference: &Reference,
-) -> Result<(PathBuf, String, Option<ChunkCache>)> {
+) -> Result<Option<CachedBundle>> {
     // tag -> digest (or the @digest verbatim), so the cache is content-addressed.
     let digest = match reference {
         Reference::Digest(d) => d.clone(),
@@ -2310,11 +2371,14 @@ async fn ensure_bundle_pulled(
         }
     };
     let hex = image::digest_hex(&digest).with_context(|| format!("resolving {name}"))?;
-    let tier = state_dir.join("registry");
-    let dir = tier.join(name).join(hex);
-    let pulled = if bundle_present(&dir) {
-        None
-    } else {
+    let tier = cache.tier();
+    let opening = || format!("opening {}", tier.at(name));
+    let parent = tier
+        .dir_or_create(name.as_ref(), 0o777)
+        .with_context(opening)?;
+    let bundle = Arc::new(parent.into_dir()).hold(hex.as_ref());
+    let pulled = !bundle_present(&bundle)?;
+    if pulled {
         let image = make_digest_ref(rg, name, &digest)?;
         if let Reference::Digest(_) = reference {
             authenticate(client, &image, auth, &[RegistryOperation::Pull])
@@ -2322,14 +2386,52 @@ async fn ensure_bundle_pulled(
                 .with_context(|| format!("authenticating to {}", rg.repo))?;
         }
         let pool = Arc::default();
-        let cache = ChunkCache::create(&tier)?;
         pull_into(
-            client, auth, &image, name, &digest, &dir, name, &pool, &cache,
+            client, auth, &image, name, &digest, &bundle, name, &pool, cache,
         )
         .await?;
-        Some(cache)
+    }
+    #[cfg(test)]
+    tier.hooks().fire(BUNDLE_FOUND)?;
+    let dir = match bundle.dir().dir(hex.as_ref()) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening {bundle}")),
     };
-    Ok((dir, digest, pulled))
+    still_named(tier)?;
+    Ok(Some(CachedBundle {
+        dir: Arc::new(dir),
+        digest,
+        pulled,
+    }))
+}
+
+/// The point at which a bundle was found or pulled and is yet to be opened, in the hooks of its
+/// tier.
+#[cfg(test)]
+const BUNDLE_FOUND: &str = "vk-image.bundle-found";
+
+/// [`ensure_bundle_pulled`], with a reference on the bundle taken before any sweep, its caller's
+/// included, can find it idle: pulled again if one took it first.
+async fn reference_bundle(
+    client: &oci_client::Client,
+    auth: &RegistryAuth,
+    rg: &Registry,
+    cache: &ChunkCache,
+    name: &str,
+    reference: &Reference,
+) -> Result<(CachedBundle, crate::cachelock::Guard)> {
+    for _ in 0..image::REFERENCE_TRIES {
+        if let Some(bundle) = ensure_bundle_pulled(client, auth, rg, cache, name, reference).await?
+            && let Some(guard) = image::reference_base(&bundle.dir)?
+        {
+            return Ok((bundle, guard));
+        }
+    }
+    bail!(
+        "an image of {} is evicted as soon as pulled",
+        cache.tier().at(name)
+    )
 }
 
 async fn resolve_async(
@@ -2340,33 +2442,31 @@ async fn resolve_async(
     reference: Reference,
 ) -> Result<(ResolvedImage, std::path::PathBuf)> {
     let (client, auth) = client(rg)?;
-    let mut tries = 0;
-    // Referenced before any sweep, this one's included, can find it idle.
-    let (dir, digest, pulled, guard) = loop {
-        let (dir, digest, pulled) =
-            ensure_bundle_pulled(&client, &auth, rg, state_dir, name, &reference).await?;
-        if let Some(guard) = image::reference_base(&dir)? {
-            break (dir, digest, pulled, guard);
-        }
-        tries += 1;
-        if tries == image::REFERENCE_TRIES {
-            bail!("{} is evicted as soon as pulled", dir.display());
-        }
-    };
-    if let Some(cache) = pulled {
-        image::gc_idle(&state_dir.join("registry"), cfg.image_cache_idle());
+    let cache = ChunkCache::create(&state_dir.join("registry"))?;
+    let (bundle, guard) = reference_bundle(&client, &auth, rg, &cache, name, &reference).await?;
+    let CachedBundle {
+        dir,
+        digest,
+        pulled,
+    } = bundle;
+    if pulled {
+        image::gc_idle_in(cache.tier(), cfg.image_cache_idle());
         image::sweep_chunks(&cache);
     }
-    let boot_kind = image::read_boot_kind(&dir).with_context(|| {
+    let boot_kind = image::read_boot_kind_in(&dir).with_context(|| {
         format!("registry bundle {name}@{digest}: unsupported boot.kind (legacy systemd and unmarked bundles are retired) — rebuild with vk build and re-push")
     })?;
     crate::quiet::note!("virtkit: image {name}@{digest} (registry bundle, {boot_kind:?})");
-    let resolved = image::resolved_from_dir(&dir, boot_kind, Some(guard));
-    Ok((resolved, dir))
+    let resolved = image::resolved_in(&dir, guard)?;
+    still_named(&dir)?;
+    Ok((resolved, dir.shown().to_path_buf()))
 }
 
-/// Pull the manifest + config + every blob into `dir`, its chunks through `cache`, under the
-/// shared pull lock, promoting a tmp sibling on success (a killed pull never leaves a half-bundle).
+/// Pull the manifest + config + every blob into the directory `bundle` names, its chunks
+/// through `cache`, under the shared pull lock, promoting a tmp sibling on success (a killed
+/// pull never leaves a half-bundle). Both are in the one parent `bundle` holds, and the
+/// sibling is written through its own descriptor: whatever their paths name meanwhile, nothing
+/// is made or removed elsewhere.
 #[allow(clippy::too_many_arguments)]
 async fn pull_into(
     client: &oci_client::Client,
@@ -2374,15 +2474,16 @@ async fn pull_into(
     image: &OciReference,
     name: &str,
     digest: &str,
-    dir: &Path,
+    bundle: &Held,
     label: &str,
     pool: &Arc<ChunkPool>,
     cache: &ChunkCache,
 ) -> Result<()> {
+    let path = bundle.dir().shown().join(bundle.name());
     // `label` (a Dockerfile stage, a bundle name) is what the trace shows; the cache
     // repo is always `build-cache`, so `name@digest` alone is unreadable.
-    let mut lock = image::acquire_pull_lock(dir, "pull", label, digest)?;
-    if bundle_present(dir) {
+    let mut lock = image::acquire_pull_lock(&path, "pull", label, digest)?;
+    if bundle_present(bundle)? {
         return Ok(());
     }
     lock.report(vk_hub_proto::dispatch::Activity::Pulling {
@@ -2411,39 +2512,44 @@ async fn pull_into(
     })?;
     check_placed(&chunks, config.total_size).with_context(|| format!("{name}@{digest}"))?;
 
-    let tmp = staging_tmp(dir);
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    let staged = bundle.dir().hold(&staging_tmp(bundle.name()));
+    // An earlier pull's leftover, whose lock is ours now.
+    remove_bundle(&staged)?;
+    let made = bundle
+        .dir()
+        .dir_or_create(staged.name().as_ref(), 0o777)
+        .with_context(|| format!("creating {staged}"))?;
+    if !made.made_any() {
+        bail!("creating {staged}: another pull made it meanwhile");
+    }
+    let tmp = made.into_dir();
+
+    // The chunk digests this bundle is made of. Record them into the staging bundle *now*,
+    // before any chunk is fetched into the shared store, so a concurrent `sweep_chunks`
+    // (which keys the live set off each present bundle's `chunks.list`) counts this in-flight
+    // pull as live and never reclaims a chunk it is still reassembling from. `runner.ext4`,
+    // which makes the staging dir a bundle to a sweep, is made after it, so that no sweep
+    // reads the list half-written. A later cache GC uses the same list to drop chunk blobs no
+    // cached bundle references any more.
+    let chunk_hexes = chunks
+        .iter()
+        .map(|l| image::digest_hex(&l.digest))
+        .collect::<Result<Vec<_>>>()?;
+    write_new(&tmp, "chunks.list", chunk_hexes.join("\n").as_bytes())
+        .context("writing the chunk manifest")?;
 
     // runner.ext4: create at total_size (a sparse hole), then write each chunk at
     // its offset so the zero gaps between chunks stay holes.
-    let ext4 = tmp.join("runner.ext4");
-    let out = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&ext4)
-        .with_context(|| format!("creating {}", ext4.display()))?;
+    let ext4 = tmp.at("runner.ext4").to_string();
+    let out = create_new(&tmp, "runner.ext4")?;
     out.set_len(config.total_size)
-        .with_context(|| format!("sizing {}", ext4.display()))?;
+        .with_context(|| format!("sizing {ext4}"))?;
     let total_size = config.total_size;
 
     // Reassemble the chunks concurrently: each in-flight chunk fetches (network or the
     // local cache) on its own task. Blocking workers overlap CPU-bound zstd decoding with
     // other fetches and decodes. They reuse bytes decoded for digest verification and use
     // `pwrite` to fill disjoint ranges through a shared file. Kernel and initrd follow.
-    // The chunk digests this bundle is made of. Record them into the staging bundle *now*,
-    // before any chunk is fetched into the shared store, so a concurrent `sweep_chunks`
-    // (which keys the live set off each present bundle's `chunks.list`) counts this in-flight
-    // pull as live and never reclaims a chunk it is still reassembling from. `runner.ext4`
-    // already exists, so the staging dir is a `base_dirs` entry from here on. A later cache
-    // GC uses the same list to drop chunk blobs no cached bundle references any more.
-    let chunk_hexes = chunks
-        .iter()
-        .map(|l| image::digest_hex(&l.digest))
-        .collect::<Result<Vec<_>>>()?;
-    std::fs::write(tmp.join("chunks.list"), chunk_hexes.join("\n"))
-        .context("writing the chunk manifest")?;
     let source = Arc::new(ChunkSource {
         client: client.clone(),
         image: image.clone(),
@@ -2451,7 +2557,7 @@ async fn pull_into(
         pool: Arc::clone(pool),
     });
     let out = Arc::new(out);
-    let ext4 = Arc::new(ext4);
+    let ext4 = Arc::<str>::from(ext4);
     let placements = group_chunks(chunks).into_iter().map(|places| {
         let (source, out, ext4) = (Arc::clone(&source), Arc::clone(&out), Arc::clone(&ext4));
         async move {
@@ -2474,35 +2580,57 @@ async fn pull_into(
     for layer in &manifest.layers {
         match layer.media_type.as_str() {
             KERNEL_MEDIA_TYPE => {
-                pull_blob_to_file(client, image, layer, &tmp.join("vmlinuz"), MAX_BOOT_BLOB)
-                    .await?;
+                let file = create_new(&tmp, "vmlinuz")?;
+                pull_blob_into(client, image, layer, &file, MAX_BOOT_BLOB).await?;
             }
             INITRD_MEDIA_TYPE => {
-                pull_blob_to_file(client, image, layer, &tmp.join("initrd.img"), MAX_BOOT_BLOB)
-                    .await?;
+                let file = create_new(&tmp, "initrd.img")?;
+                pull_blob_into(client, image, layer, &file, MAX_BOOT_BLOB).await?;
             }
             _ => {}
         }
     }
 
-    write_boot_kind(&tmp, &config.boot_kind)?;
+    // The marker that makes a bundle usable, and says how to boot it on a cache hit.
+    write_new(&tmp, "boot.kind", config.boot_kind.as_bytes()).context("writing the boot marker")?;
     // Restore the runtime-config sidecar next to runner.ext4, so the boot applies the
-    // image's Env/User without baking them into the rootfs (`image::resolved_from_dir`
+    // image's Env/User without baking them into the rootfs (`image::resolved_in`
     // reads it).
     if let Some(rc) = &config.run_config {
-        std::fs::write(
-            tmp.join("runner.ext4.json"),
-            serde_json::to_vec_pretty(rc).context("serializing the bundle run config")?,
-        )
-        .context("writing the run-config sidecar")?;
+        let rc = serde_json::to_vec_pretty(rc).context("serializing the bundle run config")?;
+        write_new(&tmp, "runner.ext4.json", &rc).context("writing the run-config sidecar")?;
     }
-    if !bundle_present(&tmp) {
-        bail!("pull of {name}@{digest} produced an incomplete bundle");
+    #[cfg(test)]
+    cache.tier().hooks().fire(STAGED_BUNDLE)?;
+    let promoting = || format!("promoting {staged} to {bundle}");
+    // Another pull is only there by what names another pull lock ([`image::acquire_pull_lock`]):
+    // a bundle it finished stays, and nothing is cleared for a staging it took.
+    let ours = staged.binds(&tmp).with_context(promoting)?;
+    if bundle_present(bundle)? {
+        return if ours { remove_bundle(&staged) } else { Ok(()) };
     }
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::rename(&tmp, dir)
-        .with_context(|| format!("promoting {} to {}", tmp.display(), dir.display()))?;
-    Ok(())
+    if !ours {
+        bail!("{staged} was replaced or removed during the pull");
+    }
+    remove_bundle(bundle).with_context(promoting)?;
+    staged.rename(bundle).with_context(promoting)
+}
+
+/// The point at which a pull has staged its bundle, in the hooks of its tier.
+#[cfg(test)]
+const STAGED_BUNDLE: &str = "vk-image.bundle-staged";
+
+/// Make the file `name` in the open `dir`, for writing.
+fn create_new(dir: &Dir, name: &str) -> Result<std::fs::File> {
+    let at = dir.at(name);
+    at.open_with(Open::new().write().create_new(0o666))
+        .with_context(|| format!("creating {at}"))
+}
+
+/// Make the file `name` in the open `dir`, holding `bytes`.
+fn write_new(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
+    std::io::Write::write_all(&mut create_new(dir, name)?, bytes)
+        .with_context(|| format!("writing {}", dir.at(name)))
 }
 
 /// The directories of the chunk cache at `cache`, a tier's `chunks`, that hold chunks: both
@@ -2800,7 +2928,7 @@ async fn place_chunk(
     places: Vec<OciDescriptor>,
     total_size: u64,
     out: Arc<std::fs::File>,
-    ext4: Arc<PathBuf>,
+    ext4: Arc<str>,
 ) -> Result<bool> {
     let ChunkSource {
         client,
@@ -2844,7 +2972,7 @@ async fn place_chunk(
         drop(turn);
         pool.place_each(&places, &blob, compressed, total_size, |offset, raw| {
             write_chunk_sparse(&out, offset, raw)
-                .with_context(|| format!("writing a chunk into {}", ext4.display()))
+                .with_context(|| format!("writing a chunk into {ext4}"))
         })
     })
     .await
@@ -2880,29 +3008,9 @@ async fn pull_blob_bytes(
     .with_context(|| format!("pulling blob {}", layer.digest))
 }
 
-/// Stream a blob to `path` without buffering it whole, enforcing the same `max` byte
-/// limit as [`pull_blob_bytes`].
-async fn pull_blob_to_file(
-    client: &oci_client::Client,
-    image: &OciReference,
-    layer: &OciDescriptor,
-    path: &Path,
-    max: u64,
-) -> Result<()> {
-    check_blob_size(layer, max)?;
-    with_transfer_retry(&format!("pulling blob {}", layer.digest), || async move {
-        let file = tokio::fs::File::create(path).await?;
-        let mut out = Capped::new(file, max);
-        client.pull_blob(image, layer, &mut out).await?;
-        tokio::io::AsyncWriteExt::flush(&mut out).await?;
-        Ok::<_, OciDistributionError>(())
-    })
-    .await
-    .with_context(|| format!("pulling blob {} into {}", layer.digest, path.display()))
-}
-
-/// [`pull_blob_to_file`] into `file`, already open: each attempt truncates and rewinds it,
-/// so the file is never reopened by path.
+/// Stream a blob into `file` without buffering it whole, enforcing the same `max` byte limit
+/// as [`pull_blob_bytes`]. Each attempt truncates and rewinds the file, which is never reopened
+/// by path.
 pub async fn pull_blob_into(
     client: &oci_client::Client,
     image: &OciReference,
@@ -3760,16 +3868,15 @@ fn chunk_placement(layer: &OciDescriptor) -> Result<(u64, u64)> {
 }
 
 /// A cached bundle is present and usable: runner.ext4 plus the boot marker (which
-/// also records how to boot it).
-fn bundle_present(dir: &Path) -> bool {
-    dir.join("runner.ext4").is_file() && dir.join("boot.kind").is_file()
-}
-
-/// Record the boot flavour in the bundle (the `boot.kind` marker), so a cache
-/// hit knows how to boot it. The string is the one stored in the config blob.
-fn write_boot_kind(dir: &Path, tag: &str) -> Result<()> {
-    std::fs::write(dir.join("boot.kind"), tag)
-        .with_context(|| format!("writing the boot marker in {}", dir.display()))
+/// also records how to boot it). Nothing there is no bundle; a failed look is an error.
+fn bundle_present(bundle: &Held) -> Result<bool> {
+    for file in ["runner.ext4", "boot.kind"] {
+        let at = bundle.dir().at(bundle.name()).join(file);
+        if !at.is_file().with_context(|| format!("looking at {at}"))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -4712,9 +4819,9 @@ mod local {
         // holes, re-chunk the dirty ones from the captured overlay, then chunk writes into
         // former holes.
         let mut q = crate::qcow2::Qcow2::open(disk)?;
-        let touched = touched_ranges(dirty, holes);
         let mut layers: Vec<OciDescriptor> = Vec::with_capacity(parent_layers.len());
         let mut covered: Vec<(u64, u64)> = Vec::with_capacity(parent_layers.len());
+        let touched = touched_ranges(dirty, holes);
         // The store put at this path since the parent was pushed may lack its chunks, and a
         // manifest naming them could not be restored. The whole disk is chunked again then,
         // which a snapshot of part of it refuses. Those found are dated as used.
@@ -6574,7 +6681,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (server, oci, image) = serve();
         let path = dir.join("vmlinuz");
-        let err = block_on(pull_blob_to_file(&oci, &image, &layer, &path, 8)).unwrap_err();
+        let file = std::fs::File::create(&path).unwrap();
+        let err = block_on(pull_blob_into(&oci, &image, &layer, &file, 8)).unwrap_err();
         assert!(
             format!("{err:#}").contains("larger than accepted"),
             "{err:#}"
@@ -7567,7 +7675,8 @@ mod tests {
         let a = staging_bundle(&scratch.join("image_ghcr.io_org_a_1-0011.ext4"), ".vkpull-");
         let b = staging_bundle(&scratch.join("image_ghcr.io_org_b_1-2233.ext4"), ".vkpull-");
         assert_ne!(a, b);
-        assert_ne!(staging_tmp(&a), staging_tmp(&b));
+        let tmp = |bundle: &Path| staging_tmp(bundle.file_name().unwrap());
+        assert_ne!(tmp(&a), tmp(&b));
         // A path with no stem to take the name from still yields one ordinary component:
         // flattening removes any separator the fallback carries, and the prefix keeps the
         // name from ever *being* `.` or `..` — so no artifact path, however degenerate,
@@ -7850,16 +7959,20 @@ mod tests {
             &image,
             "legacy",
             &digest,
-            &dest,
+            &held(&dest),
             "legacy",
             &Arc::default(),
             &ChunkCache::create(tier_above(&dest)).unwrap(),
         ))
         .unwrap_err();
         assert!(err.to_string().contains("unsupported boot.kind"), "{err:#}");
-        assert!(!dest.exists());
-        assert!(!staging_tmp(&dest).exists());
+        assert!(!dest.exists() && !dest.with_extension("tmp").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `path` as a pull takes it: its name in the directory it is in, made if missing.
+    fn held(path: &Path) -> Held {
+        Arc::new(Dir::create_all(dir_of(path), 0o777).unwrap()).hold(path.file_name().unwrap())
     }
 
     /// Where the store at `root` keeps the blob `hex` in its pool `sub`: in its shard, unless
@@ -8024,14 +8137,14 @@ mod tests {
                     &image,
                     "img",
                     &digest,
-                    &dest,
+                    &held(&dest),
                     "img",
                     &Arc::default(),
                     &ChunkCache::create(tier_above(&dest)).unwrap(),
                 ))
                 .unwrap_err(),
             );
-            assert!(!dest.exists() && !staging_tmp(&dest).exists());
+            assert!(!dest.exists() && !dest.with_extension("tmp").exists());
             for rg in [&remote, &local] {
                 refused(try_pull_ext4(rg, "img", "t", &pulled, "img").unwrap_err());
                 assert!(!pulled.exists());
@@ -8058,7 +8171,7 @@ mod tests {
             &image,
             "img",
             &digest,
-            &dest,
+            &held(&dest),
             "img",
             &Arc::default(),
             &ChunkCache::create(tier_above(&dest)).unwrap(),
@@ -8207,48 +8320,6 @@ mod tests {
             .unwrap();
         assert!(std::fs::read(&out).unwrap() == raw);
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A resolved bundle is referenced: neither the sweep after its own pull nor another takes
-    /// it with no idle window, until the reference goes.
-    #[test]
-    fn a_resolved_bundle_stays_until_it_is_let_go() {
-        let _ = vk_tls::install_default();
-        let dir = crate::testtmp::Scratch::dir("vk-resolved-stays");
-        let (root, ext4) = (dir.join("store"), dir.join("image.ext4"));
-        std::fs::write(&ext4, vec![7; 4096]).unwrap();
-        let digest = push_ext4(&local_registry(&root), "img", "t", &ext4, "generic-disk").unwrap();
-        let store = std::sync::Arc::new(vk_registry::Store::new(root).unwrap());
-        let url = serve_store(store, vk_registry::auth::Auth::None);
-        let rg = Registry::for_share(url, true, None, String::new(), None, None, None);
-        let state = dir.join("state");
-        let cfg = Config {
-            image_cache_idle_secs: Some(0),
-            ..Config::default()
-        };
-        let resolve = || {
-            let reference = Reference::Digest(digest.clone());
-            block_on(resolve_async(&cfg, &state, &rg, "img", reference))
-        };
-        let sweep = || image::gc_idle(&state.join("registry"), std::time::Duration::ZERO);
-        for how in ["pulled", "found"] {
-            let (ResolvedImage::Disk { rootfs, guard, .. }, _) = resolve().unwrap();
-            sweep();
-            assert_eq!(std::fs::read(&rootfs).unwrap(), vec![7; 4096], "{how}");
-            if how == "found" {
-                drop(guard);
-                sweep();
-                assert!(!rootfs.exists());
-            }
-        }
-        // One that cannot be referenced, as if evicted each time, is given up: making the lock
-        // file fails as it does in a directory that is gone.
-        let (resolved, bundle) = resolve().unwrap();
-        drop(resolved);
-        std::fs::remove_file(bundle.join(".inuse")).unwrap();
-        std::os::unix::fs::symlink("gone/lock", bundle.join(".inuse")).unwrap();
-        let err = resolve().err().unwrap();
-        assert!(format!("{err:#}").contains("as soon as pulled"), "{err:#}");
     }
 
     /// A bundle found on a read-only mount is used from there: under its lock file if it has
@@ -8494,14 +8565,14 @@ mod tests {
                 &image,
                 "img",
                 &digest,
-                &dest,
+                &held(&dest),
                 "img",
                 &Arc::default(),
                 &ChunkCache::create(tier_above(&dest)).unwrap(),
             ))
             .unwrap_err(),
         );
-        assert!(!dest.exists() && !staging_tmp(&dest).exists());
+        assert!(!dest.exists() && !dest.with_extension("tmp").exists());
         for rg in [&remote, &local] {
             refused(try_pull_ext4(rg, "img", "t", &pulled, "img").unwrap_err());
             assert!(!pulled.exists());
@@ -8668,7 +8739,7 @@ mod tests {
         assert_eq!(times(), 2, "another handle, on a hit");
         std::fs::remove_dir_all(mark.parent().unwrap()).unwrap();
         handle.publish(&hex, VK_RO_IMG_CODEC_RAW, b"chunk").unwrap();
-        assert!(mark.is_file(), "the shards made again is marked again");
+        assert!(mark.is_file(), "the shards made again are marked again");
         // Its layout file gone alone, then the whole directory replaced by one with none.
         std::fs::remove_file(&mark).unwrap();
         handle.publish(&hex, VK_RO_IMG_CODEC_RAW, b"chunk").unwrap();
@@ -9222,7 +9293,7 @@ mod tests {
         std::fs::create_dir_all(&cached).unwrap();
         std::fs::write(cached.join("runner.ext4"), b"another project's disk").unwrap();
         std::fs::write(cached.join("boot.kind"), "generic-disk").unwrap();
-        assert!(bundle_present(&cached));
+        let cache = ChunkCache::create(&dir.join("registry")).unwrap();
 
         let canonical = format!("sha256:{hex}");
         for (digest, used) in [(format!("sha256:{canonical}"), false), (canonical, true)] {
@@ -9238,16 +9309,16 @@ mod tests {
                 &client,
                 &auth,
                 &rg,
-                &dir,
+                &cache,
                 "img",
                 &Reference::Tag("t".into()),
             ));
             if used {
-                let (dir, resolved, pulled) = got.unwrap();
-                assert_eq!((&dir, &resolved), (&cached, &digest));
-                assert!(pulled.is_none());
+                let got = got.unwrap().unwrap();
+                assert_eq!((got.dir.shown(), &got.digest), (cached.as_path(), &digest));
+                assert!(!got.pulled);
             } else {
-                let msg = format!("{:#}", got.unwrap_err());
+                let msg = format!("{:#}", got.err().unwrap());
                 assert!(
                     msg.contains(&format!("{digest:?}"))
                         && msg.contains("not sha256:<64 lowercase hex>"),
@@ -9269,6 +9340,201 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tier replaced during a pull: the bundle is staged and promoted in the tier opened,
+    /// nothing is made or removed in the one at the path, and the caller gets no path into it.
+    /// A symlink where the image's directory goes is refused, its target left alone.
+    #[test]
+    fn a_pull_stays_in_the_tier_it_opened() {
+        let _ = vk_tls::install_default();
+        let dir = retry_tmpdir("displaced-pull");
+        let root = dir.join("store");
+        let ext4 = dir.join("image.ext4");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&ext4, vec![7; 4096]).unwrap();
+        let digest = push_ext4(&local_registry(&root), "img", "t", &ext4, "generic-disk").unwrap();
+        let store = std::sync::Arc::new(vk_registry::Store::new(root).unwrap());
+        let url = serve_store(store, vk_registry::auth::Auth::None);
+        let rg = Registry::for_share(url, true, None, String::new(), None, None, None);
+        let (client, auth) = client(&rg).unwrap();
+        let (tier, away, decoy) = (dir.join("tier"), dir.join("away"), dir.join("decoy"));
+        std::fs::create_dir_all(&tier).unwrap();
+        let bundle = Path::new("img").join(&digest[7..]);
+        // What a pull by path would remove: a bundle not whole, and a staging.
+        for name in [bundle.clone(), bundle.with_extension("tmp")] {
+            std::fs::create_dir_all(decoy.join(&name)).unwrap();
+            std::fs::write(decoy.join(&name).join("runner.ext4"), b"decoy").unwrap();
+        }
+        let before = tree(&decoy);
+        let pull = |cache: &ChunkCache| {
+            let reference = Reference::Digest(digest.clone());
+            block_on(ensure_bundle_pulled(
+                &client, &auth, &rg, cache, "img", &reference,
+            ))
+            .map(|b| b.unwrap().dir.shown().to_path_buf())
+        };
+
+        let hooks = vk_fs::Hooks::new();
+        let (from, to) = (tier.clone(), away.clone());
+        hooks.once(vk_fs::dir::hook::PARENT, move || {
+            std::fs::rename(&from, &to)?;
+            std::fs::rename(&decoy, &from)
+        });
+        let pin = Dir::open(&tier).unwrap().with_hooks(hooks);
+        let err = pull(&ChunkCache::new_in(Arc::new(pin)).unwrap()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("replaced or removed"),
+            "{err:#}"
+        );
+        assert_eq!(tree(&tier), before);
+        let image = away.join(&bundle).join("runner.ext4");
+        assert_eq!(std::fs::read(image).unwrap(), vec![7; 4096]);
+
+        std::fs::remove_dir_all(away.join("img")).unwrap();
+        std::os::unix::fs::symlink(tier.join("img"), away.join("img")).unwrap();
+        let err = pull(&ChunkCache::create(&away).unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
+        assert_eq!(tree(&tier), before);
+
+        // In a tier that stays, what is not whole there is replaced.
+        let path = pull(&ChunkCache::create(&tier).unwrap()).unwrap();
+        assert_eq!(path, tier.join(&bundle));
+        assert_eq!(
+            std::fs::read(path.join("runner.ext4")).unwrap(),
+            vec![7; 4096]
+        );
+        assert!(!path.with_extension("tmp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A store serving one bundle, `img`, whose disk is a page of sevens: its registry and the
+    /// digest.
+    fn served_bundle(dir: &Path) -> (Registry, String) {
+        let _ = vk_tls::install_default();
+        let (root, ext4) = (dir.join("store"), dir.join("image.ext4"));
+        std::fs::write(&ext4, vec![7; 4096]).unwrap();
+        let digest = push_ext4(&local_registry(&root), "img", "t", &ext4, "generic-disk").unwrap();
+        let store = std::sync::Arc::new(vk_registry::Store::new(root).unwrap());
+        let url = serve_store(store, vk_registry::auth::Auth::None);
+        let rg = Registry::for_share(url, true, None, String::new(), None, None, None);
+        (rg, digest)
+    }
+
+    /// A resolved bundle is referenced: neither the sweep after its own pull nor another takes
+    /// it with no idle window, until the reference goes. Nothing is read or written through a
+    /// symlink where its files go.
+    #[test]
+    fn a_resolved_bundle_stays_until_it_is_let_go() {
+        let dir = crate::testtmp::Scratch::dir("vk-resolved-stays");
+        let (rg, digest) = served_bundle(&dir);
+        let state = dir.join("state");
+        let cfg = Config {
+            image_cache_idle_secs: Some(0),
+            ..Config::default()
+        };
+        let resolve = || {
+            let reference = Reference::Digest(digest.clone());
+            block_on(resolve_async(&cfg, &state, &rg, "img", reference))
+        };
+        let sweep = || image::gc_idle(&state.join("registry"), std::time::Duration::ZERO);
+        for how in ["pulled", "found"] {
+            let (ResolvedImage::Disk { rootfs, guard, .. }, _) = resolve().unwrap();
+            sweep();
+            assert_eq!(std::fs::read(&rootfs).unwrap(), vec![7; 4096], "{how}");
+            if how == "found" {
+                drop(guard);
+                sweep();
+                assert!(!rootfs.exists());
+            }
+        }
+
+        let (ResolvedImage::Disk { rootfs, guard, .. }, bundle) = resolve().unwrap();
+        drop(guard);
+        let other = dir.join("other");
+        std::fs::write(&other, "{}").unwrap();
+        for name in [".used", "runner.ext4.json"] {
+            let _ = std::fs::remove_file(bundle.join(name));
+            std::os::unix::fs::symlink(&other, bundle.join(name)).unwrap();
+        }
+        let err = resolve().err().unwrap();
+        assert!(format!("{err:#}").contains("runner.ext4.json"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "{}");
+        assert!(rootfs.exists());
+    }
+
+    /// A bundle evicted once found, before it is opened, is pulled again; one evicted every time
+    /// is an error saying so.
+    #[test]
+    fn a_bundle_evicted_before_it_is_opened_is_pulled_again() {
+        let dir = crate::testtmp::Scratch::dir("vk-pull-evicted");
+        let (rg, digest) = served_bundle(&dir);
+        let (client, auth) = client(&rg).unwrap();
+        let tier = dir.join("tier");
+        std::fs::create_dir(&tier).unwrap();
+        let hooks = vk_fs::Hooks::new();
+        let pin = Dir::open(&tier).unwrap().with_hooks(hooks.clone());
+        let cache = ChunkCache::new_in(Arc::new(pin)).unwrap();
+        let reference = Reference::Digest(digest.clone());
+        let pull = || {
+            block_on(reference_bundle(
+                &client, &auth, &rg, &cache, "img", &reference,
+            ))
+        };
+        drop(pull().unwrap());
+
+        let bundle = tier.join("img").join(&digest[7..]);
+        let evict = {
+            let bundle = bundle.clone();
+            move || std::fs::remove_dir_all(&bundle)
+        };
+        hooks.once(BUNDLE_FOUND, evict.clone());
+        let (found, _guard) = pull().unwrap();
+        assert!(found.pulled && bundle.join("runner.ext4").exists());
+        hooks.on(BUNDLE_FOUND, evict);
+        let err = format!("{:#}", pull().err().unwrap());
+        assert!(err.contains("evicted as soon as pulled"), "{err}");
+    }
+
+    /// Two pulls of one bundle through two bind mounts of the tier hold two locks: one leaves the
+    /// bundle the other finished, whichever has the staging directory, and clears nothing for a
+    /// staging that is no longer its own.
+    #[test]
+    fn a_pull_leaves_the_bundle_another_finished() {
+        let dir = crate::testtmp::Scratch::dir("vk-pull-raced");
+        let (rg, digest) = served_bundle(&dir);
+        let (client, auth) = client(&rg).unwrap();
+        for (n, (finished, taken)) in [(true, true), (true, false), (false, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let tier = dir.join(format!("tier{n}"));
+            std::fs::create_dir(&tier).unwrap();
+            let bundle = tier.join("img").join(&digest[7..]);
+            let staged = bundle.with_extension("tmp");
+            let hooks = vk_fs::Hooks::new();
+            let (at, staging) = (bundle.clone(), staged.clone());
+            hooks.once(STAGED_BUNDLE, move || {
+                if taken {
+                    std::fs::remove_dir_all(&staging)?;
+                    std::fs::create_dir(&staging)?;
+                }
+                std::fs::create_dir(&at)?;
+                std::fs::write(at.join("runner.ext4"), "theirs")?;
+                match finished {
+                    true => std::fs::write(at.join("boot.kind"), "generic-disk"),
+                    false => Ok(()),
+                }
+            });
+            let pin = Dir::open(&tier).unwrap().with_hooks(hooks);
+            let cache = ChunkCache::new_in(Arc::new(pin)).unwrap();
+            let reference = Reference::Digest(digest.clone());
+            let pull = ensure_bundle_pulled(&client, &auth, &rg, &cache, "img", &reference);
+            assert_eq!(block_on(pull).is_ok(), finished, "case {n}");
+            let disk = std::fs::read_to_string(bundle.join("runner.ext4")).unwrap();
+            assert_eq!(disk, "theirs", "case {n}");
+            assert_eq!(staged.exists(), taken, "case {n}");
+        }
     }
 
     /// An image of zeros has no chunk: its view needs the cache's directory all the same.
