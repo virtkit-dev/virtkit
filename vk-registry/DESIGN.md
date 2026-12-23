@@ -1382,6 +1382,45 @@ During [hand-over](../docs/registry-hub.md), the old process continues serving r
 returns 503 with `Retry-After: 1` for new artifact writes. Hand-over fails if active writes
 do not finish within 30 seconds.
 
+### Publishing and removing a fold
+
+While a fold is published or removed, a lease protects these from gc: the file, the fold that the
+file already has, and every blob stored for the change.
+
+A change of the fold's tag takes `.gc.lock` first, then the store lock shared. A gc holds `.gc.lock`
+for its whole run, so no fold changes while a gc runs. If a gc is running, the blobs already stored
+for the change are kept, and the change waits until the gc ends or the caller gives up. The caller
+can reserve space under the cap for the whole change before the first blob is written. If the store
+is full, the change is then refused before it has written anything.
+
+A fold is published only if all of this holds:
+
+- the file has no fold. A fold is never replaced. If the registry stopped before the new tag was
+  synced, a later gc could free the old fold's blobs, and a power cut could then bring back the old
+  tag. If the tag does not hold a digest, publishing fails, but the fold can be removed. If the tag
+  cannot be read at all, the fold can neither be published nor removed;
+- the file is not revoked;
+- the spans cover the file exactly;
+- each blob of the fold is stored, has the size that the fold gives, and is synced;
+- each recipe blob matches the leaf blobs of its span;
+- the fold's own objects read back from the store.
+
+These checks do not prove that the fold rebuilds the file. Whoever publishes a fold must first
+rebuild the file from the stored blobs and check the result.
+
+Once all the checks pass, the tag is renamed into place and its directory is synced.
+
+Before a fold is removed, every chunk of the file is read back, checked against its digest and
+synced. The tag is then removed and its directory synced. After a crash at any point, the file can
+therefore be read from its chunks or rebuilt from its fold.
+
+If a sync fails after the tag has changed, the error says that the change was made but may not
+survive a power cut. To make the change durable, make the same change again. If the change was a
+publish, the second publish syncs the tag, then answers that the file already has a fold.
+
+A file of 1 MiB or less gets no fold. It may be a checksum file, and an import reads the chunks of
+such a file directly.
+
 ### Chunks, files and reads (`/artifacts/`)
 
 Only a placed job's [hub token](#hub-tokens) carrying its identity (`ci`) reaches these routes,

@@ -301,7 +301,7 @@ fn number<T: std::str::FromStr>(a: &Annotations, key: &str) -> Result<T> {
 }
 
 /// A chunk of a file: a blob of the store, `size` bytes uncompressed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Chunk {
     pub digest: String,
     pub size: u64,

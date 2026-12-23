@@ -19,6 +19,7 @@ pub(crate) mod durable;
 mod edit;
 pub mod exports;
 pub mod files;
+pub mod folds;
 mod handles;
 pub(crate) mod import;
 pub mod maintenance;
@@ -610,6 +611,16 @@ impl Artifacts {
             }
         }
         Err(WriteRefused::Full)
+    }
+
+    /// A reservation of 0 bytes, for blobs that are already stored. It is given even in a store
+    /// over its cap. If a blob has to be stored after all, the reservation grows, within the cap.
+    pub(crate) fn no_space(&self) -> Reservation<'_> {
+        Reservation {
+            artifacts: self,
+            bytes: 0,
+            past_cap: false,
+        }
     }
 
     /// A reservation of nothing whose writes may pass the cap, charged all the same: for the
