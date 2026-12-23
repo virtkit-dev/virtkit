@@ -16,7 +16,7 @@
 //! flat store ([`flat_bindings`]) with its own `[gc] sccache_max` limit.
 
 use std::io::Write;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,15 +42,18 @@ pub fn set_sccache_max(limit: Option<crate::config::Limit>) {
     let _ = SCCACHE_MAX.set(limit);
 }
 
-/// Return the [`FLAT_ALIAS`] binding with `[gc] sccache_max` evaluated on `root`'s filesystem.
+/// Return the [`FLAT_ALIAS`] binding with `[gc] sccache_max` evaluated on the filesystem of
+/// the store `root` ([`open_store`]).
 pub fn flat_bindings(
-    root: &Path,
+    root: &vk_fs::Dir,
     gc: &crate::config::Gc,
 ) -> Result<Vec<vk_registry::flat::FlatBinding>> {
-    let space = crate::usage::fs_space(root)
-        .with_context(|| format!("sizing the filesystem of {}", root.display()))?;
+    let space = root
+        .statvfs()
+        .with_context(|| format!("sizing the filesystem of {}", root.shown().display()))?;
+    let total = space.f_blocks.saturating_mul(space.f_frsize);
     let cap = gc
-        .sccache_max(space.total)
+        .sccache_max(total)
         .map_or(vk_registry::flat::UNCAPPED, |c| c.max(1));
     Ok(vec![vk_registry::flat::FlatBinding::new(
         &area(FLAT_ALIAS).prefix,
@@ -168,6 +171,16 @@ pub fn refuse_guest_env<'a>(
 /// loopback port of its own behind a bearer token made here, which the proxy presents for
 /// its guests: they never see it.
 pub async fn serve(root: &Path, aliases: &[String]) -> Result<ProxyCfg> {
+    let open = || open_store(root, Missing::Create)?.context("the shared cache store was not made");
+    serve_in(open, aliases).await
+}
+
+/// [`serve`] the store `open` gives, as [`open_store`] checked it, once `aliases` are found
+/// servable.
+async fn serve_in(
+    open: impl FnOnce() -> Result<vk_fs::Dir>,
+    aliases: &[String],
+) -> Result<ProxyCfg> {
     if aliases.is_empty() {
         bail!("the shared cache store is served for at least one shared cache");
     }
@@ -188,7 +201,7 @@ pub async fn serve(root: &Path, aliases: &[String]) -> Result<ProxyCfg> {
         },
         &areas,
     )?;
-    let state = Arc::new(state(root, token, aliases)?);
+    let state = Arc::new(state(open()?, token, aliases)?);
     tokio::spawn(async move {
         if let Err(e) = vk_registry::serve_unannounced_on(listener, state).await {
             eprintln!("virtkit: the shared cache stopped serving: {e:#}");
@@ -197,22 +210,24 @@ pub async fn serve(root: &Path, aliases: &[String]) -> Result<ProxyCfg> {
     Ok(cfg)
 }
 
-/// The server's state over the store at `root`, made if absent ([`open_store`]): the S3 view
-/// enabled and the flat store bound when `aliases` includes `sccache`. Serving processes
-/// share the store's locks. The bearer `token` grants access to the enabled API. The guest
-/// proxy limits that access to [`crate::regproxy::Scope::Areas`].
-fn state(root: &Path, token: String, aliases: &[String]) -> Result<vk_registry::ServerState> {
-    let root = open_store(root, Missing::Create)?.context("the shared cache store was not made")?;
-    let mut cfg =
-        vk_registry::ServerConfig::local((std::net::Ipv4Addr::LOCALHOST, 0).into(), root.clone());
-    cfg.s3 = true;
+/// The server's state over the store `root` ([`open_store`]): the S3 view enabled and the
+/// flat store bound when `aliases` includes `sccache`. Serving processes share the store's
+/// locks. The bearer `token` grants access to the enabled API. The guest proxy limits that
+/// access to [`crate::regproxy::Scope::Areas`].
+fn state(root: vk_fs::Dir, token: String, aliases: &[String]) -> Result<vk_registry::ServerState> {
     let gc = crate::config::Gc {
         sccache_max: SCCACHE_MAX.get().copied().flatten(),
         ..Default::default()
     };
-    if aliases.iter().any(|a| a == FLAT_ALIAS) {
-        cfg.flat = flat_bindings(&root, &gc)?;
-    }
+    let flat = match aliases.iter().any(|a| a == FLAT_ALIAS) {
+        true => flat_bindings(&root, &gc)?,
+        false => Vec::new(),
+    };
+    let mut cfg =
+        vk_registry::ServerConfig::local_in((std::net::Ipv4Addr::LOCALHOST, 0).into(), root);
+    let root = cfg.root.clone();
+    cfg.s3 = true;
+    cfg.flat = flat;
     let mut state = cfg
         .into_state()
         .with_context(|| format!("opening the shared cache store {}", root.display()))?;
@@ -239,9 +254,9 @@ pub enum Missing {
 /// areas and have its tags expired as a task's.
 ///
 /// Owner, mode and contents are read through one descriptor on the directory, so they are
-/// one directory's. The store is then used by path, which only this user can point
-/// elsewhere, the directory and everything in it being theirs alone.
-pub fn open_store(root: &Path, missing: Missing) -> Result<Option<PathBuf>> {
+/// one directory's; that descriptor is what is returned, for the store to be served and
+/// collected through, whatever `root` names by then.
+pub fn open_store(root: &Path, missing: Missing) -> Result<Option<vk_fs::Dir>> {
     let at = root.display();
     if missing == Missing::Create {
         if let Some(parent) = root.parent() {
@@ -254,9 +269,10 @@ pub fn open_store(root: &Path, missing: Missing) -> Result<Option<PathBuf>> {
             Err(e) => return Err(e).with_context(|| format!("creating {at}")),
         }
     }
-    let dir = match vk_fs::open_dir_nofollow(root) {
+    let dir = match vk_fs::Dir::open_nofollow(root) {
         Ok(dir) => dir,
         Err(e) => {
+            let e = anyhow::Error::from(e);
             return match std::fs::symlink_metadata(root) {
                 Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => match missing {
                     Missing::Leave => Ok(None),
@@ -276,32 +292,28 @@ pub fn open_store(root: &Path, missing: Missing) -> Result<Option<PathBuf>> {
             };
         }
     };
-    // SAFETY: `stat` is plain old data, for which all-zero bytes are a valid value.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir` is open and `st` is a writable `stat`.
-    if unsafe { libc::fstat(dir.as_raw_fd(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("reading the shared cache store {at}"));
-    }
+    let st = dir
+        .stat()
+        .with_context(|| format!("reading the shared cache store {at}"))?;
     // SAFETY: geteuid has no preconditions and cannot fail.
-    if st.st_uid != unsafe { libc::geteuid() } {
+    if st.uid != unsafe { libc::geteuid() } {
         bail!(
             "the shared cache store {at} belongs to another user (uid {}): move it away, and \
              `vk` makes a store of your own there",
-            st.st_uid
+            st.uid
         );
     }
-    if st.st_mode & 0o077 != 0 {
+    if st.mode & 0o077 != 0 {
         bail!(
             "the shared cache store {at} is open to other users (mode {:04o}): `chmod 700` it \
              if you trust what it holds, or remove it",
-            st.st_mode & 0o7777
+            st.mode & 0o7777
         );
     }
     let names = vk_fs::dir_names(dir.as_fd())
         .with_context(|| format!("reading the shared cache store {at}"))?;
     if names.iter().any(|n| n == MARKER) {
-        return Ok(Some(root.to_path_buf()));
+        return Ok(Some(dir));
     }
     if !names.is_empty() {
         bail!(
@@ -324,7 +336,7 @@ pub fn open_store(root: &Path, missing: Missing) -> Result<Option<PathBuf>> {
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) => {}
         Err(e) => return Err(e.context(format!("writing {at}/{MARKER}"))),
     }
-    Ok(Some(root.to_path_buf()))
+    Ok(Some(dir))
 }
 
 /// Whether `dir` is the shared cache store's directory, reached by whatever path: a build
@@ -338,6 +350,12 @@ pub fn is_store(dir: &Path) -> bool {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
+}
+
+/// Whether the directory `dir`, open, is marked as a shared cache store: [`is_store`] of what is
+/// about to be used rather than of a path to it.
+pub fn is_marked(dir: &vk_fs::Dir) -> std::io::Result<bool> {
+    dir.at(MARKER).exists()
 }
 
 /// 256 random bits in hex: never mistaken for a hub token, which starts with a prefix of
@@ -456,32 +474,30 @@ mod tests {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// Where the store [`open_store`] returned was opened.
+    fn opened(root: &Path, missing: Missing) -> Option<PathBuf> {
+        open_store(root, missing)
+            .unwrap()
+            .map(|d| d.shown().to_path_buf())
+    }
+
     /// A store is made private and marked; looked at, an absent or empty one is left alone.
     #[test]
     fn a_store_is_made_private_and_marked() {
         let dir = crate::testtmp::Scratch::dir("sharedcache-made");
         let root = dir.join("parent/task-cache");
-        assert_eq!(open_store(&root, Missing::Leave).unwrap(), None);
+        assert_eq!(opened(&root, Missing::Leave), None);
         assert!(!root.exists(), "looking makes nothing");
         std::fs::create_dir_all(&root).unwrap();
         set_mode(&root, 0o700);
-        assert_eq!(open_store(&root, Missing::Leave).unwrap(), None);
+        assert_eq!(opened(&root, Missing::Leave), None);
         assert!(!root.join(MARKER).exists(), "looking marks nothing");
 
-        assert_eq!(
-            open_store(&root, Missing::Create).unwrap(),
-            Some(root.clone())
-        );
+        assert_eq!(opened(&root, Missing::Create), Some(root.clone()));
         assert!(root.join(MARKER).is_file());
-        assert_eq!(
-            open_store(&root, Missing::Leave).unwrap(),
-            Some(root.clone())
-        );
+        assert_eq!(opened(&root, Missing::Leave), Some(root.clone()));
         let fresh = dir.join("fresh");
-        assert_eq!(
-            open_store(&fresh, Missing::Create).unwrap(),
-            Some(fresh.clone())
-        );
+        assert_eq!(opened(&fresh, Missing::Create), Some(fresh.clone()));
         assert_eq!(mode_of(&fresh), 0o700);
     }
 
@@ -692,6 +708,82 @@ mod tests {
             let (status, refused) = ask(&two, request(method, &target, "", "")).await;
             assert_eq!(status, 403, "{method} {target}: {refused}");
         }
+    }
+
+    /// Every file below `dir` and what it holds, by name below `dir`.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+                    todo.push(p);
+                } else {
+                    let bytes = std::fs::read(&p).unwrap();
+                    out.push((p.strip_prefix(dir).unwrap().to_path_buf(), bytes));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The store served is the directory [`open_store`] checked: what is pushed lands there
+    /// once it is moved away, and a store `vk` made at its path since is left as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_store_checked_is_the_one_served() {
+        use sha2::Digest;
+
+        let _ = vk_tls::install_default();
+        let dir = crate::testtmp::Scratch::dir("sharedcache-checked");
+        let root = dir.join("task-cache");
+        let checked = open_store(&root, Missing::Create).unwrap().unwrap();
+        let moved = dir.join("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        open_store(&root, Missing::Create).unwrap().unwrap();
+        let decoy = tree(&root);
+
+        let aliases = ["task-cache".to_string()];
+        let proxy = crate::regproxy::spawn(serve_in(|| Ok(checked), &aliases).await.unwrap())
+            .await
+            .unwrap();
+        let chunk = "pushed after the check";
+        let hex: String = sha2::Sha256::digest(chunk.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let (status, started) = ask(
+            &proxy,
+            request("POST", "/v2/job/task-cache/ns/blobs/uploads/", "", ""),
+        )
+        .await;
+        assert_eq!(status, 202, "{started}");
+        let location = started
+            .lines()
+            .find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.eq_ignore_ascii_case("location")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("an upload has a location");
+        let sep = if location.contains('?') { '&' } else { '?' };
+        let (status, pushed) = ask(
+            &proxy,
+            request(
+                "PUT",
+                &format!("{location}{sep}digest=sha256:{hex}"),
+                "content-type: application/octet-stream\r\n",
+                chunk,
+            ),
+        )
+        .await;
+        assert_eq!(status, 201, "{pushed}");
+
+        assert!(moved.join(vk_registry::layout::LAYOUT_FILE).is_file());
+        let stored = |pool: &str| moved.join(pool).join(&hex[..2]).join(&hex).is_file();
+        assert!(stored("blobs/sha256") || stored("blobs/zstd"));
+        assert_eq!(tree(&root), decoy);
     }
 
     /// sccache's S3 requests reach an area's plain files by the alias a CI job uses: its

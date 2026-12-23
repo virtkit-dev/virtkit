@@ -66,6 +66,9 @@ pub enum AdminSocket {
 pub struct ServerConfig {
     pub addr: SocketAddr,
     pub root: PathBuf,
+    /// The image store's root, already open and checked: served in place of whatever `root`
+    /// names by then, which only says where it is ([`ServerConfig::local_in`]).
+    pub root_dir: Option<Arc<vk_fs::Dir>>,
     pub upstreams: Vec<UpstreamSpec>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -994,6 +997,7 @@ impl ServerConfig {
         ServerConfig {
             addr,
             root,
+            root_dir: None,
             upstreams: Vec::new(),
             tls_cert: None,
             tls_key: None,
@@ -1015,6 +1019,16 @@ impl ServerConfig {
             stored_frames: crate::StoredFrames::Local,
             require_sharded: false,
             source: None,
+        }
+    }
+
+    /// [`ServerConfig::local`] serving the store in `root`, a directory its caller opened and
+    /// checked, whatever its path names by the time the store opens.
+    pub fn local_in(addr: SocketAddr, root: vk_fs::Dir) -> Self {
+        let shown = root.shown().to_path_buf();
+        ServerConfig {
+            root_dir: Some(Arc::new(root)),
+            ..Self::local(addr, shown)
         }
     }
 
@@ -1470,6 +1484,7 @@ impl ServerConfig {
         let cfg = ServerConfig {
             addr,
             root,
+            root_dir: None,
             upstreams,
             tls_cert: f.tls_cert,
             tls_key: f.tls_key,
@@ -1824,7 +1839,11 @@ impl ServerConfig {
                 crate::layout::check_sharded(&dir).context("store_layout = \"sharded-v1\"")?;
             }
         }
-        let store = Arc::new(Store::new(self.root)?.with_stored_frames(self.stored_frames));
+        let store = match self.root_dir {
+            Some(dir) => Store::new_in(dir)?,
+            None => Store::new(self.root)?,
+        };
+        let store = Arc::new(store.with_stored_frames(self.stored_frames));
         // Again as opened: a store made unsharded meanwhile is refused all the same.
         let unsharded = |root: &Path| {
             anyhow::anyhow!("{} is an unsharded store", root.display())

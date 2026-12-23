@@ -2,6 +2,7 @@
 //! kept and why, and the change in free space on each filesystem.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::autogc::{tier_filesystems, tiers};
@@ -54,7 +55,7 @@ pub fn run(cfg: &Config, state_dir: &Path, req: &Request) -> Summary {
     }
     let shared = shared_store_dir();
     if let Ok(Some(dir)) = &shared {
-        roots.push(dir);
+        roots.push(dir.shown());
     }
     let scratch = crate::run::default_scratch_base();
     if let Ok(base) = &scratch {
@@ -414,6 +415,29 @@ fn build_cache(
             return;
         }
     };
+    let dir = match vk_fs::Dir::open(&dir) {
+        Ok(dir) => Arc::new(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            sum.keep(format!("build cache: {}: {e}", dir.display()));
+            return;
+        }
+    };
+    // Its path was checked not to lead to the shared cache's, which it may since.
+    match crate::sharedcache::is_marked(&dir) {
+        Ok(false) => {}
+        Ok(true) => {
+            sum.keep(format!(
+                "build cache: {} is the shared cache store",
+                dir.shown().display()
+            ));
+            return;
+        }
+        Err(e) => {
+            sum.keep(format!("build cache: {}: {e}", dir.shown().display()));
+            return;
+        }
+    }
     let swept = Swept {
         what: "build cache",
         users: "builds",
@@ -426,10 +450,11 @@ fn build_cache(
 }
 
 /// The shared cache store ([`crate::sharedcache`]), checked as a store of its own before
-/// anything is collected or the pass reads space: `None` while there is none.
-fn shared_store_dir() -> anyhow::Result<Option<PathBuf>> {
+/// anything is collected or the pass reads space, and collected as the directory checked:
+/// `None` while there is none.
+fn shared_store_dir() -> anyhow::Result<Option<Arc<vk_fs::Dir>>> {
     let root = crate::sharedcache::store_root()?;
-    crate::sharedcache::open_store(&root, crate::sharedcache::Missing::Leave)
+    Ok(crate::sharedcache::open_store(&root, crate::sharedcache::Missing::Leave)?.map(Arc::new))
 }
 
 /// Collect the shared cache `store` ([`shared_store_dir`]): the tags of every repository, as
@@ -437,13 +462,13 @@ fn shared_store_dir() -> anyhow::Result<Option<PathBuf>> {
 /// them apart from it.
 fn shared_cache(
     cfg: &Config,
-    store: &anyhow::Result<Option<PathBuf>>,
+    store: &anyhow::Result<Option<Arc<vk_fs::Dir>>>,
     req: &Request,
     sum: &mut Summary,
 ) {
     match store {
         Ok(Some(dir)) => {
-            collect_store(cfg, &task_store(dir.clone()), req, None, sum);
+            collect_store(cfg, &task_store(Arc::clone(dir)), req, None, sum);
             sccache(cfg, dir, req, sum);
         }
         Ok(None) => {}
@@ -453,7 +478,7 @@ fn shared_cache(
 
 /// Collect the sccache area at `dir` if its eviction lock is free. Above `[gc] sccache_max`,
 /// the target is 90% of the cap. A serving evictor normally checks once a second.
-fn sccache(cfg: &Config, dir: &Path, req: &Request, sum: &mut Summary) {
+fn sccache(cfg: &Config, dir: &Arc<vk_fs::Dir>, req: &Request, sum: &mut Summary) {
     const WHAT: &str = "sccache";
     let usage = if req.dry_run {
         vk_registry::flat::Use::Inspect
@@ -461,7 +486,7 @@ fn sccache(cfg: &Config, dir: &Path, req: &Request, sum: &mut Summary) {
         vk_registry::flat::Use::Collect
     };
     let store = (|| {
-        let Some(store) = vk_registry::Store::open(dir)? else {
+        let Some(store) = vk_registry::Store::open_in(Arc::clone(dir))? else {
             return Ok(None);
         };
         store.bind_flat(crate::sharedcache::flat_bindings(dir, &cfg.gc)?, usage)?;
@@ -499,7 +524,7 @@ fn sccache(cfg: &Config, dir: &Path, req: &Request, sum: &mut Summary) {
                 WHAT,
                 r.evicted,
                 r.freed,
-                dir,
+                dir.shown(),
                 format!("oldest recorded use first above {}", fmt_bytes(e.cap)),
             ),
             Ok(_) => {}
@@ -508,8 +533,8 @@ fn sccache(cfg: &Config, dir: &Path, req: &Request, sum: &mut Summary) {
     }
 }
 
-/// The shared cache store at `dir`, as a pass collects it.
-fn task_store(dir: PathBuf) -> Swept {
+/// The shared cache store `dir`, as a pass collects it.
+fn task_store(dir: Arc<vk_fs::Dir>) -> Swept {
     Swept {
         what: "shared caches",
         users: "environments",
@@ -525,7 +550,9 @@ struct Swept {
     what: &'static str,
     /// Who else holds its locks, for a note to name.
     users: &'static str,
-    dir: PathBuf,
+    /// The store's directory, opened once: collected in place of whatever its path names by
+    /// then.
+    dir: Arc<vk_fs::Dir>,
     /// The one repository whose tags may go; `None`: every repository's.
     repository: Option<String>,
     /// Tags never dropped, by the start of their name.
@@ -547,7 +574,7 @@ fn collect_store(
     let Swept {
         what, users, dir, ..
     } = swept;
-    let store = match vk_registry::Store::open(dir) {
+    let store = match vk_registry::Store::open_in(Arc::clone(dir)) {
         Ok(Some(store)) => store,
         Ok(None) => return,
         Err(e) => {
@@ -556,8 +583,11 @@ fn collect_store(
         }
     };
     // A cap that cannot be sized is no cap, never one of nothing.
-    let max = match crate::usage::fs_space(dir) {
-        Ok(space) => cfg.gc.build_cache_max(space.total),
+    let total = dir
+        .statvfs()
+        .map(|st| st.f_blocks.saturating_mul(st.f_frsize));
+    let max = match total {
+        Ok(total) => cfg.gc.build_cache_max(total),
         Err(e) => {
             sum.keep(format!(
                 "{what}: not capped, its filesystem cannot be read: {e}"
@@ -627,7 +657,7 @@ fn collect_store(
         what,
         u64::try_from(r.tags_dropped + r.tags_capped).unwrap_or(u64::MAX),
         r.bytes_freed,
-        dir,
+        dir.shown(),
         format!("{why}; {users} waited {} at most", fmt_hold(r.longest_hold)),
     );
     if r.incomplete {
@@ -643,7 +673,7 @@ fn collect_store(
             "{what}: {} in {}, over its {} cap — the rest was used within {}, is kept by \
              its manifest or its name, or is read by running {users}",
             fmt_bytes(after),
-            dir.display(),
+            dir.shown().display(),
             fmt_bytes(max),
             fmt_secs(floor)
         ));
@@ -1035,7 +1065,7 @@ mod tests {
         };
         let pass = |dry_run| {
             let mut sum = Summary::new(dry_run, &[dir.as_path()]);
-            sccache(&cfg, &dir, &req(dry_run), &mut sum);
+            sccache(&cfg, &pin(&dir), &req(dry_run), &mut sum);
             sum
         };
         let dry = pass(true);
@@ -1093,7 +1123,7 @@ mod tests {
         };
         let pass = |dry_run| {
             let mut sum = Summary::new(dry_run, &[dir.as_path()]);
-            let swept = task_store(dir.clone());
+            let swept = task_store(pin(&dir));
             collect_store(&Config::default(), &swept, &req(dry_run), None, &mut sum);
             sum
         };
@@ -1112,15 +1142,77 @@ mod tests {
 
         // No store yet: nothing to report, and none is made.
         let absent = tmp.join("absent");
+        std::fs::create_dir(&absent).unwrap();
         let mut sum = Summary::new(false, &[&*tmp]);
-        let swept = task_store(absent.clone());
+        let swept = task_store(pin(&absent));
         collect_store(&Config::default(), &swept, &req(false), None, &mut sum);
         assert!(
             sum.rows.is_empty() && sum.kept.is_empty(),
             "{}",
             sum.render()
         );
-        assert!(!absent.exists());
+        assert_eq!(std::fs::read_dir(&absent).unwrap().count(), 0);
+    }
+
+    /// The directory at `path`, opened.
+    fn pin(path: &Path) -> Arc<vk_fs::Dir> {
+        Arc::new(vk_fs::Dir::open(path).unwrap())
+    }
+
+    /// The shared cache is collected in the directory checked, though its path names
+    /// another store by the time the pass runs.
+    #[test]
+    fn the_shared_cache_checked_is_the_one_collected() {
+        let tmp = crate::testtmp::Scratch::dir("gc-shared-displaced");
+        let root = tmp.join("cache");
+        let tag = stale_task_store(&root);
+        let checked = pin(&root);
+        let moved = tmp.join("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        let decoy = stale_task_store(&root);
+        let decoy_bytes = std::fs::read(&decoy).unwrap();
+
+        let req = Request {
+            dry_run: false,
+            all_unused: false,
+            auto: false,
+            image_idle: crate::image::EVICT_GRACE,
+            checkout_idle: crate::image::EVICT_GRACE,
+        };
+        let mut sum = Summary::new(false, &[&*tmp]);
+        collect_store(
+            &Config::default(),
+            &task_store(checked),
+            &req,
+            None,
+            &mut sum,
+        );
+        let rows: Vec<_> = sum.rows.iter().map(|r| (r.category, r.count)).collect();
+        assert_eq!(rows, [("shared caches", 1)], "{}", sum.render());
+        assert!(!moved.join(tag.strip_prefix(&root).unwrap()).exists());
+        assert_eq!(std::fs::read(&decoy).unwrap(), decoy_bytes);
+    }
+
+    /// A build cache whose path leads to the shared cache store by the time it is opened is not
+    /// collected as one.
+    #[test]
+    fn the_shared_cache_is_not_collected_as_the_build_cache() {
+        let tmp = crate::testtmp::Scratch::dir("gc-build-cache-shared");
+        let (shared, alias) = (tmp.join("shared"), tmp.join("alias"));
+        crate::sharedcache::open_store(&shared, crate::sharedcache::Missing::Create).unwrap();
+        std::os::unix::fs::symlink(&shared, &alias).unwrap();
+        let req = Request {
+            dry_run: false,
+            all_unused: true,
+            auto: false,
+            image_idle: Duration::ZERO,
+            checkout_idle: Duration::ZERO,
+        };
+        let mut sum = Summary::new(false, &[&*tmp]);
+        let store = Ok(crate::build::CacheStore::Dir(alias));
+        build_cache(&Config::default(), &store, &req, None, &mut sum);
+        let text = sum.render();
+        assert!(text.contains("is the shared cache store"), "{text}");
     }
 
     /// Shared cache gc collects unused S3 objects like its other entries: a collected key is
@@ -1156,7 +1248,7 @@ mod tests {
         };
         let mut sum = Summary::new(false, &[dir.as_path()]);
         tokio::task::block_in_place(|| {
-            let swept = task_store(dir.clone());
+            let swept = task_store(pin(&dir));
             collect_store(&Config::default(), &swept, &req, None, &mut sum);
         });
         let rows: Vec<_> = sum.rows.iter().map(|r| (r.category, r.count)).collect();
