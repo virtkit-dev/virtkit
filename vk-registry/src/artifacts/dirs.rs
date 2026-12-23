@@ -138,7 +138,7 @@ impl Artifacts {
     ) -> Result<()> {
         if let Some((existing, _)) = self.store.find_blob(hex) {
             crate::touch(&existing);
-            return durable::sync_existing(&existing);
+            return durable::sync_existing(&existing.at()?);
         }
         let need = self.allocation(bytes.len() as u64);
         if held.bytes < need {
@@ -2378,7 +2378,7 @@ pub(crate) mod tests {
             left.sort();
             assert_eq!(left, Vec::<String>::new(), "{n} {power_cut}");
             assert_eq!(
-                crate::dir_files(&crate::path_of(a.store.uploads_dir())),
+                a.store.dir_files(Path::new("uploads")),
                 Vec::<PathBuf>::new()
             );
         }

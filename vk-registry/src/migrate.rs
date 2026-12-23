@@ -630,12 +630,13 @@ fn put_in_place(dir: &Path, pool: Pool) -> Result<u64> {
     let owner = (m.mode() & 0o7777, m.gid());
     clear_scratch_shards(dir, pool)?;
     let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
-    layout::each_entry(dir, pool, true, true, |e| {
+    let listed = vk_fs::Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    layout::each_entry(&listed, pool, true, |e| {
         match e.found {
             layout::Found::Misplaced => groups
                 .entry(e.hex.to_string())
                 .or_default()
-                .push(e.dirent.path()),
+                .push(dir.join(e.rel)),
             layout::Found::Odd => return Err(layout::stray(e, dir)),
             _ => {}
         }

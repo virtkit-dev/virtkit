@@ -2,6 +2,7 @@
 //! directory locks. Probes refresh staged chunks' gc grace period.
 
 use std::ops::ControlFlow;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -87,13 +88,6 @@ fn refusal<T>(r: Result<T>) -> Result<std::result::Result<T, Refused>> {
 /// [`mtime`] of a file looked at below the store's root.
 pub(crate) fn mtime_at(meta: &vk_fs::Stat) -> u64 {
     u64::try_from(meta.mtime_sec).unwrap_or(0)
-}
-
-pub(crate) fn mtime(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Build the objects that accompany the chunks, in order, and how a tree names the file. The
@@ -489,16 +483,10 @@ impl Artifacts {
     /// Whether `completed` records a file of exactly the chunks `digests` that still counts at
     /// `now`: a retry of its completion, which charges nothing.
     fn completed_lately(&self, completed: &str, digests: &[String], now: u64) -> Result<bool> {
-        let markers = self
-            .store
-            .root
-            .shown()
-            .join("repos")
-            .join(completed)
-            .join("blobs");
+        let markers = Path::new("repos").join(completed).join("blobs");
         let mut found = false;
         self.store.each_marker(&markers, true, |hex, e| {
-            if !quota::recent(mtime(&e.metadata()?), now) {
+            if !quota::recent(mtime_at(&e.at().stat()?), now) {
                 return Ok(ControlFlow::Continue(()));
             }
             let Some(bytes) = self.store.read_blob_capped(hex, objects::MAX_OBJECT)? else {

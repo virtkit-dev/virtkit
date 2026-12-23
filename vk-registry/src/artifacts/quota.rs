@@ -12,6 +12,7 @@
 //! them. A crash discards all holds.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::Result;
@@ -459,9 +460,14 @@ impl Artifacts {
                 let Ok(id) = pipeline.parse::<u64>() else {
                     continue;
                 };
-                let markers = base.join(&pipeline).join("blobs");
+                let markers = Path::new("repos")
+                    .join(kind)
+                    .join(&project.0)
+                    .join(project.1.to_string())
+                    .join(&pipeline)
+                    .join("blobs");
                 self.store.each_marker(&markers, true, |hex, e| {
-                    let at = super::files::mtime(&e.metadata()?);
+                    let at = super::files::mtime_at(&e.at().stat()?);
                     if !recent(at, now) {
                         return Ok(std::ops::ControlFlow::Continue(()));
                     }

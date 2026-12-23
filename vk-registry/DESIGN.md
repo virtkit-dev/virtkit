@@ -91,8 +91,12 @@ under a handle leaves what the handle reads and writes in the directory it opene
 body is held in the `uploads/` it was made in and renamed from there into its shard. A
 directory below the root that is a symlink is refused. A lock is kept only if, once taken,
 its name still binds the file locked: a lock file replaced meanwhile is reported, not
-silently held apart from the store's other users. Directory listings (the catalog, tag
-lists, the gc), leases, the flat stores and `migrate-layout` still go by the root's path.
+silently held apart from the store's other users. A listing (the catalog, tag lists,
+statistics, the gc) enters each directory from the one above it. The gc keeps what it
+plans to remove as names below the root, and in the exclusive spell that removes one
+resolves its directory from the root again, keeps it through the last checks and the
+unlink, and fails rather than remove anything through a directory that became a symlink.
+Leases, the flat stores and `migrate-layout` still go by the root's path.
 
 `store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
 image or `[artifacts]` store is refused before either is opened, and again as opened, and
@@ -955,7 +959,8 @@ of every blob and the tag graph.
 `gc` applies two windows:
 
 - retention controls when idle tags stop being roots; and
-- grace protects recent unreferenced blobs, digest-pinned manifests, and uploads.
+- grace protects recent unreferenced blobs, digest-pinned manifests, and uploads. A request
+  body that `gc` cannot open, another user's, is kept for a day at least.
 
 In repositories whose last path component is `build-cache`, GC caps the idle window at
 3 days for `snap`, `base`, and `stage` tags with an older or absent generation (for
@@ -2149,9 +2154,9 @@ logged once a minute at most, with the count of those not logged.
   project computing the same key, so write access belongs to trusted pipelines only (see
   "Plain files").
 - The store directory must be writable only by trusted local users. A request reaches a
-  tag, blob or marker through the root's descriptor, refusing a symlink at any component;
-  directory listings (the catalog, tag lists, the gc), leases and the flat stores still go
-  by path.
+  tag, blob or marker, and the gc and listings reach every file, through the root's
+  descriptor, refusing a symlink at any component; leases and the flat stores still go by
+  path.
 - Chunk boundaries are client-defined. Clients using different chunkers share the blob pool
   but may not deduplicate the same artifact effectively.
 - Expired sessions are removed when presented, not by a periodic sweep.

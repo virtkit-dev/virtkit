@@ -1497,8 +1497,12 @@ async fn a_probe_restarts_a_chunk_s_grace() {
         let hex = d.strip_prefix("sha256:").unwrap();
         age(
             &{
-                let (at, _) = artifacts.store().find_blob(hex).unwrap();
-                at.base().shown().join(at.rel())
+                let zstd = artifacts.store().blob_codec(hex).unwrap().unwrap();
+                let pool = artifacts
+                    .root()
+                    .join(if zstd { "blobs/zstd" } else { "blobs/sha256" });
+                assert!(artifacts.store().is_sharded());
+                vk_registry::layout::shard_path(&pool, hex)
             },
             Duration::from_secs(3 * 86_400),
         );
@@ -1515,8 +1519,9 @@ async fn a_probe_restarts_a_chunk_s_grace() {
     let day = Duration::from_secs(86_400);
     artifacts.gc(day, day, false).unwrap();
     let hex = |d: &String| d.strip_prefix("sha256:").unwrap().to_string();
-    assert!(artifacts.store().find_blob(&hex(&digests[0])).is_some());
-    assert!(artifacts.store().find_blob(&hex(&digests[1])).is_none());
+    let held = |d: &String| artifacts.store().blob_codec(&hex(d)).unwrap().is_some();
+    assert!(held(&digests[0]));
+    assert!(!held(&digests[1]));
 }
 
 /// While the registry hands over, uploads are refused as retryable and reads go on; taken

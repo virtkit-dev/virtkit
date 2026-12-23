@@ -278,6 +278,9 @@ pub(crate) mod hook {
     pub(crate) const LOCKED: &str = "vk-registry.locked";
     /// [`super::initialise`] holds the store lock, the layout not looked at again yet.
     pub(crate) const INITIALISING: &str = "vk-registry.initialising";
+    /// A gc pass has planned what to sweep, on the thread it planned on, before any
+    /// exclusive spell.
+    pub(crate) const PLANNED: &str = "vk-registry.planned";
 }
 
 /// Run the hooks `root` carries at `point`.
@@ -487,53 +490,67 @@ pub(crate) struct Entry<'a> {
     pub(crate) rel: &'a str,
     /// The digest, for [`Found::Placed`] and [`Found::Misplaced`].
     pub(crate) hex: &'a str,
-    pub(crate) dirent: &'a std::fs::DirEntry,
+    /// The directory listed, the pool's or a shard's, held for the listing.
+    pub(crate) parent: &'a Dir,
+    /// The entry's name in `parent`.
+    pub(crate) name: &'a std::ffi::OsStr,
+}
+
+impl<'a> Entry<'a> {
+    /// The entry, in the directory it was listed in.
+    pub(crate) fn at(&self) -> vk_fs::At<'a> {
+        self.parent.at(self.name)
+    }
+}
+
+/// The pool directory `at`, held for a listing; with `opt`, `None` when it is missing. A
+/// symlink at it, or anywhere above it below its base, is refused.
+pub(crate) fn pool_dir(at: &vk_fs::At<'_>, opt: bool) -> Result<Option<Dir>> {
+    match at.base().dir(at.rel()) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if opt && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("opening {at}")),
+    }
 }
 
 /// Every entry of the pool directory `dir`, one directory read at a time, handed to `each`
 /// as it is read and classified by `pool` laid out as `sharded` says, until `each` breaks.
-/// Sharded, the shard directories are listed in place of themselves. With `opt`, a missing
-/// `dir` is an empty one; anything this cannot read fails it, rather than leave the listing
-/// shorter.
+/// Sharded, the shard directories are listed in place of themselves, each entered from
+/// `dir` without following a symlink. Anything this cannot read fails it, rather than leave
+/// the listing shorter.
 pub(crate) fn each_entry(
-    dir: &Path,
+    dir: &Dir,
     pool: Pool,
     sharded: bool,
-    opt: bool,
     mut each: impl FnMut(&Entry<'_>) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Err(e) if opt && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        r => r.with_context(|| format!("reading {}", dir.display()))?,
-    };
+    let shown = dir.shown().display();
+    let entries = dir.entries().with_context(|| format!("reading {shown}"))?;
     for e in entries {
-        let e = e.with_context(|| format!("reading an entry of {}", dir.display()))?;
-        let ft = e
-            .file_type()
-            .with_context(|| format!("stat-ing {}", e.path().display()))?;
-        let name = e.file_name();
-        let name = name.to_str();
+        let e = e.with_context(|| format!("reading an entry of {shown}"))?;
+        let name = e.name().to_str();
         if sharded
-            && ft.is_dir()
+            && e.kind() == vk_fs::Kind::Dir
             && let Some(shard) = name.filter(|n| pool.is_shard(n))
         {
-            let inner = e.path();
-            let entries = std::fs::read_dir(&inner)
-                .with_context(|| format!("reading {}", inner.display()))?;
+            let inner = dir
+                .dir(Path::new(shard))
+                .with_context(|| format!("opening {}", dir.at(shard)))?;
+            let entries = inner
+                .entries()
+                .with_context(|| format!("reading {}", inner.shown().display()))?;
             for f in entries {
-                let f = f.with_context(|| format!("reading an entry of {}", inner.display()))?;
-                let ft = f
-                    .file_type()
-                    .with_context(|| format!("stat-ing {}", f.path().display()))?;
-                let n = f.file_name();
-                let n = n.to_str();
+                let f =
+                    f.with_context(|| format!("reading an entry of {}", inner.shown().display()))?;
+                let n = f.name().to_str();
                 let rel = n.map(|n| format!("{shard}/{n}")).unwrap_or_default();
-                let (found, hex) = classify(ft, n, |hex| hex.starts_with(shard));
+                let (found, hex) = classify(f.kind(), n, |hex| hex.starts_with(shard));
                 let entry = Entry {
                     found,
                     rel: &rel,
                     hex,
-                    dirent: &f,
+                    parent: &inner,
+                    name: f.name(),
                 };
                 if each(&entry)?.is_break() {
                     return Ok(());
@@ -541,12 +558,13 @@ pub(crate) fn each_entry(
             }
             continue;
         }
-        let (found, hex) = classify(ft, name, |_| !sharded);
+        let (found, hex) = classify(e.kind(), name, |_| !sharded);
         let entry = Entry {
             found,
             rel: name.unwrap_or_default(),
             hex,
-            dirent: &e,
+            parent: dir,
+            name: e.name(),
         };
         if each(&entry)?.is_break() {
             return Ok(());
@@ -555,21 +573,11 @@ pub(crate) fn each_entry(
     Ok(())
 }
 
-/// What an entry of type `ft` named `name` is, where a digest is placed if `placed` says.
-fn classify(
-    ft: std::fs::FileType,
-    name: Option<&str>,
-    placed: impl Fn(&str) -> bool,
-) -> (Found, &str) {
-    let Some(name) = name.filter(|_| ft.is_file()) else {
-        return (
-            if ft.is_file() {
-                Found::Unknown
-            } else {
-                Found::Odd
-            },
-            "",
-        );
+/// What an entry of kind `kind` named `name` is, where a digest is placed if `placed` says.
+fn classify(kind: vk_fs::Kind, name: Option<&str>, placed: impl Fn(&str) -> bool) -> (Found, &str) {
+    let file = kind == vk_fs::Kind::File;
+    let Some(name) = name.filter(|_| file) else {
+        return (if file { Found::Unknown } else { Found::Odd }, "");
     };
     if crate::is_blob_hex(name) {
         return match placed(name) {
@@ -586,14 +594,13 @@ fn classify(
 /// The error for a pool entry no lookup of this layout reaches, or that is not a file:
 /// what stops a gc or an exact count, rather than leave it out.
 pub(crate) fn stray(entry: &Entry<'_>, root: &Path) -> anyhow::Error {
-    let path = entry.dirent.path();
+    let at = entry.at();
     match entry.found {
         Found::Misplaced => anyhow::anyhow!(
-            "{} is not where the store's layout puts it, so no lookup finds it; {}",
-            path.display(),
+            "{at} is not where the store's layout puts it, so no lookup finds it; {}",
             repair_hint(root)
         ),
-        _ => anyhow::anyhow!("{} is not a plain file", path.display()),
+        _ => anyhow::anyhow!("{at} is not a plain file"),
     }
 }
 
@@ -804,7 +811,7 @@ mod tests {
         let count = |strict: bool| {
             let mut n = 0;
             store
-                .each_marker(&markers, strict, |_, _| {
+                .each_marker(Path::new("repos/app/blobs"), strict, |_, _| {
                     n += 1;
                     Ok(ControlFlow::Continue(()))
                 })
@@ -840,7 +847,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("zz")).unwrap();
         let seen = |sharded: bool| {
             let mut seen = Vec::new();
-            each_entry(&dir, Pool::Blobs, sharded, false, |e| {
+            each_entry(&pin(&dir), Pool::Blobs, sharded, |e| {
                 seen.push((e.rel.to_string(), e.found));
                 Ok(ControlFlow::Continue(()))
             })
@@ -871,31 +878,34 @@ mod tests {
             ]
         );
         let mut first = 0;
-        each_entry(&dir, Pool::Blobs, true, false, |_| {
+        let pin = pin(&dir);
+        each_entry(&pin, Pool::Blobs, true, |_| {
             first += 1;
             Ok(ControlFlow::Break(()))
         })
         .unwrap();
         assert_eq!(first, 1);
-        assert!(
-            each_entry(
-                &dir.join("none"),
-                Pool::Blobs,
-                true,
-                false,
-                |_| unreachable!()
-            )
-            .is_err()
-        );
-        each_entry(
-            &dir.join("none"),
-            Pool::Blobs,
-            true,
-            true,
-            |_| unreachable!(),
-        )
+        assert!(pool_dir(&pin.at("none"), false).is_err());
+        assert!(pool_dir(&pin.at("none"), true).unwrap().is_none());
+        // A shard swapped for a symlink is not listed through.
+        let outside = area("listing-outside");
+        std::fs::write(outside.join(&a), b"x").unwrap();
+        std::fs::rename(dir.join("ab"), dir.join("ab.aside")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("ab")).unwrap();
+        let mut odd = Vec::new();
+        each_entry(&pin, Pool::Blobs, true, |e| {
+            if e.rel == "ab" {
+                odd.push(e.found);
+            }
+            assert!(
+                !e.rel.starts_with("ab/"),
+                "listed through the link: {}",
+                e.rel
+            );
+            Ok(ControlFlow::Continue(()))
+        })
         .unwrap();
-        let pin = pin(&dir);
+        assert_eq!(odd, [Found::Odd]);
         assert_eq!(
             Pool::Markers.path(pin.join("x"), &a, true).rel(),
             Path::new("x/a").join(&a)

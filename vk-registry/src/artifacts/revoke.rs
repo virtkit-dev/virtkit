@@ -260,7 +260,7 @@ impl Artifacts {
                     return Ok(None);
                 }
                 for pipeline in super::dirs::subdirs(&completed.join(&gitlab).join(&project))? {
-                    let markers = completed
+                    let markers = Path::new("repos/completed")
                         .join(&gitlab)
                         .join(&project)
                         .join(&pipeline)

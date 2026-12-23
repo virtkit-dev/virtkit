@@ -39,7 +39,6 @@ use std::path::{Path, PathBuf};
 
 use vk_fs::At;
 
-/// Where `at` is, as a path: tests arrange and inspect stores by path.
 /// The file at `path`, held in its directory, for a test to hand a store.
 #[cfg(test)]
 pub(crate) fn held_at(path: &Path) -> vk_fs::Held {
@@ -47,9 +46,30 @@ pub(crate) fn held_at(path: &Path) -> vk_fs::Held {
     Arc::new(dir).hold(path.file_name().unwrap())
 }
 
+/// A name below a directory, which a test inspects by path.
 #[cfg(test)]
-pub(crate) fn path_of(at: At<'_>) -> PathBuf {
-    at.base().shown().join(at.rel())
+pub(crate) trait TestPath {
+    fn test_path(&self) -> PathBuf;
+}
+
+#[cfg(test)]
+impl TestPath for At<'_> {
+    fn test_path(&self) -> PathBuf {
+        self.base().shown().join(self.rel())
+    }
+}
+
+#[cfg(test)]
+impl TestPath for vk_fs::Held {
+    fn test_path(&self) -> PathBuf {
+        self.dir().shown().join(self.name())
+    }
+}
+
+/// Where `at` is, as a path: tests arrange and inspect stores by path.
+#[cfg(test)]
+pub(crate) fn path_of(at: impl TestPath) -> PathBuf {
+    at.test_path()
 }
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -728,31 +748,30 @@ impl Store {
         }
     }
 
-    /// Every membership marker in a repository's `blobs/` directory `dir`, each handed to
-    /// `each` with its digest as it is read. A missing `dir` holds none, and anything not
-    /// named by a digest is not a marker. `strict`, for an exact count, a digest-named entry
-    /// no lookup reaches, or any entry that is not a file nor a shard, fails it
-    /// ([`layout::stray`]); otherwise it is left out.
+    /// Every membership marker in a repository's `blobs/` directory `dir`, relative to the
+    /// store's root, each handed to `each` with its digest as it is read. A missing `dir`
+    /// holds none, and anything not named by a digest is not a marker. `strict`, for an exact
+    /// count, a digest-named entry no lookup reaches, or any entry that is not a file nor a
+    /// shard, fails it ([`layout::stray`]); otherwise it is left out.
     pub(crate) fn each_marker(
         &self,
         dir: &Path,
         strict: bool,
-        mut each: impl FnMut(&str, &std::fs::DirEntry) -> Result<ControlFlow<()>>,
+        mut each: impl FnMut(&str, &layout::Entry<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
-        layout::each_entry(
-            dir,
-            layout::Pool::Markers,
-            self.sharded,
-            true,
-            |e| match e.found {
-                layout::Found::Placed => each(e.hex, e.dirent),
+        let Some(dir) = layout::pool_dir(&self.root.at(dir), true)? else {
+            return Ok(());
+        };
+        layout::each_entry(&dir, layout::Pool::Markers, self.sharded, |e| {
+            match e.found {
+                layout::Found::Placed => each(e.hex, e),
                 // A symlink or a directory may stand for markers no listing reads.
                 layout::Found::Misplaced | layout::Found::Odd if strict => {
                     Err(layout::stray(e, self.root.shown()))
                 }
                 _ => Ok(ControlFlow::Continue(())),
-            },
-        )
+            }
+        })
     }
 
     /// Every entry of the pool `sub` (`blobs/sha256` or `blobs/zstd`; missing, empty) the gc
@@ -767,8 +786,10 @@ impl Store {
         sub: &str,
         mut each: impl FnMut(&layout::Entry<'_>, bool) -> Result<()>,
     ) -> Result<()> {
-        let dir = self.root.shown().join(sub);
-        layout::each_entry(&dir, layout::Pool::Blobs, self.sharded, true, |e| {
+        let Some(dir) = layout::pool_dir(&self.root.at(sub), true)? else {
+            return Ok(());
+        };
+        layout::each_entry(&dir, layout::Pool::Blobs, self.sharded, |e| {
             match e.found {
                 // A name that is not UTF-8 is no file of this store, and has no key to sweep.
                 layout::Found::Unknown if e.rel.is_empty() => each(e, false)?,
@@ -777,7 +798,7 @@ impl Store {
                 layout::Found::Unknown => {
                     eprintln!(
                         "vk-registry: gc: keeping {}, which is no file of this store",
-                        e.dirent.path().display()
+                        e.at()
                     );
                     each(e, false)?;
                 }
@@ -805,20 +826,22 @@ impl Store {
     fn zstd_blob_path(&self, hex: &str) -> At<'_> {
         layout::Pool::Blobs.path(self.root.join("blobs/zstd"), hex, self.sharded)
     }
-    /// Locate a blob by digest hex: `(path, stored_as_zstd)`. Checks the zstd store
-    /// then the identity store.
-    pub fn find_blob(&self, hex: &str) -> Option<(At<'_>, bool)> {
+    /// Locate a blob by digest hex: `(file, stored_as_zstd)`, the file held in its shard so
+    /// that what looks at it and what opens it act in one directory. Checks the zstd store
+    /// then the identity store. A form that cannot be looked at is not there.
+    pub(crate) fn find_blob(&self, hex: &str) -> Option<(vk_fs::Held, bool)> {
         // The public readers (`get_blob`, `has_blob`) take a hex their caller may have read
         // out of a manifest: anything else is no blob, rather than a path to follow.
         if !is_blob_hex(hex) {
             return None;
         }
-        let z = self.zstd_blob_path(hex);
-        if z.is_file().unwrap_or(false) {
+        if let Ok(Some(z)) = blob_form(&self.zstd_blob_path(hex)) {
             return Some((z, true));
         }
-        let p = self.blob_path(hex);
-        p.is_file().unwrap_or(false).then_some((p, false))
+        blob_form(&self.blob_path(hex))
+            .ok()
+            .flatten()
+            .map(|p| (p, false))
     }
 
     /// Whether a stored form of `hex` satisfies `pred`, given its inode: either, as a write
@@ -864,7 +887,7 @@ impl Store {
     /// [`Store::find_blob`] for a reader that must not take a blob it cannot look at for one
     /// that is not there: only a missing file is absent. A shard that cannot be searched is an
     /// error, which would otherwise hide every blob in it from a gc's marks.
-    fn locate_blob(&self, hex: &str) -> Result<Option<(At<'_>, bool)>> {
+    fn locate_blob(&self, hex: &str) -> Result<Option<(vk_fs::Held, bool)>> {
         if !is_blob_hex(hex) {
             return Ok(None);
         }
@@ -872,10 +895,9 @@ impl Store {
             (self.zstd_blob_path(hex), true),
             (self.blob_path(hex), false),
         ] {
-            match path.stat() {
-                Ok(m) if m.is_file() => return Ok(Some((path, zstd))),
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            match blob_form(&path) {
+                Ok(Some(held)) => return Ok(Some((held, zstd))),
+                Ok(None) => {}
                 Err(e) => return Err(e).with_context(|| format!("looking at {path}")),
             }
         }
@@ -1682,11 +1704,11 @@ impl Store {
     /// Every repository in `tree` with a membership directory (`manifests/` or `blobs/`), in
     /// walk order, each once.
     fn member_repo_names(&self, tree: &RepoTree) -> Vec<String> {
-        let repos = self.root.shown().join("repos");
+        let repos = Path::new("repos");
         let mut seen = HashSet::new();
         let mut names = Vec::new();
         self.walk_repo_dirs(tree, MEMBER_SUBDIRS, &mut |d| {
-            if let Some(name) = repo_of(&repos, d)
+            if let Some(name) = repo_of(repos, d)
                 && seen.insert(name.clone())
             {
                 names.push(name);
@@ -1703,10 +1725,10 @@ impl Store {
         if !is_blob_hex(hex) {
             return false;
         }
-        let repos = self.root.shown().join("repos");
+        let repos = Path::new("repos");
         let mut held = false;
         self.walk_repo_dirs(tree, MEMBER_SUBDIRS, &mut |d| {
-            let Some(name) = repo_of(&repos, d).filter(|n| readable(n)) else {
+            let Some(name) = repo_of(repos, d).filter(|n| readable(n)) else {
                 return ControlFlow::Continue(());
             };
             held = match d.file_name().and_then(|n| n.to_str()) {
@@ -1732,13 +1754,10 @@ impl Store {
         if !valid_name(name) {
             return Vec::new();
         }
-        let dir = self.root.shown().join("repos").join(name).join("tags");
-        let mut tags: Vec<String> = std::fs::read_dir(&dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .collect();
+        let Ok(dir) = self.root.dir(&Path::new("repos").join(name).join("tags")) else {
+            return Vec::new();
+        };
+        let mut tags = names_in(&dir);
         tags.sort();
         tags
     }
@@ -1751,11 +1770,10 @@ impl Store {
     /// is a repository. A directory left in `repos/` by anything else is not one, and
     /// `/browse` renders these, so they do not get to be a row with a link.
     pub(crate) fn repo_names(&self) -> Vec<String> {
-        let repos = self.root.shown().join("repos");
         self.repo_dirs("tags")
             .0
             .iter()
-            .filter_map(|d| d.parent()?.strip_prefix(&repos).ok()?.to_str())
+            .filter_map(|d| d.parent()?.strip_prefix("repos").ok()?.to_str())
             .filter(|n| valid_name(n))
             .map(str::to_string)
             .collect()
@@ -1854,8 +1872,7 @@ impl Store {
             bail!("{name:?} names no repository");
         }
         let _lock = self.lock_exclusive()?;
-        let root = vk_fs::open_dir(self.root.shown())?;
-        let Some(repos) = subdir_in(root.as_fd(), "repos")? else {
+        let Some(repos) = subdir_in(self.root.as_fd(), "repos")? else {
             return Ok(false);
         };
         let mut chain = vec![repos];
@@ -2337,13 +2354,6 @@ impl Store {
         let now = self.gc_now();
         // Idle = mtime older than the window. An unreadable mtime — or one in the
         // future — reads as fresh: never delete on uncertain evidence.
-        let idle = |path: &Path, window: Duration| {
-            std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age > window)
-        };
         let idle_at = |at: &At<'_>, window: Duration| {
             at.stat()
                 .ok()
@@ -2351,13 +2361,6 @@ impl Store {
                 .is_some_and(|age| age > window)
         };
         let dry_run = policy.dry_run;
-        let remove = |path: &Path| -> Result<()> {
-            if !dry_run {
-                std::fs::remove_file(path)
-                    .with_context(|| format!("removing {}", path.display()))?;
-            }
-            Ok(())
-        };
         let remove_at = |at: &At<'_>| -> Result<()> {
             if !dry_run {
                 at.unlink().with_context(|| format!("removing {at}"))?;
@@ -2381,7 +2384,11 @@ impl Store {
         let drops_done =
             spells.run(Phase::Drops, &mut plan, drops, |plan, _, (seen, capped)| {
                 plan.dropping.remove(&seen.path);
-                if !seen.unchanged() {
+                let Some((dir, name)) = swept_parent(&self.root.at(&seen.path))? else {
+                    return Ok(());
+                };
+                let tag = dir.at(&name);
+                if !seen.unchanged(&tag) {
                     // A read updates the tag's mtime alone. Force the next spell to
                     // rescan the directory and mark the tag's content.
                     if let Some(tags_dir) = seen.path.parent() {
@@ -2389,7 +2396,7 @@ impl Store {
                     }
                     return Ok(());
                 }
-                remove(&seen.path)?;
+                remove_at(&tag)?;
                 // On a dry run the tag is still there, and must still read as gone.
                 if dry_run {
                     plan.gone_tags.insert(seen.path);
@@ -2418,7 +2425,12 @@ impl Store {
             candidates,
             |plan, leased, (zstd, hex)| {
                 let name = hex.to_string();
-                let blob = self.pooled_path(zstd, &hex);
+                // Its directory resolved from the root again and held through the checks and
+                // the unlink: one a symlink took the place of fails the pass.
+                let Some((dir, leaf)) = swept_parent(&self.pooled_path(zstd, &hex))? else {
+                    return Ok(());
+                };
+                let blob = dir.at(&leaf);
                 if plan.marked.contains(&hex) || !idle_at(&blob, policy.grace) {
                     if dry_run {
                         survivors.insert(hex);
@@ -2483,12 +2495,7 @@ impl Store {
                     return Ok(ControlFlow::Continue(()));
                 }
                 match gone(hex) {
-                    Ok(true) => {
-                        let marker = e.path();
-                        if marker.is_file() {
-                            last.push(Last::Marker(marker, hex.to_string()));
-                        }
-                    }
+                    Ok(true) => last.push(Last::Marker(dir.join(e.rel), hex.to_string())),
                     Ok(false) => {}
                     Err(e) => {
                         unseen = Some(e);
@@ -2503,60 +2510,97 @@ impl Store {
             if let Err(e) = listed {
                 eprintln!(
                     "vk-registry: gc: leaving some markers of {}: {e:#}",
-                    dir.display()
+                    self.root.at(&dir)
                 );
             }
         }
         last.extend(
-            dir_files(&self.root.shown().join("uploads"))
+            self.dir_files(Path::new("uploads"))
                 .into_iter()
                 .map(Last::Upload),
         );
         last.extend(
-            dir_files(&self.root.shown().join("uploads").join("owners"))
+            self.dir_files(Path::new("uploads/owners"))
                 .into_iter()
                 .map(Last::Owner),
         );
         // Remove children before parents so both can disappear in one pass.
         last.extend(self.repo_tree_dirs().into_iter().map(Last::Dir));
         let last_done = spells.run(Phase::Last, &mut plan, last, |plan, _, item| {
+            // Each file's directory resolved from the root again and held through its last
+            // checks and the unlink; gone with it, the file is gone.
+            let held = |rel: &Path| swept_parent(&self.root.at(rel));
             match item {
-                Last::Sidecar(sidecar) => {
-                    let Some((hex, rooted)) = plan.sidecars.get(&sidecar) else {
+                Last::Sidecar(rel) => {
+                    let Some((hex, rooted)) = plan.sidecars.get(&rel) else {
                         return Ok(());
                     };
-                    if *rooted
-                        || plan.marked.contains(&Hex::of(hex))
-                        || !gone(hex)?
-                        || !sidecar.exists()
-                    {
+                    if *rooted || plan.marked.contains(&Hex::of(hex)) || !gone(hex)? {
                         return Ok(());
                     }
-                    remove(&sidecar)?;
+                    let Some((dir, name)) = held(&rel)? else {
+                        return Ok(());
+                    };
+                    let sidecar = dir.at(&name);
+                    if !sidecar.exists()? {
+                        return Ok(());
+                    }
+                    remove_at(&sidecar)?;
                     report.manifests_dropped += 1;
                 }
-                Last::Marker(marker, hex) => {
+                Last::Marker(rel, hex) => {
                     if plan.marked.contains(&Hex::of(&hex)) || !gone(&hex)? {
                         return Ok(());
                     }
+                    let Some((dir, name)) = held(&rel)? else {
+                        return Ok(());
+                    };
                     if !dry_run {
-                        remove_if_present(&marker)?;
+                        remove_at_if_present(&dir.at(&name))?;
                     }
                     report.blob_markers_dropped += 1;
                 }
-                Last::Upload(upload) => {
-                    if !upload.is_file() || !idle(&upload, policy.grace) {
+                Last::Upload(rel) => {
+                    let Some((dir, name)) = held(&rel)? else {
+                        return Ok(());
+                    };
+                    let upload = dir.at(&name);
+                    if !upload.is_file()? || !idle_at(&upload, policy.grace) {
                         return Ok(());
                     }
-                    if let Some(id) = upload.file_name().and_then(|n| n.to_str())
+                    // Locked, and weighed again as it is then: a session idle until now may be
+                    // taken up again by a request, which appends without the store lock.
+                    let session = match lock_idle_session(&upload)? {
+                        IdleUpload::Locked(session) => Some(session),
+                        IdleUpload::Taken => return Ok(()),
+                        // Another user's: a session, which has its binding first, may be in
+                        // use. Any other is a body a crash left, which goes by its age.
+                        IdleUpload::Unreadable => {
+                            let owner = dir.at("owners").join(&name);
+                            if !matches!(owner.exists(), Ok(false))
+                                || !idle_at(&upload, policy.grace.max(UNREADABLE_GRACE))
+                            {
+                                return Ok(());
+                            }
+                            None
+                        }
+                    };
+                    if !idle_at(&upload, policy.grace) {
+                        return Ok(());
+                    }
+                    if let Some(id) = name.to_str()
                         && !dry_run
                     {
                         // One syscall, not `exists()` then `remove`: the same path resolved
                         // twice is a race, and a binding already gone is success here.
                         remove_at_if_present(&self.upload_owner_path(id))?;
                     }
-                    remove(&upload)?;
-                    report.uploads_dropped += 1;
+                    match remove_at(&upload) {
+                        Ok(()) => report.uploads_dropped += 1,
+                        // Nor may this user unlink it: its owner's gc does.
+                        Err(e) if session.is_none() && is_denied(&e) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 // An owner record whose session is already gone (dropped by an earlier sweep,
                 // or by a finish that could not clean up) is not an upload and is not counted
@@ -2564,13 +2608,17 @@ impl Store {
                 // the binding *before* the session, so a binding with no session may simply be
                 // a push that started moments ago, and deleting it would leave a session
                 // nothing can finish.
-                Last::Owner(owner) => {
-                    let orphaned = owner
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_none_or(|id| !self.upload_path(id).is_file().unwrap_or(false));
-                    if orphaned && owner.is_file() && idle(&owner, policy.grace) {
-                        remove(&owner)?;
+                Last::Owner(rel) => {
+                    let Some((dir, name)) = held(&rel)? else {
+                        return Ok(());
+                    };
+                    let owner = dir.at(&name);
+                    let orphaned = match name.to_str() {
+                        Some(id) => !self.upload_path(id).is_file()?,
+                        None => true,
+                    };
+                    if orphaned && owner.is_file()? && idle_at(&owner, policy.grace) {
+                        remove_at(&owner)?;
                     }
                 }
                 // Writers hold the shared lock from directory creation through the first write.
@@ -2610,10 +2658,11 @@ impl Store {
         let grace = policy.grace;
         let now = self.gc_now();
         let idle = |path: &Path, window: Duration| {
-            std::fs::metadata(path)
-                .and_then(|m| m.modified())
+            self.root
+                .at(path)
+                .stat()
                 .ok()
-                .and_then(|m| now.duration_since(m).ok())
+                .and_then(|m| now.duration_since(m.modified()).ok())
                 .is_some_and(|age| age > window)
         };
         // Everything the mark roots in is read strictly, and nothing is deleted before all of
@@ -2640,25 +2689,24 @@ impl Store {
             !idle(tag, window)
         };
         let windows = self.prefix_windows();
-        let repos = self.root.shown().join("repos");
 
         let mut plan = GcPlan::default();
         let mut kept_tags: Vec<KeptTag> = Vec::new();
         for tags_dir in tags_dirs {
             // Stamped as read, for the spells to tell whether to read it again.
-            plan.unchanged(&tags_dir);
+            plan.unchanged(&self.root.at(&tags_dir));
             let scoped = self.in_scope(policy, &tags_dir, "tags");
             // A prefix's own window, when one covers this repository.
             let name = tags_dir
                 .parent()
-                .and_then(|r| r.strip_prefix(&repos).ok())
+                .and_then(|r| r.strip_prefix("repos").ok())
                 .and_then(Path::to_str);
             let window = name.and_then(|name| prefix_window(&windows, name));
             let build_cache = name.is_some_and(|n| n.rsplit('/').next() == Some(BUILD_CACHE_REPO));
-            for tag in root_dir_files(&tags_dir)? {
+            for tag in self.root_dir_files(&tags_dir)? {
                 // Every tag is read, even an idle one: only its manifest can say it is
                 // kept, and a kept tag left unrooted would have its blobs swept.
-                let seen = SeenTag::read(tag)?;
+                let seen = SeenTag::read(&self.root.at(&tag), tag)?;
                 let stale = build_cache
                     && seen
                         .path
@@ -2695,7 +2743,7 @@ impl Store {
                                 "reading the manifest of the tag {}; refusing to drop a tag \
                                  it might keep. Remove the tag or the blob sha256:{hex}, \
                                  then run the gc again",
-                                seen.path.display()
+                                self.root.at(&seen.path)
                             )
                         })?;
                     let asked = manifest.map_or(Retention::Idle, |m| Retention::of_manifest(&m));
@@ -2756,14 +2804,14 @@ impl Store {
         // nothing left to rebuild it from. (An index child is exactly that: no tag roots it, so
         // its sidecar is a candidate here, and only the mark finds it live.)
         for man_dir in &man_dirs {
-            plan.unchanged(man_dir);
+            plan.unchanged(&self.root.at(man_dir));
             let scoped = self.in_scope(policy, man_dir, "manifests");
-            for sidecar in root_dir_files(man_dir)? {
+            for sidecar in self.root_dir_files(man_dir)? {
                 let Some(hex) = sidecar.file_name().and_then(|n| n.to_str()) else {
                     bail!(
                         "{} is not named for a manifest digest; refusing to sweep on marks \
                          that would be incomplete",
-                        sidecar.display()
+                        self.root.at(&sidecar)
                     );
                 };
                 let rooted = roots.contains(hex)
@@ -2797,6 +2845,8 @@ impl Store {
                 Ok(())
             })?;
         }
+        #[cfg(test)]
+        layout::fire(&self.root, layout::hook::PLANNED)?;
         Ok(plan)
     }
 
@@ -2810,7 +2860,7 @@ impl Store {
                 "{} is a symlink, unreadable, or nested deeper than {MAX_NAME_SEGMENTS} \
                  repository name components; refusing to sweep on marks that would be \
                  incomplete. Remove it from the store, then run the gc again",
-                p.display()
+                self.root.at(&p)
             );
         }
         Ok((tags_dirs, man_dirs))
@@ -2861,26 +2911,26 @@ impl Store {
         let (tags_dirs, man_dirs) = self.gc_dirs()?;
         let mut roots: HashSet<String> = plan.unread.clone();
         for tags_dir in tags_dirs {
-            if plan.unchanged(&tags_dir) {
+            if plan.unchanged(&self.root.at(&tags_dir)) {
                 continue;
             }
-            for tag in root_dir_files(&tags_dir)? {
+            for tag in self.root_dir_files(&tags_dir)? {
                 if plan.gone_tags.contains(&tag) {
                     continue;
                 }
+                let at = self.root.at(&tag);
                 // Still as read, a tag yet to be dropped roots nothing; changed, it is kept.
                 if let Some((bytes, mtime)) = plan.dropping.get(&tag)
-                    && std::fs::metadata(&tag).and_then(|m| m.modified()).ok() == *mtime
-                    && std::fs::read(&tag).is_ok_and(|b| b == *bytes)
+                    && at.stat().map(|m| m.modified()).ok() == *mtime
+                    && at.read().is_ok_and(|b| b == *bytes)
                 {
                     continue;
                 }
-                let bytes = match std::fs::read(&tag) {
+                let bytes = match at.read() {
                     Ok(b) => b,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => {
-                        return Err(e)
-                            .with_context(|| format!("reading the tag {}", tag.display()));
+                        return Err(e).with_context(|| format!("reading the tag {at}"));
                     }
                 };
                 let hex = std::str::from_utf8(&bytes)
@@ -2893,16 +2943,16 @@ impl Store {
             }
         }
         for man_dir in &man_dirs {
-            if plan.unchanged(man_dir) {
+            if plan.unchanged(&self.root.at(man_dir)) {
                 continue;
             }
             let scoped = self.in_scope(policy, man_dir, "manifests");
-            for sidecar in root_dir_files(man_dir)? {
+            for sidecar in self.root_dir_files(man_dir)? {
                 let Some(hex) = sidecar.file_name().and_then(|n| n.to_str()) else {
                     bail!(
                         "{} is not named for a manifest digest; refusing to sweep on marks \
                          that would be incomplete",
-                        sidecar.display()
+                        self.root.at(&sidecar)
                     );
                 };
                 let hex = hex.to_string();
@@ -2931,7 +2981,7 @@ impl Store {
         policy
             .repository
             .as_ref()
-            .is_none_or(|r| dir == self.root.shown().join("repos").join(r).join(kind))
+            .is_none_or(|r| dir == Path::new("repos").join(r).join(kind))
     }
 
     /// The size phase of [`Store::gc_with`], after the age phase and before the mark: drop the
@@ -2953,26 +3003,20 @@ impl Store {
         leased: &HashSet<String>,
         report: &mut GcReport,
     ) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        let fresh = |path: &Path| {
-            std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_none_or(|age| age <= policy.grace)
-        };
         // hex → (bytes on disk, of them the bytes this pass may remove once nothing marks it)
         let mut sizes: HashMap<Hex, (u64, u64)> = HashMap::new();
         for sub in ["blobs/sha256", "blobs/zstd"] {
             self.each_pooled(sub, |entry, sweepable| {
-                let blob = entry.dirent.path();
-                let len = std::fs::metadata(&blob)
-                    .with_context(|| format!("stat-ing {}", blob.display()))?
-                    .blocks()
-                    .saturating_mul(512);
+                let blob = entry.at();
+                let m = blob.stat().with_context(|| format!("stat-ing {blob}"))?;
+                let len = m.blocks.saturating_mul(512);
                 let e = sizes.entry(Self::pooled_key(entry)).or_default();
                 e.0 = e.0.saturating_add(len);
-                if sweepable && !fresh(&blob) {
+                let fresh = now
+                    .duration_since(m.modified())
+                    .ok()
+                    .is_none_or(|age| age <= policy.grace);
+                if sweepable && !fresh {
                     e.1 = e.1.saturating_add(len);
                 }
                 Ok(())
@@ -2990,7 +3034,7 @@ impl Store {
             .collect();
         for man_dir in man_dirs {
             let scoped = self.in_scope(policy, man_dir, "manifests");
-            for sidecar in root_dir_files(man_dir)? {
+            for sidecar in self.root_dir_files(man_dir)? {
                 let Some(hex) = sidecar.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
@@ -3181,30 +3225,26 @@ impl Store {
             ("blobs/zstd", &mut s.zstd_blobs, &mut s.zstd_bytes),
         ] {
             // A report: a listing cut short under-reports rather than failing it.
-            let _ = layout::each_entry(
-                &self.root.shown().join(sub),
-                layout::Pool::Blobs,
-                self.sharded,
-                true,
-                |e| {
+            if let Ok(Some(dir)) = layout::pool_dir(&self.root.at(sub), true) {
+                let _ = layout::each_entry(&dir, layout::Pool::Blobs, self.sharded, |e| {
                     if e.found != layout::Found::Odd {
                         *count += 1;
-                        *bytes += e.dirent.metadata().map(|m| m.len()).unwrap_or(0);
+                        *bytes += e.at().stat().map(|m| m.len()).unwrap_or(0);
                     }
                     Ok(ControlFlow::Continue(()))
-                },
-            );
+                });
+            }
         }
-        for up in dir_files(&self.root.shown().join("uploads")) {
+        for up in self.dir_files(Path::new("uploads")) {
             s.uploads += 1;
-            s.upload_bytes += std::fs::metadata(&up).map(|m| m.len()).unwrap_or(0);
+            s.upload_bytes += self.root.at(&up).stat().map(|m| m.len()).unwrap_or(0);
         }
 
         // per-repo content: a repo is a dir under repos/ holding any of its own
         // subdirectories. `blobs/` counts — a pull-through cache serving tag pulls holds
         // membership records and nothing else (a relayed tag manifest is never persisted),
         // and reporting it as no repositories at all would hide every one of those inodes.
-        let base = self.root.shown().join("repos");
+        let base = Path::new("repos");
         let mut repo_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         // `stats` reports; it deletes nothing, so an incomplete walk here only
         // under-reports and is not worth failing the command for.
@@ -3226,7 +3266,7 @@ impl Store {
         };
         for repo_dir in repo_dirs {
             let name = repo_dir
-                .strip_prefix(&base)
+                .strip_prefix(base)
                 .unwrap_or(repo_dir.as_path())
                 .to_string_lossy()
                 .into_owned();
@@ -3236,7 +3276,8 @@ impl Store {
             };
             // Filtered like the membership count below, so a stray `.tmp.*` from a torn
             // write cannot inflate one and not the other.
-            r.manifests = dir_files(&repo_dir.join("manifests"))
+            r.manifests = self
+                .dir_files(&repo_dir.join("manifests"))
                 .iter()
                 .filter(|p| {
                     p.file_name()
@@ -3245,15 +3286,17 @@ impl Store {
                 })
                 .count();
             // A report: a listing cut short under-reports rather than failing it.
-            let _ = self.each_marker(&repo_dir.join("blobs"), false, |_, e| {
-                r.members += usize::from(e.file_type().is_ok_and(|t| t.is_file()));
+            // Every marker it hands over is a plain file.
+            let _ = self.each_marker(&repo_dir.join("blobs"), false, |_, _| {
+                r.members += 1;
                 Ok(ControlFlow::Continue(()))
             });
             // distinct manifests reachable from this repo's tags, and the latest tag.
             let mut manifest_hexes: HashSet<String> = HashSet::new();
             let mut stage_hexes = Vec::new();
             let mut latest: Option<(SystemTime, String)> = None;
-            for tag in dir_files(&repo_dir.join("tags")) {
+            for tag in self.dir_files(&repo_dir.join("tags")) {
+                let at = self.root.at(&tag);
                 r.tags += 1;
                 let stage = r.name.rsplit('/').next() == Some(BUILD_CACHE_REPO)
                     && tag
@@ -3264,7 +3307,7 @@ impl Store {
                 if stage {
                     s.completed_stages += 1;
                 }
-                if let Ok(digest) = std::fs::read_to_string(&tag)
+                if let Ok(digest) = at.read_to_string()
                     && let Some(hex) = tag_hex(&digest).map(str::to_string)
                 {
                     if stage {
@@ -3273,9 +3316,7 @@ impl Store {
                     manifest_hexes.insert(hex);
                 }
                 if let Some(n) = tag.file_name().and_then(|n| n.to_str()) {
-                    let m = std::fs::metadata(&tag)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    let m = at.stat().map_or(SystemTime::UNIX_EPOCH, |m| m.modified());
                     if latest.as_ref().is_none_or(|(t, _)| m > *t) {
                         latest = Some((m, n.to_string()));
                     }
@@ -3328,10 +3369,10 @@ impl Store {
     }
 
     /// Every directory under `repos/` whose name is one of `kinds`, and the first path the
-    /// walk could not see through.
+    /// walk could not see through, both relative to the store's root.
     ///
-    /// The descent is `lstat`-based (`DirEntry::file_type`, not `Path::is_dir`), so a
-    /// symlink is never followed — it could point back up its own tree, and `/browse`
+    /// The descent goes by each entry's own type and enters a directory from its parent's
+    /// descriptor, so a symlink is never followed — it could point back up its own tree, and `/browse`
     /// reaches this once per page load — and depth-bounded by [`MAX_NAME_SEGMENTS`], the
     /// same bound `valid_name` puts on a name, so no name this store accepted is out of
     /// reach.
@@ -3354,7 +3395,7 @@ impl Store {
     /// name components and include their immediate children. Resolve every name from an open
     /// parent without following symlinks, and skip the contents of layout directories.
     fn repo_tree_dirs(&self) -> Vec<Vec<std::ffi::OsString>> {
-        let Ok(root) = vk_fs::open_dir_nofollow(&self.root.shown().join("repos")) else {
+        let Ok(Some(root)) = subdir_in(self.root.as_fd(), "repos") else {
             return Vec::new();
         };
         let mut dirs = Vec::new();
@@ -3404,7 +3445,7 @@ impl Store {
         let Some((name, parents)) = comps.split_last() else {
             return Ok(());
         };
-        let Ok(root) = vk_fs::open_dir_nofollow(&self.root.shown().join("repos")) else {
+        let Ok(Some(root)) = subdir_in(self.root.as_fd(), "repos") else {
             return Ok(());
         };
         let Ok(parent) = open_below(root.as_fd(), parents) else {
@@ -3414,68 +3455,82 @@ impl Store {
         Ok(())
     }
 
-    /// Visit matching layout directories in `tree` until `visit` breaks. Return the first
-    /// path the walk could not inspect before it stopped (see [`Store::repo_dirs_any`]).
+    /// Visit matching layout directories in `tree`, each as its path relative to the store's
+    /// root, until `visit` breaks. Return the first path the walk could not inspect before it
+    /// stopped (see [`Store::repo_dirs_any`]). Every directory is entered from its parent's
+    /// descriptor, never through a symlink.
     fn walk_repo_dirs(
         &self,
         tree: &RepoTree,
         kinds: &[&str],
         visit: &mut dyn FnMut(&Path) -> ControlFlow<()>,
     ) -> Option<PathBuf> {
-        let repos = self.root.shown().join("repos");
+        let repos = Path::new("repos");
         let (start, start_depth) = match tree {
-            RepoTree::All | RepoTree::OutsideFiles => (repos.clone(), 0usize),
+            RepoTree::All | RepoTree::OutsideFiles => (repos.to_path_buf(), 0usize),
             RepoTree::Files => (repos.join(vk_hub_proto::token::FILES_REPO), 1),
             RepoTree::Under(prefix) => {
                 debug_assert!(valid_name(prefix), "{prefix} is no repository path");
                 (repos.join(prefix), prefix.split('/').count())
             }
         };
-        // A walk starting below `repos/` skips the normal descent. Check each component
-        // for symlinks to report. Missing or non-directory components mean an empty tree.
-        let mut on_the_way = repos.clone();
-        for c in start
-            .strip_prefix(&repos)
-            .into_iter()
-            .flat_map(Path::components)
-        {
+        // Down to where the walk starts, one component at a time: a symlink on the way is
+        // reported; a missing or non-directory component means an empty tree.
+        let mut dir = Arc::clone(&self.root);
+        let mut on_the_way = PathBuf::new();
+        for c in start.components() {
             on_the_way.push(c);
-            match std::fs::symlink_metadata(&on_the_way) {
-                Ok(m) if m.file_type().is_symlink() => return Some(on_the_way),
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => return None,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            match dir.dir(Path::new(c.as_os_str())) {
+                Ok(d) => dir = Arc::new(d),
+                Err(e) if vk_fs::is_refused_link(&e) => return Some(on_the_way),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return None;
+                }
                 Err(_) => return Some(on_the_way),
             }
         }
         let mut unseen: Option<PathBuf> = None;
-        let mut stack = vec![(start, start_depth)];
-        while let Some((d, depth)) = stack.pop() {
+        // Each directory waits to be listed as its name in its parent, which stays open
+        // meanwhile: as many open as the walk is deep, not as there are pending directories.
+        let mut stack: Vec<(Arc<vk_fs::Dir>, Option<std::ffi::OsString>, PathBuf, usize)> =
+            vec![(dir, None, start, start_depth)];
+        while let Some((parent, name, d, depth)) = stack.pop() {
             self.repo_dir_reads.fetch_add(1, Ordering::Relaxed);
-            let entries = match std::fs::read_dir(&d) {
+            let dir = match &name {
+                None => parent,
+                Some(name) => match parent.dir(Path::new(name)) {
+                    Ok(dir) => Arc::new(dir),
+                    Err(_) => {
+                        unseen = unseen.or(Some(d));
+                        continue;
+                    }
+                },
+            };
+            let entries = match dir.entries() {
                 Ok(e) => e,
-                // A missing walk root is an empty tree.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && depth == start_depth => {
-                    continue;
-                }
                 Err(_) => {
                     unseen = unseen.or(Some(d));
                     continue;
                 }
             };
             for e in entries {
-                let Ok(e) = e.and_then(|e| e.file_type().map(|t| (e.path(), t))) else {
+                let Ok(e) = e else {
                     unseen = unseen.or_else(|| Some(d.clone()));
                     continue;
                 };
-                let (p, ft) = e;
-                if ft.is_symlink() {
+                let p = d.join(e.name());
+                if e.kind() == vk_fs::Kind::Symlink {
                     // Not followed, and not silently ignored either: nothing this store
                     // writes is a symlink, so one means the tree is not what gc assumes.
                     unseen = unseen.or(Some(p));
                     continue;
                 }
-                if !ft.is_dir() {
+                if e.kind() != vk_fs::Kind::Dir {
                     continue;
                 }
                 // Every layout dir terminates the descent, not just the ones asked for: a
@@ -3484,7 +3539,7 @@ impl Store {
                 // spend the depth budget a full-length name needs — and then report the
                 // store's own tree as unseen. It is what keeps this O(repositories) rather
                 // than one `stat` per membership marker under `blobs/`.
-                let base = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                let base = e.name().to_str().unwrap_or_default();
                 if depth == 0
                     && matches!(tree, RepoTree::OutsideFiles)
                     && base == vk_hub_proto::token::FILES_REPO
@@ -3496,13 +3551,55 @@ impl Store {
                         return unseen;
                     }
                 } else if depth < MAX_NAME_SEGMENTS {
-                    stack.push((p, depth + 1));
+                    stack.push((Arc::clone(&dir), Some(e.into_name()), p, depth + 1));
                 } else {
                     unseen = unseen.or(Some(p));
                 }
             }
         }
         unseen
+    }
+
+    /// The files directly inside `dir`, relative to the store's root as `dir` is. A missing
+    /// or unreadable `dir` reads as empty; subdirectories and symlinks are skipped.
+    pub(crate) fn dir_files(&self, dir: &Path) -> Vec<PathBuf> {
+        let Ok(d) = self.root.dir(dir) else {
+            return Vec::new();
+        };
+        d.entries()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.kind() == vk_fs::Kind::File)
+            .map(|e| dir.join(e.name()))
+            .collect()
+    }
+
+    /// [`Store::dir_files`] for the directories [`Store::gc`] decides removals against, where
+    /// a listing it could not complete is a set it must not sweep against: an unreadable
+    /// `tags/` yields no tags, which unroots every blob that repo's tags reference, and an
+    /// unreadable `blobs/sha256` yields no survivors, which unroots every membership record.
+    /// The lenient version stays right for `uploads/`, where a missed entry only leaves
+    /// something unswept.
+    fn root_dir_files(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let at = self.root.at(dir);
+        let d = self
+            .root
+            .dir(dir)
+            .with_context(|| format!("reading {at}"))?;
+        let mut out = Vec::new();
+        for e in d.entries().with_context(|| format!("reading {at}"))? {
+            let e = e.with_context(|| format!("reading an entry of {at}"))?;
+            let p = dir.join(e.name());
+            if e.kind() != vk_fs::Kind::File {
+                bail!(
+                    "{} is not a plain file; refusing to sweep on marks that would be incomplete",
+                    self.root.at(&p)
+                );
+            }
+            out.push(p);
+        }
+        Ok(out)
     }
 
     /// Tests count directory listing attempts to check how lookup cost scales with store size.
@@ -3837,26 +3934,24 @@ struct KeptTag {
 /// A tag as [`Store::gc_plan`] read it: what the drop checks it still is — not used since,
 /// pushed again, nor pointed at another manifest.
 struct SeenTag {
+    /// Relative to the store's root.
     path: PathBuf,
     bytes: Vec<u8>,
     mtime: Option<SystemTime>,
 }
 
 impl SeenTag {
-    fn read(path: PathBuf) -> Result<SeenTag> {
-        let bytes =
-            std::fs::read(&path).with_context(|| format!("reading the tag {}", path.display()))?;
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    /// The tag at `at`, which is `path` below the store's root.
+    fn read(at: &At<'_>, path: PathBuf) -> Result<SeenTag> {
+        let bytes = at.read().with_context(|| format!("reading the tag {at}"))?;
+        let mtime = at.stat().map(|m| m.modified()).ok();
         Ok(SeenTag { path, bytes, mtime })
     }
 
-    fn unchanged(&self) -> bool {
-        let mtime = std::fs::metadata(&self.path)
-            .and_then(|m| m.modified())
-            .ok();
-        mtime.is_some()
-            && mtime == self.mtime
-            && std::fs::read(&self.path).is_ok_and(|b| b == self.bytes)
+    /// Whether the tag at `at` is still as read.
+    fn unchanged(&self, at: &At<'_>) -> bool {
+        let mtime = at.stat().map(|m| m.modified()).ok();
+        mtime.is_some() && mtime == self.mtime && at.read().is_ok_and(|b| b == self.bytes)
     }
 }
 
@@ -3890,18 +3985,18 @@ impl GcPlan {
     /// is written by a rename into its dir, which changes the dir's mtime: an mtime unchanged
     /// since a read that came over a second after it, beyond any timestamp's coarseness, is a
     /// dir nothing was written into since. Touching a tag leaves the dir's mtime unchanged.
-    fn unchanged(&mut self, dir: &Path) -> bool {
+    fn unchanged(&mut self, dir: &At<'_>) -> bool {
         let read_at = SystemTime::now();
-        let Ok(mtime) = std::fs::metadata(dir).and_then(|m| m.modified()) else {
+        let Ok(mtime) = dir.stat().map(|m| m.modified()) else {
             return false;
         };
-        if let Some(&(was, at)) = self.dirs.get(dir)
+        if let Some(&(was, at)) = self.dirs.get(dir.rel())
             && was == mtime
             && was + Duration::from_secs(1) < at
         {
             return true;
         }
-        self.dirs.insert(dir.to_path_buf(), (mtime, read_at));
+        self.dirs.insert(dir.rel().to_path_buf(), (mtime, read_at));
         false
     }
 }
@@ -3925,7 +4020,8 @@ enum Done {
     Short,
 }
 
-/// An item of the last spells of [`Store::gc_with`].
+/// An item of the last spells of [`Store::gc_with`], each file by its path relative to the
+/// store's root.
 enum Last {
     Sidecar(PathBuf),
     Marker(PathBuf, String),
@@ -4473,48 +4569,6 @@ fn manifest_references(manifest: &[u8]) -> Result<ManifestReferences> {
     })
 }
 
-/// [`dir_files`] for the directories [`Store::gc`] decides removals against, where a
-/// listing it could not complete is a set it must not sweep against: an unreadable `tags/`
-/// yields no tags, which unroots every blob that repo's tags reference, and an unreadable
-/// `blobs/sha256` yields no survivors, which unroots every membership record. The lenient
-/// version stays right for `uploads/`, where a missed entry only leaves something unswept.
-fn root_dir_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    each_root_dir_file(dir, false, |e| {
-        out.push(e.path());
-        Ok(())
-    })?;
-    Ok(out)
-}
-
-/// Stream [`root_dir_files`] entries to `each`. A blob directory can hold millions.
-/// With `opt`, a missing `dir` counts as empty. A store opened with [`Store::open`]
-/// may lack `blobs/zstd`.
-fn each_root_dir_file(
-    dir: &Path,
-    opt: bool,
-    mut each: impl FnMut(&std::fs::DirEntry) -> Result<()>,
-) -> Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Err(e) if opt && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        r => r.with_context(|| format!("reading {}", dir.display()))?,
-    };
-    for e in entries {
-        let e = e.with_context(|| format!("reading an entry of {}", dir.display()))?;
-        let ft = e
-            .file_type()
-            .with_context(|| format!("stat-ing {}", e.path().display()))?;
-        if !ft.is_file() {
-            bail!(
-                "{} is not a plain file; refusing to sweep on marks that would be incomplete",
-                e.path().display()
-            );
-        }
-        each(&e)?;
-    }
-    Ok(())
-}
-
 /// How many leases of the store at `root` a live reader holds ([`Store::lease`]): each a
 /// reader that may open a blob by its path at any time, which a change of the layout
 /// would move.
@@ -4596,25 +4650,17 @@ pub(crate) fn pooled_files(root: &Path) -> Vec<PathBuf> {
         {
             let p = e.path();
             if p.is_dir() {
-                out.extend(dir_files(&p));
+                for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+                    if f.file_type().is_ok_and(|t| t.is_file()) {
+                        out.push(f.path());
+                    }
+                }
             } else if p.is_file() {
                 out.push(p);
             }
         }
     }
     out
-}
-
-/// The files directly inside `dir` (a missing dir reads as empty; subdirectories
-/// are skipped).
-fn dir_files(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect()
 }
 
 /// A held store lock (see [`Store::lock_shared`]). Dropping the guard releases the lock
@@ -4641,8 +4687,25 @@ fn disk_bytes(at: &At<'_>) -> u64 {
 /// Bump a file's mtime to now — the usage record [`Store::gc`] reads (blob: last
 /// written or dedup-referenced; tag: last used). Best-effort: a failed touch only
 /// ages the entry early.
-fn touch(path: &At<'_>) {
-    let _ = path.touch();
+fn touch(path: &impl Touch) {
+    let _ = path.touch_now();
+}
+
+/// A name [`touch`] bumps the file of.
+trait Touch {
+    fn touch_now(&self) -> std::io::Result<()>;
+}
+
+impl Touch for At<'_> {
+    fn touch_now(&self) -> std::io::Result<()> {
+        self.touch()
+    }
+}
+
+impl Touch for vk_fs::Held {
+    fn touch_now(&self) -> std::io::Result<()> {
+        self.touch()
+    }
 }
 
 /// Connections waiting to be accepted, capped by `net.core.somaxconn`.
@@ -6472,6 +6535,47 @@ fn lock_upload(store: &Store, id: &str) -> Result<UploadSession> {
     })
 }
 
+/// How long a body in `uploads/` this user cannot open is left, however short a gc's grace: a
+/// request of its owner's may be writing it still.
+const UNREADABLE_GRACE: Duration = Duration::from_secs(86_400);
+
+/// What [`lock_idle_session`] found of a file of `uploads/`.
+enum IdleUpload {
+    Locked(vk_fs::LockFile),
+    /// A request holds it, or it is gone.
+    Taken,
+    /// Another user's, whose lock this one cannot look at.
+    Unreadable,
+}
+
+/// Whether `e` is a refusal by the file's or its directory's mode.
+fn is_denied(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Lock the file `upload` of `uploads/` for a gc, without waiting: the gc has the store lock,
+/// which a finalization waits for with its session locked.
+fn lock_idle_session(upload: &At<'_>) -> Result<IdleUpload> {
+    use std::os::unix::io::AsRawFd;
+    let file = match upload.open() {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(IdleUpload::Taken),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(IdleUpload::Unreadable);
+        }
+        Err(e) => return Err(e).with_context(|| format!("opening {upload}")),
+    };
+    // SAFETY: the fd is owned by `file`, open for the call; LOCK_NB never waits.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(IdleUpload::Locked(vk_fs::LockFile::new(file)));
+    }
+    match std::io::Error::last_os_error() {
+        e if e.kind() == std::io::ErrorKind::WouldBlock => Ok(IdleUpload::Taken),
+        e => Err(e).with_context(|| format!("locking {upload}")),
+    }
+}
+
 /// The refusal for a session [`lock_upload`] did not hand over. A busy session is
 /// `BLOB_UPLOAD_INVALID`, not `BLOB_UPLOAD_UNKNOWN`: the session exists, and saying it does
 /// not would send the client to a fresh one while its first may still be finalized; what it
@@ -7656,6 +7760,36 @@ fn names_in(dir: &vk_fs::Dir) -> Vec<String> {
         .flatten()
         .filter_map(|e| e.ok()?.into_name().into_string().ok())
         .collect()
+}
+
+/// The regular file at `at`, held in its directory, resolved once; `None` when nothing, or
+/// something else, is there.
+fn blob_form(at: &At<'_>) -> std::io::Result<Option<vk_fs::Held>> {
+    let held = match at.pin_parent() {
+        Ok(held) => held,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match held.stat() {
+        Ok(m) if m.is_file() => Ok(Some(held)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `at`'s directory, resolved from its base now, with `at`'s name in it: for a gc spell's last
+/// checks on a file and its removal to act in one directory. `None` when a directory on the
+/// way is gone, and with it the file; one that is a symlink or no directory fails the pass,
+/// which sweeps nothing through it.
+fn swept_parent(at: &At<'_>) -> Result<Option<(vk_fs::Dir, std::ffi::OsString)>> {
+    match at.parent() {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| {
+            format!("reaching the directory of {at}; refusing to sweep anything through it")
+        }),
+    }
 }
 
 /// Remove `path`, treating "it was not there" as success — one resolution, where an
@@ -10907,6 +11041,73 @@ mod tests {
         assert!(upload_is_for(&store, "aa-2", "img"));
     }
 
+    /// A gc leaves an idle session a request holds, with its binding, and takes it once free.
+    #[test]
+    fn gc_leaves_an_upload_a_request_holds() {
+        let dir = testtmp::root().join("gc-held-upload");
+        let store = Store::new(dir.clone()).unwrap();
+        let idle = SystemTime::now() - 3 * DAY;
+        open_session(&store, "img", "aa-1");
+        backdate_all(&dir.join("uploads"), idle);
+        let held = lock_upload(&store, "aa-1").unwrap();
+        assert!(matches!(held, UploadSession::Held(..)));
+        let gc = || store.gc(30 * DAY, DAY, false);
+        assert_eq!(gc().unwrap().uploads_dropped, 0);
+        assert!(upload_is_for(&store, "aa-1", "img"));
+        assert_eq!(upload_files(&store), ["aa-1"]);
+        drop(held);
+        assert_eq!(gc().unwrap().uploads_dropped, 1);
+        assert!(upload_files(&store).is_empty());
+        assert!(!dir.join("uploads/owners/aa-1").exists());
+    }
+
+    /// A gc takes a body left behind that it may unlink but not open, and leaves a session it
+    /// cannot open, which a request may hold, and a recent body, whatever its grace.
+    #[test]
+    fn gc_takes_another_users_leftover_and_leaves_their_session() {
+        // Alone: the user is the process's.
+        if vk_testchild::rerun_alone(
+            "tests::gc_takes_another_users_leftover_and_leaves_their_session",
+        ) {
+            return;
+        }
+        use std::os::unix::fs::{PermissionsExt, chown};
+        let dir = testtmp::root().join("gc-unreadable-upload");
+        let store = Store::new(dir.clone()).unwrap();
+        open_session(&store, "img", "aa-1");
+        let (left, _) = store.stage_file().unwrap();
+        backdate_all(&dir.join("uploads"), SystemTime::now() - 3 * DAY);
+        let (recent, _) = store.stage_file().unwrap();
+        let written = SystemTime::now() - DAY / 2;
+        let body = std::fs::File::open(dir.join("uploads").join(recent.name())).unwrap();
+        body.set_modified(written).unwrap();
+        assert!(body.metadata().unwrap().modified().unwrap() < SystemTime::now() - DAY / 3);
+        for name in [left.name(), recent.name(), std::ffi::OsStr::new("aa-1")] {
+            let mode = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(dir.join("uploads").join(name), mode).unwrap();
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // A mode stops root at nothing.
+            const NOBODY: u32 = 65534;
+            let mut all = vec![dir.clone()];
+            while let Some(p) = all.pop() {
+                chown(&p, Some(NOBODY), None).unwrap();
+                if p.is_dir() {
+                    all.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                }
+            }
+            // SAFETY: seteuid touches no memory.
+            assert_eq!(unsafe { libc::seteuid(NOBODY) }, 0);
+        }
+        let report = store.gc(30 * DAY, Duration::ZERO, false).unwrap();
+        assert_eq!(report.uploads_dropped, 1);
+        assert!(!left.exists().unwrap());
+        assert!(recent.exists().unwrap());
+        assert!(store.upload_path("aa-1").is_file().unwrap());
+        assert!(upload_is_for(&store, "aa-1", "img"));
+    }
+
     /// Only a file stands for a manifest or a marker already stored: a push onto anything else
     /// at the name fails, and does not say it stored what no reader finds.
     #[test]
@@ -11016,7 +11217,7 @@ mod tests {
         .into_bytes()
     }
 
-    /// Backdate every file under `root` to `t`.
+    /// Backdate every file under the directory `root` to `t`.
     fn backdate_all(root: &Path, t: SystemTime) {
         let mut stack = vec![root.to_path_buf()];
         while let Some(d) = stack.pop() {
@@ -12088,6 +12289,58 @@ mod tests {
     }
     }
 
+    in_both_layouts! {
+    /// An idle tag pulled after the pass planned to drop it, before any of its spells, is kept
+    /// with everything it names, though a pull leaves its directory's mtime as it was.
+    fn gc_keeps_what_a_tag_pulled_before_its_drop_names() {
+        // One tag to a spell: pulled before the first of the drops, or between two of them.
+        for spell in 1..=3 {
+            let c = CapStore::new(&format!("gcpulled{spell}"));
+            let tags = [1u8, 2, 3].map(|n| {
+                let layer = c.chunk(n);
+                let name = format!("t{n}");
+                let manifest = c.tag("repo", &name, &[&layer]);
+                (name, manifest, layer)
+            });
+            c.age_all();
+            for d in ["repos/repo/tags", "repos/repo/manifests"] {
+                std::fs::File::open(c.dir.join(d))
+                    .unwrap()
+                    .set_modified(SystemTime::now() - DAY * 100)
+                    .unwrap();
+            }
+            let spells = Cell::new(0);
+            let pulled = std::cell::RefCell::new(Vec::new());
+            let between = |phase: Phase| {
+                if phase != Phase::Drops {
+                    return;
+                }
+                spells.set(spells.get() + 1);
+                if spells.get() == spell {
+                    // Those the drops before this one took are gone.
+                    for (name, manifest, layer) in &tags {
+                        if let Some((digest, ..)) = c.store.get_manifest("repo", name).unwrap() {
+                            assert_eq!(&digest, manifest);
+                            pulled.borrow_mut().push((name, layer));
+                        }
+                    }
+                }
+            };
+            let policy = GcPolicy::new(DAY * 30, DAY, false);
+            let GcOutcome::Done(r) = c.store.gc_between(&policy, &between).unwrap() else {
+                panic!("the lock was free");
+            };
+            let dropped = spell - 1;
+            assert_eq!((r.tags_dropped, r.blobs_dropped), (dropped, 2 * dropped));
+            assert_eq!(pulled.borrow().len(), 3 - dropped);
+            for (name, layer) in pulled.borrow().iter() {
+                assert!(c.store.get_manifest("repo", name).unwrap().is_some());
+                assert!(c.has(layer));
+            }
+        }
+    }
+    }
+
     /// A dry run counts a tag it drops as gone in every later spell, though the tag is still
     /// there and its dir is read again; so it counts the blobs that only that tag named.
     #[test]
@@ -13038,7 +13291,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("repos").join("app"), &link).unwrap();
         assert_eq!(
             store.repo_dirs("tags").1.as_deref(),
-            Some(link.as_path()),
+            Some(Path::new("repos/elsewhere")),
             "the walk names the symlink it would not follow"
         );
         let e = refusal(&store);
@@ -13754,7 +14007,7 @@ mod tests {
             store.walk_repo_dirs(&RepoTree::Files, MEMBER_SUBDIRS, &mut |_| {
                 ControlFlow::Continue(())
             }),
-            Some(files.clone())
+            Some(PathBuf::from("repos/files"))
         );
         assert!(!readable_through(&team, &store, "team/app", &held));
 
@@ -15725,5 +15978,66 @@ mod tests {
         ));
         assert!(is_store_write(&Method::POST, "/artifacts/file"));
         assert!(!is_store_write(&Method::HEAD, "/files/d/f"));
+    }
+
+    /// A blob shard swapped for a symlink once a gc pass has planned, to a directory holding
+    /// a file named by a blob the pass would sweep and a staging file: nothing is removed
+    /// through the link, and the pass fails naming it. The swap runs on the thread the pass
+    /// planned on, through the hooks the store's root carries.
+    #[test]
+    fn gc_sweeps_nothing_through_a_shard_swapped_for_a_symlink() {
+        let dir = testtmp::root().join("gc-shard-link");
+        let outside = testtmp::root().join("gc-shard-link-outside");
+        let aside = testtmp::root().join("gc-shard-link-aside");
+        for d in [&dir, &outside, &aside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let hooks = vk_fs::Hooks::new();
+        let root = vk_fs::Dir::open(&dir).unwrap().with_hooks(hooks.clone());
+        let store = Store::new_in(root).unwrap();
+        assert!(store.is_sharded());
+        let blob = hex(&store.put_blob(b"unreferenced").unwrap());
+        let pool = match store.blob_codec(&blob).unwrap() {
+            Some(true) => "blobs/zstd",
+            _ => "blobs/sha256",
+        };
+        let shard = dir.join(pool).join(&blob[..2]);
+        let staging = ".tmp.1.2";
+        std::fs::write(shard.join(staging), b"staging").unwrap();
+        // Both idle past the grace window, as the pass reads them.
+        *store.gc_clock.lock().unwrap() = Some(SystemTime::now() + 2 * DAY);
+
+        let planner = Arc::new(Mutex::new(None));
+        hooks.once(layout::hook::PLANNED, {
+            let (shard, outside, aside, blob) =
+                (shard.clone(), outside.clone(), aside.clone(), blob.clone());
+            let planner = Arc::clone(&planner);
+            move || {
+                *planner.lock().unwrap() = Some(std::thread::current().id());
+                std::fs::rename(&shard, &aside)?;
+                std::fs::create_dir(&outside)?;
+                std::fs::write(outside.join(&blob), b"outside")?;
+                std::fs::write(outside.join(staging), b"outside staging")?;
+                std::os::unix::fs::symlink(&outside, &shard)
+            }
+        });
+        let Err(err) = store.gc(DAY, DAY, false) else {
+            panic!("the gc swept through the link");
+        };
+        let err = format!("{err:#}");
+        assert!(err.contains(&shard.display().to_string()), "{err}");
+        assert!(err.contains("symbolic link"), "{err}");
+        let planned_on = planner.lock().unwrap().expect("the hook ran");
+        assert_ne!(planned_on, std::thread::current().id());
+        assert_eq!(std::fs::read(outside.join(&blob)).unwrap(), b"outside");
+        assert_eq!(
+            std::fs::read(outside.join(staging)).unwrap(),
+            b"outside staging"
+        );
+        assert!(aside.join(&blob).is_file() && aside.join(staging).is_file());
+        for d in [&dir, &outside, &aside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

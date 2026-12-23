@@ -616,7 +616,7 @@ impl Artifacts {
         let mut used = 0u64;
         for sub in ["blobs/sha256", "blobs/zstd"] {
             used = used.saturating_add(allocated(
-                &self.store.root.shown().join(sub),
+                &self.store.root.at(sub),
                 self.store.is_sharded(),
             )?);
         }
@@ -655,16 +655,16 @@ fn make_shards(root: &vk_fs::Dir) -> Result<std::collections::HashSet<(u64, u64)
 
 /// The bytes the files of the pool directory `dir` take on disk, its shards' when `sharded`;
 /// 0 for a missing `dir`.
-fn allocated(dir: &Path, sharded: bool) -> Result<u64> {
-    use std::os::unix::fs::MetadataExt;
+fn allocated(dir: &vk_fs::At<'_>, sharded: bool) -> Result<u64> {
     let mut bytes = 0u64;
-    crate::layout::each_entry(dir, crate::layout::Pool::Blobs, sharded, true, |e| {
-        let m = e
-            .dirent
-            .metadata()
-            .with_context(|| format!("reading {}", e.dirent.path().display()))?;
+    let Some(dir) = crate::layout::pool_dir(dir, true)? else {
+        return Ok(0);
+    };
+    crate::layout::each_entry(&dir, crate::layout::Pool::Blobs, sharded, |e| {
+        let at = e.at();
+        let m = at.stat().with_context(|| format!("reading {at}"))?;
         if m.is_file() {
-            bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
+            bytes = bytes.saturating_add(m.blocks.saturating_mul(512));
         }
         Ok(std::ops::ControlFlow::Continue(()))
     })?;
