@@ -164,7 +164,7 @@ impl Drop for Worker {
 /// Have a child rebuild `size` bytes from the recipe blob `recipe` and the leaf blobs that `next`
 /// returns one after another. The rebuilt bytes are passed to `out` as they arrive, and the caller
 /// must check them. The child has ended and is reaped before this function returns. The one
-/// exception is a child that is still being started when the time is up: that child is killed and
+/// exception is a child that is still being started at the deadline: that child is killed and
 /// reaped soon after.
 pub(crate) fn run(
     program: &Program,
@@ -555,7 +555,14 @@ fn spawn(cmd: Command, until: &Until<'_>) -> Result<Worker> {
         }
     }
     loop {
-        match child.recv_timeout(until.left()?.min(TICK)) {
+        let left = until.left();
+        if (left.as_ref()).is_err_and(|e| e.is::<Stopped>()) {
+            // Another program may be about to be executed in this process. It must not inherit the
+            // child, so wait until the child is started. Dropping the reply kills and reaps the
+            // child.
+            drop(child.recv_timeout(until.deadline.saturating_duration_since(Instant::now())));
+        }
+        match child.recv_timeout(left?.min(TICK)) {
             Ok(child) => return Ok(child?),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -972,6 +979,26 @@ pub(crate) mod tests {
             let child = cmd.spawn().map(Worker);
             assert!(child.is_ok() && children().len() == 1);
             assert!(reply.send(child).is_ok());
+            true
+        };
+        let until = Until {
+            deadline: Instant::now() + LONG,
+            stop: &stop,
+        };
+        let started = start(&program("deaf"), &LIMITS, &until);
+        assert!(started.err().unwrap().is::<Stopped>());
+        assert_eq!(children(), [0; 0]);
+
+        // The rebuild is stopped before the child is started. The rebuild then waits for the child.
+        let stop = || {
+            let Ok((mut cmd, reply)) = asked.try_recv() else {
+                return false;
+            };
+            std::thread::spawn(move || {
+                std::thread::sleep(2 * TICK);
+                let child = cmd.spawn().map(Worker);
+                assert!(child.is_ok() && reply.send(child).is_ok());
+            });
             true
         };
         let until = Until {

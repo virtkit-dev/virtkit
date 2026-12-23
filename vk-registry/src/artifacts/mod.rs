@@ -681,6 +681,26 @@ impl Artifacts {
         self.writes.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
     }
 
+    /// Stop rebuilding files from their folds, because another program is about to be executed in
+    /// this process and would not know the child processes that rebuild files. Wait up to `within`
+    /// for the rebuilds to end, and return whether they all ended. If they did, their child
+    /// processes are reaped. No rebuild starts until [`Artifacts::resume_rebuilds`].
+    pub fn stop_rebuilds(&self, within: Duration) -> bool {
+        self.copies.stop(within)
+    }
+
+    /// Allow rebuilds again after [`Artifacts::stop_rebuilds`], when the other program could not be
+    /// executed.
+    pub fn resume_rebuilds(&self) {
+        self.copies.resume();
+    }
+
+    /// Keep a rebuilt copy only while somebody reads it. Another process serves the store now, and
+    /// has copies of its own.
+    pub fn retire_rebuilds(&self) {
+        self.copies.retire();
+    }
+
     /// Compact the publication histories and drop the expired handles, then
     /// collect the store as the image store's gc does, with no prefix window: every artifact
     /// tag carries `keep` or `expires`. Then count what is left. A dry run compacts and drops

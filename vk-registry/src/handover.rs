@@ -24,9 +24,9 @@
 //!   then it names the release the main process (`MAINPID=`, [`vk_peer::notify`]) and exits. A
 //!   release that ends meanwhile ends it too, with a failure, for the manager to start the
 //!   registry again: the previous binary, which counts the release's attempts as for any trial.
-//! - **Exec**, otherwise: the registry stops accepting, gives the requests open a few seconds
-//!   ([`GRACE`]), hands over and executes the release in its place, with the sockets. No
-//!   connection is refused; those still open are cut.
+//! - **Exec**, otherwise: the registry stops accepting, stops the rebuilds of folded files, gives
+//!   the requests open a few seconds ([`GRACE`]), hands over and executes the release in its place,
+//!   with the sockets. No connection is refused; those still open are cut.
 //!
 //! A release from before this hand-over is executed as before, handed nothing.
 //!
@@ -94,6 +94,10 @@ const MAX_CARRIED: u64 = 256 << 20;
 /// begins. Completing a file, revoking a file and importing stop between chunks or directories.
 /// Sharing and receiving images stop between blobs.
 const ARTIFACT_WRITES_DRAIN: Duration = Duration::from_secs(30);
+
+/// How long the registry waits for the rebuilds of files to end, before it executes another
+/// program. The child processes of these rebuilds are killed first.
+const REBUILDS_END: Duration = Duration::from_secs(10);
 
 /// How long the requests open have to end before the registry executes its release.
 pub const GRACE: Duration = Duration::from_secs(5);
@@ -786,24 +790,63 @@ fn fd_env(carried: Option<RawFd>, pipes: Option<(RawFd, RawFd)>) -> Vec<(OsStrin
     ]
 }
 
-/// Execute `binary` in place of the registry, handed nothing: [`Shape::Plain`]. Returns only
-/// on failure.
+/// Execute `binary` in place of the registry, handed nothing: [`Shape::Plain`], after
+/// [`stop_rebuilds`]. Returns only on failure.
 pub fn exec_plain(binary: &Binary, deadline: u64) -> anyhow::Error {
     vk_peer::update::exec_with(binary, Some(deadline), &fd_env(None, None))
 }
 
-/// Before an [`exec`]: stop accepting and give the requests open [`GRACE`] to end, while this
-/// process still holds what they need. Refused if the registry is ending.
-pub async fn drain(state: &ServerState) -> Result<()> {
+/// While this value exists, no rebuild of a file starts. If the other program could not be
+/// executed, drop this value to allow rebuilds again.
+#[must_use]
+pub struct RebuildsStopped(Arc<ServerState>);
+
+impl Drop for RebuildsStopped {
+    fn drop(&mut self) {
+        if let Some(a) = self.0.store.artifacts() {
+            a.resume_rebuilds();
+        }
+    }
+}
+
+/// Kill and reap the child processes that rebuild files, before another program is executed in this
+/// process: that program would neither know them nor reap them.
+///
+/// This is not needed when the release runs beside this process. This process then finishes its
+/// open reads and their rebuilds, and the kernel kills any child that is left when this process
+/// exits.
+pub async fn stop_rebuilds(state: &Arc<ServerState>) -> RebuildsStopped {
+    let stopped = RebuildsStopped(state.clone());
+    let state = state.clone();
+    let ended = tokio::task::spawn_blocking(move || {
+        (state.store.artifacts()).is_none_or(|a| a.stop_rebuilds(REBUILDS_END))
+    })
+    .await;
+    if !matches!(ended, Ok(true)) {
+        eprintln!(
+            "vk-registry: hub: the rebuild of a file did not stop within {REBUILDS_END:?}; the \
+             release will be executed anyway, which ends that rebuild"
+        );
+    }
+    stopped
+}
+
+/// Before an [`exec`]: stop accepting, stop the rebuilds, and give the requests open [`GRACE`] to
+/// end, while this process still holds what they need. A request that waits for a rebuild is told
+/// to try again as soon as that rebuild has stopped. Keep the returned value until [`exec`]
+/// returns. Refused if the registry is ending.
+pub async fn drain(state: &Arc<ServerState>) -> Result<RebuildsStopped> {
     state.handover.begin()?;
     state.handover.gate.close();
-    if !state.handover.gate.drained(GRACE).await {
+    let drained = state.handover.gate.drained(GRACE);
+    let (stopped, drained) = tokio::join!(stop_rebuilds(state), drained);
+    if !drained {
         eprintln!(
             "vk-registry: hub: {} connections still open after {GRACE:?} are cut",
             state.handover.gate.live()
         );
     }
-    Ok(())
+    Ok(stopped)
 }
 
 /// Execute `binary` in place of the registry with its sockets, what it `handed` and, when
@@ -910,6 +953,11 @@ pub async fn overlap(
         return e.context("the release did not take over");
     }
     drop(handed);
+    // This process may go on for a long time, until its last open request ends. Until then, it
+    // keeps only the copies that are being read.
+    if let Some(a) = state.store.artifacts() {
+        a.retire_rebuilds();
+    }
     let pid = child.id();
     // Never reaped here: should the release end, its exit stays for the service manager to
     // see once this process has left, as the manager watches the main process it was named.

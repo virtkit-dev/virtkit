@@ -539,7 +539,8 @@ runs.
   release refuses further updates until the registry exits. Pending sign-ins finish on the
   release; a sign-in whose code the registry exchanged during hand-over must start again.
 - **Otherwise** (an older unit, a container, a shell), the registry gives the requests open five
-  seconds, then executes the release in its place with the sockets. Those still open are cut.
+  seconds, then executes the release in its place with the sockets. Those still open are cut. A
+  download that waits for the registry to rebuild its file gets a 503 and can be tried again.
 
 A release from before this hand-over is executed in the registry's place, handed nothing, and
 binds its socket afresh: the update drops open connections and refuses new ones until it

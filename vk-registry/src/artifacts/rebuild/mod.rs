@@ -18,7 +18,8 @@ use crate::{Store, digest_hex};
 use worker::{Limits, Program, Until};
 
 /// What a reader is told when a file is not rebuilt for now. `BUSY`: there is no turn or no room.
-/// `CHANGED`: the way the store holds the file changed meanwhile.
+/// `CHANGED`: the way the store holds the file changed meanwhile, or the registry is being
+/// replaced.
 pub(super) const BUSY: &str = "no capacity to rebuild this file now: try again";
 pub(super) const CHANGED: &str = "this file is temporarily unavailable: try again";
 
@@ -101,6 +102,8 @@ pub(crate) fn rebuild(
         fold.info.size,
         fold.info.sha256
     );
+    // The sync may take long. Do not start it if the rebuild must end.
+    until.left()?;
     // The checks above cover the bytes given to the kernel. If the kernel failed to write some of
     // them, this sync reports the failure. Without the sync, later reads could return other bytes.
     to.sync_data().context("writing the rebuilt file")

@@ -1401,7 +1401,9 @@ fn not_rebuilt(why: Refused) -> Result<Found> {
     Ok(match why {
         Refused::Unpaid => Found::Busy,
         Refused::Busy => Found::NotRebuilt(REBUILD_RETRY_AFTER, crate::artifacts::rebuild::BUSY),
-        Refused::Changed => Found::NotRebuilt("1", crate::artifacts::rebuild::CHANGED),
+        Refused::Changed | Refused::HandingOver => {
+            Found::NotRebuilt("1", crate::artifacts::rebuild::CHANGED)
+        }
         Refused::Revoked => Found::Gone,
         Refused::TooLarge(why) | Refused::Failed(why) => anyhow::bail!("{why}"),
     })

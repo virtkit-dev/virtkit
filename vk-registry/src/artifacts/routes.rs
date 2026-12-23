@@ -1652,7 +1652,7 @@ fn not_rebuilt(why: rebuild::copies::Refused) -> Result<Response<Body>> {
     use rebuild::copies::Refused;
     match why {
         Refused::Unpaid | Refused::Busy => Ok(unavailable(rebuild::BUSY)),
-        Refused::Changed => Ok(unavailable(rebuild::CHANGED)),
+        Refused::Changed | Refused::HandingOver => Ok(unavailable(rebuild::CHANGED)),
         Refused::TooLarge(why) => {
             eprintln!("vk-registry: artifacts: {why}");
             Ok(error_response(

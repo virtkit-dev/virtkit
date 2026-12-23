@@ -11,13 +11,13 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::watch;
 
-use super::worker::{Limits, Program, Until};
+use super::worker::{Limits, Program, Stopped, Until};
 use crate::Lease;
 use crate::artifacts::Artifacts;
 use crate::artifacts::objects::fold::{Fold, MAX_FILE};
@@ -104,6 +104,8 @@ pub(crate) enum Refused {
     /// The way the store holds the file changed meanwhile, for example because the file was
     /// unfolded: try again.
     Changed,
+    /// The registry is being replaced: try again.
+    HandingOver,
     /// The file was revoked meanwhile.
     Revoked,
     Failed(Arc<str>),
@@ -282,6 +284,10 @@ struct State {
     lacking: bool,
     /// Whether a thread runs that looks for room again for the jobs that lack it.
     looking: bool,
+    /// Whether rebuilds are stopped: none may start.
+    closed: bool,
+    /// Whether another process serves the store now: no copy is kept.
+    retired: bool,
     /// Rebuilds asked for since the start, readers who joined one, and passes that looked for room
     /// again.
     #[cfg(test)]
@@ -334,6 +340,10 @@ pub(crate) struct Copies {
     /// When both `state` and `used` are locked, `state` is locked first.
     state: Mutex<State>,
     used: Arc<Mutex<Used>>,
+    /// Tells the rebuilds under way to stop.
+    stop: AtomicBool,
+    /// Woken when a rebuild ends.
+    ended: Condvar,
     /// The bytes that the filesystem would have free without the copies, if a test sets this.
     /// Otherwise the filesystem is asked.
     #[cfg(test)]
@@ -389,6 +399,8 @@ impl Copies {
             limits,
             state: Mutex::default(),
             used: Arc::default(),
+            stop: AtomicBool::new(false),
+            ended: Condvar::new(),
             #[cfg(test)]
             beside: Mutex::default(),
         }
@@ -470,6 +482,9 @@ impl Copies {
                 self.pump();
             }
             return Ok(found);
+        }
+        if s.closed {
+            return Ok(Asked::Refused(Refused::HandingOver));
         }
         let root = a.store.root.as_ref();
         if self.never_fits(size, root)? {
@@ -807,6 +822,46 @@ impl Copies {
         }
         started.is_ok()
     }
+
+    /// Whether the rebuilds are told to stop.
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Stop every rebuild and start no new rebuild, because another program is about to be executed
+    /// in this process. Returns whether all rebuilds ended within `patience`. If they did, their
+    /// child processes are reaped.
+    pub(crate) fn stop(&self, patience: Duration) -> bool {
+        let queued = {
+            let mut s = self.state();
+            s.closed = true;
+            std::mem::take(&mut s.queue)
+        };
+        self.stop.store(true, Ordering::Relaxed);
+        for job in queued {
+            job.ticket.end(Err(Refused::HandingOver));
+        }
+        let (s, _) = self
+            .ended
+            .wait_timeout_while(self.state(), patience, |s| !s.running.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        s.running.is_empty()
+    }
+
+    /// Allow rebuilds again, after [`Copies::stop`].
+    pub(crate) fn resume(&self) {
+        self.stop.store(false, Ordering::Relaxed);
+        self.state().closed = false;
+    }
+
+    /// Keep no copies any more. Another process serves the store now, and this process only
+    /// finishes the reads it has open. A copy that is being read is dropped with its last reader.
+    pub(crate) fn retire(&self) {
+        let mut s = self.state();
+        s.retired = true;
+        s.slots
+            .retain(|_, slot| matches!(slot, Slot::Making { .. }));
+    }
 }
 
 /// A rebuild that was asked for: its place among the rebuilds that wait, then its turn and its
@@ -855,8 +910,19 @@ impl Ticket {
             _lease: lease,
             _charge: charge,
         };
-        a.copies.state().queue.push_back(job);
-        a.copies.pump();
+        let late = {
+            let mut s = a.copies.state();
+            if s.closed {
+                Some(job)
+            } else {
+                s.queue.push_back(job);
+                None
+            }
+        };
+        match late {
+            Some(job) => drop(job.ticket.end(Err(Refused::HandingOver))),
+            None => a.copies.pump(),
+        }
         pending
     }
 
@@ -879,7 +945,9 @@ impl Ticket {
             s.waiting.remove(&self.number);
             s.running.remove(&self.number);
             s.slots.remove(&self.sha256);
-            if let Ok(copy) = &outcome {
+            if let Ok(copy) = &outcome
+                && !s.retired
+            {
                 s.clock += 1;
                 let kept = Slot::Kept {
                     copy: Arc::clone(copy),
@@ -894,6 +962,7 @@ impl Ticket {
             drop(told);
             heard
         };
+        copies.ended.notify_all();
         copies.pump();
         heard
     }
@@ -916,7 +985,9 @@ fn is_full(e: &anyhow::Error) -> bool {
 
 /// Turn the failure `e` of a rebuild into what the readers of the file object `file` are told.
 pub(crate) fn refusal(file: &str, e: &anyhow::Error) -> Refused {
-    if is_full(e) {
+    if e.is::<Stopped>() {
+        Refused::HandingOver
+    } else if is_full(e) {
         eprintln!("vk-registry: artifacts: no room to rebuild a file: {e:#}");
         Refused::Busy
     } else {
@@ -959,7 +1030,7 @@ impl Job {
         let a = &self.ticket.artifacts;
         let until = Until {
             deadline: Instant::now() + a.copies.limits.wall,
-            stop: &|| false,
+            stop: &|| a.copies.stopping(),
         };
         let file = super::private_file(&a.store)?;
         let (program, limits) = (&a.copies.program, &a.copies.limits);

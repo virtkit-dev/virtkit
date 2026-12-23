@@ -1471,7 +1471,7 @@ stops too:
   that can run at the same time.
 
 The rebuild of a whole file may take 10 minutes, including the time each child takes to read what it
-is sent. The registry kills a child when that time is up, and when the rebuild fails.
+is sent. The registry kills a child when that time is up, and when the rebuild is stopped or fails.
 
 The registry waits for each child by its pid. It never waits for whichever child ends first: during
 a hand-over, the registry has another child, the new release, whose exit status must be left for the
@@ -1573,14 +1573,33 @@ and readers without a key.
 Except for a file that is too large, a request past any of these limits gets a 503. A request also
 gets a 503 if the filesystem fills up during the rebuild. So does a request that waits for the
 rebuild of another request, if that rebuild does not start because the file was unfolded meanwhile.
+A request that needs a rebuild also gets a 503 when a hand-over stops the rebuilds.
 
 `Retry-After` is 1 second on the artifact routes. On the distribution surfaces, it is 10 seconds,
 about what a rebuild takes, if the request lacked a turn or room, waited too long, or met a full
-filesystem. It is 1 second if the request lacked body slots or if the file was unfolded.
+filesystem. It is 1 second if the request lacked body slots, if the file was unfolded, or if a
+hand-over stopped the rebuild.
 
 On the distribution surfaces, a rebuild takes as many body slots as reading the whole file from its
 chunks, and takes them before it asks for its turn. Reading a copy that exists takes only the slots
 of the range.
+
+Before the registry executes another program in its own process, it stops its rebuilds and waits up
+to 10 seconds for them to end, because the new program would not know their child processes. It
+stops them during the 5 seconds that the open requests have to end, so that the requests that wait
+for a rebuild get their 503. A release that cannot take over the sockets is executed without these
+5 seconds, so a request that waits for a rebuild may be cut before it gets its 503.
+
+A rebuild may take more than 10 seconds to stop, for example if it is stuck on a disk. The registry
+then executes the program anyway. The kernel first ends the threads of the registry, so a thread
+stuck on a disk delays the new program. If a child is left, the kernel kills it, but the new program
+does not reap it.
+
+If the new release runs beside the old process, the rebuilds are not stopped. The old process
+finishes its open requests, for at most `[hub] update_drain_minutes`. Each process has its own
+copies and limits, so together they may use twice the room and run twice the rebuilds. Once the
+release serves, the old process drops the copies that nobody reads. It drops a copy that is being
+read when its last reader ends.
 
 ### Chunks, files and reads (`/artifacts/`)
 

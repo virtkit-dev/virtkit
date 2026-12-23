@@ -456,6 +456,9 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
     let still_taken = || takes_over(link, version, sha256, takes.dirs);
     let e = match shape {
         Shape::Plain => {
+            // Stopping the rebuilds may take a few seconds, so stop them before the config file is
+            // checked.
+            let _stopped = handover::stop_rebuilds(state).await;
             still_taken()?;
             eprintln!("vk-registry: hub: executing vk-registry {version} on trial");
             state.handover.begin()?;
@@ -466,9 +469,10 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
         Shape::Exec | Shape::Overlap => {
             // Executed, the release takes over once the requests open had their grace, which
             // this process serves meanwhile; started beside it, the release serves them.
-            if shape == Shape::Exec {
-                handover::drain(state).await?;
-            }
+            let _stopped = match shape {
+                Shape::Exec => Some(handover::drain(state).await?),
+                _ => None,
+            };
             let handing = state.clone();
             let handed =
                 match tokio::task::spawn_blocking(move || handover::hand_over(&handing)).await {

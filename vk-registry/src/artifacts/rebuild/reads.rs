@@ -264,6 +264,7 @@ impl Fixture {
                 .pool_max_idle_per_host(0)
                 .build()
                 .unwrap(),
+            state: Arc::clone(&state),
             _runtime: Some(runtime),
         };
         let runtime = served._runtime.as_ref().unwrap();
@@ -278,6 +279,7 @@ struct Served {
     dist: SocketAddr,
     token: String,
     http: reqwest::Client,
+    state: Arc<ServerState>,
     _runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -1301,4 +1303,84 @@ fn a_reader_turned_away_is_told_when_to_come_back() {
         "{}",
         told[1].2
     );
+}
+
+/// Once another process serves the store, a copy is dropped with its last reader. Those who wait
+/// for a rebuild still get their file.
+#[test]
+fn a_retired_process_keeps_no_copy() {
+    let f = Fixture::new("retired", Bounds::default(), "gated");
+    let files = several(&f, 3);
+    let rt = runtime();
+    f.go();
+    for (file, _) in &files[..2] {
+        assert!(rt.block_on(bytes_of(f.open(file, a_job(1)))).is_ok());
+    }
+    let read = f.open(&files[0].0, a_job(1));
+    std::fs::remove_file(f.dir.join("go")).unwrap();
+    let waits = f.open(&files[2].0, a_job(1));
+    f.until("running", |c| c.counts().2 == 1);
+    f.a.retire_rebuilds();
+    assert_eq!(f.a.copies.taken().1, 2);
+    assert!(rt.block_on(bytes_of(read)).unwrap() == files[0].1);
+    assert_eq!(f.a.copies.taken().1, 1);
+    f.go();
+    assert!(rt.block_on(bytes_of(waits)).unwrap() == files[2].1);
+    f.until("nothing is kept", |c| c.taken().1 == 0);
+}
+
+/// Whether a read was refused because the rebuilds are stopped.
+fn is_stopped(opened: anyhow::Result<Opened>) -> bool {
+    matches!(opened.unwrap(), Opened::Refused(Refused::HandingOver))
+}
+
+/// Before another program is executed in the registry's process, the rebuilds under way and the
+/// rebuilds that wait are stopped, and no rebuild starts. If the program could not be executed,
+/// rebuilds are allowed again.
+#[test]
+fn a_hand_over_gives_rebuilds_up() {
+    let f = Fixture::new("hand-over", Bounds::default(), "gated");
+    let files = several(&f, 4);
+    let served = f.serve();
+    let rt = runtime();
+    let opened: Vec<_> = (0..3)
+        .map(|i| f.open(&files[i].0, a_job(i as u8)))
+        .collect();
+    f.until("running", |c| c.counts() == (3, 1, 2));
+    assert!(f.a.stop_rebuilds(PATIENCE));
+    assert_eq!(f.a.copies.counts(), (3, 0, 0));
+    for opened in opened {
+        let read = rt.block_on(bytes_of(opened));
+        assert!(matches!(read, Err(Refused::HandingOver)));
+    }
+    assert!(is_stopped(f.open(&files[3].0, a_job(1))));
+    f.a.resume_rebuilds();
+
+    // Requests that wait for a rebuild get a 503 while the open requests have their last seconds.
+    rt.block_on(async {
+        let readers = served.gets("f1").map(|r| tokio::spawn(answer(r)));
+        let patience = Instant::now() + PATIENCE;
+        while f.a.copies.joined() < 2 {
+            assert!(Instant::now() < patience, "{:?}", f.a.copies.counts());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let stopped = crate::handover::drain(&served.state).await.unwrap();
+        for r in readers {
+            let (status, headers, _) = r.await.unwrap();
+            assert_eq!(status, 503);
+            assert!(headers.contains(&("retry-after".into(), "1".into())));
+        }
+        assert!(is_stopped(f.open(&files[1].0, a_job(1))));
+
+        // If the release cannot be executed, the registry can rebuild files again.
+        let path = f.dir.join("release");
+        std::fs::write(&path, "no program").unwrap();
+        let release = vk_peer::update::Binary::open(&path, None).unwrap();
+        crate::handover::exec_plain(&release, vk_peer::now_secs() + 3600);
+        drop(stopped);
+        served.state.handover.resume();
+    });
+    f.go();
+    let (file, bytes) = &files[0];
+    assert!(rt.block_on(bytes_of(f.open(file, a_job(1)))).unwrap() == *bytes);
 }

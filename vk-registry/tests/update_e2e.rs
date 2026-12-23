@@ -4,7 +4,8 @@
 //! download under way when it hands over finish whole, on the process they started on; a new
 //! connection every few milliseconds is answered throughout; and once the transfers are done
 //! the registry names the release the main process and exits, the release in session with the
-//! hub, installed over the installed copy and the update reported done.
+//! hub, installed over the installed copy and the update reported done. While the old process
+//! finishes its transfers, it keeps none of the files that it rebuilt from their folds.
 
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
@@ -25,7 +26,10 @@ use vk_hub_proto::registry::{
 use vk_hub_proto::{CommandAck, HubMsg, NodeMsg, Outcome};
 use vk_peer::identity::Identity;
 
+mod folded;
+
 const REGISTRY_ID: &str = "fedcba9876543210fedcba9876543210";
+const KEY: &str = "vkm_1111111111111111111111111111111111111111111111111111111111111111";
 const COMMAND_ID: &str = "0123456789abcdef0123456789abcdef";
 
 /// The size of the blob downloaded and of the one uploaded.
@@ -415,13 +419,15 @@ async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
     let addr = held.local_addr().unwrap().to_string();
     let dist = held_dist.local_addr().unwrap().to_string();
     drop((held, held_dist));
+    let keys = dir.join("keys");
+    std::fs::write(&keys, format!("sha256:{} test\n", sha256(KEY.as_bytes()))).unwrap();
     let config = dir.join("config.toml");
     // The distribution listener's socket is handed over beside the registry's.
     std::fs::write(
         &config,
         format!(
             "addr = \"{addr}\"\nroot = \"{}\"\n[hub]\nallow = [\"update\"]\n\
-             [artifacts]\nroot = \"{}\"\ncap = \"1G\"\n\
+             [artifacts]\nroot = \"{}\"\ncap = \"1G\"\nmaintenance_keys = {keys:?}\n\
              [[publish.root]]\nname = \"product\"\naccess = \"anonymous\"\nhttp = true\n\
              [dist]\nhttp_addr = \"{dist}\"\n",
             root.display(),
@@ -478,6 +484,15 @@ async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
         registry,
         _group: group,
     }
+}
+
+/// The number of files without a name that process `pid` has open below `dir`.
+fn unnamed_below(dir: &std::path::Path, pid: u32) -> usize {
+    let open = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap();
+    // A descriptor may be closed before its link is read: skip it.
+    open.filter_map(|fd| std::fs::read_link(fd.unwrap().path()).ok())
+        .filter(|to| to.starts_with(dir) && to.to_string_lossy().ends_with(" (deleted)"))
+        .count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -583,6 +598,23 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
         })
     };
 
+    // Read a file that the registry has to rebuild. The registry keeps the copy for later reads.
+    let artifacts = dir.join("artifacts");
+    let bytes = folded::publish_folded(&dir.join("store"), &artifacts);
+    // For a read with a maintenance key, the disk must have room for the file plus 1 GiB. For a
+    // public reader, it must have 2 GiB more, which are left for CI jobs.
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    let get = format!(
+        "GET /artifacts/dir/product:top/f.gz HTTP/1.1\r\nHost: x\r\n\
+         Authorization: Bearer {KEY}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(get.as_bytes()).await.unwrap();
+    let (head, mut read) = response_head(&mut s).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{}", shown(&head));
+    s.read_to_end(&mut read).await.unwrap();
+    assert!(read == bytes);
+    assert_eq!(unnamed_below(&artifacts, registry.id()), 1);
+
     let stop = Arc::new(AtomicBool::new(false));
     let answered = Arc::new(AtomicUsize::new(0));
     let asking = tokio::spawn(ask_constantly(
@@ -612,6 +644,11 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
         "{}",
         shown("the registry ended before its transfers did")
     );
+    wait!(30, "the registry keeps the file it rebuilt", async {
+        while unnamed_below(&artifacts, registry.id()) > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
     serving.store(true, Ordering::SeqCst);
 
     let downloaded = wait!(60, "the download did not finish", download).unwrap();
