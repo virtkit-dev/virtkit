@@ -34,9 +34,9 @@ use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, w
 #[cfg(test)]
 use vk_run::manager;
 use vk_run::{
-    atop_attach, autogc, build, check, console, diskagent, dockerhash, ensure, hostexec, mkoci,
-    namematch, names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units, vmlist,
-    vms, vmstate, winbuild, winiso,
+    atop_attach, autogc, build, check, console, diskagent, dockerhash, ensure, guestcp, hostexec,
+    mkoci, namematch, names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units,
+    vmlist, vms, vmstate, winbuild, winiso,
 };
 // The compose model, reachable as `crate::compose`.
 use vk_compose::compose;
@@ -1622,12 +1622,16 @@ enum Cmd {
         #[arg(value_name = "REF")]
         target: Option<String>,
     },
-    /// Copy a file into or out of a live Windows guest
+    /// Copy a file into or out of a running guest
     ///
-    /// Goes through the guest's qemu-ga, as SYSTEM. The guest side is the path after a
-    /// leading `:` (`vk cp setup.ps1 :C:/vk/setup.ps1`, `vk cp :C:/Windows/Panther/setupact.log
-    /// .`); exactly one side is the guest's, and it must be a file's full path, not a
-    /// directory. A host destination that is a directory gets the guest file's name.
+    /// The guest side is the path after a leading `:` (`vk cp app.conf :/etc/app.conf`,
+    /// `vk cp :C:/Windows/Panther/setupact.log .`). Exactly one side is the guest's, and it must
+    /// be a file's full path, not a directory. A host destination that is a directory gets the
+    /// guest file's name.
+    ///
+    /// Guests running vk-agent copy as root and need `sh`, `cat` and `chmod`. An existing
+    /// file keeps its mode and owner; a new one takes the source's mode, less the umask on the
+    /// host. Other guests copy through qemu-ga, as SYSTEM on Windows.
     #[command(display_order = 3)]
     Cp {
         /// the file to copy: a host path, or `:` and a guest path
@@ -1637,7 +1641,7 @@ enum Cmd {
         /// which VM: a name, a pid or a directory (default: the current one's)
         #[arg(long, value_name = "REF")]
         target: Option<String>,
-        /// copy to or from this Windows compose service instead, as `vk exec --service` does
+        /// copy to or from this compose service instead, as `vk exec --service` does
         #[arg(long, value_name = "NAME")]
         service: Option<String>,
     },
@@ -6574,47 +6578,59 @@ async fn cli_main(cli: Cli) -> ExitCode {
             service,
         } => {
             let target = exec_target(target.as_deref(), service.as_deref());
-            let socket = match target.and_then(|t| Ok((agentless_exec_socket(&t)?, t))) {
-                Ok((Some(s), _)) => s,
-                Ok((None, t)) => {
-                    let not = match t {
-                        ExecTarget::Ref {
-                            service: Some(s), ..
-                        } => format!("no Windows service {s} runs here"),
-                        _ => "this VM runs vk-agent".into(),
-                    };
-                    return fail(
-                        &anyhow::anyhow!("vk cp copies to a Windows guest; {not}"),
-                        2,
-                    );
-                }
+            let guest = match target.and_then(|t| match agentless_exec_socket(&t)? {
+                Some(socket) => Ok(CpGuest::Qga(socket)),
+                None => resolve_exec_addr(&t).map(CpGuest::Agent),
+            }) {
+                Ok(guest) => guest,
                 Err(e) => return fail(&e, 2),
             };
             let guest_side = source.strip_prefix(':').or(destination.strip_prefix(':'));
-            if guest_side.is_some_and(|p| p.is_empty() || p.ends_with(['/', '\\'])) {
-                return fail(
-                    &anyhow::anyhow!(
-                        "the guest side must be a file's full path, not a directory: vk cp \
-                         copies one file"
-                    ),
-                    2,
-                );
+            // A backslash separates directories on Windows and is part of a name on Linux.
+            let separators: &[char] = match guest {
+                CpGuest::Agent(_) => &['/'],
+                CpGuest::Qga(_) => &['/', '\\'],
+            };
+            let checked = match (guest_side, &guest) {
+                (Some(p), CpGuest::Agent(_)) => guestcp::check_path(p),
+                (Some(p), _) if p.is_empty() || p.ends_with(separators) => Err(anyhow::anyhow!(
+                    "the guest side must be a file's full path, not a directory: vk cp \
+                     copies one file"
+                )),
+                _ => Ok(()),
+            };
+            if let Err(e) = checked {
+                return fail(&e, 2);
             }
             let copied = match (source.strip_prefix(':'), destination.strip_prefix(':')) {
                 (None, Some(remote)) => {
                     let (local, remote) = (PathBuf::from(&source), remote.to_string());
-                    tokio::task::spawn_blocking(move || winexec::copy_in(&socket, &local, &remote))
-                        .await
+                    match guest {
+                        CpGuest::Agent(addr) => Ok(guestcp::copy_in(&addr, &local, &remote).await),
+                        CpGuest::Qga(socket) => {
+                            tokio::task::spawn_blocking(move || {
+                                winexec::copy_in(&socket, &local, &remote).map(drop)
+                            })
+                            .await
+                        }
+                    }
                 }
                 (Some(remote), None) => {
                     let remote = remote.to_string();
                     let mut local = PathBuf::from(&destination);
                     if local.is_dir() {
-                        let name = remote.rsplit(['\\', '/']).next().unwrap_or(&remote);
+                        let name = remote.rsplit(separators).next().unwrap_or(&remote);
                         local.push(name);
                     }
-                    tokio::task::spawn_blocking(move || winexec::copy_out(&socket, &remote, &local))
-                        .await
+                    match guest {
+                        CpGuest::Agent(addr) => Ok(guestcp::copy_out(&addr, &remote, &local).await),
+                        CpGuest::Qga(socket) => {
+                            tokio::task::spawn_blocking(move || {
+                                winexec::copy_out(&socket, &remote, &local).map(drop)
+                            })
+                            .await
+                        }
+                    }
                 }
                 _ => {
                     return fail(
@@ -6626,7 +6642,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 }
             };
             match copied {
-                Ok(Ok(_)) => ExitCode::SUCCESS,
+                Ok(Ok(())) => ExitCode::SUCCESS,
                 Ok(Err(e)) => fail(&e, 1),
                 Err(e) => fail(&anyhow::anyhow!("{e}"), 1),
             }
@@ -7698,6 +7714,12 @@ fn exec_target(target: Option<&str>, sibling: Option<&str>) -> anyhow::Result<Ex
     let (sel, vm) = vms::at_most_one(sel)?;
     let vm = vm.map(Box::new);
     Ok(ExecTarget::Ref { sel, vm, service })
+}
+
+/// What `vk cp` copies through: a guest's vk-agent, or qemu-ga where there is none.
+enum CpGuest {
+    Agent(SocketAddr),
+    Qga(PathBuf),
 }
 
 /// The running VM `vm` a REF's `sel` selected, or the error saying none runs there.

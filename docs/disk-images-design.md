@@ -4,8 +4,8 @@
 the installer's kernel and initrd directly from the unmodified ISO. The stage supplies
 the distribution-specific boot paths, answers and hooks ([examples](../examples/iso)).
 The hooks call vk's `finish` at the end of the installation. The installed system
-starts vk-agent as in §1 (`diskagent.rs`) for `vk run`, `vk exec` and compose services,
-including those built in CI. `vk cp` and the capture described in §3 remain unimplemented.
+starts vk-agent as in §1 (`diskagent.rs`) for `vk run`, `vk exec`, `vk cp` and compose
+services, including those built in CI. The capture described in §3 remains unimplemented.
 
 Two CI needs, one mechanism:
 

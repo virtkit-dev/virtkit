@@ -1349,6 +1349,7 @@ For `FROM iso:` guests, `vk exec` uses vk-agent.
 ```sh
 vk exec ./run -- ipconfig                       # a vk run --state-dir ./run of a bundle
 vk cp setup.ps1 :C:/vk/setup.ps1 --target ./run
+vk cp app.conf :/etc/app.conf --target ./lab --service web   # a Linux guest running vk-agent
 vk exec ./lab --service dc -- nltest /dsgetdc:corp.lab   # a compose run's --state-dir
 vk cp --target ./lab --service dc :C:/Windows/debug/dcpromo.log .
 vk console ./run                                # the serial console (SAC), when qemu-ga is down
@@ -1465,7 +1466,7 @@ Server stages.
 - `COPY` preserves only the executable bit and skips empty directories. End the destination
   with `/` to copy a file into an existing directory.
 - As with Windows, vk shares the installed base and layers through the build cache registry.
-  `vk build --reinstall` repeats the installation. These guests do not support `vk cp` or
+  `vk build --reinstall` repeats the installation. These guests do not support
   `vk snapshot`.
 
 **Networking.** With `vk run --net` or as a compose service, the guest gets its address
@@ -1626,7 +1627,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk ping` (alias `vk status`) | Probe a guest agent. Add `--stale` to check the VM and its service images for changes. |
 | `vk logs` | Show a VM's console log, telling kernel, agent and guest output apart; `--level warn`, `--agent`, `--service NAME`, `-f`. |
 | `vk pause`, `vk resume` | Freeze or thaw the vCPUs of a registered VM and its running compose services. Use `NAME/SERVICE` for one service. |
-| `vk cp`, `vk console`, `vk snapshot` | Copy files into or out of a [Windows guest](#windows-guests), attach to its serial console, or save it to restore later. |
+| `vk cp`, `vk console`, `vk snapshot` | Copy files into or out of a guest, attach to a [Windows guest](#windows-guests)'s serial console, or save it to restore later. |
 | `vk atop` | Follow or inspect guest resource recordings. |
 | `vk check` | Validate KVM, VMM, embedded assets, configured host features, and an optional minimum `vk` version. |
 | `vk gc` | Reclaim unused image bases, CI checkouts, image-cache chunks, the local build cache and the shared caches past their retention and size cap, the images of long-unused dev environments and run state dirs, and scratch left by killed builds and runs, then summarize what went and what stayed; `--dry-run` only reports, and `--json` prints the summary as one object. `vk run` (not of a bundle), `vk build`, `vk export`, `vk registry pull` and a booting `vk dev` start a pass in the background once a day, and sooner when the disk runs low. |

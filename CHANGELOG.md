@@ -18,6 +18,7 @@ All notable changes to virtkit will be documented in this file.
 - **Compose services can run `FROM iso:` bundles.** If set, `command:` or the image's `CMD`
   must succeed as root before the service is ready.
 - **CI jobs can build `FROM iso:` services** with compose `build:`, just like Windows services.
+- **`vk cp` copies files to and from Linux guests** running vk-agent, as root.
 
 ### Fixed
 

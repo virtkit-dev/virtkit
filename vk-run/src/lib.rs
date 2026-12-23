@@ -22,6 +22,7 @@ pub mod diskagent;
 pub mod dockerhash;
 pub mod embed;
 pub mod ensure;
+pub mod guestcp;
 pub mod guesttrim;
 pub mod held;
 pub mod hostexec;
