@@ -78,7 +78,7 @@ its rationale and test. For Windows they add:
 | Module | Role |
 | --- | --- |
 | `winiso` | Builds the FAT32 install disk or BIOS answer CD in a Linux helper VM, runs unattended Setup and waits for first-boot servicing during the settle step. |
-| `bundle::media` | Install media pinned by digest: from the build context or the registry. |
+| `bundle::media` | Install media pinned by digest: from the build context, the registry or their URL. |
 | `bundle::install` | The base layers in the cache: an install, then the first boot that settles it. |
 | `bundle::build` | Windows Dockerfile stages: the `RUN`/`COPY` layers through qemu-ga, sysprep, the bundle. |
 | `bundle::cache` | Layers shared through the build cache registry, and the host's Windows cache sweep. |
@@ -240,24 +240,29 @@ build shares its layers as Linux build steps do (`bundle::cache`):
   These passwords are stored in plaintext: anyone who can pull from `build-cache` can read
   them, so restrict pull access to the build hosts.
 - **Media.** `vk registry put <iso>...` stores install media in the registry's `files/` area,
-  by digest (`files/sha256:<hex>`). A `winiso:` stage whose file is not in its build context
-  fetches the one it pins from there (into the host's Windows cache), so neither the
-  repository nor every host holds the ISOs. Each build that uses an install marks its media as
-  used, so the registry's retention keeps them as long as the install is in use, unless they
-  were put with `--ttl`, which drops them on time. `vk registry put --keep` keeps them
-  regardless. A hub-placed job's Windows build, on a node caching placed jobs' builds by
-  scope ([build caches](build-cache-design.md)), takes a medium outside its build context only
-  when `[executor] windows_media` (also a [hub setting](fleet-design.md#hub-settings)) lists
-  its sha256, whether fetched or already in the host's media cache: the file store holds
-  whatever anyone put there, and the job names the digest. Such a node fetches media through
-  its own remote `[build] cache_registry`, else from the root file store of `[registry]` with
-  a read-only media token the hub gives each job and keeps from its guest. If a fetch is
-  needed and neither credential is available, the build reports what is missing. In a fleet,
-  `vk-hub media add <iso>` uploads and approves a medium, retaining its source and licence
-  ([install media](fleet-prototype.md#install-media)). On the hub's Media page, operators
-  can download Microsoft's Windows Server evaluation ISOs and virtio-win 0.1.208 and 0.1.302
-  directly to a registry. The catalog offers en-us ISOs for 2012–2025 and fr-fr ISOs for
-  2012, 2016, 2019 and 2022. Each entry shows how to use it in a Dockerfile.
+  by digest (`files/sha256:<hex>`). For a URL or a file missing from the build context,
+  `winiso:` looks up the digest in the host's Windows cache, then the registry. It tries
+  the URL last if `--build-net` permits. vk caches the file locally, so there's no need
+  to put a copy in the repository or on every host.
+
+  Each build tries to mark its media as used in the registry, limited to approved
+  digests where required. By default, use renews retention.
+  `vk registry put --ttl` sets a fixed expiry. `vk registry put --keep` keeps media
+  regardless of use.
+
+  On nodes [caching by scope](build-cache-design.md), hub-placed jobs need approval for
+  all media outside the build context, including cached copies and URL downloads. The job
+  names the digest and the file store accepts arbitrary uploads, so `[executor] windows_media`
+  (also a [hub setting](fleet-design.md#hub-settings)) must list each approved sha256.
+  The node uses its remote `[build] cache_registry` or the root file store of `[registry]`
+  with a read-only media token the hub issues to the job and withholds from its guest.
+  If neither credential is available, the build tries the URL or reports what is missing.
+  In a fleet, `vk-hub media add <iso>` uploads and approves a medium,
+  retaining its source and licence ([install media](fleet-prototype.md#install-media)). On the
+  hub's Media page, operators can download Microsoft's Windows Server evaluation ISOs and
+  virtio-win 0.1.208 and 0.1.302 directly to a registry. The catalog offers en-us ISOs for
+  2012–2025 and fr-fr ISOs for 2012, 2016, 2019 and 2022. Each entry shows how to use it in a
+  Dockerfile.
 - **Scopes.** Such a build keeps its installs, settled bases and layers in its local scope's
   cache, `<cache>/windows/scopes/<scope>`, laid out as the host's own, and takes layers from
   its job's build cache, so no other project's or branch's build reuses them; media stay in

@@ -2955,7 +2955,12 @@ impl Executor for MicroVm {
             .context("COPY: unmounting its source");
         if code != 0 {
             let src = from.map_or("context", |f| f.label.as_str());
-            let failure = format!("COPY from {src} {:?} -> {} failed", op.sources, op.dest);
+            let sources: Vec<_> = op
+                .sources
+                .iter()
+                .map(|s| super::add::shown_source(s))
+                .collect();
+            let failure = format!("COPY from {src} {sources:?} -> {} failed", op.dest);
             let oom_after = || block_on(session.oom_count());
             return Err(step_failure(kills_before, oom_after, failure, teardown));
         }

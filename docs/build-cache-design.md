@@ -149,8 +149,7 @@ A guest can bypass build-cache scoping with the node's credential:
 
 ## Windows
 
-`winiso::base` uses one registry argument both to fetch installation media by digest and to
-cache layers. It takes two:
+`winiso::base` takes separate registry settings for installation media and layers.
 
 - **Media**: ISOs and drivers, fetched by digest (`files/sha256:<hex>`) from the registry's
   file store, read-only, into the node's shared media directory: with the node's remote
@@ -162,11 +161,10 @@ cache layers. It takes two:
   could therefore fetch non-media files. The job token is not widened for media access,
   since its guest's proxy lends it. A node setting,
   `[executor] windows_media`, which the hub may also set, lists the approved digests; for a
-  hub-placed job on a node caching by scope, the node takes only those, from its media cache
-  or the registry, and a stage naming another fails unless the file is in its build context.
-  Other builds fetch as today. Media are not project content: the media cache
-  (`<cache>/windows/winiso/{iso,media,verified}`) is shared by every scope, with ISO files keyed
-  by the pinned digests.
+  hub-placed job on a node caching by scope, only approved digests may come from the media
+  cache, the registry or a stage's URL. The stage must supply any other file in its build
+  context. Other builds need no approval. Media are independent of project content, so all
+  scopes share `<cache>/windows/winiso/{iso,media,verified}`, with ISOs keyed by digest.
 - **Layers**: the job's cache setting, as for Linux — scoped at `<prefix>/build-cache:win-<key>`
   or off — and on the node its local scope's Windows cache ([the local tier](#the-local-tier)).
 

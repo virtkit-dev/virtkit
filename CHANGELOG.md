@@ -9,6 +9,8 @@ All notable changes to virtkit will be documented in this file.
 - **`vk build` can install Linux from an ISO.** Use `FROM iso:` to automate the
   installation and reuse the cached system. It boots its own kernel through BIOS
   or UEFI and supports `vk exec` without a preinstalled guest agent.
+- **`FROM iso:` and `FROM winiso:` accept HTTP(S) URLs.** vk prefers a registry
+  copy and caches downloads after verifying the digest.
 
 ### Fixed
 
@@ -16,6 +18,8 @@ All notable changes to virtkit will be documented in this file.
   `tags`, `manifests` and `blobs` before contacting the registry.
 - **`ADD <url>` sends `User-Agent: virtkit/<version>`.** Without this header,
   sites such as fedorapeople.org returned HTML instead of the file.
+- **`ADD <url>` hides credentials.** Build progress and errors omit the URL's
+  user, password and query string.
 - **`vk exec` preserves trailing output** even if the client is slow or a
   signal kills the command. Guests need this release's agent.
 - **A Windows build, or a bundle VM or compose service that powers itself off, now fails**

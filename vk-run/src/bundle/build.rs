@@ -92,7 +92,8 @@ pub fn default_size() -> (u32, String) {
 /// supplied by a CI job must not probe the host's files, nor build on a bundle: its layer record
 /// names a layer by key alone, which would hand the job any layer of the host's cache or the
 /// registry, another project's included. A path naming nothing there is left alone: an image
-/// reference, or a medium fetched by its digest. The build resolves these paths again; the
+/// reference or a medium fetched by digest. Media URLs skip the path checks.
+/// The build resolves these paths again. The
 /// checkout is the job's own and does not change while it prepares, so what is checked here is
 /// what is built.
 pub fn check_confined(text: &str, context: &Path) -> Result<()> {
@@ -110,37 +111,41 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
                 .iter()
                 .filter(|(k, _)| k == "drivers" || k == "serial-rng-drivers")
                 .map(|(_, v)| v.as_str());
-            for spec in std::iter::once(iso).chain(drivers) {
-                paths.push(spec.rsplit_once("@sha256:").map_or(spec, |(path, _)| path));
-            }
+            paths.extend(std::iter::once(iso).chain(drivers).filter_map(medium_path));
         } else if let Some(iso) = from.image.strip_prefix(crate::iso::SCHEME) {
             // All builds confine `--initrd-dir=` and `--seed=` to the build context.
-            paths.push(iso.rsplit_once("@sha256:").map_or(iso, |(path, _)| path));
+            paths.extend(medium_path(iso));
         } else {
             paths.push(from.image.as_str());
         }
+        let shown = crate::bundle::media::shown_spec(&from.image);
         for path in paths {
             let p = Path::new(path);
             if p.is_absolute() || p.components().any(|c| c == Component::ParentDir) {
                 bail!(
-                    "FROM {}: {path} leads outside the build context",
-                    from.image
+                    "FROM {shown}: {} leads outside the build context",
+                    crate::bundle::media::shown_spec(path)
                 );
             }
             let joined = root.join(p);
             if joined.symlink_metadata().is_ok() {
-                inside(&root, &joined).with_context(|| format!("FROM {}", from.image))?;
+                inside(&root, &joined).with_context(|| format!("FROM {shown}"))?;
                 if layer_record(&joined).is_some() {
                     bail!(
-                        "FROM {}: a CI job's Windows image builds on a winiso: medium or an \
-                         earlier stage, not on a bundle",
-                        from.image
+                        "FROM {shown}: a CI job's Windows image builds on a winiso: medium or an \
+                         earlier stage, not on a bundle"
                     );
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Return the local path of a pinned medium, or `None` for a URL.
+fn medium_path(spec: &str) -> Option<&str> {
+    let path = spec.rsplit_once("@sha256:").map_or(spec, |(path, _)| path);
+    (!parser::is_url(path)).then_some(path)
 }
 
 /// What to build.
@@ -599,10 +604,12 @@ fn build_with(opts: &Options) -> Result<crate::bundle::cache::HeldEntries> {
         None => shared.clone(),
     };
     let media_dir = shared.join("winiso");
+    let downloads = crate::build::add::Fetch::for_build(opts.net.clone(), None);
     let media = crate::bundle::media::MediaSource {
         dir: &media_dir,
         registry: opts.media_registry.as_ref().map_err(String::as_str),
         approved: opts.approved_media.as_deref(),
+        downloads: &downloads,
     };
     let started = Instant::now();
     let refs = Refs::with_dirs(opts.chunk_dirs.clone());
@@ -1730,6 +1737,11 @@ mod tests {
             "FROM out\n".to_string(),
             format!("FROM winiso:ws.iso{pin} --drivers=v.iso{pin}\n"),
             format!("FROM iso:sub/a.iso{pin} --kernel=/k --initrd=/i\n"),
+            format!("FROM iso:https://example.org/../a.iso{pin} --kernel=/k --initrd=/i\n"),
+            format!(
+                "FROM winiso:http://example.org/ws.iso{pin} --drivers=https://example.org/v.iso{pin} \
+                 --serial-rng-drivers=https://example.org/o.iso{pin}\n"
+            ),
         ] {
             check_confined(&ok, &context).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
         }
@@ -1737,8 +1749,11 @@ mod tests {
             "FROM ../ctx/out\n".to_string(),
             "FROM /abs/bundle\n".to_string(),
             "FROM link\n".to_string(),
+            // Only media accept URLs. A base here is a path.
+            "FROM https://example.org/../b\n".to_string(),
             format!("FROM winiso:/etc/passwd{pin} --drivers=v.iso{pin}\n"),
             format!("FROM winiso:ws.iso{pin} --drivers=../v.iso{pin}\n"),
+            format!("FROM winiso:https://example.org/ws.iso{pin} --drivers=../v.iso{pin}\n"),
             format!(
                 "FROM winiso:ws.iso{pin} --drivers=v.iso{pin} --serial-rng-drivers=../o.iso{pin}\n"
             ),
@@ -1857,6 +1872,7 @@ mod tests {
         };
         let refs = Refs::default();
         let media_dir = cache.join("winiso");
+        let downloads = crate::build::add::Fetch::offline();
         let mut build = Build {
             opts: &opts,
             cache: &cache,
@@ -1864,6 +1880,7 @@ mod tests {
                 dir: &media_dir,
                 registry: Err(crate::bundle::media::NO_REGISTRY),
                 approved: None,
+                downloads: &downloads,
             },
             built: HashMap::new(),
             reinstalled: Vec::new(),

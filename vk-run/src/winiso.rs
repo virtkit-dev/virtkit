@@ -38,7 +38,7 @@ use crate::build::hex;
 use crate::bundle::build::flag;
 use crate::bundle::cache::{BUILT_DISK, Scratch, has, write_new};
 use crate::bundle::install::{Installer, disk_written, humantime};
-use crate::bundle::media::{MediaSource, Pinned};
+use crate::bundle::media::{MediaSource, Pinned, shown_spec};
 use crate::qga::Client;
 use crate::vmm::Disk;
 
@@ -184,6 +184,7 @@ impl Source {
         let Some(iso) = image.strip_prefix(SCHEME) else {
             return Ok(None);
         };
+        let image = shown_spec(image);
         if let Some((name, _)) = flags.iter().find(|(k, _)| {
             !matches!(
                 k.as_str(),
@@ -664,8 +665,8 @@ enum Medium {
 }
 
 /// The install medium of `source`, cached in `from.dir` or built in a helper VM. Building the
-/// medium reads and verifies the ISOs, fetching missing ones from `from.registry`; with
-/// approved media, a cached medium's ISOs are checked first too.
+/// medium verifies the ISOs and fetches missing ones from `from.registry` or their URLs.
+/// With `approved`, check context files and external digests even on a cache hit.
 fn media(
     source: &Source,
     from: MediaSource<'_>,
@@ -676,7 +677,7 @@ fn media(
     // media against the approval list before trusting the cache, whoever built it.
     if from.approved.is_some() {
         for pinned in source.pins() {
-            if pinned.path.exists() {
+            if pinned.is_here() {
                 pinned.verify(cache)?;
             } else {
                 pinned.check_approved(from.approved)?;
@@ -688,7 +689,7 @@ fn media(
     refs.reference(&dir)?;
     // A medium fetched into the cache, before `local_or_fetched` looks for it there.
     for pinned in source.pins() {
-        if !pinned.path.exists() {
+        if !pinned.is_here() {
             refs.reference(&cache.join("iso").join(&pinned.sha256))?;
         }
     }
@@ -709,7 +710,7 @@ fn media(
                     .with_context(|| format!("opening {}", path.display()))?,
             )
         } else if source.bios() {
-            let iso = iso.local_or_fetched(cache, registry, from.approved)?;
+            let iso = iso.local_or_fetched(cache, registry, from.approved, from.downloads)?;
             Medium::Cds {
                 iso: iso.open_verified(cache)?,
                 answer: file("answer.iso")?,
@@ -724,14 +725,14 @@ fn media(
     let source = &Source {
         iso: source
             .iso
-            .local_or_fetched(cache, registry, from.approved)?,
+            .local_or_fetched(cache, registry, from.approved, from.downloads)?,
         drivers: source
             .drivers
-            .local_or_fetched(cache, registry, from.approved)?,
+            .local_or_fetched(cache, registry, from.approved, from.downloads)?,
         serial_rng_drivers: source
             .serial_rng_drivers
             .as_ref()
-            .map(|p| p.local_or_fetched(cache, registry, from.approved))
+            .map(|p| p.local_or_fetched(cache, registry, from.approved, from.downloads))
             .transpose()?,
         ..source.clone()
     };
@@ -1190,7 +1191,7 @@ mod tests {
     use super::*;
     use crate::bundle::install::keys;
     use crate::bundle::media::NO_REGISTRY;
-    use crate::bundle::media::testutil::DIGEST;
+    use crate::bundle::media::testutil::{DIGEST, OFFLINE};
 
     #[test]
     fn a_winiso_stage_names_its_iso_drivers_and_edition() {
@@ -1925,10 +1926,12 @@ mod tests {
         let (iso, drivers) = ("11".repeat(32), "22".repeat(32));
         let source = Source {
             iso: Pinned {
+                url: None,
                 path: dir.join("context/ws.iso"),
                 sha256: iso.clone(),
             },
             drivers: Pinned {
+                url: None,
                 path: dir.join("context/virtio.iso"),
                 sha256: drivers.clone(),
             },
@@ -1948,6 +1951,7 @@ mod tests {
                 dir: cache,
                 registry: Err(NO_REGISTRY),
                 approved,
+                downloads: &OFFLINE,
             }
         }
         assert!(matches!(
@@ -1997,10 +2001,12 @@ mod tests {
         std::fs::write(linked.join("other.iso"), b"drivers").unwrap();
         let source = Source {
             iso: Pinned {
+                url: None,
                 path: dir.join("context/ws.iso"),
                 sha256: iso,
             },
             drivers: Pinned {
+                url: None,
                 path: dir.join("context/virtio.iso"),
                 sha256: drivers,
             },
@@ -2014,6 +2020,7 @@ mod tests {
             dir: &cache,
             registry: Err(NO_REGISTRY),
             approved: None,
+            downloads: &OFFLINE,
         };
         assert!(media(&source, from, &refs).is_err());
         assert!(linked.join("virtio.iso").exists(), "the drivers are linked");

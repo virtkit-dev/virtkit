@@ -685,7 +685,8 @@ pub struct Executor {
     /// otherwise reclaim the new layer's install as soon as the build releases its reference.
     pub windows_cache_idle_secs: Option<std::num::NonZeroU64>,
     /// Approved sha256 digests for install media (ISOs, drivers) outside a placed job's Windows
-    /// build context, fetched from the registry's file store or found in the host's media cache.
+    /// build context, whether from the host's media cache, the registry's file store or a
+    /// URL in the Dockerfile.
     /// Applies on nodes caching placed jobs' builds by scope. The store holds whatever anyone
     /// put there, accessed under the node's credential, while the job's Dockerfile names the
     /// digest. Empty: none. Each is 64 hex digits, read lowercased.

@@ -78,7 +78,7 @@ pub(super) fn check_stage(stage: &Stage, context: &Path, no_network: bool) -> Re
     if !winiso && let Some((name, _)) = from.extra_flags.first() {
         bail!(
             "FROM {}: --{name} applies to a winiso: stage only",
-            from.image
+            crate::bundle::media::shown_spec(&from.image)
         );
     }
     for instruction in &stage.body {

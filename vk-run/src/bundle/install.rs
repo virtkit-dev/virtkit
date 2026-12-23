@@ -442,7 +442,7 @@ mod tests {
 
     use super::*;
     use crate::bundle::media::NO_REGISTRY;
-    use crate::bundle::media::testutil::local_registry;
+    use crate::bundle::media::testutil::{OFFLINE, local_registry};
     use crate::winiso::testutil::source;
     use crate::winiso::{Source, install_key};
 
@@ -549,10 +549,12 @@ mod tests {
         let rg = local_registry(&dir);
         let source = Source {
             iso: Pinned {
+                url: None,
                 path: dir.join("absent.iso"),
                 sha256: "11".repeat(32),
             },
             drivers: Pinned {
+                url: None,
                 path: dir.join("absent-drivers.iso"),
                 sha256: "22".repeat(32),
             },
@@ -587,6 +589,7 @@ mod tests {
             dir: &cache,
             registry: Ok(&rg),
             approved: None,
+            downloads: &OFFLINE,
         };
         let base = base(
             &source,
@@ -639,10 +642,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let source = Source {
             iso: Pinned {
+                url: None,
                 path: dir.join("absent.iso"),
                 sha256: "11".repeat(32),
             },
             drivers: Pinned {
+                url: None,
                 path: dir.join("absent-drivers.iso"),
                 sha256: "22".repeat(32),
             },
@@ -673,6 +678,7 @@ mod tests {
             dir: &cache,
             registry: Err(NO_REGISTRY),
             approved: None,
+            downloads: &OFFLINE,
         };
         let base = base(
             &source, size, 1, "1G", &cache, from, false, None, true, &refs,
@@ -689,6 +695,7 @@ mod tests {
     fn an_install_without_a_usable_disk_is_discarded() {
         let tmp = crate::testtmp::Scratch::dir("winiso-broken-install");
         let absent = |n: &str| Pinned {
+            url: None,
             path: tmp.join(n),
             sha256: "11".repeat(32),
         };
@@ -704,6 +711,7 @@ mod tests {
             dir: &cache,
             registry: Err(NO_REGISTRY),
             approved: None,
+            downloads: &OFFLINE,
         };
         let key = "ab".repeat(32);
         let install = cache.join("install").join(&key);
@@ -813,6 +821,7 @@ mod tests {
                     dir: &cache,
                     registry: Err(NO_REGISTRY),
                     approved: None,
+                    downloads: &OFFLINE,
                 };
                 let refs = crate::bundle::cache::Refs::default();
                 let err = base(

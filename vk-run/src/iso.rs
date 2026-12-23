@@ -115,7 +115,9 @@ impl Source {
             return Ok(None);
         };
         let source = Source::parse(iso, flags, firmware, context);
-        Ok(Some(source.with_context(|| format!("FROM {image}"))?))
+        Ok(Some(source.with_context(|| {
+            format!("FROM {}", crate::bundle::media::shown_spec(image))
+        })?))
     }
 
     fn parse(
@@ -434,12 +436,15 @@ impl Installer for Source {
         refs: &crate::bundle::cache::Refs,
     ) -> Result<()> {
         // Protect the cache entry from eviction before `local_or_fetched` looks it up.
-        if !self.iso.path.exists() {
+        if !self.iso.is_here() {
             refs.reference(&media.dir.join("iso").join(&self.iso.sha256))?;
         }
-        let iso = self
-            .iso
-            .local_or_fetched(media.dir, media.registry, media.approved)?;
+        let iso = self.iso.local_or_fetched(
+            media.dir,
+            media.registry,
+            media.approved,
+            media.downloads,
+        )?;
         let name = iso.path.display();
         // Pass the verified file descriptor to the VMM so replacing the path cannot redirect it.
         let file = iso.open_verified(media.dir)?;
@@ -1212,6 +1217,7 @@ mod tests {
             dir: &cache,
             registry: Err(crate::bundle::media::NO_REGISTRY),
             approved: None,
+            downloads: &crate::build::add::Fetch::offline(),
         };
         let err = source
             .install(&scratch, 1 << 30, 1, "1G", media, &refs)

@@ -324,9 +324,9 @@ come through a remote `[build] cache_registry` when configured, else from the ro
 of `[registry]` with a media token the hub mints for the job. It grants read on the `sha256`
 prefix, including `files/sha256`, and is never lent to the guest. Only nodes announcing
 `job_media` receive it; this requires approved media, `[registry]`, and no remote build cache
-registry. If a fetch is needed and neither credential is available, the build reports what
-is missing. Jobs of a local gitlab-runner and builds outside jobs keep
-`[build] cache_registry` and the unscoped caches.
+registry. If the registry cannot supply the medium, the build tries the stage's URL under
+the build network policy. Without a URL, it reports what is missing. Local gitlab-runner
+jobs and builds outside jobs keep `[build] cache_registry` and the unscoped caches.
 Pulled `image:` references still go through `[build] cache_registry`.
 
 ### Pipeline artifacts
@@ -2026,10 +2026,10 @@ ad-tests:
   `[executor] windows_cache_idle_secs` (7 days by default, at least 1 second, also a
   [hub setting](fleet-design.md#hub-settings); reclaiming an install means installing Windows
   again).
-- The `winiso:` medium, `--drivers` and `--serial-rng-drivers` must stay inside the build
-  context. vk rejects absolute paths, `..` and symlinks leading outside. Stages can build
-  only on a `winiso:` medium or an earlier stage. A bundle names its layer by key alone,
-  which would give the job access to any layer in the host's cache or the registry.
+- `winiso:`, `--drivers` and `--serial-rng-drivers` accept HTTP(S) URLs or paths inside
+  the build context. vk rejects absolute paths, `..` and symlinks leading outside. Stages
+  can build only on a `winiso:` medium or an earlier stage. A bundle names its layer by
+  key alone, which would give the job access to any layer in the host's cache or the registry.
 - One Dockerfile per service, no build args and no additional contexts, one NIC; a bundle
   `image:` path is refused, and the job VM cannot be Windows.
 

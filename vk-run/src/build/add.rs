@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,9 +27,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+use vk_fs::Dir;
 
 use super::parser::{Copy, StageEgress, is_url};
 use super::{BuildNet, hex};
+use crate::cachelock::Exclusive;
 use crate::switch::{Cap, Egress};
 
 /// Staging names take precedence over stages, named contexts and images. The prefix must
@@ -37,6 +40,10 @@ const STAGED_PREFIX: &str = "vk-add+";
 
 /// The most redirects a download follows, each checked against the egress policy.
 const MAX_REDIRECTS: usize = 10;
+
+/// Allow twice the expected maximum size of installation media. [`PinnedDownload`] checks
+/// the digest only at EOF, so an endless response could otherwise fill the shared cache.
+const MAX_MEDIUM: u64 = 32 << 30;
 
 /// The egress policy and downloads shared by the stages of one build plan. Reusing a
 /// download keeps its bytes stable within the plan. A new plan can see updated URLs.
@@ -50,6 +57,11 @@ pub struct Fetch {
     cache: Option<PathBuf>,
     /// Cache local inputs when keying a build. [`Fetch::offline`] only hashes them.
     keeps: bool,
+    /// Allow a [`PinnedDownload`] to reach a test server on loopback.
+    loopback: bool,
+    /// Test hooks for [`PinnedDownload`] directories.
+    #[cfg(test)]
+    hooks: tests::Hooks,
     /// Download digest and redirect chain by URL. Each stage rechecks the hosts before reuse.
     downloads: Arc<Mutex<BTreeMap<String, Downloaded>>>,
 }
@@ -72,8 +84,20 @@ impl Fetch {
             hub,
             cache: None,
             keeps: true,
+            loopback: false,
+            #[cfg(test)]
+            hooks: Default::default(),
             downloads: Arc::default(),
         }
+    }
+
+    /// Pinned media can come from a test's local server.
+    #[cfg(test)]
+    pub(crate) fn from_loopback() -> (Self, vk_fs::Hooks) {
+        let mut f = Self::new(BuildNet::All, None);
+        f.loopback = true;
+        let hooks = f.hooks.0.clone();
+        (f, hooks)
     }
 
     /// Apply the build network policy. A placed job also uses its hub rules and record-local cache.
@@ -368,7 +392,7 @@ fn matches(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Re
 }
 
 /// Use the last segment of the decoded URL path, ignoring trailing slashes, or `__unnamed__`.
-fn url_file_name(url: &str) -> String {
+pub fn url_file_name(url: &str) -> String {
     let path = reqwest::Url::parse(url)
         .map(|u| u.path().to_string())
         .unwrap_or_default();
@@ -376,6 +400,28 @@ fn url_file_name(url: &str) -> String {
     match decoded.trim_end_matches('/').rsplit('/').next() {
         Some(last) if !last.is_empty() && last != "." => last.to_string(),
         _ => "__unnamed__".into(),
+    }
+}
+
+/// Strip userinfo, query and fragment from `url` to keep credentials out of messages.
+pub fn shown_url(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        // Parsing failed, so there's no safe way to strip credentials.
+        return "an invalid URL".into();
+    };
+    // URLs that reject these setters cannot have userinfo.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
+/// Strip URL credentials from `ADD` and `COPY` sources in messages ([`shown_url`]).
+pub fn shown_source(src: &str) -> String {
+    match src.contains("://") {
+        true => shown_url(src),
+        false => src.to_string(),
     }
 }
 
@@ -460,12 +506,19 @@ impl Keeper {
     fn new(cache: &Path) -> Result<Self> {
         let dir = cache.to_path_buf();
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let tmp = temp_path(&dir);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
+        let (tmp, file) = loop {
+            let tmp = temp_path(&dir);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => break (tmp, file),
+                // Left by a writer that had this PID, or in use in another PID namespace.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
+            }
+        };
         Ok(Keeper {
             dir,
             tmp,
@@ -556,6 +609,7 @@ fn download(
     checksum: Option<&str>,
 ) -> Result<String> {
     let want = checksum.map(checksum_hex).transpose()?;
+    let shown = shown_url(url);
     let cache = fetch.cache()?;
     if let Some(want) = &want
         && let path = cached(&cache, want)
@@ -566,26 +620,27 @@ fn download(
     }
     let Some(layers) = fetch.layers(declared)? else {
         bail!(
-            "ADD {url}: this build has no network (--build-net none); pin the file with \
+            "ADD {shown}: this build has no network (--build-net none); pin the file with \
              --checksum once it is in the cache, or allow the build network"
         );
     };
     // Held to this stage's policy even when another stage of the build fetched it already.
-    let parsed = reqwest::Url::parse(url).with_context(|| format!("ADD {url}: parsing it"))?;
-    host_allowed(&parsed, &layers).with_context(|| format!("ADD {url}"))?;
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("ADD {shown}: parsing it"))?;
+    host_allowed(&parsed, &layers).with_context(|| format!("ADD {shown}"))?;
     let known = fetch.downloads.lock().unwrap().get(url).cloned();
     let digest = match known {
         Some((d, hops)) => {
             // Recheck every redirect against the stage reusing the download.
             for hop in &hops {
                 let hop = reqwest::Url::parse(hop).context("a redirect it followed")?;
-                host_allowed(&hop, &layers).with_context(|| format!("ADD {url}: via {hop}"))?;
+                host_allowed(&hop, &layers)
+                    .with_context(|| format!("ADD {shown}: via {}", shown_url(hop.as_str())))?;
             }
             d
         }
         None => {
-            let (d, hops) = crate::blockrt::block_on(get(url, &layers, false, &cache))
-                .with_context(|| format!("ADD {url}"))?;
+            let (d, hops) = crate::blockrt::block_on(get(url, &layers, false, &cache, None))
+                .with_context(|| format!("ADD {shown}"))?;
             fetch
                 .downloads
                 .lock()
@@ -597,24 +652,199 @@ fn download(
     if let Some(want) = want
         && want != digest
     {
-        bail!("ADD {url}: its sha256 is {digest}, not the --checksum's {want}");
+        bail!("ADD {shown}: its sha256 is {digest}, not the --checksum's {want}");
     }
     Ok(digest)
 }
 
+/// Each media cache entry stages downloads and their [`LOCK`] files in directories named
+/// by the URL's SHA-256. A slow download leaves other URLs free to proceed.
+const DOWNLOADS: &str = ".download";
+
+/// Keep the lock file and its directory for the life of the entry so all waiters lock
+/// the same file.
+const LOCK: &str = "lock";
+
+/// Interval between attempts to acquire a busy download lock.
+const LOCK_POLL: Duration = Duration::from_millis(200);
+
+/// The point before each attempt to lock a URL's directory.
+#[cfg(test)]
+pub(crate) const LOCKING: &str = "vk-run.download-locking";
+
+/// The right to download a pinned medium from its URL into its cache entry. Hold it until the
+/// digest is recorded so waiting builds can reuse the file without hashing it again.
+pub struct PinnedDownload {
+    url: String,
+    layers: Vec<Egress>,
+    loopback: bool,
+    entry: Dir,
+    staging: Arc<Dir>,
+    /// `None` where the filesystem has no locks. Builds then download side by side.
+    _lock: Option<Exclusive>,
+}
+
+impl PinnedDownload {
+    /// Prepare to download `url` into `entry` under `fetch`'s network policy.
+    /// Where locks work, wait for any download of this URL in the same entry.
+    /// Recheck the cache before [`Self::run`].
+    pub fn begin(fetch: &Fetch, url: &str, entry: &Path) -> Result<Self> {
+        let shown = shown_url(url);
+        let Some(layers) = fetch.layers(None)? else {
+            bail!("{shown}: this build has no network (--build-net none)");
+        };
+        // Stage in the entry and publish only verified bytes. Hold the directory open and
+        // reject symlinks so a path change cannot redirect the download.
+        let entry = Dir::open_nofollow(entry).with_context(|| entry.display().to_string())?;
+        #[cfg(test)]
+        let entry = entry.with_hooks(fetch.hooks.0.clone());
+        let downloads = entry
+            .dir_or_create(DOWNLOADS.as_ref(), 0o777)
+            .with_context(|| format!("creating {}", entry.at(DOWNLOADS)))?
+            .into_dir();
+        let own = hex(&Sha256::digest(url.as_bytes()));
+        let staging = downloads
+            .dir_or_create(own.as_ref(), 0o777)
+            .with_context(|| format!("creating {}", downloads.at(&own)))?
+            .into_dir();
+        let staging = Arc::new(staging);
+        let lock = lock_waiting(&staging, &shown)?;
+        if lock.is_some() {
+            clear(&staging)?;
+        }
+        // Leftovers from other URLs only cost space.
+        let _ = clear_others(&downloads, &own);
+        Ok(PinnedDownload {
+            url: url.to_string(),
+            layers,
+            loopback: fetch.loopback,
+            entry,
+            staging,
+            _lock: lock,
+        })
+    }
+
+    /// Download the medium and publish it as `name` only if its SHA-256 matches `sha256`.
+    /// Return `None` if another build published `name` first.
+    pub fn run(&self, sha256: &str, name: &std::ffi::OsStr) -> Result<Option<std::fs::File>> {
+        self.run_within(sha256, name, MAX_MEDIUM)
+    }
+
+    fn run_within(
+        &self,
+        sha256: &str,
+        name: &std::ffi::OsStr,
+        limit: u64,
+    ) -> Result<Option<std::fs::File>> {
+        let shown = shown_url(&self.url);
+        let open = PathBuf::from(format!("/proc/self/fd/{}", self.staging.as_raw_fd()));
+        let download = get(&self.url, &self.layers, self.loopback, &open, Some(limit));
+        let (got, _) = crate::blockrt::block_on(download).with_context(|| shown.clone())?;
+        let staged = self.staging.at(&got);
+        if got != sha256 {
+            // Best effort. A later download can clear it under lock.
+            let _ = staged.unlink();
+            bail!("{shown}: its sha256 is {got}, not {sha256}");
+        }
+        let dest = self.entry.at(name);
+        let published = staged
+            .open()
+            .and_then(|file| staged.rename_noreplace(&dest).map(|()| file));
+        match published {
+            Ok(file) => Ok(Some(file)),
+            // Another URL may have won the race. Without locks, a build using the same
+            // URL may also have moved the staged file.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+                ) && dest.exists().with_context(|| dest.to_string())? =>
+            {
+                // Best effort, as above.
+                let _ = staged.unlink();
+                Ok(None)
+            }
+            Err(e) => Err(e).with_context(|| format!("writing {dest}")),
+        }
+    }
+}
+
+/// Wait for the lock on `dir` for URL `shown`. Return `None` if locking is unavailable.
+fn lock_waiting(dir: &Arc<Dir>, shown: &str) -> Result<Option<Exclusive>> {
+    let mut waiting = false;
+    loop {
+        match try_lock(dir) {
+            Ok(Some(lock)) => return Ok(Some(lock)),
+            Ok(None) if waiting => {}
+            Ok(None) => {
+                eprintln!("virtkit: waiting for another build to download {shown}");
+                waiting = true;
+            }
+            Err(e)
+                if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    // `ENOLCK`: NFS without a lock manager.
+                    crate::bundle::cache::has_no_locks(e) || e.raw_os_error() == Some(libc::ENOLCK)
+                }) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+        std::thread::sleep(LOCK_POLL);
+    }
+}
+
+fn try_lock(dir: &Arc<Dir>) -> Result<Option<Exclusive>> {
+    #[cfg(test)]
+    dir.hooks().fire(LOCKING)?;
+    crate::cachelock::try_exclusive_in(dir, LOCK)
+}
+
+/// Remove interrupted downloads from `dir` while holding its lock.
+fn clear(dir: &Dir) -> Result<()> {
+    let clearing = || format!("clearing {}", dir.shown().display());
+    for left in dir.entries().with_context(clearing)? {
+        let left = left.with_context(clearing)?;
+        if left.name() != LOCK {
+            dir.at(left.name()).unlink().with_context(clearing)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`clear`] the directories in `downloads` that no build has locked, except `own`.
+fn clear_others(downloads: &Dir, own: &str) -> Result<()> {
+    for other in downloads.entries()? {
+        let other = other?;
+        if other.name() == own {
+            continue;
+        }
+        let dir = Arc::new(downloads.dir(other.name().as_ref())?);
+        if let Some(_lock) = try_lock(&dir)? {
+            clear(&dir)?;
+        }
+    }
+    Ok(())
+}
+
 /// Fetch `url` into `cache`, checking `layers` at each redirect. Return the digest and
-/// visited URLs. Only tests enable `loopback` for their local server.
+/// visited URLs. Enforce `limit` in bytes when set. Only tests enable `loopback` for their
+/// local server.
 async fn get(
     url: &str,
     layers: &[Egress],
     loopback: bool,
     cache: &Path,
+    limit: Option<u64>,
 ) -> Result<(String, Vec<String>)> {
     let mut url = reqwest::Url::parse(url).context("parsing the URL")?;
     let mut hops = Vec::new();
     for _ in 0..=MAX_REDIRECTS {
         if !matches!(url.scheme(), "http" | "https") {
-            bail!("{url}: only http and https are fetched");
+            bail!(
+                "{}: only http and https are fetched",
+                shown_url(url.as_str())
+            );
         }
         let (host, port) = host_allowed(&url, layers)?;
         hops.push(url.to_string());
@@ -635,20 +865,44 @@ async fn get(
             .get(url.clone())
             .send()
             .await
+            // The error names the URL in full.
+            .map_err(reqwest::Error::without_url)
             .context("requesting it")?;
         if resp.status().is_redirection() {
             let to = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|l| l.to_str().ok())
-                .with_context(|| format!("{url}: a redirect without a location"))?;
+                .with_context(|| {
+                    format!("{}: a redirect without a location", shown_url(url.as_str()))
+                })?;
             url = url.join(to).context("following its redirect")?;
             continue;
         }
-        let mut resp = resp.error_for_status().context("downloading it")?;
+        let mut resp = resp
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)
+            .context("downloading it")?;
+        let check = |size: u64| match limit {
+            Some(limit) if size > limit => bail!(
+                "it is larger than {}, the most vk downloads for a medium; put the file in the \
+                 build cache registry instead (`vk registry put`)",
+                crate::usage::fmt_compact(limit)
+            ),
+            _ => Ok(()),
+        };
+        check(resp.content_length().unwrap_or(0))?;
         // `block_on` drives this download on a dedicated thread, so streaming writes can block here.
         let mut kept = Keeper::new(cache)?;
-        while let Some(chunk) = resp.chunk().await.context("downloading it")? {
+        let mut got = 0u64;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("downloading it")?
+        {
+            got = got.saturating_add(chunk.len() as u64);
+            check(got)?;
             kept.write_all(&chunk).context("writing it")?;
         }
         return Ok((kept.finish()?, hops));
@@ -660,7 +914,10 @@ async fn get(
 /// address. Check names before DNS so a rejected name never reaches the resolver.
 fn host_allowed(url: &reqwest::Url, layers: &[Egress]) -> Result<(String, u16)> {
     if !matches!(url.scheme(), "http" | "https") {
-        bail!("{url}: only http and https are fetched");
+        bail!(
+            "{}: only http and https are fetched",
+            shown_url(url.as_str())
+        );
     }
     let host = url
         .host_str()
@@ -976,7 +1233,7 @@ pub fn batches(c: &Copy) -> Vec<(Batch, Option<String>, Vec<String>)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A fresh directory for `tag`, under the test cache's parent.
@@ -1165,7 +1422,7 @@ mod tests {
     }
 
     /// Serve one raw HTTP response per connection in order. Return the loopback port.
-    fn serve(responses: Vec<Vec<u8>>) -> u16 {
+    pub(crate) fn serve(responses: Vec<Vec<u8>>) -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1181,7 +1438,7 @@ mod tests {
         port
     }
 
-    fn ok(body: &[u8]) -> Vec<u8> {
+    pub(crate) fn ok(body: &[u8]) -> Vec<u8> {
         let mut r = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -1207,6 +1464,235 @@ mod tests {
             .map(|e| format!("{e:#}"))
     }
 
+    /// The hooks of a [`Fetch`].
+    #[derive(Clone, Default)]
+    pub(crate) struct Hooks(pub(super) vk_fs::Hooks);
+
+    impl std::fmt::Debug for Hooks {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Hooks")
+        }
+    }
+
+    /// Fetch from the local server with a `limit` in bytes and check the result against `body`.
+    fn pinned(url: &str, body: &[u8], dest: &Path, limit: u64) -> Result<bool> {
+        let entry = dest.parent().unwrap();
+        run_pinned(
+            &PinnedDownload::begin(&Fetch::from_loopback().0, url, entry)?,
+            body,
+            dest,
+            limit,
+        )
+    }
+
+    fn run_pinned(d: &PinnedDownload, body: &[u8], dest: &Path, limit: u64) -> Result<bool> {
+        let sha256 = hex(&Sha256::digest(body));
+        let got = d.run_within(&sha256, dest.file_name().unwrap(), limit)?;
+        if let Some(mut file) = got.as_ref() {
+            let mut read = Vec::new();
+            file.read_to_end(&mut read).unwrap();
+            assert_eq!(read, body);
+        }
+        Ok(got.is_some())
+    }
+
+    /// Staging directory for `url` in cache entry `dir`.
+    fn staging(dir: &Path, url: &str) -> PathBuf {
+        dir.join(DOWNLOADS)
+            .join(hex(&Sha256::digest(url.as_bytes())))
+    }
+
+    /// How many files are staged in the entry `dir`.
+    fn staged(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join(DOWNLOADS))
+            .unwrap()
+            .flat_map(|url| std::fs::read_dir(url.unwrap().path()).unwrap())
+            .filter(|f| f.as_ref().unwrap().file_name() != LOCK)
+            .count()
+    }
+
+    #[test]
+    fn a_pinned_download_is_kept_only_with_its_digest() {
+        let dir = crate::testtmp::root().join("pinned-download");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.iso");
+        let url = format!("http://127.0.0.1:{}/a.iso", serve(vec![ok(b"b"), ok(b"a")]));
+        let err = format!("{:#}", pinned(&url, b"a", &dest, 1).unwrap_err());
+        assert!(err.contains("its sha256 is"), "{err}");
+        assert!(!dest.exists());
+        assert!(pinned(&url, b"a", &dest, 1).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"a");
+        assert_eq!(staged(&dir), 0);
+        let err = PinnedDownload::begin(&Fetch::offline(), &url, &dir)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("no network"), "{err}");
+    }
+
+    /// Partial files of a build with this PID, under 1,000 possible counter values.
+    fn leave_partials(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let next = TEMP.load(Ordering::Relaxed);
+        for n in next..next + 1000 {
+            let part = format!(".part-{}-{n}", std::process::id());
+            std::fs::write(dir.join(part), "partial").unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_pinned_downloads_are_cleared() {
+        let dir = crate::testtmp::root().join("pinned-interrupted");
+        let url = format!("http://127.0.0.1:{}/a.iso", serve(vec![ok(b"a")]));
+        for url in [&url, "http://h/gone.iso"] {
+            leave_partials(&staging(&dir, url));
+        }
+        assert!(pinned(&url, b"a", &dir.join("a.iso"), 1).unwrap());
+        assert_eq!(staged(&dir), 0);
+    }
+
+    #[test]
+    fn a_pinned_download_does_not_wait_for_another_url() {
+        let dir = crate::testtmp::root().join("pinned-urls");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Another build is downloading.
+        let slow = "http://h/slow.iso";
+        let held = PinnedDownload::begin(&Fetch::from_loopback().0, slow, &dir).unwrap();
+        let part = staging(&dir, slow).join(".part-1-0");
+        std::fs::write(&part, "partial").unwrap();
+        let url = format!("http://127.0.0.1:{}/a.iso", serve(vec![ok(b"a")]));
+        assert!(pinned(&url, b"a", &dir.join("a.iso"), 1).unwrap());
+        assert!(part.exists());
+        drop(held);
+    }
+
+    #[test]
+    fn a_pinned_download_waits_for_the_same_url() {
+        let dir = crate::testtmp::root().join("pinned-wait");
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "http://h/a.iso";
+        let held = PinnedDownload::begin(&Fetch::from_loopback().0, url, &dir).unwrap();
+        let part = staging(&dir, url).join(".part-1-0");
+        std::fs::write(&part, "partial").unwrap();
+        let (fetch, hooks) = Fetch::from_loopback();
+        let (tried, tries) = std::sync::mpsc::channel();
+        hooks.on(LOCKING, move || {
+            let _ = tried.send(());
+            Ok(())
+        });
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| PinnedDownload::begin(&fetch, url, &dir).unwrap());
+            // A second attempt proves the first found the lock held.
+            for _ in 0..2 {
+                tries.recv_timeout(Duration::from_secs(60)).unwrap();
+            }
+            assert!(part.exists());
+            drop(held);
+            waiting.join().unwrap();
+        });
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn a_pinned_download_keeps_the_file_published_meanwhile() {
+        let dir = crate::testtmp::root().join("pinned-meanwhile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.iso");
+        let url = format!("http://127.0.0.1:{}/a.iso", serve(vec![ok(b"a")]));
+        let download = PinnedDownload::begin(&Fetch::from_loopback().0, &url, &dir).unwrap();
+        std::fs::write(&dest, "another build's").unwrap();
+        assert!(!run_pinned(&download, b"a", &dest, 1).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"another build's");
+        assert_eq!(staged(&dir), 0);
+    }
+
+    #[test]
+    fn a_pinned_download_does_without_locks_where_there_are_none() {
+        let dir = crate::testtmp::root().join("pinned-unlocked");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.iso");
+        let url = format!("http://127.0.0.1:{}/a.iso", serve(vec![ok(b"a")]));
+        let begin = |errno| {
+            let (fetch, hooks) = Fetch::from_loopback();
+            hooks.on(LOCKING, move || {
+                Err(std::io::Error::from_raw_os_error(errno))
+            });
+            PinnedDownload::begin(&fetch, &url, &dir)
+        };
+        assert!(begin(libc::EIO).is_err());
+        for errno in [libc::EOPNOTSUPP, libc::ENOLCK] {
+            begin(errno).unwrap();
+        }
+        // Without locks, partial files may still be in use. Leave them alone.
+        leave_partials(&staging(&dir, &url));
+        let download = begin(libc::EOPNOTSUPP).unwrap();
+        assert!(run_pinned(&download, b"a", &dest, 1).unwrap());
+        assert_eq!(staged(&dir), 1000);
+    }
+
+    #[test]
+    fn a_pinned_download_has_a_size_limit() {
+        let dir = crate::testtmp::root().join("pinned-limit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.iso");
+        // One response announces its size, the other ends with the connection.
+        let unsized_body = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc".to_vec();
+        for response in [ok(b"abc"), unsized_body] {
+            let port = serve(vec![response.clone(), response]);
+            let url = format!("http://127.0.0.1:{port}/a.iso");
+            let err = format!("{:#}", pinned(&url, b"abc", &dest, 2).unwrap_err());
+            assert!(err.contains("larger than 2B"), "{err}");
+            assert!(!dest.exists());
+            assert_eq!(staged(&dir), 0);
+            assert!(pinned(&url, b"abc", &dest, 3).unwrap());
+            std::fs::remove_file(&dest).unwrap();
+        }
+    }
+
+    #[test]
+    fn messages_name_a_url_without_its_credentials() {
+        assert_eq!(
+            shown_url("https://u:pw@h.org:81/a%20b?sig=pw#pw"),
+            "https://h.org:81/a%20b"
+        );
+        // Unparsable: port `p`.
+        assert!(!shown_url("https://u:p/w@h.org/a").contains("/w"));
+        let redirect = |to: &str| {
+            format!("HTTP/1.1 302 Found\r\n{to}Content-Length: 0\r\nConnection: close\r\n\r\n")
+                .into_bytes()
+        };
+        // Closes the connection without an answer.
+        let silent = serve(vec![Vec::new()]);
+        let missing = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_vec();
+        let dest = crate::testtmp::root().join("pinned-secrets/a.iso");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        for (response, want) in [
+            (missing, "404"),
+            (ok(b"other"), "its sha256 is"),
+            (redirect(""), "a redirect without a location"),
+            (
+                redirect("Location: ftp://u:pw@h.org/x?sig=pw\r\n"),
+                "ftp://h.org/x",
+            ),
+            (
+                redirect(&format!(
+                    "Location: http://u:pw@127.0.0.1:{silent}/x?sig=pw\r\n"
+                )),
+                "requesting it",
+            ),
+        ] {
+            let port = serve(vec![response]);
+            let url = format!("http://u:pw@127.0.0.1:{port}/a.iso?sig=pw");
+            let err = format!("{:#}", pinned(&url, b"a", &dest, 9).unwrap_err());
+            assert!(err.contains(want) && !err.contains("pw"), "{err}");
+        }
+        let (fetch, url) = (Fetch::offline(), "http://u:pw@h.org/a?sig=pw");
+        let err = format!("{:#}", download(&fetch, None, url, None).unwrap_err());
+        assert!(
+            err.contains("ADD http://h.org/a: ") && !err.contains("pw"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_download_names_virtkit_as_its_client() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1222,7 +1708,8 @@ mod tests {
             s.write_all(&ok(b"a")).unwrap();
             String::from_utf8(req).unwrap().to_ascii_lowercase()
         });
-        crate::blockrt::block_on(get(&url, &[Egress::AllowAll], true, &test_cache())).unwrap();
+        crate::blockrt::block_on(get(&url, &[Egress::AllowAll], true, &test_cache(), None))
+            .unwrap();
         let asked = asked.join().unwrap();
         let want = concat!(
             "\r\nuser-agent: virtkit/",
@@ -1412,6 +1899,7 @@ mod tests {
             &layers,
             true,
             &test_cache(),
+            None,
         ))
         .unwrap();
         assert_eq!(digest, hex(&Sha256::digest(b"payload")));
@@ -1589,5 +2077,22 @@ mod tests {
         assert!(dirs.windows(2).all(|w| w[0] == w[1]));
         assert_eq!(std::fs::read_to_string(dirs[0].join("0/0/f")).unwrap(), "x");
         let _ = std::fs::remove_dir_all(&context);
+    }
+
+    #[test]
+    fn a_pinned_download_does_not_follow_a_link_to_stage() {
+        let dir = std::env::temp_dir().join(format!("vk-add-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (entry, other) = (dir.join("entry"), dir.join("other"));
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&other, entry.join(".download")).unwrap();
+        let url = "http://127.0.0.1:9/a.iso";
+        let err = PinnedDownload::begin(&Fetch::default(), url, &entry)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(".download"), "{err:#}");
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,7 +36,7 @@
 //! busts the cache; the build driver applies the resolved steps, and `docker-hash` prints
 //! the same per-stage keys ([`stage_keys`]).
 
-mod add;
+pub(crate) mod add;
 mod exec;
 pub use add::Fetch;
 pub(crate) mod interp;
@@ -4370,7 +4370,11 @@ fn instr_label(instr: &Instruction) -> String {
             format!(
                 "{} {from}{} -> {}",
                 parser::keyword_of(instr),
-                c.sources.join(" "),
+                c.sources
+                    .iter()
+                    .map(|s| add::shown_source(s))
+                    .collect::<Vec<_>>()
+                    .join(" "),
                 c.dest
             )
         }
@@ -6635,6 +6639,11 @@ mod tests {
         // the progress line shows where an argument ends
         assert_eq!(instr_label(&exec), r#"RUN ["make","a b"]"#);
         assert_eq!(instr_label(&run("make a")), "RUN make a");
+        // ADD hides URL credentials in progress but keeps them in the cache key
+        let add = parser::parse("FROM x\nADD a https://u:pw@h/f?sig=pw /d/\n");
+        let add = add.unwrap().instructions.remove(1);
+        assert_eq!(instr_label(&add), "ADD a https://h/f -> /d/");
+        assert!(canonical(&add).contains("https://u:pw@h/f?sig=pw"));
         // an image's own command keeps its key
         let argv = || Cmdline::Exec(vec!["a".into(), "b".into()]);
         assert_eq!(

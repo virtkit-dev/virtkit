@@ -1198,8 +1198,8 @@ CMD & C:\vk\boot.ps1; exit $LASTEXITCODE
 vk build -f Dockerfile --out ./web-out    # a bundle: vm.json, disks, admin-password
 ```
 
-- The ISOs are local files pinned by digest; `--drivers` is virtio-win's ISO (drivers and
-  qemu-ga). `--edition` selects the image and drivers. Without it, Setup uses the ISO's
+- Pin local ISOs and HTTP(S) URLs by digest. `--drivers` points to virtio-win's ISO
+  (drivers and qemu-ga). `--edition` selects the image and drivers. Without it, Setup uses the ISO's
   first image. For Windows Server 2012 and 2012 R2, specify `--edition` and use the
   recommended virtio-win 0.1.208
   ([details](docs/windows.md#windows-before-server-2016)). Windows Server 2008 R2 boots
@@ -1404,6 +1404,13 @@ vk run ./box
 vk boots the installer's kernel directly with an empty disk (`vda`) and the unmodified ISO
 attached read-only as a second disk (`vdb`). The stage supplies the distribution-specific
 settings for an unattended installation.
+
+Specify a path in the build context or an HTTP(S) URL such as
+`FROM iso:https://example.org/debian.iso@sha256:<digest>`. vk looks up the ISO by
+digest alone, first in the media cache, then in the build cache registry
+(`vk registry put debian.iso`). If neither supplies it and `--build-net` allows
+downloads, vk tries the URL. Each URL download is limited to 32 GiB.
+`FROM winiso:` and its drivers also accept URLs.
 
 - Find the `--kernel` and `--initrd` paths in the ISO's boot menu entry. For multiple
   initrds, separate the paths with commas.

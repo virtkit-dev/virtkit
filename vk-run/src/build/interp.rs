@@ -146,15 +146,18 @@ fn expand_braced(inner: &str, vars: &Vars) -> String {
 pub fn process_word(word: &str, vars: &Vars, escape: char) -> Result<String> {
     Lexer::new(word, Some(vars), escape)
         .word(None)
-        .map_err(|e| anyhow::anyhow!("{word}: {e}"))
+        .map_err(|e| lex_error(word, e))
+}
+
+/// Name the word a lexing error is about. It can be an `ADD` URL with credentials.
+fn lex_error(word: &str, e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{}: {e}", super::add::shown_source(word))
 }
 
 /// `word` with its quoting removed, or `None` when it refers to a variable.
 pub fn literal_word(word: &str, escape: char) -> Result<Option<String>> {
     let mut lexer = Lexer::new(word, None, escape);
-    let out = lexer
-        .word(None)
-        .map_err(|e| anyhow::anyhow!("{word}: {e}"))?;
+    let out = lexer.word(None).map_err(|e| lex_error(word, e))?;
     Ok((!lexer.refers).then_some(out))
 }
 
@@ -163,9 +166,7 @@ pub fn literal_word(word: &str, escape: char) -> Result<Option<String>> {
 /// there, as in `C:\tools`.
 pub fn drops_escape(word: &str, escape: char) -> Result<bool> {
     let mut lexer = Lexer::new(word, None, escape);
-    lexer
-        .word(None)
-        .map_err(|e| anyhow::anyhow!("{word}: {e}"))?;
+    lexer.word(None).map_err(|e| lex_error(word, e))?;
     Ok(lexer.drops_escape)
 }
 
@@ -484,6 +485,15 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(&interpolate(input, &v), want, "input {input:?}");
         }
+    }
+
+    #[test]
+    fn a_word_that_does_not_lex_is_named_without_credentials() {
+        let err = process_word("https://u:it's-pw@h/f /x", &Vars::new(), '\\').unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("unterminated") && !err.contains("pw"), "{err}");
+        let err = process_word("'plain", &Vars::new(), '\\').unwrap_err();
+        assert!(format!("{err:#}").starts_with("'plain: "), "{err:#}");
     }
 
     #[test]

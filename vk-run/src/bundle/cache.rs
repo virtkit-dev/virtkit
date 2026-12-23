@@ -1123,18 +1123,19 @@ fn claim(dir: &Dir) -> std::io::Result<Option<LockFile>> {
     };
     match lock() {
         Ok(file) => Ok(Some(file)),
-        // `EBADF`: one that locks exclusively only what is open for writing, as NFS does, which
-        // no directory can be.
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EBADF)
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(e) if has_no_locks(&e) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Whether to treat a failed lock as unsupported by the filesystem.
+pub fn has_no_locks(e: &std::io::Error) -> bool {
+    // NFS requires a writable descriptor for an exclusive lock. Directories cannot
+    // be opened for writing, so locking one can fail with `EBADF`.
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EBADF)
+    )
 }
 
 /// The point where [`claim`] runs the hooks its directory carries.

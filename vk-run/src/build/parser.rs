@@ -509,6 +509,10 @@ fn parse_copy_as(rest: &str, keyword: &str, escape: char) -> Result<Copy> {
     let json = array.is_some();
     let mut paths = array.unwrap_or_else(|| raw_words(after, escape));
     if paths.len() < 2 {
+        // `rest` can hold a URL with credentials.
+        if keyword == "ADD" {
+            bail!("ADD needs at least one source and a dest");
+        }
         bail!("{keyword} needs at least one source and a dest ({rest:?})");
     }
     let dest = paths.pop().unwrap();
@@ -563,7 +567,10 @@ fn parse_add(rest: &str, escape: char) -> Result<Copy> {
 /// Reject Git sources and require exactly one URL when `--checksum` is set.
 pub fn check_add_sources(sources: &[String], checksum: Option<&str>) -> Result<()> {
     if let Some(git) = sources.iter().find(|s| is_git_source(s)) {
-        bail!("ADD {git}: a git source is not supported; clone it in a RUN instead");
+        bail!(
+            "ADD {}: a git source is not supported; clone it in a RUN instead",
+            super::add::shown_source(git)
+        );
     }
     if let Some(sum) = checksum {
         if sources.len() > 1 {
@@ -1024,9 +1031,24 @@ mod tests {
                 "has several",
             ),
             ("ADD a", "ADD needs at least one source"),
+            (
+                "ADD https://u:pw@h/f?sig=pw",
+                "ADD needs at least one source",
+            ),
+            (
+                "ADD https://u:pw@h/r.git#pw /r",
+                "ADD https://h/r.git: a git",
+            ),
+            ("ADD git://u:pw@h/r /r", "ADD git://h/r: a git"),
+            ("ADD git@h:o/r /r", "ADD git@h:o/r: a git"),
+            ("ADD https://u:pw@h/f?x=${V /x", "https://h/f: missing '}'"),
+            (
+                r#"ADD ["https://u:it's-pw@h/f", "/x"]"#,
+                "https://h/f: unterminated",
+            ),
         ] {
             let err = format!("{:#}", add(src).unwrap_err());
-            assert!(err.contains(want), "{src}: {err}");
+            assert!(err.contains(want) && !err.contains("pw"), "{src}: {err}");
         }
     }
 

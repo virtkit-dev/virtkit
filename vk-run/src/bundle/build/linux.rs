@@ -33,7 +33,7 @@ pub fn check_stage(stage: &Stage, context: &Path, _no_network: bool) -> Result<(
     if !installs && let Some((name, _)) = from.extra_flags.first() {
         bail!(
             "FROM {}: --{name} applies to an iso: stage only",
-            from.image
+            crate::bundle::media::shown_spec(&from.image)
         );
     }
     if let Some(instruction) = stage.body.first() {
