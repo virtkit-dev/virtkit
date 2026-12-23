@@ -1921,6 +1921,7 @@ fn job(pipeline: u64, branch: &str) -> vk_hub_proto::token::CiClaims {
         before_sha: None,
         protected: false,
         pipeline,
+        source: None,
         job_id: pipeline * 10,
         job_name: "build".into(),
     }

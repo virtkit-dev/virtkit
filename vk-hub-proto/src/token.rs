@@ -230,6 +230,10 @@ pub struct CiClaims {
     pub protected: bool,
     /// GitLab's pipeline ID.
     pub pipeline: u64,
+    /// What started the pipeline (`push`, `parent_pipeline`, …), from
+    /// [`CiJob`](crate::job::CiJob)'s `pipeline_source`. Absent if GitLab did not tell the relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub job_id: u64,
     pub job_name: String,
 }
@@ -361,8 +365,9 @@ pub fn valid_entry_name(name: &str) -> bool {
 
 impl CiClaims {
     /// Whether the claims identify a job: an instance ID; positive project, pipeline and job
-    /// IDs; a ref and a job name of printable characters, up to [`MAX_DIR_LEN`] bytes; and
-    /// each commit named as a full hash ([`full_commit`]).
+    /// IDs; a ref and a job name of printable characters, up to [`MAX_DIR_LEN`] bytes; each
+    /// commit named as a full hash ([`full_commit`]); and a source GitLab could name
+    /// ([`valid_pipeline_source`](crate::job::valid_pipeline_source)).
     pub fn well_formed(&self) -> bool {
         let text =
             |s: &str| !s.is_empty() && s.len() <= MAX_DIR_LEN && !s.chars().any(char::is_control);
@@ -374,6 +379,7 @@ impl CiClaims {
             && text(&self.job_name)
             && self.sha.as_deref().is_none_or(full_commit)
             && self.before_sha.as_deref().is_none_or(full_commit)
+            && (self.source.as_deref()).is_none_or(crate::job::valid_pipeline_source)
     }
 }
 
@@ -815,6 +821,7 @@ mod tests {
             before_sha: Some("0".repeat(40)),
             protected: true,
             pipeline: 1234,
+            source: Some("push".into()),
             job_id: 5678,
             job_name: "build iso: [amd64]".into(),
         }
@@ -850,6 +857,7 @@ mod tests {
         let json = serde_json::to_value(&c).unwrap();
         assert_eq!(json["ci"]["ref"], "feature/x");
         assert_eq!(json["ci"]["ref_type"], "branch");
+        assert_eq!(json["ci"]["source"], "push");
         assert_eq!(json["dirs"][1]["owned"], 3);
         assert_eq!(json["dirs"][1]["via"], "delegation");
         assert_eq!(json["dirs"][1]["trust"][1], "promoted");
@@ -858,8 +866,9 @@ mod tests {
         bare.protected = false;
         bare.ref_type = None;
         bare.before_sha = None;
+        bare.source = None;
         let json = serde_json::to_value(&bare).unwrap();
-        for absent in ["protected", "ref_type", "before_sha"] {
+        for absent in ["protected", "ref_type", "before_sha", "source"] {
             assert!(json.get(absent).is_none(), "{absent}");
         }
         assert_eq!(serde_json::from_value::<CiClaims>(json).unwrap(), bare);
@@ -1057,6 +1066,10 @@ mod tests {
             },
             CiClaims {
                 before_sha: Some("0".repeat(65)),
+                ..ci()
+            },
+            CiClaims {
+                source: Some("Not a source".into()),
                 ..ci()
             },
             CiClaims {

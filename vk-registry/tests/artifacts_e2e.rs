@@ -66,6 +66,7 @@ fn ci(pipeline: u64) -> CiClaims {
         before_sha: None,
         protected: false,
         pipeline,
+        source: None,
         job_id: 1,
         job_name: "build".into(),
     }

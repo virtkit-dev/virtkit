@@ -75,6 +75,7 @@ pub(crate) fn parse(gitlab: &str, top: &str, bytes: &[u8]) -> Result<Identity> {
             before_sha: None,
             protected: row.protected,
             pipeline: row.pipeline,
+            source: None,
             job_id: row.job_id,
             job_name: row.job_name,
         };

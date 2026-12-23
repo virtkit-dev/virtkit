@@ -1844,6 +1844,7 @@ pub(crate) mod tests {
             before_sha: Some("ef".repeat(20)),
             protected: true,
             pipeline: 100,
+            source: None,
             job_id,
             job_name: "\\".repeat(255),
         }

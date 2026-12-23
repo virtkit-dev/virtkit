@@ -693,7 +693,9 @@ though within them it can claim protection.
   - `ci`, optional, contains the hub enrollment ID (`gitlab`), `project_id`, `ref`, `sha`,
     `before_sha`, `pipeline`, `job_id` and `job_name`. `ref_type` requires relay
     confirmation. Omitted `protected` means false. Commits are full hashes, omitted when
-    unknown;
+    unknown. The relay asks GitLab what started the pipeline (`source`, e.g. `push` or
+    `parent_pipeline`). Pipeline variables cannot set it. The hub omits `source` if GitLab
+    does not answer or the registry does not advertise `pipeline_sources`.
   - `dirs`, optional, lists `<root>:<path>` publication grants, each with `owned`, the number
     of path names making the entry a ref placeholder resolved to, when one did. They require
     `ci` with a commit;
