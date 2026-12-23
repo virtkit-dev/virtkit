@@ -56,6 +56,9 @@ All notable changes to virtkit will be documented in this file.
 - **Two stages of a Dockerfile with one name stay apart**, be it given twice or `stage0`
   where the first stage has none. A `COPY --from` of one could read the other's files, and
   what it built was cached: such stages, and what is made from them, are built again.
+- **sccache 0.22 starts on a cache reached through the guest's registry proxy.** The proxy
+  dropped the length of what it answered, which this sccache requires: its server failed to
+  start once the cache held anything.
 
 ## [0.141.1] - 2026-12-22
 

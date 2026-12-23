@@ -1217,6 +1217,14 @@ async fn forward(req: Request<Incoming>, cfg: &ProxyCfg) -> Result<Response<Prox
     .context("forwarding to the upstream registry")?;
     let status = resp.status();
     let headers_out = resp.headers().clone();
+    // The length the upstream declared, if it did, for the guest: some clients require it
+    // (sccache 0.22 on its S3 reads). For a HEAD only the header has it; a 204 or a 304 has
+    // no body to give one for.
+    let length = match (&method, status) {
+        (&Method::HEAD, _) => headers_out.get(hyper::header::CONTENT_LENGTH).cloned(),
+        (_, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) => None,
+        _ => resp.content_length().map(Into::into),
+    };
     // A digest's bytes, cut short, resume where they stopped (see [`Resume`]).
     let resume = (method == Method::GET
         && status == StatusCode::OK
@@ -1271,12 +1279,12 @@ async fn forward(req: Request<Incoming>, cfg: &ProxyCfg) -> Result<Response<Prox
     let mut out = Response::builder().status(status);
     let scoped = connection_scoped(&headers_out);
     for (k, v) in headers_out.iter() {
-        // An empty HEAD body cannot supply the upstream Content-Length.
-        let kept = !is_skipped(k.as_str())
-            || (method == Method::HEAD && *k == hyper::header::CONTENT_LENGTH);
-        if kept && !scoped.iter().any(|s| s == k.as_str()) {
+        if !is_skipped(k.as_str()) && !scoped.iter().any(|s| s == k.as_str()) {
             out = out.header(k, v);
         }
+    }
+    if let Some(length) = length {
+        out = out.header(hyper::header::CONTENT_LENGTH, length);
     }
     out.body(body).map_err(Into::into)
 }
@@ -2591,6 +2599,71 @@ mod tests {
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(r.headers()["content-length"], "1234");
+    }
+
+    /// An answer's declared length reaches the guest, a partial or empty one's too. A chunked
+    /// answer stays without one, and an answer that has no body gets none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_keeps_its_declared_length() {
+        let _ = vk_tls::install_default();
+        let cases: [(&str, &str, u16, Option<&str>, &str); 6] = [
+            (
+                "200 OK",
+                "Content-Length: 5\r\n\r\nhello",
+                200,
+                Some("5"),
+                "hello",
+            ),
+            (
+                "206 Partial Content",
+                "Content-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nell",
+                206,
+                Some("3"),
+                "ell",
+            ),
+            (
+                "404 Not Found",
+                "Content-Length: 0\r\n\r\n",
+                404,
+                Some("0"),
+                "",
+            ),
+            (
+                "200 OK",
+                "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                200,
+                None,
+                "hello",
+            ),
+            ("204 No Content", "\r\n", 204, None, ""),
+            (
+                "304 Not Modified",
+                "Content-Length: 5\r\n\r\n",
+                304,
+                None,
+                "",
+            ),
+        ];
+        let script = (cases.iter())
+            .map(|(status, rest, ..)| {
+                Act::Write(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").into())
+            })
+            .collect();
+        let (up_addr, _) = scripted_upstream(script);
+        let (proxy, _served) =
+            proxy_on_tcp(ProxyCfg::for_job(&registry(up_addr), Some("vkt_job")).unwrap());
+        let client = reqwest::Client::new();
+        for (sent, _, status, length, body) in cases {
+            let r = client
+                .get(format!("http://{proxy}/files/p/x"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), status);
+            let got = r.headers().get("content-length").cloned();
+            assert_eq!(got.as_ref().map(|v| v.to_str().unwrap()), length, "{sent}");
+            assert_eq!(r.text().await.unwrap(), body, "{sent}");
+        }
     }
 
     /// An upstream that records the body of the last request it took.
