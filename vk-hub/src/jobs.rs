@@ -16,7 +16,8 @@
 //! it has committed, or the memory available, and the jobs filesystem's free space — less
 //! what the hub has asked of it since: reservations and jobs accepted after the ledger was
 //! read for that heartbeat, offers and starts not yet answered. Offers and starts go to the least loaded node first ([`load`]),
-//! then the roomiest, then by ID.
+//! then the roomiest, then by ID. A running rollout adds [`AWAITING_UPDATE_LOAD`] to the
+//! load of pending or updating nodes for ranking.
 //!
 //! **Image affinity.** A job whose image a node builds from the job's checkout (`dockerfile:`
 //! or `compose:`, as its own image or a service's) goes first to a node that ran a job of the
@@ -174,6 +175,11 @@ impl Default for Affinity {
     }
 }
 
+/// Load adjustment in millionths, used only to rank candidates. Nodes awaiting or
+/// undergoing an update stay eligible but can drain sooner as new jobs go elsewhere.
+/// A load gap greater than 0.25 outweighs the preference for an updated node.
+const AWAITING_UPDATE_LOAD: u64 = 250_000;
+
 /// How often the job history is trimmed to its count and outputs past their keep are dropped.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
@@ -270,6 +276,9 @@ struct State {
     /// of — ended here while the node was away, or never known — until their result comes:
     /// the node is stopping them, and they count against its ceiling meanwhile.
     disowned: HashMap<String, HashSet<String>>,
+    /// Nodes pending or updating in a running rollout. Their ranking includes
+    /// [`AWAITING_UPDATE_LOAD`].
+    awaiting_update: HashSet<String>,
     /// Since when each node holding a job has been seen unreachable.
     unreachable_since: HashMap<String, Instant>,
     /// Each placement's last capacity, its revision and when it was last asked, by the
@@ -2275,6 +2284,11 @@ fn tallies(state: &State) -> HashMap<&str, Tally> {
     by_node
 }
 
+/// Replace the set of nodes whose load includes [`AWAITING_UPDATE_LOAD`] for ranking.
+pub fn set_awaiting_update(hub: &Hub, awaiting: HashSet<String>) {
+    hub.dispatch.lock().awaiting_update = awaiting;
+}
+
 /// How much placed work `node` holds as the hub counts it against its ceiling.
 pub fn placed_on(hub: &Hub, node: &str) -> u64 {
     placed(&hub.dispatch.lock(), node)
@@ -2446,8 +2460,9 @@ fn rooms_with<'a>(
         .collect()
 }
 
-/// Nodes with room for `placement`, excluding `skip`: least loaded first ([`load`]),
-/// then most room, then by ID.
+/// Nodes with room for `placement`, excluding `skip`, ranked by lowest adjusted load.
+/// Add [`AWAITING_UPDATE_LOAD`] to [`load`] for pending or updating nodes in running
+/// rollouts. Break ties by most room, then lowest ID.
 fn candidates(
     hub: &Hub,
     state: &State,
@@ -2455,7 +2470,8 @@ fn candidates(
     placement: &Placement,
     skip: &HashSet<String>,
 ) -> Vec<(String, u64)> {
-    ranked(rooms(hub, state, nodes, placement, skip))
+    let found = rooms(hub, state, nodes, placement, skip);
+    ranked(found, &state.awaiting_update)
 }
 
 /// Nodes without room for a placement, and why.
@@ -2477,11 +2493,15 @@ fn candidates_and_shorts(
             Err(short) => shorts.push((id.clone(), short)),
         }
     }
-    (ranked(found), shorts)
+    (ranked(found, &state.awaiting_update), shorts)
 }
 
-/// Nodes with room, as [`rooms`] finds them, in [`candidates`] order.
-fn ranked(found: Vec<(&str, &NodeRow, u64, Tally)>) -> Vec<(String, u64)> {
+/// Rank the nodes from [`rooms`] in [`candidates`] order, adding [`AWAITING_UPDATE_LOAD`]
+/// to the load of nodes in `awaiting`.
+fn ranked(
+    found: Vec<(&str, &NodeRow, u64, Tally)>,
+    awaiting: &HashSet<String>,
+) -> Vec<(String, u64)> {
     let found = found
         .into_iter()
         .map(|(id, row, room, tally)| {
@@ -2492,7 +2512,12 @@ fn ranked(found: Vec<(&str, &NodeRow, u64, Tally)>) -> Vec<(String, u64)> {
                 row.inventory.as_ref().map_or(0, |i| i.hardware.cpus),
                 row.heartbeat.as_ref().and_then(|h| h.load1_hundredths),
             );
-            (id.to_string(), room, load)
+            let awaits = if awaiting.contains(id) {
+                AWAITING_UPDATE_LOAD
+            } else {
+                0
+            };
+            (id.to_string(), room, load.saturating_add(awaits))
         })
         .collect();
     least_loaded_first(found)
@@ -6520,6 +6545,29 @@ mod tests {
             .map(|(id, _)| id)
             .collect();
         assert_eq!(order, ["d", "a", "b", "c", "e"]);
+    }
+
+    /// Adding 0.25 to the idle node's load for ranking puts the updated node first
+    /// at 0.20 load and second at 0.30. Both remain candidates.
+    #[test]
+    fn a_node_awaiting_a_rollout_goes_after_an_updated_one_not_much_more_loaded() {
+        let row = NodeRow::default();
+        let order = |updated: u64, awaiting: &[&str]| -> Vec<String> {
+            let tally = |placed| Tally { placed, cpus: 0 };
+            let found = vec![
+                ("old", &row, 100, tally(0)),
+                ("updated", &row, 100 - updated, tally(updated)),
+            ];
+            let awaiting = awaiting.iter().map(|n| n.to_string()).collect();
+            (ranked(found, &awaiting).into_iter())
+                .map(|(id, _)| id)
+                .collect()
+        };
+        assert_eq!(order(20, &[]), ["old", "updated"]);
+        assert_eq!(order(20, &["old"]), ["updated", "old"]);
+        assert_eq!(order(30, &["old"]), ["old", "updated"]);
+        // The same adjustment on both nodes preserves their order.
+        assert_eq!(order(20, &["old", "updated"]), ["old", "updated"]);
     }
 
     /// A job's preparation ends when it leaves `prepare_executor`, or a first stage past it;

@@ -205,7 +205,8 @@ the vCPUs of its placed work per CPU; and its heartbeat's 1-minute load average 
 out for a node too old to report one. Work therefore spreads across nodes even at moderate
 load — concurrent builds, and the traffic they put on shared services such as the registry,
 are not stacked on the one node with slightly more room, a host busy with work of its own
-takes new work last, and losing a node loses fewer jobs. Memory, disk and the cap
+takes new work last, and losing a node loses fewer jobs. While a rollout runs, the hub
+ranks pending or updating nodes as if their load were 0.25 higher. Memory, disk and the cap
 bound each node, and capacity (`fits`) is the sum of every node's room.
 
 A job whose image its node builds from the checkout (`dockerfile:` or `compose:`, its own or a

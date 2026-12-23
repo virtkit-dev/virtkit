@@ -922,6 +922,17 @@ pub fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
+/// Pending and updating nodes in running rollouts get extra load for job ranking.
+/// A paused rollout gives updated nodes no preference because its release may be faulty.
+fn awaiting_update(rollouts: &[(String, RolloutRow)]) -> std::collections::HashSet<String> {
+    (rollouts.iter())
+        .filter(|(_, row)| row.state == RolloutState::Running)
+        .flat_map(|(_, row)| &row.nodes)
+        .filter(|n| n.status.open())
+        .map(|n| n.id.clone())
+        .collect()
+}
+
 /// How often the driver looks at its rollouts when nothing else wakes it.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -969,6 +980,7 @@ pub async fn drive(hub: Arc<Hub>) {
                 }
             }
             // After the rollouts, so a rollout that has just ended no longer holds it back.
+            crate::jobs::set_awaiting_update(&hub, awaiting_update(&db.rollouts()?));
             let connected = |id: &str| hub.reach(id) == crate::server::Reach::Connected;
             match db.advance_target(crate::now_secs(), not_before, &*hub) {
                 Ok((changed, node)) => {
@@ -1375,6 +1387,31 @@ mod tests {
         facts.get_mut(&ids[1]).unwrap().connected = true;
         let e = step(&mut r, &facts, 1, 0);
         assert_eq!(issued_to(&r, &e), [ids[1].as_str()]);
+    }
+
+    #[test]
+    fn jobs_avoid_what_a_running_rollout_has_yet_to_update() {
+        let mut r = row(plan(nodes(), 1, false), 0);
+        r.nodes[0].status = NodeStatus::Succeeded { at: 1 };
+        r.nodes[1].status = NodeStatus::Updating {
+            command: "c".into(),
+            since: 1,
+            resume: NodeState::Ready,
+            drained_at: None,
+        };
+        r.nodes[2].status = NodeStatus::Skipped { reason: "x".into() };
+        let of = |r: &RolloutRow| {
+            let mut ids: Vec<String> = awaiting_update(&[("r".into(), r.clone())])
+                .into_iter()
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut open = vec![r.nodes[1].id.clone(), r.nodes[3].id.clone()];
+        open.sort();
+        assert_eq!(of(&r), open);
+        r.state = RolloutState::Paused { reason: "x".into() };
+        assert!(of(&r).is_empty());
     }
 
     #[test]

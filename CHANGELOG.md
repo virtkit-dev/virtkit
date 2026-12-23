@@ -10,6 +10,9 @@ All notable changes to virtkit will be documented in this file.
   canary wave, can depart from the planned order to update connected nodes with
   fewer CI jobs first. Automatic updates to the target release also go to the
   node with the fewest jobs.
+- **While a rollout runs, the hub favors updated nodes for new jobs** so the others
+  can drain sooner. This preference excludes no node. A node awaiting its update
+  ranks ahead of an updated node whose load is more than 0.25 higher.
 
 ## [0.142.0] - 2026-12-23
 

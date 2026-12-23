@@ -748,6 +748,9 @@ An unknown count ranks last in its group. Only a node in the first group can mov
 up by swapping with a busier node. On a tie,
 nothing changes.
 
+While the rollout runs, the hub favors updated nodes for new jobs so the others
+can drain sooner. See [job placement order](#placed-jobs).
+
 A node's update succeeds when its command is `done`, it reports the release's sha256 (its
 version, for a node that reports none), and it is back to work: `ready`, or `drained` — the
 state it was in when the update was issued, unless an operator drained or undrained it
@@ -1751,6 +1754,10 @@ work goes to each in turn rather than all to the first, and a busy host — by i
 by what the hub put on it — takes new work last. Spreading keeps concurrent builds, and the
 pulls and pushes they put on a shared registry, off any one host, and loses less with a node.
 Each node stays bounded by its memory, disk and cap as above; `fits` does not depend on this order.
+While a [rollout](#rollouts) runs, the hub adds 0.25 to the load of pending or updating
+nodes when ranking candidates. If a pending node's load is exactly 0.25 below an updated
+node's, they tie. The node with more room wins, then the one with the lower ID. All
+candidates remain eligible. The hub drops the adjustment when the rollout pauses or ends.
 
 **Image affinity.** A job whose image, or a service's, its node builds from the job's checkout
 (`dockerfile:` or `compose:`) has an image key: its GitLab, its project path and those image
