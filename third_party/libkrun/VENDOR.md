@@ -263,8 +263,23 @@ directly in its codec directory, as a store from before shards keeps it, then in
 again: sharding a store moves a chunk from the second name to the first, maybe between the
 two looks, under a VM reading it. The manifest format is unchanged; a reader from before this
 patch finds no chunk of a sharded store. A look failing other than with `ENOENT` fails the
-read. New in this tree. Covered by `store_root_layout_picks_the_right_subdirectory_per_codec`,
-`a_chunk_sharded_between_two_looks_is_found` and `a_shard_that_cannot_be_read_is_no_miss`.
+read, and so does a symlink on the way to the chunk. The lookup and the format's constants are
+in virtkit's `vk-ro-img`, a path dependency of the `blk` feature shared with virtkit's own
+reader of the format. New in this tree. Covered by
+`store_root_layout_picks_the_right_subdirectory_per_codec`,
+`a_chunk_sharded_between_two_looks_is_found`, `a_shard_that_cannot_be_read_is_no_miss` and
+`a_shard_that_is_a_symlink_is_no_miss`.
+
+`src/devices/src/virtio/block/{lazy_chunk_storage.rs,device.rs}` +
+`src/libkrun/src/api/device_builders.rs` — the directory a `.vk_ro_img` reads its chunks from is
+opened once, with the disk, and every look for a chunk starts from that descriptor: a chunk's
+digest is not checked, so another directory put at the path must not be read.
+`BlockDevice::set_chunk_dirs` (Rust API only) hands over directories already open, by the path
+of the view, in place of the paths the manifests give. A view over a missing directory now
+fails the disk's open. `vk-fs`, below `vk-ro-img`, builds for Linux only, so `blk` does too. New
+in this tree. Covered by `chunks_come_from_the_directory_attached_to`,
+`a_chain_reads_the_chunk_directories_handed_over` and
+`a_view_over_a_missing_cache_is_refused_when_opened`.
 
 `src/devices/src/virtio/block/{device.rs,worker.rs}` — a write-zeroes records the partial
 clusters at its ends as written, not only its whole clusters as holes. The 1.19 tree recorded

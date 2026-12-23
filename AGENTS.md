@@ -180,9 +180,9 @@ The edition 2024 workspace in `Cargo.toml` has 32 members, including the benchma
 
 libkrun is vendored (its own cargo workspace, locally patched) under
 `third_party/libkrun` — see its `VENDOR.md` for the patch list. Its `devices` crate depends on
-`vk-tpm` and `vk-uefi-vars` by path, so its `Cargo.lock` locks their dependencies too: after
-changing them, run `cargo update -p vk-tpm` (or `-p vk-uefi-vars`) in `third_party/libkrun` as
-well. CI lints and tests that workspace separately (`quality.yml`'s `libkrun` job); locally,
+`vk-tpm`, `vk-uefi-vars` and `vk-ro-img` (with `vk-fs` below it) by path, so its `Cargo.lock`
+locks their dependencies too: after changing those, run `cargo update -p vk-tpm` (or the
+crate changed) in `third_party/libkrun` as well. CI lints and tests that workspace separately (`quality.yml`'s `libkrun` job); locally,
 point `./dev.sh` at it with `--manifest-path third_party/libkrun/Cargo.toml`, e.g.
 `./dev.sh test --manifest-path third_party/libkrun/Cargo.toml -p krun-devices --lib cmos`.
 

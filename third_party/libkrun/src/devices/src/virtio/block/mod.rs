@@ -10,6 +10,8 @@ mod worker;
 
 #[cfg(feature = "blk")]
 pub use self::device::{Block, CacheType};
+#[cfg(feature = "blk")]
+pub use vk_ro_img::ChunkDirs;
 
 use vm_memory::GuestMemoryError;
 

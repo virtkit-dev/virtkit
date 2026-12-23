@@ -17,8 +17,9 @@
 //! ## `.vk_ro_img` format
 //!
 //! Both this reader and vk-driver's writer (`vk-driver/src/registry.rs`) hand-encode this
-//! layout independently — there is no shared crate between the two workspaces — so a change
-//! here must be mirrored there and vice versa. The `.vk_ro_img` *file extension* is part of
+//! layout independently — the `vk-ro-img` crate, a dependency of both workspaces, holds only the
+//! format's constants and the lookup of a chunk — so a change here must be mirrored there and
+//! vice versa. The `.vk_ro_img` *file extension* is part of
 //! that same cross-workspace contract, not just the bytes: it is what
 //! [`LazyAwareOpenGate`] keys on to resolve a manifest. vk-driver hardcodes it when it names
 //! one (`build/exec.rs`, `registry.rs`), requires it when it writes a qcow2 overlay over one
@@ -52,6 +53,11 @@
 //!   store from before shards; it is looked for in that order, then in its shard again, as
 //!   sharding a store moves it under a running VM. Readers before this one look at `<hex>`
 //!   only. The manifest is the same for both.
+//!
+//! `cache_dir` is opened once, when the disk is, unless whoever booted the VM handed over the
+//! directory it made the view over ([`ChunkDirs`]): the path is then only a label. Every chunk
+//! is looked for from that descriptor, never through a symlink below it. A chunk's length is
+//! checked and its digest is not, so another directory put at the path must not be read.
 
 use imago::file::File as ImagoFile;
 use imago::format::gate::ImplicitOpenGate;
@@ -70,12 +76,7 @@ use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-
-const MAGIC: &[u8; 8] = b"VKROIMG1";
-const CODEC_ZSTD: u8 = 0;
-const CODEC_RAW: u8 = 1;
-const LAYOUT_FLAT: u8 = 0;
-const LAYOUT_STORE_ROOT: u8 = 1;
+use vk_ro_img::{CODEC_RAW, CODEC_ZSTD, ChunkDirs, Chunks, LAYOUT_FLAT, LAYOUT_STORE_ROOT, MAGIC};
 
 /// How many decompressed chunks to keep in memory. Guest reads are far smaller than a
 /// chunk (ext4-block-ish), so without this, adjacent small reads within one chunk would
@@ -273,6 +274,7 @@ fn decode_zstd(file: impl Read, buf: &mut Vec<u8>, limit: usize) -> io::Result<(
     Ok(())
 }
 
+#[derive(Debug)]
 struct ChunkEntry {
     offset: u64,
     length: u32,
@@ -280,15 +282,27 @@ struct ChunkEntry {
     digest: [u8; 32],
 }
 
-/// Read-only lazy view over a `.vk_ro_img` manifest. See the module docs for the format.
-pub struct LazyChunkStorage {
-    filename: PathBuf,
+/// A parsed `.vk_ro_img` manifest, which opened nothing of the cache it names. See the module
+/// docs for the format.
+#[derive(Debug)]
+struct Manifest {
     total_size: u64,
     layout: u8,
     cache_dir: PathBuf,
     /// Offset-sorted, non-overlapping, gaps read as zero, within `[0, total_size)` — see the
     /// format doc.
     chunks: Vec<ChunkEntry>,
+}
+
+/// Read-only lazy view over a `.vk_ro_img` manifest, attached to the directory its chunks are
+/// in.
+pub struct LazyChunkStorage {
+    filename: PathBuf,
+    total_size: u64,
+    /// The manifest's.
+    chunks: Vec<ChunkEntry>,
+    /// Where they are read from.
+    store: Chunks,
     decoded: DecodedChunks,
     common_storage_helper: CommonStorageHelper,
 }
@@ -459,15 +473,6 @@ impl DecodedChunks {
     }
 }
 
-fn digest_hex(digest: &[u8; 32]) -> String {
-    use std::fmt::Write;
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        write!(&mut hex, "{b:02x}").unwrap();
-    }
-    hex
-}
-
 fn check_length(path: &Path, got: usize, expected: u32) -> io::Result<()> {
     if got == expected as usize {
         return Ok(());
@@ -486,8 +491,8 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!(".vk_ro_img: {e}")))
 }
 
-impl LazyChunkStorage {
-    fn parse(mut f: std::fs::File, filename: PathBuf) -> io::Result<Self> {
+impl Manifest {
+    fn parse(mut f: std::fs::File) -> io::Result<Self> {
         let file_len = f.metadata()?.len();
         let mut magic = [0u8; 8];
         read_exact_or_eof(&mut f, &mut magic)?;
@@ -589,60 +594,29 @@ impl LazyChunkStorage {
             ));
         }
 
-        Ok(LazyChunkStorage {
-            filename,
+        Ok(Manifest {
             total_size,
             layout,
             cache_dir,
             chunks,
+        })
+    }
+}
+
+impl LazyChunkStorage {
+    /// Open the view `filename`, its chunks read from the directory `dirs` holds for it, else
+    /// from the one its manifest names, opened now.
+    pub fn open_view(filename: PathBuf, dirs: &ChunkDirs) -> io::Result<Self> {
+        let manifest = Manifest::parse(std::fs::File::open(&filename)?)?;
+        let dir = dirs.open(&filename, &manifest.cache_dir)?;
+        Ok(LazyChunkStorage {
+            filename,
+            total_size: manifest.total_size,
+            chunks: manifest.chunks,
+            store: Chunks::new(dir, manifest.layout),
             decoded: DecodedChunks::new(NonZeroUsize::new(DECODED_CACHE_ENTRIES).unwrap()),
             common_storage_helper: Default::default(),
         })
-    }
-
-    /// Where `chunk` is. Under a store root, in the shard directory named by the digest's
-    /// first two hex digits when `sharded`, else directly in its codec directory, as in a
-    /// store from before shards; a legacy cache is never sharded.
-    fn chunk_path(&self, chunk: &ChunkEntry, sharded: bool) -> PathBuf {
-        let hex = digest_hex(&chunk.digest);
-        match self.layout {
-            LAYOUT_STORE_ROOT => {
-                let sub = if chunk.codec == CODEC_ZSTD {
-                    "blobs/zstd"
-                } else {
-                    "blobs/sha256"
-                };
-                let dir = self.cache_dir.join(sub);
-                match sharded {
-                    true => dir.join(&hex[..2]).join(hex),
-                    false => dir.join(hex),
-                }
-            }
-            _ => self.cache_dir.join(hex),
-        }
-    }
-
-    /// Open `chunk`: in its shard, else at its unsharded name. Sharding a store moves a
-    /// file from the second name to the first, maybe between the two looks, so a miss at
-    /// both looks in the shard again.
-    fn open_chunk(&self, chunk: &ChunkEntry) -> (PathBuf, io::Result<std::fs::File>) {
-        let tries: &[bool] = match self.layout {
-            LAYOUT_STORE_ROOT => &[true, false, true],
-            _ => &[false],
-        };
-        let mut missed = None;
-        for &sharded in tries {
-            let path = self.chunk_path(chunk, sharded);
-            match std::fs::File::open(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    #[cfg(test)]
-                    tests::after_miss(&path);
-                    missed = Some((path, Err(e)));
-                }
-                r => return (path, r),
-            }
-        }
-        missed.expect("at least one look")
     }
 
     /// Decompressed bytes of chunk `idx`, from the decoded-chunk cache or freshly read off disk.
@@ -653,7 +627,7 @@ impl LazyChunkStorage {
     /// Read raw or compressed chunk `idx` into a buffer from the pool and verify its length.
     fn load_chunk(&self, idx: usize) -> io::Result<Vec<u8>> {
         let chunk = &self.chunks[idx];
-        let (path, file) = self.open_chunk(chunk);
+        let (path, file) = self.store.open(chunk.codec, &chunk.digest);
         let reading = |e: io::Error| {
             io::Error::new(
                 e.kind(),
@@ -779,9 +753,7 @@ impl Storage for LazyChunkStorage {
                 "Filename required",
             ));
         };
-        let filename = filename.to_path_buf();
-        let f = std::fs::File::open(&filename)?;
-        Self::parse(f, filename)
+        Self::open_view(filename.to_path_buf(), &ChunkDirs::default())
     }
 
     async fn create_open(_opts: StorageCreateOptions) -> io::Result<Self> {
@@ -864,14 +836,6 @@ impl Storage for LazyChunkStorage {
     }
 }
 
-/// The extension vk-driver gives a `.vk_ro_img` manifest, in [`std::path::Path::extension`]
-/// form (no leading dot), and the only thing that marks one as a backing file: the name is
-/// chosen by the host driver, never by a guest, so keying on it (rather than sniffing the
-/// file's magic) keeps a guest-writable image from ever being promoted into a manifest —
-/// which would let it name any host directory as its chunk cache. Part of the
-/// cross-workspace contract described in this module's header.
-const VK_RO_IMG_EXT: &str = "vk_ro_img";
-
 /// Opens implicit qcow2 dependencies, resolving a `.vk_ro_img` backing file (see
 /// [`LazyChunkStorage`]) at *any* depth of the chain instead of letting imago read the
 /// manifest file's own bytes as the image.
@@ -886,8 +850,16 @@ const VK_RO_IMG_EXT: &str = "vk_ro_img";
 /// vk-driver's `create_overlay` writes) — `qcow2` would parse the decompressed image as a
 /// qcow2 and fail. Every non-manifest open is exactly what imago's own
 /// `PermissiveImplicitOpenGate` would have done, which is what this replaced.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LazyAwareOpenGate;
+///
+/// A manifest is known by its extension ([`vk_ro_img::EXT`]) alone: the name is chosen by the
+/// host driver, never by a guest, so keying on it (rather than sniffing the file's magic)
+/// keeps a guest-writable image from ever being promoted into a manifest — which would let it
+/// name any host directory as its chunk cache.
+#[derive(Clone, Debug, Default)]
+pub struct LazyAwareOpenGate {
+    /// The directories held for the views of the chain.
+    pub dirs: ChunkDirs,
+}
 
 #[maybe_async(AFIT)]
 impl ImplicitOpenGate<Box<dyn DynStorage>> for LazyAwareOpenGate {
@@ -898,28 +870,27 @@ impl ImplicitOpenGate<Box<dyn DynStorage>> for LazyAwareOpenGate {
         // `maybe-async`'s `is_sync` is pinned on for this crate (see its Cargo.toml), so this
         // is a plain call — no `Box::pin` recursion dance like imago's own
         // `PermissiveImplicitOpenGate` needs for its async build.
-        Ok(FormatAccess::new(builder.open(*self)?))
+        Ok(FormatAccess::new(builder.open(self.clone())?))
     }
 
     async fn open_storage(
         &mut self,
         options: StorageOpenOptions,
     ) -> io::Result<Box<dyn DynStorage>> {
-        let is_manifest = options
+        let manifest = options
             .get_filename()
-            .is_some_and(|f| f.extension().is_some_and(|e| e == VK_RO_IMG_EXT));
-        if is_manifest {
+            .filter(|f| f.extension().is_some_and(|e| e == vk_ro_img::EXT));
+        if let Some(manifest) = manifest {
             // A manifest is a view over immutable, content-addressed chunks and
             // `LazyChunkStorage` has no write path at all, so it is opened read-only whatever
-            // the caller asked for. `StorageOpenOptions` exposes no `write` getter, so
-            // `LazyChunkStorage::open` cannot observe the flag either way — this call states
-            // the intent for a reader, it does not enforce anything.
+            // the caller asked for.
             //
             // Note the gate cannot tell a backing-file open (imago asks for `write(false)`)
             // from an external-data-file one (`write(true)`): a `.vk_ro_img` named as a
             // qcow2 data file would be accepted here and then fail late with `Unsupported` on
             // the guest's first write. vk-driver never writes such a header.
-            Ok(Box::new(LazyChunkStorage::open(options.write(false))?))
+            let view = LazyChunkStorage::open_view(manifest.to_path_buf(), &self.dirs)?;
+            Ok(Box::new(view))
         } else {
             Ok(Box::new(ImagoFile::open(options)?))
         }
@@ -927,7 +898,7 @@ impl ImplicitOpenGate<Box<dyn DynStorage>> for LazyAwareOpenGate {
 }
 
 /// Test support shared with `device.rs`'s tests, which exercise this reader through a qcow2
-/// backing chain. It lives here, next to `parse`, so the hand-encoded manifest layout has
+/// backing chain. It lives here, next to `Manifest::parse`, so the hand-encoded manifest layout has
 /// exactly one test-side copy to keep in sync with the reader.
 #[cfg(test)]
 pub(super) mod test_support {
@@ -964,7 +935,7 @@ pub(super) mod test_support {
         }
     }
 
-    /// Build a `.vk_ro_img` manifest by hand, mirroring `LazyChunkStorage::parse`'s expected
+    /// Build a `.vk_ro_img` manifest by hand, mirroring `Manifest::parse`'s expected
     /// byte layout.
     pub fn write_manifest(
         path: &std::path::Path,
@@ -990,41 +961,21 @@ pub(super) mod test_support {
         std::fs::write(path, buf).unwrap();
     }
 
-    /// The cache filename a chunk's digest maps to. Delegates to the reader's own
-    /// `digest_hex` so a test writes its blobs under exactly the name the reader looks for
-    /// (a `pub use` cannot re-export it — it is private to this module).
-    pub fn blob_name(digest: &[u8; 32]) -> String {
-        digest_hex(digest)
-    }
-
-    /// The format constants a caller outside this module needs to describe a chunk. Aliases
-    /// rather than `pub use` for the same reason as `blob_name`.
-    pub const LAYOUT_FLAT: u8 = super::LAYOUT_FLAT;
-    pub const CODEC_ZSTD: u8 = super::CODEC_ZSTD;
-    pub const CODEC_RAW: u8 = super::CODEC_RAW;
+    /// The cache filename a chunk's digest maps to, and the format constants a caller outside
+    /// this module needs to describe a chunk.
+    pub use vk_ro_img::{CODEC_RAW, CODEC_ZSTD, LAYOUT_FLAT, LAYOUT_STORE_ROOT, hex as blob_name};
 }
 
 #[cfg(test)]
 mod tests {
     use super::test_support::{Fixture, fake_digest, write_manifest};
     use super::*;
+    use vk_fs::Dir;
+    use vk_ro_img::hex;
 
-    /// What [`after_miss`] runs.
-    type Hook = Box<dyn FnMut(&Path)>;
-
-    thread_local! {
-        /// What [`after_miss`] runs on this thread.
-        static AFTER_MISS: std::cell::RefCell<Option<Hook>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    /// Called by [`LazyChunkStorage::open_chunk`] each time a look finds no file at `path`.
-    pub(super) fn after_miss(path: &Path) {
-        AFTER_MISS.with(|h| {
-            if let Some(f) = h.borrow_mut().as_mut() {
-                f(path);
-            }
-        });
+    /// The view `manifest`, over the directory it names.
+    fn open_view(manifest: &Path) -> io::Result<LazyChunkStorage> {
+        LazyChunkStorage::open_view(manifest.to_path_buf(), &ChunkDirs::default())
     }
 
     /// Two chunks — one zstd, one raw — laid out flat (remote-registry style): reads
@@ -1038,8 +989,8 @@ mod tests {
         let digest_a = fake_digest(1);
         let digest_b = fake_digest(2);
         let compressed_a = zstd::encode_all(&chunk_a[..], 3).unwrap();
-        std::fs::write(fx.dir.join(digest_hex(&digest_a)), &compressed_a).unwrap();
-        std::fs::write(fx.dir.join(digest_hex(&digest_b)), &chunk_b).unwrap();
+        std::fs::write(fx.dir.join(hex(&digest_a)), &compressed_a).unwrap();
+        std::fs::write(fx.dir.join(hex(&digest_b)), &chunk_b).unwrap();
 
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
@@ -1058,9 +1009,7 @@ mod tests {
             ],
         );
 
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap();
+        let storage = open_view(&manifest).unwrap();
         assert_eq!(
             storage.size().unwrap(),
             (chunk_a.len() + chunk_b.len()) as u64
@@ -1109,15 +1058,11 @@ mod tests {
         std::fs::create_dir_all(&shard_a).unwrap();
         std::fs::create_dir_all(fx.dir.join("blobs/sha256")).unwrap();
         std::fs::write(
-            shard_a.join(digest_hex(&digest_a)),
+            shard_a.join(hex(&digest_a)),
             zstd::encode_all(&chunk_a[..], 3).unwrap(),
         )
         .unwrap();
-        std::fs::write(
-            fx.dir.join("blobs/sha256").join(digest_hex(&digest_b)),
-            &chunk_b,
-        )
-        .unwrap();
+        std::fs::write(fx.dir.join("blobs/sha256").join(hex(&digest_b)), &chunk_b).unwrap();
 
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
@@ -1135,9 +1080,7 @@ mod tests {
                 ),
             ],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap();
+        let storage = open_view(&manifest).unwrap();
         let mut whole = chunk_a.clone();
         whole.extend_from_slice(&chunk_b);
         let mut out = vec![0u8; whole.len()];
@@ -1154,7 +1097,7 @@ mod tests {
         let chunk: Vec<u8> = (0..1200u32).map(|i| (i % 241) as u8).collect();
         let mut digest = fake_digest(5);
         digest[0] = 0xab;
-        let hex = digest_hex(&digest);
+        let hex = hex(&digest);
         let pool = fx.dir.join("blobs/sha256");
         std::fs::create_dir_all(&pool).unwrap();
         std::fs::write(pool.join(&hex), &chunk).unwrap();
@@ -1166,32 +1109,119 @@ mod tests {
             &fx.dir,
             &[(0, chunk.len() as u32, CODEC_RAW, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap();
-        let (unsharded, shard) = (pool.join(&hex), pool.join(&hex[..2]));
-        let moved = shard.join(&hex);
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let log = std::rc::Rc::clone(&seen);
-        AFTER_MISS.with(|h| {
-            *h.borrow_mut() = Some(Box::new(move |missed: &Path| {
-                if log.borrow().is_empty() {
-                    std::fs::create_dir(&shard).unwrap();
-                    std::fs::rename(&unsharded, &moved).unwrap();
+        // The chunk is moved, or its whole codec directory exchanged for a sharded one, as
+        // `migrate-layout` does.
+        for exchanged in [false, true] {
+            let blobs = Dir::open(&fx.dir.join("blobs")).unwrap();
+            let name = hex.clone();
+            let hooks = vk_fs::Hooks::new();
+            hooks.once(vk_ro_img::hook::MISSED, move || {
+                let from = blobs.at("sha256").join(&name);
+                let to = Path::new("ab").join(&name);
+                if !exchanged {
+                    blobs.dir_or_create("sha256/ab".as_ref(), 0o777)?;
+                    return from.rename(&blobs.at("sha256").join(to));
                 }
-                log.borrow_mut().push(missed.to_path_buf());
-            }));
-        });
-        let mut out = vec![0u8; chunk.len()];
-        let read = storage.read_range(0, &mut out);
-        AFTER_MISS.with(|h| *h.borrow_mut() = None);
-        read.unwrap();
-        assert_eq!(out, chunk);
-        assert_eq!(
-            *seen.borrow(),
-            [pool.join("ab").join(&hex), pool.join(&hex)],
-            "missed in the shard, then at the unsharded name"
+                blobs.dir_or_create("sharded/ab".as_ref(), 0o777)?;
+                from.rename(&blobs.at("sharded").join(to))?;
+                blobs.at("sharded").exchange(&blobs.at("sha256"))
+            });
+            let mut dirs = ChunkDirs::default();
+            let dir = Dir::open(&fx.dir).unwrap().with_hooks(hooks);
+            dirs.insert(&manifest, Arc::new(dir));
+            let storage = LazyChunkStorage::open_view(manifest.clone(), &dirs).unwrap();
+            let mut out = vec![0u8; chunk.len()];
+            storage.read_range(0, &mut out).unwrap();
+            assert_eq!(out, chunk);
+            assert!(!pool.join(&hex).exists());
+            // Unsharded again for the next pass.
+            std::fs::rename(pool.join("ab").join(&hex), pool.join(&hex)).unwrap();
+            std::fs::remove_dir(pool.join("ab")).unwrap();
+        }
+    }
+
+    /// The chunk at its unsharded name is not read in place of one behind a symlink.
+    #[test]
+    fn a_shard_that_is_a_symlink_is_no_miss() {
+        let fx = Fixture::new("shard-linked");
+        let mut digest = fake_digest(6);
+        digest[0] = 0xab;
+        let (pool, outside) = (fx.dir.join("blobs/sha256"), fx.dir.join("outside"));
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(pool.join(hex(&digest)), [7u8; 100]).unwrap();
+        std::fs::write(outside.join(hex(&digest)), [8u8; 100]).unwrap();
+        std::os::unix::fs::symlink(&outside, pool.join("ab")).unwrap();
+        let manifest = fx.dir.join("test.vk_ro_img");
+        write_manifest(
+            &manifest,
+            100,
+            LAYOUT_STORE_ROOT,
+            &fx.dir,
+            &[(0, 100, CODEC_RAW, digest)],
         );
+        let storage = open_view(&manifest).unwrap();
+        let err = storage.read_range(0, &mut [0u8; 100]).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+    }
+
+    /// The digest of a chunk is not checked, so a directory put in place of the cache, holding
+    /// other bytes of the same length under the same names, must not be read: by a view opened
+    /// before, nor by one opened after with the directory it was made over handed over.
+    #[test]
+    fn chunks_come_from_the_directory_attached_to() {
+        let fx = Fixture::new("cache-replaced");
+        let (cache, away) = (fx.dir.join("cache"), fx.dir.join("away"));
+        let digests = [fake_digest(1), fake_digest(2)];
+        let fill = |bytes: [u8; 2]| {
+            std::fs::create_dir(&cache).unwrap();
+            for (digest, byte) in digests.iter().zip(bytes) {
+                std::fs::write(cache.join(hex(digest)), [byte; 100]).unwrap();
+            }
+        };
+        fill([1, 2]);
+        let manifest = fx.dir.join("test.vk_ro_img");
+        write_manifest(
+            &manifest,
+            200,
+            LAYOUT_FLAT,
+            &cache,
+            &[
+                (0, 100, CODEC_RAW, digests[0]),
+                (100, 100, CODEC_RAW, digests[1]),
+            ],
+        );
+        let mut dirs = ChunkDirs::default();
+        dirs.insert(&manifest, Arc::new(Dir::open(&cache).unwrap()));
+        let opened = open_view(&manifest).unwrap();
+        let mut out = [0u8; 100];
+        opened.read_range(0, &mut out).unwrap();
+        assert_eq!(out, [1; 100]);
+
+        std::fs::rename(&cache, &away).unwrap();
+        fill([8, 9]);
+        // Not loaded yet.
+        opened.read_range(100, &mut out).unwrap();
+        assert_eq!(out, [2; 100]);
+        let handed_over = LazyChunkStorage::open_view(manifest.clone(), &dirs).unwrap();
+        handed_over.read_range(100, &mut out).unwrap();
+        assert_eq!(out, [2; 100]);
+        // By path, it is the directory there now.
+        open_view(&manifest)
+            .unwrap()
+            .read_range(100, &mut out)
+            .unwrap();
+        assert_eq!(out, [9; 100]);
+    }
+
+    #[test]
+    fn a_view_over_a_missing_cache_is_refused_when_opened() {
+        let fx = Fixture::new("cache-gone");
+        let manifest = fx.dir.join("test.vk_ro_img");
+        write_manifest(&manifest, 0, LAYOUT_FLAT, &fx.dir.join("none"), &[]);
+        let err = open_view(&manifest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("chunk cache"), "{err}");
     }
 
     /// A look that fails other than by finding nothing fails the read: the chunk at its
@@ -1204,7 +1234,7 @@ mod tests {
         digest[0] = 0xab;
         let pool = fx.dir.join("blobs/sha256");
         std::fs::create_dir_all(&pool).unwrap();
-        std::fs::write(pool.join(digest_hex(&digest)), &chunk).unwrap();
+        std::fs::write(pool.join(hex(&digest)), &chunk).unwrap();
         std::fs::write(pool.join("ab"), b"not a directory").unwrap();
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
@@ -1214,9 +1244,7 @@ mod tests {
             &fx.dir,
             &[(0, chunk.len() as u32, CODEC_RAW, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap();
+        let storage = open_view(&manifest).unwrap();
         let mut out = vec![0u8; chunk.len()];
         let err = storage.read_range(0, &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
@@ -1233,8 +1261,8 @@ mod tests {
         let chunk_c = vec![0xCCu8; 100];
         let digest_a = fake_digest(1);
         let digest_c = fake_digest(2);
-        std::fs::write(fx.dir.join(digest_hex(&digest_a)), &chunk_a).unwrap();
-        std::fs::write(fx.dir.join(digest_hex(&digest_c)), &chunk_c).unwrap();
+        std::fs::write(fx.dir.join(hex(&digest_a)), &chunk_a).unwrap();
+        std::fs::write(fx.dir.join(hex(&digest_c)), &chunk_c).unwrap();
 
         let manifest = fx.dir.join("test.vk_ro_img");
         // [0,100) = chunk_a, [100,150) = gap, [150,250) = chunk_c, [250,300) = trailing gap.
@@ -1248,9 +1276,7 @@ mod tests {
                 (150, 100, CODEC_RAW, digest_c),
             ],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap();
+        let storage = open_view(&manifest).unwrap();
 
         let mut want = vec![0u8; 300];
         want[0..100].copy_from_slice(&chunk_a);
@@ -1307,11 +1333,11 @@ mod tests {
         let chunk_b: Vec<u8> = (0..3000u32).map(|i| ((i * 7) % 253) as u8 | 1).collect();
         let (digest_a, digest_b) = (fake_digest(1), fake_digest(2));
         std::fs::write(
-            fx.dir.join(digest_hex(&digest_a)),
+            fx.dir.join(hex(&digest_a)),
             zstd::encode_all(&chunk_a[..], 3).unwrap(),
         )
         .unwrap();
-        std::fs::write(fx.dir.join(digest_hex(&digest_b)), &chunk_b).unwrap();
+        std::fs::write(fx.dir.join(hex(&digest_b)), &chunk_b).unwrap();
         // [0,5000) = a, [5000,6000) = gap, [6000,9000) = b, [9000,10000) = trailing gap.
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
@@ -1324,8 +1350,7 @@ mod tests {
                 (6000, 3000, CODEC_RAW, digest_b),
             ],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let storage = open_view(&manifest).unwrap();
         let mut want = vec![0u8; 12_000];
         want[..5000].copy_from_slice(&chunk_a);
         want[6000..9000].copy_from_slice(&chunk_b);
@@ -1361,7 +1386,7 @@ mod tests {
         let fx = Fixture::new("readv-kept");
         let chunk = vec![0xABu8; 1 << 20];
         let digest = fake_digest(1);
-        std::fs::write(fx.dir.join(digest_hex(&digest)), &chunk).unwrap();
+        std::fs::write(fx.dir.join(hex(&digest)), &chunk).unwrap();
         // [0, 1 MiB) = chunk, then a gap to 4 MiB.
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
@@ -1371,8 +1396,7 @@ mod tests {
             &fx.dir,
             &[(0, 1 << 20, CODEC_RAW, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let storage = open_view(&manifest).unwrap();
 
         // A fresh thread, so the buffer starts out empty whatever ran before on this one.
         std::thread::scope(|s| {
@@ -1423,8 +1447,8 @@ mod tests {
         let fx = Fixture::new("readv-error");
         let chunk_a = vec![0x11u8; 4096];
         let (digest_a, digest_b) = (fake_digest(1), fake_digest(2));
-        std::fs::write(fx.dir.join(digest_hex(&digest_a)), &chunk_a).unwrap();
-        std::fs::write(fx.dir.join(digest_hex(&digest_b)), b"not a zstd frame").unwrap();
+        std::fs::write(fx.dir.join(hex(&digest_a)), &chunk_a).unwrap();
+        std::fs::write(fx.dir.join(hex(&digest_b)), b"not a zstd frame").unwrap();
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
             &manifest,
@@ -1436,8 +1460,7 @@ mod tests {
                 (4096, 4096, CODEC_ZSTD, digest_b),
             ],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let storage = open_view(&manifest).unwrap();
 
         for (offset, sizes) in [(0u64, &[100usize, 5000, 3092][..]), (4100, &[1, 4091][..])] {
             let (result, got) = readv_into(&storage, offset, sizes);
@@ -1466,9 +1489,7 @@ mod tests {
                 (50, 100, CODEC_RAW, fake_digest(2)),
             ],
         );
-        let err =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap_err();
+        let err = open_view(&manifest).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -1479,7 +1500,7 @@ mod tests {
         let fx = Fixture::new("cache");
         let chunk: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
         let digest = fake_digest(9);
-        let path = fx.dir.join(digest_hex(&digest));
+        let path = fx.dir.join(hex(&digest));
         std::fs::write(&path, &chunk).unwrap();
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
@@ -1489,9 +1510,7 @@ mod tests {
             &fx.dir,
             &[(0, chunk.len() as u32, CODEC_RAW, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap();
+        let storage = open_view(&manifest).unwrap();
         let mut out = vec![0u8; chunk.len()];
         storage.read_range(0, &mut out).unwrap();
         assert_eq!(out, chunk);
@@ -1511,7 +1530,7 @@ mod tests {
         let fx = Fixture::new("invalidate");
         let chunk: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
         let digest = fake_digest(9);
-        let path = fx.dir.join(digest_hex(&digest));
+        let path = fx.dir.join(hex(&digest));
         std::fs::write(&path, &chunk).unwrap();
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
@@ -1521,9 +1540,7 @@ mod tests {
             &fx.dir,
             &[(0, chunk.len() as u32, CODEC_RAW, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap();
+        let storage = open_view(&manifest).unwrap();
         let mut out = vec![0u8; chunk.len()];
         storage.read_range(0, &mut out).unwrap();
         assert_eq!(out, chunk);
@@ -1549,11 +1566,7 @@ mod tests {
         buf.push(LAYOUT_FLAT);
         buf.extend_from_slice(&u32::MAX.to_le_bytes());
         std::fs::write(&bad_cache_dir_len, &buf).unwrap();
-        let err = LazyChunkStorage::parse(
-            std::fs::File::open(&bad_cache_dir_len).unwrap(),
-            bad_cache_dir_len,
-        )
-        .unwrap_err();
+        let err = open_view(&bad_cache_dir_len).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         let bad_chunk_count = fx.dir.join("bad_chunk_count.vk_ro_img");
@@ -1564,11 +1577,7 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf.extend_from_slice(&u64::MAX.to_le_bytes());
         std::fs::write(&bad_chunk_count, &buf).unwrap();
-        let err = LazyChunkStorage::parse(
-            std::fs::File::open(&bad_chunk_count).unwrap(),
-            bad_chunk_count,
-        )
-        .unwrap_err();
+        let err = open_view(&bad_chunk_count).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -1579,8 +1588,7 @@ mod tests {
         let fx = Fixture::new("truncated");
         let manifest = fx.dir.join("test.vk_ro_img");
         std::fs::write(&manifest, &MAGIC[..4]).unwrap();
-        let err =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap_err();
+        let err = open_view(&manifest).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -1590,7 +1598,7 @@ mod tests {
     fn rejects_corrupt_zstd_chunk() {
         let fx = Fixture::new("corrupt-zstd");
         let digest = fake_digest(1);
-        std::fs::write(fx.dir.join(digest_hex(&digest)), b"not a zstd frame").unwrap();
+        std::fs::write(fx.dir.join(hex(&digest)), b"not a zstd frame").unwrap();
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
             &manifest,
@@ -1599,8 +1607,7 @@ mod tests {
             &fx.dir,
             &[(0, 100, CODEC_ZSTD, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let storage = open_view(&manifest).unwrap();
         let mut out = vec![0u8; 100];
         let err = storage.read_range(0, &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -1616,8 +1623,7 @@ mod tests {
             ((8, 0, CODEC_RAW, fake_digest(1)), "empty chunk at offset 8"),
         ] {
             write_manifest(&manifest, 100, LAYOUT_FLAT, &fx.dir, &[chunk]);
-            let file = std::fs::File::open(&manifest).unwrap();
-            let err = LazyChunkStorage::parse(file, manifest.clone()).unwrap_err();
+            let err = open_view(&manifest).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains(want), "{err}");
         }
@@ -1631,7 +1637,7 @@ mod tests {
         let chunk: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
         let digest = fake_digest(1);
         let compressed = zstd::encode_all(&chunk[..], 3).unwrap();
-        std::fs::write(fx.dir.join(digest_hex(&digest)), &compressed).unwrap();
+        std::fs::write(fx.dir.join(hex(&digest)), &compressed).unwrap();
         let manifest = fx.dir.join("test.vk_ro_img");
         // Manifest claims 200 bytes; the blob actually decompresses to 100.
         write_manifest(
@@ -1641,9 +1647,7 @@ mod tests {
             &fx.dir,
             &[(0, 200, CODEC_ZSTD, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
-                .unwrap();
+        let storage = open_view(&manifest).unwrap();
         let mut out = vec![0u8; 200];
         let err = storage.read_range(0, &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -1656,8 +1660,7 @@ mod tests {
             &fx.dir,
             &[(0, 50, CODEC_ZSTD, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let storage = open_view(&manifest).unwrap();
         let mut out = vec![0u8; 50];
         let err = storage.read_range(0, &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -1678,7 +1681,7 @@ mod tests {
                 CODEC_ZSTD => zstd::encode_all(&data[..], 3).unwrap(),
                 _ => data.clone(),
             };
-            std::fs::write(fx.dir.join(digest_hex(&digest)), blob).unwrap();
+            std::fs::write(fx.dir.join(hex(&digest)), blob).unwrap();
             manifest_entries.push((whole.len() as u64, data.len() as u32, *codec, digest));
             whole.extend_from_slice(data);
         }
@@ -1690,8 +1693,7 @@ mod tests {
             &fx.dir,
             &manifest_entries,
         );
-        let mut storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let mut storage = open_view(&manifest).unwrap();
         let pool: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
         storage.decoded = DecodedChunks::with_buffers(NonZeroUsize::new(entries).unwrap(), pool);
         (storage, pool, whole)
@@ -1750,7 +1752,7 @@ mod tests {
 
         // A chunk that decodes short returns its buffer.
         std::fs::write(
-            fx.dir.join(digest_hex(&fake_digest(2))),
+            fx.dir.join(hex(&fake_digest(2))),
             zstd::encode_all(&[1u8; 100][..], 3).unwrap(),
         )
         .unwrap();
@@ -1814,7 +1816,7 @@ mod tests {
         let both = [a.clone(), b.clone()].concat();
         let check = |name: &str, blob: Vec<u8>, codec: u8, ok: bool| {
             let digest = fake_digest(1);
-            std::fs::write(fx.dir.join(digest_hex(&digest)), blob).unwrap();
+            std::fs::write(fx.dir.join(hex(&digest)), blob).unwrap();
             let manifest = fx.dir.join(format!("{name}.vk_ro_img"));
             let len = both.len() as u32;
             write_manifest(
@@ -1824,8 +1826,7 @@ mod tests {
                 &fx.dir,
                 &[(0, len, codec, digest)],
             );
-            let storage =
-                LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+            let storage = open_view(&manifest).unwrap();
             let mut out = vec![0u8; both.len()];
             match storage.read_range(0, &mut out) {
                 Ok(()) => {
@@ -1893,7 +1894,7 @@ mod tests {
         }
     }
 
-    /// An empty zstd blob is an incomplete frame.
+    /// An empty zstd blob is an incomplete frame, even for a chunk declared empty.
     #[test]
     fn an_empty_zstd_blob_is_refused() {
         let mut buf = Vec::new();
@@ -1905,7 +1906,7 @@ mod tests {
 
         let fx = Fixture::new("empty");
         let digest = fake_digest(1);
-        std::fs::write(fx.dir.join(digest_hex(&digest)), b"").unwrap();
+        std::fs::write(fx.dir.join(hex(&digest)), b"").unwrap();
         let manifest = fx.dir.join("test.vk_ro_img");
         write_manifest(
             &manifest,
@@ -1914,8 +1915,7 @@ mod tests {
             &fx.dir,
             &[(0, 1, CODEC_ZSTD, digest)],
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let storage = open_view(&manifest).unwrap();
         let e = storage.decode_chunk(0).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
@@ -1928,7 +1928,7 @@ mod tests {
         let data = vec![0u8; MAX_CHUNK + 4096];
         let digest = fake_digest(1);
         std::fs::write(
-            fx.dir.join(digest_hex(&digest)),
+            fx.dir.join(hex(&digest)),
             zstd::encode_all(&data[..], 1).unwrap(),
         )
         .unwrap();
@@ -1942,8 +1942,7 @@ mod tests {
                 &fx.dir,
                 &[(0, len, CODEC_ZSTD, digest)],
             );
-            let storage =
-                LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+            let storage = open_view(&manifest).unwrap();
             match storage.decode_chunk(0) {
                 Ok(chunk) => {
                     assert!(ok, "declared {declared}: accepted");
@@ -2190,7 +2189,7 @@ mod tests {
                 .collect();
             let digest = fake_digest(n + 1);
             std::fs::write(
-                fx.dir.join(digest_hex(&digest)),
+                fx.dir.join(hex(&digest)),
                 zstd::encode_all(&chunk[..], 3).unwrap(),
             )
             .unwrap();
@@ -2205,8 +2204,7 @@ mod tests {
             &fx.dir,
             &entries,
         );
-        let storage =
-            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest).unwrap();
+        let storage = open_view(&manifest).unwrap();
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {

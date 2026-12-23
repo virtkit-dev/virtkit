@@ -1642,6 +1642,7 @@ pub struct BlockDevice {
     direct_io: bool,
     sync_mode: SyncMode,
     dirty_control_socket: Option<String>,
+    chunk_dirs: devices::virtio::ChunkDirs,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
@@ -1660,6 +1661,7 @@ impl BlockDevice {
             direct_io: false,
             sync_mode: SyncMode::default(),
             dirty_control_socket: None,
+            chunk_dirs: Default::default(),
         })
     }
 
@@ -1691,6 +1693,12 @@ impl BlockDevice {
     pub fn set_dirty_control_socket(&mut self, path: &str) {
         self.dirty_control_socket = Some(path.to_string());
     }
+
+    /// Read the chunks of a `.vk_ro_img` in the disk's chain from the directory `dirs` holds
+    /// for it, rather than from the path its manifest gives.
+    pub fn set_chunk_dirs(&mut self, dirs: devices::virtio::ChunkDirs) {
+        self.chunk_dirs = dirs;
+    }
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
@@ -1710,6 +1718,7 @@ impl<'a> AttachDevice<'a> for BlockDevice {
             self.direct_io,
             self.sync_mode,
             self.dirty_control_socket,
+            self.chunk_dirs,
         )
         .map_err(|e| VmmError::Internal(format!("block: {e}")))?;
         // The paravirtual BIOS serves the disk too, on x86_64 Linux.

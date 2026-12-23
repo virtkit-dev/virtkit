@@ -13,7 +13,7 @@ tee = []
 amd-sev = ["blk", "tee"]
 tdx = ["blk", "tee"]
 net = []
-blk = []
+blk = ["dep:vk-ro-img"]
 gpu = ["rutabaga_gfx", "thiserror", "zerocopy", "krun_display"]
 input = ["zerocopy", "krun_input"]
 virgl_resource_map2 = []
@@ -61,12 +61,15 @@ zstd-codec = "0.10.1"
 zstd-codec-cpu = "0.10.1"
 maybe-async = { version = "0.2", features = ["is_sync"] }
 # virtkit's TPM 2.0 engine, a crate of virtkit's workspace (local patch, see VENDOR.md).
+vk-ro-img = { path = "../../../../vk-ro-img", optional = true }
 vk-tpm = { path = "../../../../vk-tpm", optional = true }
 # virtkit's UEFI variable service, a crate of virtkit's workspace (local patch, see VENDOR.md).
 vk-uefi-vars = { path = "../../../../vk-uefi-vars", optional = true }
 zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
+vk-fs = { path = "../../../../vk-fs", features = ["test-util"] }
+vk-ro-img = { path = "../../../../vk-ro-img", features = ["test-util"] }
 # The reference zstd encoder writes the chunks the block device tests read.
 zstd = "0.14"
 

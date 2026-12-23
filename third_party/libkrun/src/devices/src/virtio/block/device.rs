@@ -50,6 +50,7 @@ use super::{
     super::{ActivateResult, DeviceQueue, DeviceState, QueueConfig, TYPE_BLOCK, VirtioDevice},
     Error, NUM_QUEUES, QUEUE_CONFIG, SECTOR_SHIFT, SECTOR_SIZE,
 };
+use vk_ro_img::ChunkDirs;
 
 use crate::virtio::{
     ActivateError, InterruptTransport, VmmExitObserver,
@@ -883,9 +884,14 @@ type SharedImage = Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>;
 /// rather than resolving the top image's backing file by hand covers a manifest at any depth
 /// of the chain — a stage forked from a restored one is a qcow2 over a qcow2 over the
 /// manifest.
-fn open_qcow2_chain(metadata: Box<dyn DynStorage>, writable: bool) -> io::Result<BoxedQcow2> {
+/// `dirs` holds the chunk directories of the manifests in it that were handed over.
+fn open_qcow2_chain(
+    metadata: Box<dyn DynStorage>,
+    writable: bool,
+    dirs: ChunkDirs,
+) -> io::Result<BoxedQcow2> {
     let mut qcow2 = BoxedQcow2::open_image(metadata, writable)?;
-    qcow2.open_implicit_dependencies_gated(LazyAwareOpenGate)?;
+    qcow2.open_implicit_dependencies_gated(LazyAwareOpenGate { dirs })?;
     Ok(qcow2)
 }
 
@@ -925,7 +931,8 @@ pub struct Block {
 impl Block {
     /// Create a new virtio block device that operates on the given file.
     ///
-    /// The given file must be seekable and sizable.
+    /// The given file must be seekable and sizable. A `.vk_ro_img` in its chain reads its
+    /// chunks from the directory `chunk_dirs` holds for it, if any.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: String,
@@ -937,6 +944,7 @@ impl Block {
         direct_io: bool,
         sync_mode: SyncMode,
         dirty_control_socket: Option<String>,
+        chunk_dirs: ChunkDirs,
     ) -> io::Result<Block> {
         // A chunk view has no writable form: open it read-only and say so to the guest,
         // rather than offer a disk whose every write fails.
@@ -969,7 +977,7 @@ impl Block {
 
         let file_opts = StorageOpenOptions::new()
             .write(!is_disk_read_only)
-            .filename(disk_image_path)
+            .filename(&disk_image_path)
             .direct(direct_io);
 
         #[cfg(target_os = "macos")]
@@ -979,7 +987,7 @@ impl Block {
             DiskFormat::Qcow2 => {
                 let file = ImagoFile::open(file_opts)?;
                 let discard_alignment = file.discard_align();
-                let qcow2 = open_qcow2_chain(Box::new(file), !is_disk_read_only)?;
+                let qcow2 = open_qcow2_chain(Box::new(file), !is_disk_read_only, chunk_dirs)?;
                 (FormatAccess::new(qcow2), discard_alignment)
             }
             DiskFormat::Raw => {
@@ -995,7 +1003,7 @@ impl Block {
                 let vmdk = Vmdk::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::builder(
                     Box::new(file),
                 )
-                .open(LazyAwareOpenGate)?;
+                .open(LazyAwareOpenGate { dirs: chunk_dirs })?;
                 (FormatAccess::new(vmdk), discard_alignment)
             }
             DiskFormat::VkLazyChunks => {
@@ -1003,7 +1011,7 @@ impl Block {
                 // read-only regardless), so discard/write-zeroes granularity is moot; the
                 // storage's own default (1) is fine, and there is no real host file to probe an
                 // alignment from anyway.
-                let lazy = LazyChunkStorage::open(file_opts)?;
+                let lazy = LazyChunkStorage::open_view(disk_image_path.into(), &chunk_dirs)?;
                 let raw = Raw::<Box<dyn DynStorage>>::open_image(Box::new(lazy), false)?;
                 (FormatAccess::new(raw), 1usize)
             }
@@ -1512,7 +1520,7 @@ mod tests {
         }
         builder.create().unwrap();
         let image = Arc::new(RwLock::new(FormatAccess::new(
-            open_qcow2_chain(Box::new(open_file()), true).unwrap(),
+            open_qcow2_chain(Box::new(open_file()), true, ChunkDirs::default()).unwrap(),
         )));
         (dir, image)
     }
@@ -1726,12 +1734,17 @@ mod tests {
     /// does. `writable` is passed straight through so a read-only chain can be asserted to need
     /// no write access, which is what production does for a `COPY --from` source.
     fn read_chain(image: &std::path::Path, len: usize, writable: bool) -> Vec<u8> {
+        let file =
+            ImagoFile::open(StorageOpenOptions::new().write(writable).filename(image)).unwrap();
+        let chain = open_qcow2_chain(Box::new(file), writable, ChunkDirs::default()).unwrap();
+        read_image(&FormatAccess::new(chain), len)
+    }
+
+    /// Read `len` bytes at offset 0 of `fa`.
+    fn read_image(fa: &FormatAccess<Box<dyn DynStorage>>, len: usize) -> Vec<u8> {
         use imago::io_buffers::IoVectorMut;
         use std::io::IoSliceMut;
 
-        let file =
-            ImagoFile::open(StorageOpenOptions::new().write(writable).filename(image)).unwrap();
-        let fa = FormatAccess::new(open_qcow2_chain(Box::new(file), writable).unwrap());
         let mut got = vec![0u8; len];
         fa.readv(IoVectorMut::from(vec![IoSliceMut::new(&mut got)]), 0)
             .unwrap();
@@ -1802,6 +1815,63 @@ mod tests {
         }
     }
 
+    /// Disks on views of two cache directories, each directory since replaced by one
+    /// holding other bytes of the same length under the same names: with the directories the
+    /// views were made over handed over, each device reads its own, at any depth.
+    #[test]
+    fn a_chain_reads_the_chunk_directories_handed_over() {
+        use super::super::lazy_chunk_storage::test_support::{
+            CODEC_RAW, Fixture, LAYOUT_STORE_ROOT, blob_name, fake_digest, write_manifest,
+        };
+
+        const CHUNK: usize = 64 * 1024;
+        let fx = Fixture::new("handed-over");
+        let digest = fake_digest(1);
+        let fill = |cache: &std::path::Path, byte: u8| {
+            let pool = cache.join("blobs/sha256");
+            std::fs::create_dir_all(&pool).unwrap();
+            std::fs::write(pool.join(blob_name(&digest)), vec![byte; CHUNK]).unwrap();
+        };
+        let mut dirs = ChunkDirs::default();
+        let mut images = Vec::new();
+        for byte in [1u8, 2] {
+            let cache = fx.dir.join(format!("cache-{byte}"));
+            fill(&cache, byte);
+            let view = fx.dir.join(format!("view-{byte}.vk_ro_img"));
+            let chunk = (0, CHUNK as u32, CODEC_RAW, digest);
+            write_manifest(&view, CHUNK as u64, LAYOUT_STORE_ROOT, &cache, &[chunk]);
+            dirs.insert(&view, Arc::new(vk_fs::Dir::open(&cache).unwrap()));
+            let lower = fx.dir.join(format!("lower-{byte}.qcow2"));
+            let upper = fx.dir.join(format!("upper-{byte}.qcow2"));
+            make_overlay(&lower, CHUNK as u64, &view, "raw");
+            make_overlay(&upper, CHUNK as u64, &lower, "qcow2");
+            std::fs::rename(&cache, fx.dir.join(format!("away-{byte}"))).unwrap();
+            fill(&cache, 9);
+            images.push((upper, DiskFormat::Qcow2, byte));
+            images.push((view, DiskFormat::VkLazyChunks, byte));
+        }
+        for (image, format, byte) in &images {
+            let read = |dirs: &ChunkDirs| {
+                let block = Block::new(
+                    "handed-over".into(),
+                    None,
+                    CacheType::Writeback,
+                    image.to_str().unwrap().into(),
+                    *format,
+                    true,
+                    false,
+                    SyncMode::None,
+                    None,
+                    dirs.clone(),
+                )
+                .unwrap();
+                read_image(&block.disk_image.read().unwrap(), CHUNK)
+            };
+            assert!(read(&dirs) == vec![*byte; CHUNK]);
+            assert!(read(&ChunkDirs::default()) == vec![9; CHUNK]);
+        }
+    }
+
     /// A cluster the guest writes into an overlay must win over the manifest underneath it —
     /// the gate must not shadow the qcow2 layer it sits below. Written over a chunk and over
     /// the manifest's zero gap, since those take different paths through the reader.
@@ -1837,7 +1907,9 @@ mod tests {
         {
             let file =
                 ImagoFile::open(StorageOpenOptions::new().write(true).filename(&overlay)).unwrap();
-            let fa = FormatAccess::new(open_qcow2_chain(Box::new(file), true).unwrap());
+            let fa = FormatAccess::new(
+                open_qcow2_chain(Box::new(file), true, ChunkDirs::default()).unwrap(),
+            );
             // Over the chunk, then over the gap.
             fa.writev(IoVector::from(vec![IoSlice::new(&written)]), 0)
                 .unwrap();
@@ -2297,6 +2369,7 @@ mod tests {
             false,
             SyncMode::Full,
             Some(socket.to_str().unwrap().into()),
+            ChunkDirs::default(),
         )
         .unwrap();
         let (image, probe) = probe_image(&s.path);
@@ -2388,6 +2461,7 @@ mod tests {
             false,
             SyncMode::Full,
             Some(dir.0.join("unprobed.sock").to_str().unwrap().into()),
+            ChunkDirs::default(),
         )
         .unwrap();
         let (image, probe) = probe_image(&s.path);
@@ -2538,6 +2612,7 @@ mod tests {
             false,
             SyncMode::Full,
             None,
+            ChunkDirs::default(),
         )
         .unwrap();
         let disk = block.bios_disk(Arc::new(AtomicBool::new(false))).unwrap();
@@ -2572,6 +2647,7 @@ mod tests {
             false,
             SyncMode::Full,
             Some(dir.0.join("dirty.sock").to_str().unwrap().into()),
+            ChunkDirs::default(),
         )
         .unwrap();
         let image = block.disk_image.clone();
