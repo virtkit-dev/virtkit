@@ -2733,41 +2733,47 @@ pub(crate) mod tests {
         "009583f8f2942ed0e0f340f388926eefad08d349d602170ef73ace764e53675e",
     );
 
-    /// Run the previous release's `vk-registry gc --root` on a store this release wrote.
-    /// After 60 simulated idle days it must preserve the publication graph. After this
-    /// release compacts expired history it must collect objects only that history reached.
-    /// Fetch the binary with `gh release download v<version> -p vk-registry`. Set
-    /// `VK_REGISTRY_PREVIOUS` to its path or put it at
-    /// `target/previous-release/vk-registry-<version>`. The test checks its SHA-256.
-    #[test]
-    #[ignore = "needs the previous release's vk-registry binary"]
-    fn the_previous_release_gc_keeps_every_reachable_object() {
-        let (release, published) = PREVIOUS_RELEASE;
-        let previous = std::env::var_os("VK_REGISTRY_PREVIOUS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join(format!("../target/previous-release/vk-registry-{release}"))
-            });
-        let binary =
-            std::fs::read(&previous).unwrap_or_else(|e| panic!("{}: {e}", previous.display()));
+    /// The path of the `vk-registry` binary of `release`. Panics if the sha256 of the binary is not
+    /// `published`, which the GitHub release page gives, or if the binary reports another version.
+    /// The environment variable `var` can give the path. The default path is
+    /// `target/previous-release/vk-registry-<release>`. To fetch the binary, run
+    /// `gh release download v<release> -p vk-registry`.
+    fn released_binary(release: &str, published: &str, var: &str) -> PathBuf {
+        let binary = std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../target/previous-release/vk-registry-{release}"))
+        });
+        let bytes = std::fs::read(&binary).unwrap_or_else(|e| panic!("{}: {e}", binary.display()));
         assert_eq!(
-            crate::sha256_hex_raw(&binary),
+            crate::sha256_hex_raw(&bytes),
             published,
             "{} is not the published vk-registry {release}",
-            previous.display()
+            binary.display()
         );
-        let version = std::process::Command::new(&previous)
+        let version = std::process::Command::new(&binary)
             .arg("--version")
             .output()
             .unwrap();
         assert!(
             version.status.success(),
             "{}: --version failed",
-            previous.display()
+            binary.display()
         );
         let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
         assert_eq!(version, format!("vk-registry {release}"));
+        binary
+    }
+
+    /// Run the previous release's `vk-registry gc --root` on a store this release wrote.
+    /// After 60 simulated idle days it must preserve the publication graph. After this
+    /// release compacts expired history it must collect objects only that history reached.
+    /// `VK_REGISTRY_PREVIOUS` can give the path of the binary ([`released_binary`]).
+    #[test]
+    #[ignore = "needs the previous release's vk-registry binary"]
+    fn the_previous_release_gc_keeps_every_reachable_object() {
+        let (release, published) = PREVIOUS_RELEASE;
+        let previous = released_binary(release, published, "VK_REGISTRY_PREVIOUS");
+        let version = format!("vk-registry {release}");
         let gc = |a: &Artifacts| {
             let out = std::process::Command::new(&previous)
                 .args(["gc", "--retention-days", "7", "--grace-days", "1", "--root"])
