@@ -28,6 +28,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -66,6 +67,8 @@ struct Entry {
     /// source file (None = directory)
     src: Option<PathBuf>,
     size: u64,
+    /// Whether the owner can execute the source file. Rock Ridge uses this to select 0555.
+    executable: bool,
     /// assigned data extent (sector)
     lba: u32,
     /// directory children as indices into the arena, sorted by iso_id
@@ -100,6 +103,7 @@ pub fn write_iso(tree: &Path, out: &Path, volid: &str, boot: &BootSpec) -> Resul
         iso_id: String::new(),
         src: None,
         size: 0,
+        executable: false,
         lba: 0,
         children: Vec::new(),
         parent: 0,
@@ -415,6 +419,7 @@ fn collect(dir: &Path, parent: usize, arena: &mut Vec<Entry>) -> Result<()> {
             name,
             src: (!is_dir).then(|| path.clone()),
             size: if is_dir { 0 } else { meta.len() },
+            executable: !is_dir && meta.permissions().mode() & 0o100 != 0,
             lba: 0,
             children: Vec::new(),
             parent,
@@ -511,7 +516,11 @@ fn dir_record(arena: &[Entry], idx: usize, dot: Dot) -> Result<Vec<u8>> {
     }
     if dot != Dot::Pvd {
         susp.extend_from_slice(&[b'P', b'X', 36, 1]);
-        let mode: u32 = if e.is_dir() { 0o040755 } else { 0o100444 };
+        let mode: u32 = match (e.is_dir(), e.executable) {
+            (true, _) => 0o040755,
+            (false, true) => 0o100555,
+            (false, false) => 0o100444,
+        };
         both_u32_vec(&mut susp, mode);
         both_u32_vec(&mut susp, if e.is_dir() { 2 } else { 1 }); // nlink
         both_u32_vec(&mut susp, 0); // uid
@@ -795,6 +804,30 @@ mod tests {
         );
         assert_eq!(got["payload/disk.img.zst"], vec![7u8; 10_000]);
         assert_eq!(got["boot/grub/grub.cfg"], b"menuentry x {}\n");
+    }
+
+    #[test]
+    fn an_executable_file_stays_one() {
+        let tmp = TmpDir::new("mode");
+        let dir = &tmp.0;
+        std::fs::create_dir_all(dir.join("tree")).unwrap();
+        let file = dir.join("tree/run");
+        std::fs::write(&file, "x").unwrap();
+        let px = |mode: u32| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&file, permissions).unwrap();
+            let out = dir.join("out.iso");
+            write_iso(&dir.join("tree"), &out, "T", &Default::default()).unwrap();
+            let image = std::fs::read(&out).unwrap();
+            let has = |mode: u32| {
+                let mut field = b"PX\x24\x01".to_vec();
+                both_u32_vec(&mut field, mode);
+                image.windows(field.len()).any(|w| w == field)
+            };
+            (has(0o100555), has(0o100444))
+        };
+        assert_eq!(px(0o755), (true, false));
+        assert_eq!(px(0o644), (false, true));
     }
 
     #[test]

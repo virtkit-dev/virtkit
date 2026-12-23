@@ -110,6 +110,8 @@ All notable changes to virtkit will be documented in this file.
   runs out of memory, vk leaves the potentially incomplete step out of the cache.
 - **The guest agent takes commands over vsock only from the host.** Guests using their own
   kernel could load `vsock_loopback`, letting local users run commands as root through the agent.
+- **`vk export iso` keeps files executable.** Rock Ridge modes made every file read-only data, so
+  a guest could not run a program from the ISO.
 
 ## [0.141.2] - 2026-12-23
 
