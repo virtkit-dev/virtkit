@@ -1425,6 +1425,13 @@ impl VkRoImg {
         }
         let total_size = u64::from_le_bytes(take(8)?.try_into().unwrap());
         let layout = take(1)?[0];
+        // Reading an unknown layout as another would name chunks it does not hold.
+        if !matches!(
+            layout,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_FLAT | crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT
+        ) {
+            bail!("{}: unknown chunk layout {layout}", path.display());
+        }
         let cache_dir_len = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
         let cache_dir = PathBuf::from(
             std::str::from_utf8(take(cache_dir_len)?)
@@ -1508,7 +1515,10 @@ impl VkRoImg {
             .collect()
     }
 
-    fn chunk_path(&self, chunk: &VkRoChunk) -> PathBuf {
+    /// Where `chunk` is. Under a store root, in the shard directory named by the digest's
+    /// first two hex digits when `sharded`, else directly in its codec directory, as in a
+    /// store from before shards; a legacy cache is never sharded.
+    fn chunk_path(&self, chunk: &VkRoChunk, sharded: bool) -> PathBuf {
         use std::os::unix::ffi::OsStrExt;
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut hex = [[0u8; 2]; 32];
@@ -1521,14 +1531,41 @@ impl VkRoImg {
         } else {
             "blobs/sha256"
         };
-        let sub = (self.layout == crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT).then_some(sub);
         let mut path = PathBuf::with_capacity(
-            self.cache_dir.as_os_str().len() + "/blobs/sha256/".len() + hex.len(),
+            self.cache_dir.as_os_str().len() + "/blobs/sha256/00/".len() + hex.len(),
         );
         path.push(&self.cache_dir);
-        path.extend(sub);
+        if self.layout == crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT {
+            path.push(sub);
+            if sharded {
+                path.push(OsStr::from_bytes(&hex[..2]));
+            }
+        }
         path.push(OsStr::from_bytes(hex));
         path
+    }
+
+    /// Open `chunk`: in its shard, else at its unsharded name. Sharding a store moves a
+    /// file from the second name to the first, maybe between the two looks, so a miss at
+    /// both looks in the shard again.
+    fn open_chunk(&self, chunk: &VkRoChunk) -> (PathBuf, std::io::Result<File>) {
+        let tries: &[bool] = match self.layout {
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT => &[true, false, true],
+            _ => &[false],
+        };
+        let mut missed = None;
+        for &sharded in tries {
+            let path = self.chunk_path(chunk, sharded);
+            match File::open(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    #[cfg(test)]
+                    tests::after_miss(&path);
+                    missed = Some((path, Err(e)));
+                }
+                r => return (path, r),
+            }
+        }
+        missed.expect("at least one look")
     }
 
     /// Read chunk `idx` from the cache directory into `buf` and check its length.
@@ -1536,9 +1573,9 @@ impl VkRoImg {
     /// own buffers, which are reused when large enough.
     fn load_chunk(&self, idx: usize, buf: &mut Vec<u8>) -> Result<()> {
         let chunk = &self.chunks[idx];
-        let path = self.chunk_path(chunk);
+        let (path, file) = self.open_chunk(chunk);
         let reading = || format!("reading chunk {}", path.display());
-        let file = File::open(&path).with_context(reading)?;
+        let file = file.with_context(reading)?;
         let zstd = chunk.codec == crate::vk_ro_img::VK_RO_IMG_CODEC_ZSTD;
         // Read at most the claimed length plus one byte to reject oversized chunks without
         // buffering them whole.
@@ -1927,6 +1964,123 @@ fn wbe64(b: &mut [u8], o: usize, v: u64) {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// What [`after_miss`] runs.
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        /// What [`after_miss`] runs on this thread.
+        static AFTER_MISS: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by [`VkRoImg::open_chunk`] each time a look finds no file at `path`.
+    pub(super) fn after_miss(path: &Path) {
+        AFTER_MISS.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(path);
+            }
+        });
+    }
+
+    /// A chunk moved into its shard while a read looks for it, as sharding the store does,
+    /// after the look in the shard and before the look at its unsharded name, is found by
+    /// the look in the shard after that.
+    #[test]
+    fn a_chunk_sharded_between_two_looks_is_found() {
+        let dir = crate::testtmp::Scratch::dir(format!("vk-ro-img-moved-{}", std::process::id()));
+        let chunk: Vec<u8> = (0..1200u32).map(|i| (i % 241) as u8).collect();
+        let mut digest = fake_digest(5);
+        digest[0] = 0xab;
+        let hex = digest_hex(&digest);
+        let pool = dir.join("blobs/sha256");
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::write(pool.join(&hex), &chunk).unwrap();
+        let manifest = dir.join("moved.vk_ro_img");
+        crate::vk_ro_img::write_vk_ro_img(
+            &manifest,
+            chunk.len() as u64,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT,
+            &dir,
+            &[crate::vk_ro_img::LazyChunk {
+                offset: 0,
+                length: chunk.len() as u32,
+                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
+                digest,
+            }],
+        )
+        .unwrap();
+        let view = VkRoImg::open(&manifest).unwrap();
+        let (unsharded, shard) = (pool.join(&hex), pool.join(&hex[..2]));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&seen);
+        let moved = shard.join(&hex);
+        AFTER_MISS.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |missed: &Path| {
+                if log.borrow().is_empty() {
+                    std::fs::create_dir(&shard).unwrap();
+                    std::fs::rename(&unsharded, &moved).unwrap();
+                }
+                log.borrow_mut().push(missed.to_path_buf());
+            }));
+        });
+        let mut got = Vec::new();
+        let loaded = view.load_chunk(0, &mut got);
+        AFTER_MISS.with(|h| *h.borrow_mut() = None);
+        loaded.unwrap();
+        assert!(got == chunk);
+        assert_eq!(
+            *seen.borrow(),
+            [pool.join("ab").join(&hex), pool.join(&hex)],
+            "missed in the shard, then at the unsharded name"
+        );
+    }
+
+    /// A look that fails other than by finding nothing fails the read: the chunk at its
+    /// unsharded name is not read in its place.
+    #[test]
+    fn a_shard_that_cannot_be_read_is_no_miss() {
+        let dir = crate::testtmp::Scratch::dir(format!("vk-ro-img-notdir-{}", std::process::id()));
+        let chunk = vec![7u8; 100];
+        let mut digest = fake_digest(6);
+        digest[0] = 0xf3;
+        let pool = dir.join("blobs/sha256");
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::write(pool.join(digest_hex(&digest)), &chunk).unwrap();
+        std::fs::write(pool.join("f3"), b"not a directory").unwrap();
+        let manifest = dir.join("notdir.vk_ro_img");
+        crate::vk_ro_img::write_vk_ro_img(
+            &manifest,
+            chunk.len() as u64,
+            crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT,
+            &dir,
+            &[crate::vk_ro_img::LazyChunk {
+                offset: 0,
+                length: chunk.len() as u32,
+                codec: crate::vk_ro_img::VK_RO_IMG_CODEC_RAW,
+                digest,
+            }],
+        )
+        .unwrap();
+        let view = VkRoImg::open(&manifest).unwrap();
+        let err = view.load_chunk(0, &mut Vec::new()).unwrap_err();
+        let io = err.downcast_ref::<std::io::Error>().expect("an I/O error");
+        assert_eq!(io.kind(), std::io::ErrorKind::NotADirectory, "{err:#}");
+    }
+
+    #[test]
+    fn a_view_naming_an_unknown_layout_is_refused() {
+        let dir = crate::testtmp::Scratch::dir(format!("vk-ro-img-layout-{}", std::process::id()));
+        let manifest = dir.join("odd.vk_ro_img");
+        crate::vk_ro_img::write_vk_ro_img(&manifest, 0, 2, &dir, &[]).unwrap();
+        let Err(err) = VkRoImg::open(&manifest) else {
+            panic!("a view naming layout 2 opened");
+        };
+        assert!(
+            format!("{err:#}").contains("unknown chunk layout 2"),
+            "{err:#}"
+        );
+    }
 
     fn have(tool: &str) -> bool {
         Command::new(tool)
@@ -2626,8 +2780,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A digest of its own for each `n`, in a shard of its own: some with letters in its name.
     fn fake_digest(n: u8) -> [u8; 32] {
         let mut d = [0u8; 32];
+        d[0] = n.wrapping_mul(0x9d);
         d[31] = n;
         d
     }
@@ -3065,8 +3221,17 @@ mod tests {
                 crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT => dir.join("blobs/sha256"),
                 _ => dir.to_path_buf(),
             };
+            let hex = digest_hex(&digest);
+            // Under a store root, every other chunk in its shard and the rest directly in
+            // its codec directory, as in a store from before shards: both are read.
+            let blob_dir = match layout {
+                crate::vk_ro_img::VK_RO_IMG_LAYOUT_STORE_ROOT if n % 2 == 0 => {
+                    blob_dir.join(&hex[..2])
+                }
+                _ => blob_dir,
+            };
             std::fs::create_dir_all(&blob_dir).unwrap();
-            std::fs::write(blob_dir.join(digest_hex(&digest)), blob).unwrap();
+            std::fs::write(blob_dir.join(&hex), blob).unwrap();
             want.resize(want.len() + gap, 0);
             entries.push(crate::vk_ro_img::LazyChunk {
                 offset: want.len() as u64,

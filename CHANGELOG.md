@@ -20,6 +20,10 @@ All notable changes to virtkit will be documented in this file.
   stalls.** It bounds the memory chunk uploads hold by their sizes rather than their number;
   an upload whose body sends nothing for 30 seconds once the registry is reading it is
   answered 408.
+- **Lazy images read their chunks from a local store whose blobs are sharded** into
+  subdirectories, as from a store from before; a store sharded under a running VM stays
+  readable. A lazy image naming a chunk layout this release does not know is refused instead
+  of read as another.
 
 ## [0.141.2] - 2026-12-23
 

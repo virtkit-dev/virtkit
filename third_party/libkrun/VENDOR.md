@@ -257,6 +257,15 @@ registry anyone with push access fills) is no longer held whole in memory first.
 from the 1.19 tree. Raw chunks use the same bound. Search for `chunk.length as usize + 1`. An
 empty zstd blob is an incomplete frame, as the C library's decoder reported.
 
+`src/devices/src/virtio/block/lazy_chunk_storage.rs` — under a store root, a chunk is looked
+for in its shard (`blobs/<codec>/<hh>/<hex>`, `<hh>` the digest's first two hex digits), then
+directly in its codec directory, as a store from before shards keeps it, then in its shard
+again: sharding a store moves a chunk from the second name to the first, maybe between the
+two looks, under a VM reading it. The manifest format is unchanged; a reader from before this
+patch finds no chunk of a sharded store. A look failing other than with `ENOENT` fails the
+read. New in this tree. Covered by `store_root_layout_picks_the_right_subdirectory_per_codec`,
+`a_chunk_sharded_between_two_looks_is_found` and `a_shard_that_cannot_be_read_is_no_miss`.
+
 `src/devices/src/virtio/block/{device.rs,worker.rs}` — a write-zeroes records the partial
 clusters at its ends as written, not only its whole clusters as holes. The 1.19 tree recorded
 it as a discard, which rounds inward, so the zeroed bytes of a partial head or tail cluster

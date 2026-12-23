@@ -45,9 +45,13 @@
 //! `layout` picks how a chunk's digest maps to a path under `cache_dir`:
 //! - `flat`: `cache_dir/<hex>` — the remote-registry chunk cache (`state_dir/registry/chunks/`)
 //!   as older vk-driver wrote it.
-//! - `store_root`: `cache_dir/blobs/zstd/<hex>` or `cache_dir/blobs/sha256/<hex>` depending on
-//!   `codec` — a local registry (`vk_registry::Store`, which picks whichever form is smaller per
-//!   blob), and the remote-registry chunk cache, which keeps each chunk in the form it arrived.
+//! - `store_root`: `cache_dir/blobs/zstd/` or `cache_dir/blobs/sha256/` depending on `codec` — a
+//!   local registry (`vk_registry::Store`, which picks whichever form is smaller per blob), and
+//!   the remote-registry chunk cache, which keeps each chunk in the form it arrived. In there a
+//!   chunk is `<hh>/<hex>`, in the shard named by its first two hex digits, or `<hex>`, in a
+//!   store from before shards; it is looked for in that order, then in its shard again, as
+//!   sharding a store moves it under a running VM. Readers before this one look at `<hex>`
+//!   only. The manifest is the same for both.
 
 use imago::file::File as ImagoFile;
 use imago::format::gate::ImplicitOpenGate;
@@ -596,7 +600,10 @@ impl LazyChunkStorage {
         })
     }
 
-    fn chunk_path(&self, chunk: &ChunkEntry) -> PathBuf {
+    /// Where `chunk` is. Under a store root, in the shard directory named by the digest's
+    /// first two hex digits when `sharded`, else directly in its codec directory, as in a
+    /// store from before shards; a legacy cache is never sharded.
+    fn chunk_path(&self, chunk: &ChunkEntry, sharded: bool) -> PathBuf {
         let hex = digest_hex(&chunk.digest);
         match self.layout {
             LAYOUT_STORE_ROOT => {
@@ -605,10 +612,37 @@ impl LazyChunkStorage {
                 } else {
                     "blobs/sha256"
                 };
-                self.cache_dir.join(sub).join(hex)
+                let dir = self.cache_dir.join(sub);
+                match sharded {
+                    true => dir.join(&hex[..2]).join(hex),
+                    false => dir.join(hex),
+                }
             }
             _ => self.cache_dir.join(hex),
         }
+    }
+
+    /// Open `chunk`: in its shard, else at its unsharded name. Sharding a store moves a
+    /// file from the second name to the first, maybe between the two looks, so a miss at
+    /// both looks in the shard again.
+    fn open_chunk(&self, chunk: &ChunkEntry) -> (PathBuf, io::Result<std::fs::File>) {
+        let tries: &[bool] = match self.layout {
+            LAYOUT_STORE_ROOT => &[true, false, true],
+            _ => &[false],
+        };
+        let mut missed = None;
+        for &sharded in tries {
+            let path = self.chunk_path(chunk, sharded);
+            match std::fs::File::open(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    #[cfg(test)]
+                    tests::after_miss(&path);
+                    missed = Some((path, Err(e)));
+                }
+                r => return (path, r),
+            }
+        }
+        missed.expect("at least one look")
     }
 
     /// Decompressed bytes of chunk `idx`, from the decoded-chunk cache or freshly read off disk.
@@ -619,7 +653,7 @@ impl LazyChunkStorage {
     /// Read raw or compressed chunk `idx` into a buffer from the pool and verify its length.
     fn load_chunk(&self, idx: usize) -> io::Result<Vec<u8>> {
         let chunk = &self.chunks[idx];
-        let path = self.chunk_path(chunk);
+        let (path, file) = self.open_chunk(chunk);
         let reading = |e: io::Error| {
             io::Error::new(
                 e.kind(),
@@ -630,7 +664,7 @@ impl LazyChunkStorage {
                 ),
             )
         };
-        let file = std::fs::File::open(&path).map_err(reading)?;
+        let file = file.map_err(reading)?;
         // One extra byte detects an overrun without buffering the rest of an oversized chunk.
         let limit = chunk.length as usize + 1;
         let mut buf = self.decoded.buffers.take(limit.min(MAX_CHUNK + 1));
@@ -975,6 +1009,24 @@ mod tests {
     use super::test_support::{Fixture, fake_digest, write_manifest};
     use super::*;
 
+    /// What [`after_miss`] runs.
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        /// What [`after_miss`] runs on this thread.
+        static AFTER_MISS: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by [`LazyChunkStorage::open_chunk`] each time a look finds no file at `path`.
+    pub(super) fn after_miss(path: &Path) {
+        AFTER_MISS.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(path);
+            }
+        });
+    }
+
     /// Two chunks — one zstd, one raw — laid out flat (remote-registry style): reads
     /// spanning both, exactly at the boundary, and fully within one, all reassemble the
     /// original bytes.
@@ -1043,18 +1095,21 @@ mod tests {
 
     /// `store_root` layout: a zstd chunk lives under `blobs/zstd/`, a raw one under
     /// `blobs/sha256/` — same directory root, picked per chunk by `codec`, matching
-    /// `vk_registry::Store`'s adaptive on-disk layout.
+    /// `vk_registry::Store`'s adaptive on-disk layout. Here `a` sits in its shard, as in a
+    /// sharded store, and `b` directly in its codec directory, as in one from before shards.
     #[test]
     fn store_root_layout_picks_the_right_subdirectory_per_codec() {
         let fx = Fixture::new("store-root");
-        std::fs::create_dir_all(fx.dir.join("blobs/zstd")).unwrap();
-        std::fs::create_dir_all(fx.dir.join("blobs/sha256")).unwrap();
         let chunk_a: Vec<u8> = vec![0xAB; 2000];
         let chunk_b: Vec<u8> = (0..1500u32).map(|i| (i % 251) as u8).collect();
-        let digest_a = fake_digest(3);
+        let mut digest_a = fake_digest(3);
+        digest_a[0] = 0xf3;
         let digest_b = fake_digest(4);
+        let shard_a = fx.dir.join("blobs/zstd/f3");
+        std::fs::create_dir_all(&shard_a).unwrap();
+        std::fs::create_dir_all(fx.dir.join("blobs/sha256")).unwrap();
         std::fs::write(
-            fx.dir.join("blobs/zstd").join(digest_hex(&digest_a)),
+            shard_a.join(digest_hex(&digest_a)),
             zstd::encode_all(&chunk_a[..], 3).unwrap(),
         )
         .unwrap();
@@ -1088,6 +1143,83 @@ mod tests {
         let mut out = vec![0u8; whole.len()];
         storage.read_range(0, &mut out).unwrap();
         assert_eq!(out, whole);
+    }
+
+    /// A chunk moved into its shard while a read looks for it, as sharding the store does,
+    /// after the look in the shard and before the look at its unsharded name, is found by
+    /// the look in the shard after that.
+    #[test]
+    fn a_chunk_sharded_between_two_looks_is_found() {
+        let fx = Fixture::new("sharded-meanwhile");
+        let chunk: Vec<u8> = (0..1200u32).map(|i| (i % 241) as u8).collect();
+        let mut digest = fake_digest(5);
+        digest[0] = 0xab;
+        let hex = digest_hex(&digest);
+        let pool = fx.dir.join("blobs/sha256");
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::write(pool.join(&hex), &chunk).unwrap();
+        let manifest = fx.dir.join("test.vk_ro_img");
+        write_manifest(
+            &manifest,
+            chunk.len() as u64,
+            LAYOUT_STORE_ROOT,
+            &fx.dir,
+            &[(0, chunk.len() as u32, CODEC_RAW, digest)],
+        );
+        let storage =
+            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
+                .unwrap();
+        let (unsharded, shard) = (pool.join(&hex), pool.join(&hex[..2]));
+        let moved = shard.join(&hex);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&seen);
+        AFTER_MISS.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |missed: &Path| {
+                if log.borrow().is_empty() {
+                    std::fs::create_dir(&shard).unwrap();
+                    std::fs::rename(&unsharded, &moved).unwrap();
+                }
+                log.borrow_mut().push(missed.to_path_buf());
+            }));
+        });
+        let mut out = vec![0u8; chunk.len()];
+        let read = storage.read_range(0, &mut out);
+        AFTER_MISS.with(|h| *h.borrow_mut() = None);
+        read.unwrap();
+        assert_eq!(out, chunk);
+        assert_eq!(
+            *seen.borrow(),
+            [pool.join("ab").join(&hex), pool.join(&hex)],
+            "missed in the shard, then at the unsharded name"
+        );
+    }
+
+    /// A look that fails other than by finding nothing fails the read: the chunk at its
+    /// unsharded name is not read in its place.
+    #[test]
+    fn a_shard_that_cannot_be_read_is_no_miss() {
+        let fx = Fixture::new("shard-unreadable");
+        let chunk = vec![7u8; 100];
+        let mut digest = fake_digest(6);
+        digest[0] = 0xab;
+        let pool = fx.dir.join("blobs/sha256");
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::write(pool.join(digest_hex(&digest)), &chunk).unwrap();
+        std::fs::write(pool.join("ab"), b"not a directory").unwrap();
+        let manifest = fx.dir.join("test.vk_ro_img");
+        write_manifest(
+            &manifest,
+            chunk.len() as u64,
+            LAYOUT_STORE_ROOT,
+            &fx.dir,
+            &[(0, chunk.len() as u32, CODEC_RAW, digest)],
+        );
+        let storage =
+            LazyChunkStorage::parse(std::fs::File::open(&manifest).unwrap(), manifest.clone())
+                .unwrap();
+        let mut out = vec![0u8; chunk.len()];
+        let err = storage.read_range(0, &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
     }
 
     /// A gap between chunks (a diff push drops a region that went back to zero since its

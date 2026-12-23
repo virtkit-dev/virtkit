@@ -29,6 +29,12 @@ pub const VK_RO_IMG_CODEC_ZSTD: u8 = 0;
 pub const VK_RO_IMG_CODEC_RAW: u8 = 1;
 /// Legacy flat layout. New lazy views use the store-root layout.
 pub const VK_RO_IMG_LAYOUT_FLAT: u8 = 0;
+/// Chunks under a store root, in `blobs/zstd/` or `blobs/sha256/` by codec: in the shard
+/// directory named by the digest's first two hex digits (`<hh>/<hex>`), or directly in the
+/// codec directory in a store from before shards. A reader looks in the shard, then at the
+/// unsharded name, then in the shard again, for a store sharded while it reads. Readers up
+/// to virtkit 0.141.x know only the unsharded name: the manifest is the same, but they find
+/// no chunk of a sharded store.
 pub const VK_RO_IMG_LAYOUT_STORE_ROOT: u8 = 1;
 
 /// One chunk's placement + where to find it, as written into a `.vk_ro_img` manifest.
