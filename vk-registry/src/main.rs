@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use vk_registry::artifacts::folding::run::{Op, Params as FoldParams};
 use vk_selfupdate::{Outcome, Tool};
 
 /// The `accounts` subcommand's implementation. A module of this binary rather than
@@ -296,6 +297,39 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
     },
+    /// Store published files decompressed, so that their versions share content
+    ///
+    /// Works on ZIP and gzip files over 1 MiB and up to 256 MiB. Readers still get exactly the same
+    /// file. A gc then frees the space, once its grace period has passed. A file is left as it is
+    /// if folding it would save too little. The running registry does the work. If no registry
+    /// runs, this command does the work itself. If the command is interrupted, run it again.
+    ///
+    /// The disk needs free space for the decompressed content of one file, plus 1 GiB.
+    ///
+    /// vk-registry 0.143 and older cannot read folded files: run `unfold --all` before you install
+    /// an older release.
+    ///
+    /// Exit status: 0 complete; 1 failed; 2 wrong usage; 3 some files failed, or the store or the
+    /// disk is full; 4 not possible now, run the command again.
+    Fold {
+        #[command(flatten)]
+        what: FoldArgs,
+        /// Say how much space folding would save, without changing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Store folded files again as they were before `fold`
+    ///
+    /// Before you install an older release, run `unfold --all` until it exits 0.
+    ///
+    /// The store needs free room for the full size of every file whose compressed form a gc has
+    /// freed. The disk also needs free space for a temporary copy of one file, plus 1 GiB. A gc
+    /// frees the decompressed form once its grace period has passed: until then, the store holds
+    /// both forms. The exit statuses are the same as for `fold`.
+    Unfold {
+        #[command(flatten)]
+        what: FoldArgs,
+    },
     /// Replace this `vk-registry` with a GitHub release build
     ///
     /// Installs the latest release, or the VERSION given. Prints what it is about to install
@@ -371,6 +405,27 @@ enum Cmd {
     /// Take a file apart to fold it. The registry runs this command itself
     #[command(name = vk_registry::artifacts::rebuild::decompose::SUBCOMMAND, hide = true)]
     DecomposeFile,
+}
+
+/// The arguments that `fold` and `unfold` share.
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("at").required(true).args(["config", "socket"])))]
+struct FoldArgs {
+    /// The `serve` config file of the registry
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// The socket `.fold.sock` of a running registry, in the registry's artifact root
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+    /// Work on every published file or, for `unfold`, on every folded file
+    #[arg(long, conflicts_with = "targets")]
+    all: bool,
+    /// Print one JSON object per line
+    #[arg(long)]
+    json: bool,
+    /// A published file, or a directory for all the files below it: `<root>:<top>/[<path>]`
+    #[arg(value_name = "TARGET", required_unless_present = "all")]
+    targets: Vec<String>,
 }
 
 /// Which accounts a subcommand works on, and how it reaches them. The db is an explicit
@@ -755,6 +810,14 @@ async fn start(cli: Cli) -> ExitCode {
     if let Cmd::ArtifactImport { .. } = &cli.cmd {
         return ExitCode::from(artifact_import(cli.cmd).await);
     }
+    match cli.cmd {
+        Cmd::Fold { what, dry_run } => {
+            let op = if dry_run { Op::Plan } else { Op::Fold };
+            return ExitCode::from(fold(what, op).await);
+        }
+        Cmd::Unfold { what } => return ExitCode::from(fold(what, Op::Unfold).await),
+        _ => {}
+    }
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e, 1),
@@ -778,6 +841,26 @@ fn parse_age(s: &str) -> Result<u64, String> {
         .ok()
         .and_then(|n| n.checked_mul(unit))
         .ok_or_else(|| format!("{s:?}: a duration such as 90s, 30m, 12h or 1d"))
+}
+
+/// Run `vk-registry fold` or `unfold`. Returns the exit status.
+async fn fold(what: FoldArgs, op: Op) -> u8 {
+    use vk_registry::fold_socket::{At, check, command};
+    let at = match (what.socket, what.config) {
+        (Some(socket), _) => At::Socket(socket),
+        (None, Some(config)) => At::Config(config),
+        (None, None) => return vk_registry::import_socket::exit::USAGE,
+    };
+    let params = FoldParams {
+        op,
+        targets: what.targets,
+        all: what.all,
+    };
+    if let Err(e) = check(&params) {
+        eprintln!("vk-registry: {e:#}");
+        return vk_registry::import_socket::exit::USAGE;
+    }
+    command(at, params, what.json).await
 }
 
 /// `vk-registry artifact-import`, to its exit status.
@@ -1064,9 +1147,11 @@ async fn run(cli: Cli) -> Result<()> {
             let policy = (days(retention_days), days(grace_days), dry_run);
             vk_registry::gc_stores("vk-registry", stores, policy)
         }
-        // These four are handled before this dispatch.
+        // These six are handled before this dispatch.
         Cmd::Update { .. } => unreachable!("update is handled in `start`"),
         Cmd::ArtifactImport { .. } => unreachable!("artifact-import is handled in `start`"),
+        Cmd::Fold { .. } => unreachable!("fold is handled in `start`"),
+        Cmd::Unfold { .. } => unreachable!("unfold is handled in `start`"),
         Cmd::RebuildSpan => unreachable!("rebuild-span is handled in `main`"),
         Cmd::DecomposeFile => unreachable!("decompose-file is handled in `main`"),
         Cmd::Accounts { store, cmd } => run_accounts(store, cmd),

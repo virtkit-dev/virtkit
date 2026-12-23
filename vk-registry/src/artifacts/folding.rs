@@ -3,6 +3,8 @@
 //! which runs the engine. Each call works on one file and may be stopped at any point. What a
 //! stopped call has stored is reused by the next call, or freed by a gc.
 
+pub mod run;
+
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

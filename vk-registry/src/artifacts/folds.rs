@@ -852,7 +852,7 @@ pub(super) fn sync_absence(tag: &vk_fs::At<'_>) -> Result<()> {
 
 /// The hex of the fold that a tag names. `named` is the content of the tag. Returns `None` if this
 /// content is not a digest.
-fn fold_named(named: &[u8]) -> Option<&str> {
+pub(super) fn fold_named(named: &[u8]) -> Option<&str> {
     crate::tag_hex(std::str::from_utf8(named).ok()?)
 }
 
@@ -876,7 +876,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{GcOutcome, GcPolicy, GcReport, Hex, Phase};
 
-    const DAY: Duration = Duration::from_secs(86_400);
+    pub(crate) const DAY: Duration = Duration::from_secs(86_400);
 
     std::thread_local! {
         /// Whether files of up to [`MAX_SUMS`] may be folded, as most of these tests do.
@@ -1546,7 +1546,7 @@ pub(crate) mod tests {
 
     /// Replace the content of the directory `top` with `entries`, and keep no history. `entries`
     /// gets the set that holds the provenance of the entry `f`.
-    fn name(a: &Artifacts, top: &str, entries: impl FnOnce(&ObjectRef) -> Vec<Entry>) {
+    pub(crate) fn name(a: &Artifacts, top: &str, entries: impl FnOnce(&ObjectRef) -> Vec<Entry>) {
         let dir = publish(top);
         let txn = a.begin(&dir).unwrap();
         let set = set(&txn, &["f"]);
@@ -3121,7 +3121,7 @@ pub(crate) mod tests {
 
     /// The last release without folds, and the sha256 of its `vk-registry` binary, which the GitHub
     /// release page gives.
-    const BEFORE_FOLDS: (&str, &str) = (
+    pub(crate) const BEFORE_FOLDS: (&str, &str) = (
         "0.143.0",
         "c5cb49f513f47b53d62b9cccd65508a8d27ca8b14a358671d1a6ec6aa88e69e7",
     );

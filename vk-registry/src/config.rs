@@ -1421,6 +1421,27 @@ impl ServerConfig {
         }
     }
 
+    /// The stores that a `serve` config file describes, for `vk-registry fold` and `unfold`. The
+    /// first result is the image store's root, which the artifact store must stay apart from. The
+    /// second is the artifact store: its root and its cap. All other settings are left out.
+    pub(crate) fn fold_store_of(path: &Path) -> Result<(PathBuf, crate::artifacts::ArtifactsSpec)> {
+        let f = read_file(path)?;
+        let image = match f.root {
+            Some(r) => r,
+            None => crate::located_default_root()?,
+        };
+        let Some(artifacts) = f.artifacts else {
+            bail!("{} has no [artifacts] store", path.display());
+        };
+        let spec = artifacts.spec(None)?;
+        let spec = crate::artifacts::ArtifactsSpec {
+            root: spec.root,
+            cap: spec.cap,
+            ..Default::default()
+        };
+        Ok((image, spec))
+    }
+
     /// What a `serve` config file states, for whoever has to describe the server it will
     /// start without starting one — `install-service`, building a unit around it. `None`
     /// where the file says nothing, so a caller can tell a setting it named from a default

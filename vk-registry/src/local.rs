@@ -19,7 +19,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
 /// Timeout for reading a request, writing an event or waiting for queue space.
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most events that wait for a client that does not read them.
 const QUEUE: usize = 1024;
@@ -324,7 +324,7 @@ pub fn exit_of(status: &str) -> u8 {
     match status {
         "complete" => exit::COMPLETE,
         "incomplete" => exit::INCOMPLETE,
-        "busy" | "starting" | "read-only" | "handing-over" | "cancelled" => exit::AGAIN,
+        "busy" | "starting" | "read-only" | "handing-over" | "cancelled" | "again" => exit::AGAIN,
         _ => exit::FAILED,
     }
 }

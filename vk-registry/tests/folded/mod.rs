@@ -1,4 +1,6 @@
-//! A published file whose chunks are gone, which a registry must rebuild from its fold.
+//! Published files for tests, among them a file whose chunks are gone, which a registry must
+//! rebuild from its fold.
+#![allow(dead_code)] // each test binary uses only some of these functions
 
 use std::io::Write;
 use std::path::Path;
@@ -22,7 +24,11 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// Publish `files` as `product:top/` in the artifact store at `artifacts`, beside the image store
 /// at `image`. Each file is a name and its bytes, given in the order of the names, and is stored as
 /// one chunk. Returns the artifact store and the file objects.
-fn publish(image: &Path, artifacts: &Path, files: &[(&str, &[u8])]) -> (Artifacts, Vec<ObjectRef>) {
+pub fn publish(
+    image: &Path,
+    artifacts: &Path,
+    files: &[(&str, &[u8])],
+) -> (Artifacts, Vec<ObjectRef>) {
     Store::new(image.to_path_buf()).unwrap();
     let spec = ArtifactsSpec {
         root: artifacts.to_path_buf(),

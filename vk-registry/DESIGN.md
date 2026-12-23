@@ -43,6 +43,7 @@ Repository names and tags are metadata over that shared blob pool.
 <root>/
   .layout                       "sharded-v1": the layout below (see "Store layout")
   .layout.lock                  held shared by every open store, exclusive to change the layout
+                                or to fold or unfold files with no registry running
   blobs/sha256/<hh>/<hex>       canonical bytes
   blobs/zstd/<hh>/<hex>         zstd frame of the canonical bytes
   repos/<name>/tags/<tag>       manifest digest referenced by the tag
@@ -1315,8 +1316,8 @@ A **fold** is a second form of a file: the decompressed content of the file, and
 turns this content back into the exact file. Trees, histories and exports go on naming the file
 object, which does not change. The tag `current` of the repository `folds/<hex>` names the fold,
 where `<hex>` is the sha256 of the file object. Directories, staging areas and the revocation list
-are under other top-level names. No release makes folds yet. If a file has a sound fold, gc frees
-the chunks of the file that nothing else needs ([Folds and gc](#folds-and-gc)).
+are under other top-level names. If a file has a sound fold, gc frees the chunks of the file that
+nothing else needs ([Folds and gc](#folds-and-gc)).
 
 | Object | Shape |
 |---|---|
@@ -1627,12 +1628,32 @@ that file. There is then no file left to unfold. A gc of this release removes su
 |---|---|
 | size of a file that is folded | over 1 MiB, at most 256 MiB |
 | the child that takes a file apart | 4 GiB of address space, 10 minutes of elapsed time and of CPU time |
+| all the work on one file that a command asks for, waits included | 1 hour |
 
 The memory of the child that takes a file apart sets the largest size. A file of 256 MiB that holds
 488 MiB of content took 4.0 GiB of address space as one gzip stream, and 1.8 GiB as a ZIP of members
 of 8 MiB. A gzip file of 343 MiB exceeded the limit.
 
-Nothing in the registry folds or unfolds a file yet.
+### The `fold` and `unfold` commands
+
+`vk-registry fold` and `unfold` ([docs/artifact-folding.md](../docs/artifact-folding.md)) connect to
+`<artifacts root>/.fold.sock`. Every registry that has an artifact store serves this socket. Its
+mode, the check of the peer and the hand-over to a new release are the same as for the
+[import socket](#import). The registry does the work because it holds the count of the store's bytes
+and gives the rebuilds their turns. It does one run at a time. If a client disconnects, the registry
+stops the client's run: it drops the work on the current file, and the files already done stay done.
+
+A socket that does not answer does not prove that no registry runs. In that case the command opens
+the store itself, and holds `.layout.lock` exclusive until the command ends. Every other process
+that has the store open holds this lock shared. So the command is refused while a registry or a gc
+has the store open, and a registry or a gc is refused while the command runs.
+
+A run takes the files one by one, and takes each file object once, even if it has several names. An
+error on one file does not stop the run. `fold` stops when the store or the disk is full, because
+the next files would need room too. `unfold` goes on, because a smaller file may still fit.
+
+`unfold --all` finds the folds by listing their tags, and fails if it cannot read an entry. It lists
+the tags again at the end, and succeeds only if no fold is left.
 
 ### Reading a folded file
 

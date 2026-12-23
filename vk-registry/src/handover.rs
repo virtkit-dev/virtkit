@@ -67,6 +67,9 @@ pub const ADMIN_SOCKET: &str = "admin";
 /// The import socket, as [`vk_peer::handoff`] names it.
 pub const IMPORT_SOCKET: &str = "import";
 
+/// The fold socket, as [`vk_peer::handoff`] names it.
+pub const FOLD_SOCKET: &str = "fold";
+
 /// The image store's directory, as [`vk_peer::handoff_dirs`] names it.
 pub const IMAGE_DIR: &str = "image";
 

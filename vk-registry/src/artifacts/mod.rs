@@ -293,6 +293,21 @@ impl Artifacts {
         Self::over(spec, store)
     }
 
+    /// Open the artifact store of `spec` in the directory `root`, already open, for a process that
+    /// must be alone on the store ([`Store::open_alone`]). Returns `None` if there is no artifact
+    /// store there.
+    pub(crate) fn open_alone(
+        spec: &ArtifactsSpec,
+        root: vk_fs::Dir,
+        image_root: &Path,
+    ) -> Result<Option<Self>> {
+        check_roots(image_root, &spec.root)?;
+        match Store::open_alone(root)? {
+            Some(store) if store.is_artifact_store()? => Self::over(spec, store).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// The artifact store `spec` configures, on `store`, open on its root.
     fn over(spec: &ArtifactsSpec, store: Store) -> Result<Self> {
         let store = store.with_stored_frames(StoredFrames::Served);

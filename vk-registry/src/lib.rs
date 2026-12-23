@@ -124,6 +124,7 @@ pub mod config;
 pub(crate) mod files_put;
 pub mod flat;
 pub mod flatstore;
+pub mod fold_socket;
 pub(crate) mod forms;
 pub mod handover;
 mod held;
@@ -683,7 +684,17 @@ impl Store {
 
     /// [`Store::open`] on the directory `root`, already open, as [`Store::new_in`] is.
     pub fn open_in(root: impl Into<Arc<vk_fs::Dir>>) -> Result<Option<Self>> {
-        let root = root.into();
+        Store::open_as(root.into(), layout::Access::Shared)
+    }
+
+    /// Like [`Store::open_in`], but alone on the store: this fails with [`layout::Busy`] while
+    /// another handle has the store open, and no other handle can open the store until this one is
+    /// dropped.
+    pub(crate) fn open_alone(root: vk_fs::Dir) -> Result<Option<Self>> {
+        Store::open_as(Arc::new(root), layout::Access::Exclusive)
+    }
+
+    fn open_as(root: Arc<vk_fs::Dir>, access: layout::Access) -> Result<Option<Self>> {
         let marker = root.at("blobs/sha256");
         match marker.stat() {
             Ok(st) if st.is_dir() => {}
@@ -697,7 +708,7 @@ impl Store {
                 return Err(e).with_context(|| format!("looking for a store at {marker}"));
             }
         }
-        let lock = layout::lock(&root, layout::Access::Shared)?;
+        let lock = layout::lock(&root, access)?;
         let Some(found) = layout::settled(&root)? else {
             bail!(
                 "{}: the store went while it was opened",
@@ -5490,6 +5501,7 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
         }
     }
     let (importer, unused_import) = serve_imports(&state, &mut taken, &import_from);
+    let folder = serve_folds(&state, &mut taken);
     // A release started beside the registry it updates serves once that one has handed over;
     // until then it holds the sockets and what it was handed, and takes no connection.
     if let Err(e) = tokio::task::spawn_blocking(move || taken.prepared()).await? {
@@ -5510,9 +5522,13 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
         move || hub::start(state, facts)
     })
     .await??;
-    // Restore any permitted read-only setting from the hub before accepting imports.
+    // Restore any permitted read-only setting from the hub before accepting imports and
+    // folds.
     if let Some(i) = &importer {
         i.serving();
+    }
+    if let Some(f) = &folder {
+        f.serving();
     }
     // Handed over, not configured: the socket goes once this release serves, so an update
     // that does not take over leaves the old registry's.
@@ -5628,6 +5644,50 @@ fn serve_imports(
             (None, None)
         }
     }
+}
+
+/// Serve the fold socket of the artifact store, if there is an artifact store. The socket is taken
+/// over from the registry that this release updates. If there is no socket to take over, a new one
+/// is bound, which fails while another registry still serves the old one. A failure is only a
+/// warning.
+fn serve_folds(
+    state: &Arc<ServerState>,
+    taken: &mut handover::Taken,
+) -> Option<Arc<fold_socket::Folder>> {
+    use std::os::fd::AsFd;
+    let a = state.store.artifacts()?;
+    let at = a.store().root.hold(fold_socket::SOCKET_NAME.as_ref());
+    let bound = match taken.sockets.take_unix_at(handover::FOLD_SOCKET, &at) {
+        Some(Ok(listener)) => Ok(listener),
+        other => {
+            if let Some(Err(e)) = other {
+                eprintln!("vk-registry: cannot use the fold socket that was handed over: {e:#}");
+            }
+            admin::bind_at(&at, "fold socket")
+        }
+    };
+    let listener = match bound {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!(
+                "vk-registry: warning: `vk-registry fold` and `unfold` will not work while this \
+                 registry runs: cannot serve the fold socket: {e:#}"
+            );
+            return None;
+        }
+    };
+    let passing = &state.handover.passing;
+    if let Err(e) = passing.add_unix_at(handover::FOLD_SOCKET, listener.as_fd(), &at) {
+        eprintln!("vk-registry: cannot hand the fold socket over to a later release: {e:#}");
+    }
+    let folder = Arc::new(fold_socket::Folder::new(state.store.clone()));
+    tokio::spawn(fold_socket::serve(
+        listener,
+        folder.clone(),
+        state.handover.gate.clone(),
+        displaced_check(state),
+    ));
+    Some(folder)
 }
 
 /// Say on stderr what a distribution socket serves.
