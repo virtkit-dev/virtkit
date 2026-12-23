@@ -320,7 +320,7 @@ fn prepare(selected: &Root, builtin: Option<(u64, u64)>, companion: bool) -> Res
             named.display()
         );
     }
-    let live = crate::live_leases(&root)?;
+    let live = crate::live_leases(&pin)?;
     if live > 0 {
         bail!(
             "{}: {live} live lease(s), each a vk reading the store, maybe a VM's lazy image; \
@@ -1800,10 +1800,10 @@ mod tests {
                 Ok(())
             }))
         });
-        let live = crate::live_leases(&root);
+        let live = crate::live_leases(&pin(&root));
         STEP.with(|s| *s.borrow_mut() = None);
         assert_eq!(live.unwrap(), 1);
         drop(kept);
-        assert_eq!(crate::live_leases(&root).unwrap(), 0);
+        assert_eq!(crate::live_leases(&pin(&root)).unwrap(), 0);
     }
 }

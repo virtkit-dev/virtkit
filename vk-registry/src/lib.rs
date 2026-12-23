@@ -2126,7 +2126,7 @@ impl Store {
         let file = layout::still_named(&self.root, name, vk_fs::LockFile::new(f))?;
         Ok(LockGuard {
             _file: file,
-            root: self.root.shown().to_path_buf(),
+            root: Arc::clone(&self.root),
         })
     }
 
@@ -2141,48 +2141,40 @@ impl Store {
     /// a group, every member's gc has to read every member's leases. The directory is sticky,
     /// so none removes another's lease.
     pub fn lease(&self, held: &LockGuard) -> Result<Lease> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         use std::os::unix::io::AsRawFd;
         static SEQ: AtomicU64 = AtomicU64::new(0);
 
-        debug_assert_eq!(
-            held.root.as_path(),
-            self.root.shown(),
-            "a lease taken under another store's lock"
-        );
-        let dir = self.root.shown().join(LEASES_DIR);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o1777)
-            .create(&dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
+        held.check(&self.root)?;
+        let at = self.root.at(LEASES_DIR);
+        let dir: Arc<vk_fs::Dir> = self
+            .root
+            .dir_or_create(at.rel(), 0o1777)
+            .with_context(|| format!("creating {at}"))?
+            .into_dir()
+            .into();
         // The clock as well as the pid: a process of another pid namespace may share the store.
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let path = dir.join(format!(
+        let name = dir.hold(std::ffi::OsStr::new(&format!(
             "{}-{nanos}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o666)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&path)
-            .with_context(|| format!("creating {}", path.display()))?;
+        )));
+        let file = name
+            .create_new(0o666)
+            .with_context(|| format!("creating {name}"))?;
         // SAFETY: the fd is owned by `file`, which the lease keeps open; the file is new, so
         // nothing else holds it and the call does not wait.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let e = std::io::Error::last_os_error();
-            let _ = std::fs::remove_file(&path);
-            return Err(e).with_context(|| format!("locking {}", path.display()));
+            let _ = name.unlink();
+            return Err(e).with_context(|| format!("locking {name}"));
         }
         Ok(Lease {
             file: vk_fs::LockFile::new(file),
-            path,
-            root: self.root.shown().to_path_buf(),
+            name,
+            root: Arc::clone(&self.root),
         })
     }
 
@@ -2191,70 +2183,59 @@ impl Store {
     /// the exclusive store lock, and strictly: a lease this misses is a blob a live reader loses.
     fn leased_blobs(&self, dry_run: bool) -> Result<HashSet<String>> {
         use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
 
-        let dir = self.root.shown().join(LEASES_DIR);
         let mut leased = HashSet::new();
-        let entries = match dir_entries_strict(&dir) {
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                return Ok(leased);
-            }
-            r => r.context("reading the leases of live readers; refusing to sweep without them")?,
+        let Some((dir, names)) = lease_files(&self.root)
+            .context("reading the leases of live readers; refusing to sweep without them")?
+        else {
+            return Ok(leased);
         };
-        for (name, ft) in entries {
-            let path = dir.join(&name);
-            if !ft.is_file() {
-                bail!(
-                    "{} is not a plain file; refusing to sweep on leases that would be incomplete",
-                    path.display()
-                );
-            }
-            // Non-blocking, so a FIFO put in its place cannot hang the pass, and checked to be a
-            // plain file once open.
-            let file = match std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-                .open(&path)
-            {
+        let dir = Arc::new(dir);
+        for name in names {
+            let path = dir.hold(&name);
+            // Non-blocking until it is known to be a plain file, so a FIFO put in its place
+            // cannot hang the pass.
+            let file = match path.open() {
                 Ok(f) => f,
                 // Released since the listing.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "opening {path}; refusing to sweep on leases that would be incomplete"
+                        )
+                    });
+                }
             };
             // SAFETY: the fd is owned by `file`, open for the call; LOCK_NB never waits.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
                 // A dry run leaves the stale lease file in place. Release the probe's lock
                 // even if a child inherited the descriptor.
-                let _probe = vk_fs::LockFile::new(file);
+                let probe = vk_fs::LockFile::new(file);
                 // Nobody holds it: its reader is gone. One this user may not remove (another's,
                 // in a store shared by a group) is left for its owner's gc.
-                if !dry_run && let Err(e) = remove_if_present(&path) {
-                    eprintln!("vk-registry: gc: leaving a dead lease: {e:#}");
+                if !dry_run
+                    && let Err(e) = path.binds(&*probe).and_then(|bound| match bound {
+                        true => path.unlink(),
+                        false => Ok(()),
+                    })
+                {
+                    eprintln!("vk-registry: gc: leaving the dead lease {path}: {e}");
                 }
                 continue;
             }
             let e = std::io::Error::last_os_error();
             if e.kind() != std::io::ErrorKind::WouldBlock {
-                return Err(e).with_context(|| format!("locking {}", path.display()));
-            }
-            if !file.metadata().is_ok_and(|m| m.is_file()) {
-                bail!(
-                    "{} is not a plain file; refusing to sweep on leases that would be incomplete",
-                    path.display()
-                );
+                return Err(e).with_context(|| format!("locking {path}"));
             }
             let mut text = String::new();
             file.take(MAX_LEASE_BYTES + 1)
                 .read_to_string(&mut text)
-                .with_context(|| format!("reading {}", path.display()))?;
+                .with_context(|| format!("reading {path}"))?;
             if text.len() as u64 > MAX_LEASE_BYTES {
                 bail!(
-                    "{} is larger than a lease may be; refusing to sweep on a lease cut short",
-                    path.display()
+                    "{path} is larger than a lease may be; refusing to sweep on a lease cut short"
                 );
             }
             leased.extend(text.lines().filter(|h| is_blob_hex(h)).map(str::to_string));
@@ -4154,9 +4135,10 @@ const MAX_LEASE_BYTES: u64 = 64 << 20;
 /// last descriptor, and the next pass removes the file. Dropping it unlinks the file.
 pub struct Lease {
     file: vk_fs::LockFile,
-    path: PathBuf,
+    /// The file, in the `leases/` it was made in.
+    name: vk_fs::Held,
     /// The store it leases from.
-    root: PathBuf,
+    root: Arc<vk_fs::Dir>,
 }
 
 impl Lease {
@@ -4168,10 +4150,7 @@ impl Lease {
         blobs: impl IntoIterator<Item = &'a str>,
     ) -> Result<()> {
         use std::io::Write;
-        debug_assert_eq!(
-            held.root, self.root,
-            "a lease added to under another store's lock"
-        );
+        held.check(&self.root)?;
         // Opened by a newline, so a digest an earlier add wrote only part of stays a fragment
         // of its own line, which names no blob, rather than running into this add's first.
         let mut lines = String::from("\n");
@@ -4181,15 +4160,29 @@ impl Lease {
         }
         self.file
             .write_all(lines.as_bytes())
-            .with_context(|| format!("writing {}", self.path.display()))
+            .with_context(|| format!("writing {}", self.name))?;
+        // A gc reads the leases of the directory there is now: one it does not find holds
+        // nothing, and the caller has to know.
+        let there = self
+            .root
+            .dir(Path::new(LEASES_DIR))
+            .and_then(|dir| Ok(dir.same(self.name.dir())? && self.name.binds(&*self.file)?))
+            .with_context(|| format!("looking at {}", self.name))?;
+        if !there {
+            bail!("{} is no longer where a gc reads leases", self.name);
+        }
+        Ok(())
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         // Unlink while locked so gc cannot see the lease as dead first. If unlink fails,
-        // dropping the lock lets a later gc retry.
-        let _ = std::fs::remove_file(&self.path);
+        // dropping the lock lets a later gc retry. A file put at the name since is not this
+        // lease.
+        if self.name.binds(&*self.file).unwrap_or(false) {
+            let _ = self.name.unlink();
+        }
     }
 }
 
@@ -4572,43 +4565,20 @@ fn manifest_references(manifest: &[u8]) -> Result<ManifestReferences> {
 /// How many leases of the store at `root` a live reader holds ([`Store::lease`]): each a
 /// reader that may open a blob by its path at any time, which a change of the layout
 /// would move.
-pub(crate) fn live_leases(root: &Path) -> Result<usize> {
-    use std::os::unix::fs::OpenOptionsExt;
+pub(crate) fn live_leases(root: &vk_fs::Dir) -> Result<usize> {
     use std::os::unix::io::AsRawFd;
-    let dir = root.join(LEASES_DIR);
     // Only a missing directory is none; a lease released while listed is skipped alone.
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    let Some((dir, names)) = lease_files(root)? else {
+        return Ok(0);
     };
-    let mut names = Vec::new();
-    for e in entries {
-        names.push(
-            e.with_context(|| format!("reading {}", dir.display()))?
-                .file_name(),
-        );
-    }
     crate::migrate::step("listed leases")?;
     let mut live = 0;
     for name in names {
-        let path = dir.join(&name);
-        let ft = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m.file_type(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("looking at {}", path.display())),
-        };
-        if !ft.is_file() {
-            bail!("{} is not a plain file", path.display());
-        }
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(&path)
-        {
+        let path = dir.at(&name);
+        let file = match path.open() {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+            Err(e) => return Err(e).with_context(|| format!("opening {path}")),
         };
         // SAFETY: the fd is owned by `file`, open for the call; LOCK_NB never waits.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
@@ -4617,25 +4587,32 @@ pub(crate) fn live_leases(root: &Path) -> Result<usize> {
         }
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(e).with_context(|| format!("locking {}", path.display()));
+            return Err(e).with_context(|| format!("locking {path}"));
         }
         live += 1;
     }
     Ok(live)
 }
 
-/// List every entry of `dir` with its `lstat` type. Return any read error, including a
-/// missing directory, rather than an incomplete listing.
-fn dir_entries_strict(dir: &Path) -> Result<Vec<(std::ffi::OsString, std::fs::FileType)>> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let e = e.with_context(|| format!("reading an entry of {}", dir.display()))?;
-        let ft = e
-            .file_type()
-            .with_context(|| format!("stat-ing {}", e.path().display()))?;
-        out.push((e.file_name(), ft));
+/// The `leases/` directory of the store at `root`, held, and the name of every file in it;
+/// `None` when there is none. Anything else there fails it: a lease this cannot read is a
+/// live reader it would miss.
+fn lease_files(root: &vk_fs::Dir) -> Result<Option<(vk_fs::Dir, Vec<std::ffi::OsString>)>> {
+    let at = root.at(LEASES_DIR);
+    let dir = match root.dir(at.rel()) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening {at}")),
+    };
+    let mut names = Vec::new();
+    for e in dir.entries().with_context(|| format!("reading {at}"))? {
+        let e = e.with_context(|| format!("reading an entry of {at}"))?;
+        if e.kind() != vk_fs::Kind::File {
+            bail!("{} is not a plain file", dir.at(e.name()));
+        }
+        names.push(e.into_name());
     }
-    Ok(out)
+    Ok(Some((dir, names)))
 }
 
 /// Every file of both blob pools of the store at `root`, in either layout.
@@ -4668,11 +4645,29 @@ pub(crate) fn pooled_files(root: &Path) -> Vec<PathBuf> {
 pub struct LockGuard {
     _file: vk_fs::LockFile,
     /// The store it locks, for a [`Lease`] to check it is added to under its own store's lock.
-    root: PathBuf,
+    root: Arc<vk_fs::Dir>,
 }
 
-/// The space the file at `path` takes on disk, in bytes: its allocated blocks, the figure the
-/// gc frees and its size phase weighs. 0 when it cannot be read.
+impl LockGuard {
+    /// That this is a lock of `root`: the same directory, whatever handle opened it. A lease
+    /// is taken and added to only under its own store's lock, which is what a gc reads its
+    /// leases under.
+    fn check(&self, root: &vk_fs::Dir) -> Result<()> {
+        let same = self
+            .root
+            .same(root)
+            .with_context(|| format!("looking at {}", root.shown().display()))?;
+        if !same {
+            bail!(
+                "a lease of {} under the lock of another directory, {}",
+                root.shown().display(),
+                self.root.shown().display()
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Whether `m` was last modified past `window` before `now`. A time in the future reads as
 /// fresh: never delete on uncertain evidence.
 fn idle_since(now: SystemTime, m: &vk_fs::Stat, window: Duration) -> bool {
@@ -4680,6 +4675,8 @@ fn idle_since(now: SystemTime, m: &vk_fs::Stat, window: Duration) -> bool {
         .is_ok_and(|age| age > window)
 }
 
+/// The space the file at `at` takes on disk, in bytes: its allocated blocks, the figure the
+/// gc frees and its size phase weighs. 0 when it cannot be read.
 fn disk_bytes(at: &At<'_>) -> u64 {
     at.stat().map_or(0, |m| m.blocks.saturating_mul(512))
 }
@@ -7800,14 +7797,6 @@ fn remove_at_if_present(at: &At<'_>) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("removing {at}")),
-    }
-}
-
-fn remove_if_present(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
     }
 }
 
@@ -15978,6 +15967,121 @@ mod tests {
         ));
         assert!(is_store_write(&Method::POST, "/artifacts/file"));
         assert!(!is_store_write(&Method::HEAD, "/files/d/f"));
+    }
+
+    /// A lease is of the directory it was taken in: added to under a lock any handle on that
+    /// directory took, refused under the lock of the store put at its path since, and removed
+    /// where it was made.
+    #[test]
+    fn a_lease_stays_with_the_directory_it_was_taken_in() {
+        let dir = testtmp::root().join("lease-identity");
+        let aside = testtmp::root().join("lease-identity-aside");
+        for d in [&dir, &aside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let first = Store::new(dir.clone()).unwrap();
+        let chunk = hex(&first.put_blob(b"leased").unwrap());
+        let mut lease = first.lease(&first.lock_shared().unwrap()).unwrap();
+        // As each lazy restore of a build opens the store again.
+        let again = Store::new(dir.clone()).unwrap();
+        lease
+            .add(&again.lock_shared().unwrap(), [chunk.as_str()])
+            .unwrap();
+        assert!(first.leased_blobs(true).unwrap().contains(&chunk));
+
+        std::fs::rename(&dir, &aside).unwrap();
+        let other = Store::new(dir.clone()).unwrap();
+        let held = other.lock_shared().unwrap();
+        for refused in [
+            lease.add(&held, [chunk.as_str()]),
+            first.lease(&held).map(drop),
+        ] {
+            let err = format!("{:#}", refused.expect_err("another directory's lock"));
+            assert!(err.contains("the lock of another directory"), "{err}");
+        }
+        drop(held);
+        // The names the lease has in its directory, given to files of the other store.
+        let names: Vec<_> = std::fs::read_dir(aside.join(LEASES_DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1);
+        let decoy = dir.join(LEASES_DIR).join(&names[0]);
+        std::fs::create_dir(dir.join(LEASES_DIR)).unwrap();
+        std::fs::write(&decoy, b"decoy").unwrap();
+        assert_eq!(live_leases(&first.root).unwrap(), 1);
+        assert!(first.leased_blobs(false).unwrap().contains(&chunk));
+        drop(lease);
+        assert_eq!(
+            std::fs::read_dir(aside.join(LEASES_DIR)).unwrap().count(),
+            0
+        );
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
+        for d in [&dir, &aside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A lease whose directory or file is no longer where a gc reads leases protects nothing:
+    /// adding to it fails, and what is at its name since is not removed for it.
+    #[test]
+    fn a_lease_displaced_in_its_store_is_refused() {
+        let dir = testtmp::root().join("lease-displaced");
+        let store = Store::new(dir.clone()).unwrap();
+        let chunk = hex(&store.put_blob(b"leased").unwrap());
+        let leases = dir.join(LEASES_DIR);
+        let refused = |lease: &mut Lease| {
+            let held = store.lock_shared().unwrap();
+            let e = lease.add(&held, [chunk.as_str()]).unwrap_err();
+            assert!(format!("{e:#}").contains("no longer where"), "{e:#}");
+        };
+        let mut lease = store.lease(&store.lock_shared().unwrap()).unwrap();
+        let at = leases.join(lease.name.name());
+        let put_another = || std::fs::write(&at, b"another's").unwrap();
+        std::fs::rename(&at, dir.join("file")).unwrap();
+        put_another();
+        refused(&mut lease);
+        drop(lease);
+        assert_eq!(std::fs::read(&at).unwrap(), b"another's");
+
+        let mut lease = store.lease(&store.lock_shared().unwrap()).unwrap();
+        std::fs::rename(&leases, dir.join("aside")).unwrap();
+        std::fs::create_dir(&leases).unwrap();
+        refused(&mut lease);
+    }
+
+    /// `leases/` turned into a symlink: no lease is made or looked for through it, and a gc
+    /// that cannot read the leases sweeps nothing.
+    #[test]
+    fn leases_are_not_reached_through_a_symlink() {
+        let dir = testtmp::root().join("lease-link");
+        let outside = testtmp::root().join("lease-link-outside");
+        for d in [&dir, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let store = Store::new(dir.clone()).unwrap();
+        let blob = hex(&store.put_blob(b"unreferenced").unwrap());
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("1-0-0"), b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(LEASES_DIR)).unwrap();
+        *store.gc_clock.lock().unwrap() = Some(SystemTime::now() + 2 * DAY);
+        for refused in [
+            store.lease(&store.lock_shared().unwrap()).map(drop),
+            live_leases(&store.root).map(drop),
+            store.gc(DAY, DAY, false).map(drop),
+        ] {
+            let err = format!("{:#}", refused.expect_err("through a symlink"));
+            assert!(err.contains("symbolic link"), "{err}");
+        }
+        assert!(store.blob_codec(&blob).unwrap().is_some());
+        let left: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["1-0-0"]);
+        for d in [&dir, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// A blob shard swapped for a symlink once a gc pass has planned, to a directory holding

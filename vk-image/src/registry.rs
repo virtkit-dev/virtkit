@@ -5416,6 +5416,36 @@ mod local {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// A store replaced at its path between two restores of a build: the second view, over
+        /// another directory than the build's lease is in, is not leased, so the build
+        /// restores it in full, and the lease stays where it was taken.
+        #[test]
+        fn a_restore_from_a_replaced_store_is_not_leased() {
+            let dir =
+                crate::testtmp::root().join(format!("vk-lazy-replaced-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (root, aside) = (dir.join("store"), dir.join("aside"));
+            let ext4 = dir.join("runner.ext4");
+            std::fs::write(&ext4, filler(1 << 20, 0x1234)).unwrap();
+            local::push_ext4(&root, "img", "t1", &ext4, "generic").unwrap();
+            let lazy = dir.join("runner.vk_ro_img");
+            let lease = super::super::BuildLease::default();
+            let restore = || {
+                local::try_pull_ext4_lazy(&root, "img", "t1", &lazy, Some(&lease))
+                    .unwrap()
+                    .expect("tag present")
+                    .protected
+            };
+            assert!(restore());
+            std::fs::rename(&root, &aside).unwrap();
+            local::push_ext4(&root, "img", "t1", &ext4, "generic").unwrap();
+            assert!(!restore(), "leased under another directory's lock");
+            assert!(!root.join("leases").exists());
+            assert_eq!(std::fs::read_dir(aside.join("leases")).unwrap().count(), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// `try_pull_ext4_lazy`'s manifest must describe exactly the bytes a real (eager)
         /// pull would reassemble: same total size, chunks offset-sorted and contiguous, and
         /// each one's referenced blob — read the same way `LazyChunkStorage` on the libkrun

@@ -96,7 +96,10 @@ statistics, the gc) enters each directory from the one above it. The gc keeps wh
 plans to remove as names below the root, and in the exclusive spell that removes one
 resolves its directory from the root again, keeps it through the last checks and the
 unlink, and fails rather than remove anything through a directory that became a symlink.
-Leases, the flat stores and `migrate-layout` still go by the root's path.
+A lease is made, extended and removed in the `leases/` of the directory its lock was taken
+in, whichever handle took the lock; one offered another directory's lock is refused, and the
+build that asked restores in full instead. The flat stores, the hub and account state, some
+of the artifact store's listings and `migrate-layout` still go by the root's path.
 
 `store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
 image or `[artifacts]` store is refused before either is opened, and again as opened, and
@@ -2155,8 +2158,8 @@ logged once a minute at most, with the count of those not logged.
   "Plain files").
 - The store directory must be writable only by trusted local users. A request reaches a
   tag, blob or marker, and the gc and listings reach every file, through the root's
-  descriptor, refusing a symlink at any component; leases and the flat stores still go by
-  path.
+  descriptor, refusing a symlink at any component; what still goes by path is listed under
+  "Store layout".
 - Chunk boundaries are client-defined. Clients using different chunkers share the blob pool
   but may not deduplicate the same artifact effectively.
 - Expired sessions are removed when presented, not by a periodic sweep.
