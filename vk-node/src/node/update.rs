@@ -292,6 +292,61 @@ pub fn check_version(own: &str, candidate: &str, allow_downgrade: bool) -> Resul
     }
 }
 
+/// Whether `candidate`, hashing to `sha256`, reads the local stores this node's `vk` uses, `configured` and its
+/// builtin cache: one of them sharded, a release from before
+/// [`vk_registry::layout::SHARDED_SINCE`] would find none of its blobs. Stores of other users,
+/// or that a command line names, are not known here.
+pub fn check_stores(
+    configured: &[std::path::PathBuf],
+    candidate: &str,
+    sha256: &str,
+) -> Result<(), String> {
+    // No builtin cache to be found is none to read.
+    let mut stores: Vec<_> = vk_registry::located_default_root().into_iter().collect();
+    stores.extend_from_slice(configured);
+    check_stores_at(&stores, candidate, sha256)
+}
+
+/// The local stores `cfg` has this node's `vk` use beside its builtin cache: a `[registry]`
+/// or `[build] cache_registry` that is a path, and the shared cache's store.
+pub fn configured_stores(cfg: &Config) -> Vec<std::path::PathBuf> {
+    let mut stores = configured_paths(cfg);
+    stores.extend(vk_image::sharedcache::store_root().ok());
+    stores
+}
+
+/// The stores `cfg` names by path.
+fn configured_paths(cfg: &Config) -> Vec<std::path::PathBuf> {
+    let registry = cfg
+        .registry
+        .as_ref()
+        .and_then(crate::config::Registry::local_root);
+    let cache =
+        (cfg.build.cache_registry.as_deref()).and_then(crate::config::Registry::local_root_of);
+    registry.into_iter().chain(cache).collect()
+}
+
+/// [`check_stores`] over the stores at `roots`.
+fn check_stores_at(
+    roots: &[std::path::PathBuf],
+    candidate: &str,
+    sha256: &str,
+) -> Result<(), String> {
+    match roots
+        .iter()
+        .find(|r| vk_registry::layout::needs_sharded_reader(r))
+    {
+        Some(root) => vk_peer::trial::check_floor(
+            "vk",
+            candidate,
+            sha256,
+            vk_registry::layout::SHARDED_SINCE,
+            &format!("the sharded store at {}", root.display()),
+        ),
+        None => Ok(()),
+    }
+}
+
 /// Run `f` off the runtime: hashing and copying a few hundred megabytes.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f)
@@ -380,6 +435,8 @@ async fn prepare(core: &Core, cfg: &Config, node: &Node, job: &Job) -> Result<()
         core.allow_downgrade(),
     )
     .map_err(|e| anyhow!(e))?;
+    check_stores(&configured_stores(cfg), &release.version, &release.sha256)
+        .map_err(|e| anyhow!(e))?;
     // Before the release runs at all, `--version` included: the keys are the ones the node
     // runs with now, and the download is held to the sha256 they signed.
     core.release_policy()
@@ -1172,6 +1229,33 @@ mod tests {
         assert!(check_version("0.85.2", "nightly", true).is_err());
         // A build of 0.83.0 takes any release from the floor on.
         check_version("0.83.0", TRIAL_SINCE, false).unwrap();
+    }
+
+    /// A node whose `vk` uses a sharded store takes no release that cannot read it, allowed
+    /// a downgrade or not; one using only unsharded stores, or none, takes any.
+    #[test]
+    fn a_sharded_store_keeps_out_a_release_that_cannot_read_it() {
+        let dir = crate::testtmp::Scratch::dir("node-update-stores");
+        let (old, new, none) = (dir.join("old"), dir.join("new"), dir.join("none"));
+        std::fs::create_dir_all(old.join("blobs/sha256")).unwrap();
+        drop(vk_registry::Store::new(new.clone()).unwrap());
+        let floor = vk_registry::layout::SHARDED_SINCE;
+        let sha = "0".repeat(64);
+        check_stores_at(&[old.clone(), none.clone()], "0.100.0", &sha).unwrap();
+        check_stores_at(&[old.clone(), new.clone()], floor, &sha).unwrap();
+        let err = check_stores_at(&[old, new.clone()], "0.141.0", &sha).unwrap_err();
+        assert!(
+            err.contains("predates") && err.contains(&*new.to_string_lossy()),
+            "{err}"
+        );
+        // A local `[registry]` and `[build] cache_registry` are among them.
+        let cfg: Config = toml::from_str(&format!(
+            "[registry]\nrepo = \"file://{}\"\n[build]\ncache_registry = \"{}\"\n",
+            new.display(),
+            none.display()
+        ))
+        .unwrap();
+        assert_eq!(configured_paths(&cfg), [new, none]);
     }
 
     static EXECUTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());

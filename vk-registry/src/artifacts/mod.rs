@@ -390,6 +390,11 @@ impl Artifacts {
         &self.store.root
     }
 
+    /// Whether the artifact store is sharded ([`Store::is_sharded`]).
+    pub fn is_sharded(&self) -> bool {
+        self.store.is_sharded()
+    }
+
     pub fn advertised(&self) -> Advertised {
         *self.advertised.lock().unwrap_or_else(|e| e.into_inner())
     }

@@ -16,6 +16,11 @@ All notable changes to virtkit will be documented in this file.
   cache of this release leaves blobs outside its subdirectories: `vk gc` then says so and skips
   that cache, until it is removed for `vk` to fill again. A store whose layout is unknown or
   being changed refuses to open instead of waiting or guessing.
+- **`store_layout = "sharded-v1"` in a registry's config file** makes it refuse to serve an
+  unsharded image or artifact store, and makes releases 0.43.0 to 0.141.x refuse the config.
+  A registry or node using a sharded store refuses a hub update to a release older than
+  0.142.0, `allow_downgrade` or not; a registry also rolls back such a release still on
+  trial when it restarts with a sharded store configured.
 - **Artifact uploads can deduplicate better between builds.** `vk-agent artifact put` cuts
   most files into smaller chunks than before, so a small change in a rebuilt file can cost
   less to upload and store. Against a registry older than this release it cuts files as

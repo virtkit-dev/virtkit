@@ -41,11 +41,12 @@ use super::state::Persisted;
 use crate::handover::{self, Shape};
 
 /// The previous binary's part in a trial, run by `serve` before anything else
-/// ([`trial::on_start`]).
+/// ([`trial::on_start`]). The release must still read the stores the configuration names
+/// now, the image store at `root` and the artifact store at `artifacts`, or it is rolled back.
 ///
 /// Ignore trials from another enrollment. Older releases could write them into the
 /// new enrollment after `join --replace`.
-pub fn on_start(root: &Path, now: u64) -> Start {
+pub fn on_start(root: &Path, artifacts: Option<&Path>, now: u64) -> Start {
     let dir = super::dir(root);
     if let (Ok(enrollment), Ok(p)) = (super::read_enrollment(&dir), Persisted::load_state(&dir))
         && p.trial.is_some()
@@ -55,7 +56,49 @@ pub fn on_start(root: &Path, now: u64) -> Start {
         eprintln!("vk-registry: hub: an update of the enrollment replaced is dropped");
         return Start::Run;
     }
-    trial::on_start::<Persisted>(&dir, now)
+    let roots = || std::iter::once(root).chain(artifacts).map(|r| (r, false));
+    trial::on_start_admitting::<Persisted>(&dir, now, |t| {
+        reads_stores(roots(), &t.version, &t.sha256)
+    })
+}
+
+/// Whether the release `version`, hashing to `sha256`, reads the stores the config file names
+/// now: the release it is handed over to reads the file again, which may have been changed
+/// since `serve` read it.
+fn reads_configured(link: &Link, version: &str, sha256: &str) -> Result<(), String> {
+    let Some(source) = &link.ctx.config else {
+        return Ok(());
+    };
+    let (root, artifacts) = source
+        .stores()
+        .map_err(|e| format!("reading {} again: {e:#}", source.file.display()))?;
+    let roots = std::iter::once(&root)
+        .chain(&artifacts)
+        .map(|r| (r.as_path(), false));
+    reads_stores(roots, version, sha256)
+}
+
+/// Whether the release `version`, hashing to `sha256`, reads the stores at `roots`, each with
+/// whether this registry serves it sharded: one that is, or may be, needs a release of
+/// [`crate::layout::SHARDED_SINCE`] or later.
+fn reads_stores<'a>(
+    roots: impl IntoIterator<Item = (&'a Path, bool)>,
+    version: &str,
+    sha256: &str,
+) -> Result<(), String> {
+    let sharded = roots
+        .into_iter()
+        .find(|(root, open)| *open || crate::layout::needs_sharded_reader(root));
+    match sharded {
+        Some((root, _)) => trial::check_floor(
+            "vk-registry",
+            version,
+            sha256,
+            crate::layout::SHARDED_SINCE,
+            &format!("the sharded store at {}", root.display()),
+        ),
+        None => Ok(()),
+    }
 }
 
 impl Keeper for Link {
@@ -132,6 +175,11 @@ pub(super) fn accept(link: &Link, command: &Command) -> Result<Outcome, String> 
                 .to_string(),
         );
     }
+    let store = &link.state.store;
+    let roots = std::iter::once((store.root.as_path(), store.is_sharded()))
+        .chain(store.artifacts().map(|a| (a.root(), a.is_sharded())));
+    reads_stores(roots, version, sha256)?;
+    reads_configured(link, version, sha256)?;
     let outcome = trial::check::<Persisted>(
         &Asked {
             version,
@@ -232,8 +280,12 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
         p.update = Some(progress(UpdatePhase::Validating));
     })?;
     let state = &link.state;
+    // Last before the release starts, which reads the config file as it is then: it may have
+    // changed since the update was accepted. A refusal undoes the trial ([`failed`]).
+    let still_reads = || reads_configured(link, version, sha256).map_err(anyhow::Error::msg);
     let e = match shape {
         Shape::Plain => {
+            still_reads()?;
             eprintln!("vk-registry: hub: executing vk-registry {version} on trial");
             handover::exec_plain(&binary, deadline)
         }
@@ -255,6 +307,11 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
                         std::process::exit(1);
                     }
                 };
+            // Once nothing is served here any more, so no edit of the config goes unseen.
+            if let Err(e) = still_reads() {
+                handover::take_back_handed(state, handed).await;
+                return Err(e);
+            }
             link.hand_over();
             let e = if shape == Shape::Overlap {
                 eprintln!(
@@ -329,7 +386,7 @@ mod tests {
         p.journal("c", update(), u64::MAX, Outcome::Accepted, 0);
         p.trial = Some(trial(&dir, trial::MAX_ATTEMPTS));
         p.save(&dir).unwrap();
-        assert!(matches!(on_start(&root, 1), Start::Run));
+        assert!(matches!(on_start(&root, None, 1), Start::Run));
         let p = Persisted::load(&dir).unwrap();
         assert!(p.trial.is_none());
         assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
@@ -337,11 +394,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A release taken while the registry served only unsharded stores, then restarted with a
+    /// sharded artifact store configured, is rolled back rather than run again.
+    #[test]
+    fn a_trial_restarted_beside_a_sharded_store_is_rolled_back() {
+        let (root, dir) = temp("sharded");
+        let next = trial::releases_dir(&dir).join("2".repeat(64));
+        std::fs::write(&next, b"release").unwrap();
+        let mut p = Persisted::default();
+        p.journal("c", update(), u64::MAX, Outcome::Accepted, 0);
+        p.trial = Some(Trial {
+            version: "0.141.0".into(),
+            sha256: vk_peer::update::hash_file(&next).unwrap(),
+            next,
+            ..trial(&dir, 1)
+        });
+        p.save(&dir).unwrap();
+        let artifacts = root.with_extension("artifacts");
+        let _ = std::fs::remove_dir_all(&artifacts);
+        assert!(matches!(
+            on_start(&root, Some(&artifacts), 1),
+            Start::Exec(..)
+        ));
+        drop(crate::Store::new(artifacts.clone()).unwrap());
+        assert!(matches!(on_start(&root, Some(&artifacts), 1), Start::Run));
+        let p = Persisted::load(&dir).unwrap();
+        assert!(p.trial.is_none());
+        assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
+        let Some(Outcome::Failed { message }) = p.outcome("c") else {
+            panic!("the update is not failed");
+        };
+        assert!(
+            message.contains(&format!("the sharded store at {}", artifacts.display())),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&artifacts);
+    }
+
     #[test]
     fn a_state_that_cannot_be_read_does_not_stop_serve() {
         let (root, dir) = temp("corrupt");
         std::fs::write(dir.join("state.json"), b"{ not json").unwrap();
-        assert!(matches!(on_start(&root, 1), Start::Run));
+        assert!(matches!(on_start(&root, None, 1), Start::Run));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -367,7 +462,7 @@ mod tests {
             ..trial(&dir, 1)
         });
         p.save(&dir).unwrap();
-        let Start::Exec(binary, deadline) = on_start(&root, 1) else {
+        let Start::Exec(binary, deadline) = on_start(&root, None, 1) else {
             panic!("the installed release is not run");
         };
         assert_eq!((binary.path(), deadline), (exe.as_path(), None));

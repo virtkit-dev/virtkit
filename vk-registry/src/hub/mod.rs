@@ -290,6 +290,8 @@ pub struct Facts {
     /// `[[flat]]`: the flat stores whose prefixes, and those above and below them, the hub may
     /// not bind.
     pub flat: Vec<crate::flat::FlatBinding>,
+    /// The config file `serve` read, if any ([`crate::ServerConfig::source`]).
+    pub config: Option<crate::config::Source>,
     pub config_hash: String,
 }
 
@@ -2284,6 +2286,180 @@ mod tests {
         assert!(reason.contains("under way"), "{reason}");
     }
 
+    /// A registry serving a sharded store refuses a release that cannot read it, even one a
+    /// downgrade would allow; one serving an unsharded store does not refuse it for that.
+    #[test]
+    fn a_sharded_store_keeps_out_a_release_that_cannot_read_it() {
+        let settings = HubSettings {
+            allow: vec![vk_hub_proto::registry::ALLOW_UPDATE.into()],
+            allow_downgrade: true,
+            ..HubSettings::default()
+        };
+        let update = |version: &str| Command {
+            id: "u".into(),
+            expires_at: u64::MAX,
+            op: Operation::Update {
+                version: version.into(),
+                sha256: "0".repeat(64),
+                size: 1,
+                signature: None,
+            },
+        };
+        let refusal_of = |link: &Link, version: &str| match update::accept(link, &update(version)) {
+            Err(reason) => reason,
+            Ok(outcome) => format!("{outcome:?}"),
+        };
+        let refusal = |link: &Link| refusal_of(link, "0.141.0");
+        let link = link("update-sharded", settings.clone());
+        let reason = refusal(&link);
+        assert!(
+            reason.contains("vk-registry 0.141.0 predates 0.142.0, which the sharded store"),
+            "{reason}"
+        );
+        // The release just before the floor, whatever this build calls itself: not this
+        // binary, so a replacement.
+        let reason = refusal_of(&link, "0.141.0");
+        assert!(
+            reason.contains("vk-registry 0.141.0 predates 0.142.0"),
+            "{reason}"
+        );
+        let unsharded = crate::layout::NewUnsharded::set();
+        let link = self::link("update-unsharded", settings.clone());
+        assert!(!link.state.store.is_sharded());
+        let reason = refusal(&link);
+        assert!(!reason.contains("predates"), "{reason}");
+        // Its artifact store sharded, it refuses it all the same.
+        let artifacts = link.state.store.root.with_extension("artifacts");
+        drop(unsharded);
+        let spec = crate::artifacts::ArtifactsSpec {
+            root: artifacts.clone(),
+            cap: 1 << 30,
+            ..Default::default()
+        };
+        let opened = crate::artifacts::Artifacts::open(&spec, &link.state.store.root).unwrap();
+        link.state.store.bind_artifacts(Arc::new(opened)).unwrap();
+        let reason = refusal(&link);
+        assert!(
+            reason.contains(&format!("the sharded store at {}", artifacts.display())),
+            "{reason}"
+        );
+        // Serving only an unsharded store, but its config file naming that sharded store now,
+        // which the release would serve.
+        let unsharded = crate::layout::NewUnsharded::set();
+        let root = enrolled("update-config");
+        let state = server_state(&root);
+        drop(unsharded);
+        assert!(!state.store.is_sharded());
+        let config = root.with_extension("toml");
+        std::fs::write(
+            &config,
+            format!(
+                "root = {:?}\n[artifacts]\nroot = {:?}\ncap = \"1G\"\n",
+                root.display().to_string(),
+                artifacts.display().to_string()
+            ),
+        )
+        .unwrap();
+        let ctx = Facts {
+            config: Some(crate::config::Source {
+                file: config.clone(),
+                root: None,
+            }),
+            ..facts(settings, Vec::new())
+        };
+        let link = open(&dir(&root), &state, &ctx).unwrap().unwrap();
+        let reason = refusal(&link);
+        assert!(
+            reason.contains(&format!("the sharded store at {}", artifacts.display())),
+            "{reason}"
+        );
+        // A config file that cannot be read again refuses too.
+        std::fs::remove_file(&config).unwrap();
+        assert!(refusal(&link).contains("reading"), "{}", refusal(&link));
+    }
+
+    /// A config file changed to name a sharded store between the update's acceptance and the
+    /// hand-over keeps the release from starting: the registry takes everything back and serves
+    /// on, the trial undone.
+    #[tokio::test]
+    async fn a_store_configured_since_acceptance_keeps_the_release_from_starting() {
+        let unsharded = crate::layout::NewUnsharded::set();
+        let root = enrolled("update-switch");
+        let state = server_state(&root);
+        drop(unsharded);
+        let config = root.with_extension("toml");
+        let write_config = |artifacts: Option<&Path>| {
+            let mut body = format!("root = {:?}\n", root.display().to_string());
+            if let Some(a) = artifacts {
+                body.push_str(&format!(
+                    "[artifacts]\nroot = {:?}\ncap = \"1G\"\n",
+                    a.display().to_string()
+                ));
+            }
+            std::fs::write(&config, body).unwrap();
+        };
+        write_config(None);
+        let settings = HubSettings {
+            allow: vec![vk_hub_proto::registry::ALLOW_UPDATE.into()],
+            allow_downgrade: true,
+            ..HubSettings::default()
+        };
+        let ctx = Facts {
+            config: Some(crate::config::Source {
+                file: config.clone(),
+                root: None,
+            }),
+            ..facts(settings, Vec::new())
+        };
+        let link = Arc::new(open(&dir(&root), &state, &ctx).unwrap().unwrap());
+        // A release taking sockets handed over, which fails the test should it ever run.
+        let release = format!(
+            "#!/bin/sh\n# {}\n[ \"$1\" = --version ] && {{ echo \"vk-registry 0.141.0\"; exit 0; }}\nexit 97\n",
+            vk_peer::handoff::ENV
+        );
+        let sha = vk_hub_proto::to_hex(&<sha2::Sha256 as sha2::Digest>::digest(release.as_bytes()));
+        let releases = vk_peer::trial::releases_dir(&dir(&root));
+        vk_peer::net::create_dir(&releases).unwrap();
+        vk_fs::write_executable(&releases.join(&sha), release.as_bytes(), 0o700).unwrap();
+        let exe = root.with_extension("exe");
+        std::fs::write(&exe, b"installed").unwrap();
+        link.update(|p| p.installed = Some(exe.clone())).unwrap();
+        let command = Command {
+            id: "u".into(),
+            expires_at: u64::MAX,
+            op: Operation::Update {
+                version: "0.141.0".into(),
+                sha256: sha,
+                size: release.len() as u64,
+                signature: None,
+            },
+        };
+        assert!(matches!(
+            update::accept(&link, &command),
+            Ok(Outcome::Accepted)
+        ));
+
+        let artifacts = root.with_extension("artifacts");
+        let _ = std::fs::remove_dir_all(&artifacts);
+        drop(crate::Store::new(artifacts.clone()).unwrap());
+        write_config(Some(&artifacts));
+        let err = update::prepare(&link, &command).await.unwrap_err();
+        let why = format!("{err:#}");
+        assert!(
+            why.contains(&format!("the sharded store at {}", artifacts.display())),
+            "{why}"
+        );
+        update::failed(&link, &command, &why).unwrap();
+        assert!(link.persisted().trial.is_none());
+        assert_eq!(
+            link.persisted().update.as_ref().map(|u| u.phase),
+            Some(vk_hub_proto::UpdatePhase::Failed)
+        );
+        // Taken back: it serves on.
+        assert!(state.handover.gate.is_open());
+        let _ = std::fs::remove_dir_all(&artifacts);
+    }
+
     #[tokio::test]
     async fn a_failed_replace_puts_the_old_enrollment_back() {
         // As `main` does, for the enrollment's client.
@@ -2641,7 +2817,7 @@ mod tests {
         });
         p.save(&hub).unwrap();
         let before = files(&hub);
-        assert!(matches!(on_start(&root, 1), Start::Run));
+        assert!(matches!(on_start(&root, None, 1), Start::Run));
         assert_eq!(files(&hub), before);
         let link = open_link(&root, HubSettings::default());
         assert!(link.persisted().trial.is_none());
@@ -2954,6 +3130,7 @@ mod tests {
             settings,
             gc_prefixes,
             flat: Vec::new(),
+            config: None,
             config_hash: String::new(),
         }
     }

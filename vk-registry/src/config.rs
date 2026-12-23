@@ -105,6 +105,32 @@ pub struct ServerConfig {
     /// Raw blob compression favors smaller frames for remote readers and faster decoding
     /// for readers on this host.
     pub stored_frames: crate::StoredFrames,
+    /// `store_layout = "sharded-v1"`: serve only if the image store, and the `[artifacts]`
+    /// store if any, are sharded. Releases 0.43.0 to 0.141.x refuse the key itself, so a
+    /// config carrying it keeps such a release from serving a store it would misread.
+    pub require_sharded: bool,
+    /// The config file this was loaded from, which an update reads again before it hands
+    /// over: the release it starts reads the file as it is then.
+    pub source: Option<Source>,
+}
+
+/// The config file `serve` read, and the `--root` that outranks the file's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub file: PathBuf,
+    pub root: Option<PathBuf>,
+}
+
+impl Source {
+    /// The image store and the `[artifacts]` store `serve` would open now, the file read once.
+    pub fn stores(&self) -> Result<(PathBuf, Option<PathBuf>)> {
+        let f = read_file(&self.file)?;
+        let root = match self.root.clone().or(f.root) {
+            Some(root) => root,
+            None => crate::located_default_root()?,
+        };
+        Ok((root, f.artifacts.map(|a| a.root)))
+    }
 }
 
 /// A `[[gc.prefix]]` entry: tags under `path` (or `files/<path>`) are dropped once idle
@@ -323,6 +349,8 @@ struct FileConfig {
     artifacts: Option<FileArtifacts>,
     publish: Option<FilePublish>,
     dist: Option<FileDist>,
+    /// `"sharded-v1"`: see [`ServerConfig::require_sharded`].
+    store_layout: Option<String>,
 }
 
 /// `[dist]`: the listener serving the publication roots read-only.
@@ -985,6 +1013,8 @@ impl ServerConfig {
             artifacts: None,
             import: ImportFrom::default(),
             stored_frames: crate::StoredFrames::Local,
+            require_sharded: false,
+            source: None,
         }
     }
 
@@ -1218,6 +1248,7 @@ impl ServerConfig {
             settings: self.hub.clone(),
             gc_prefixes: self.gc_prefixes.clone(),
             flat: self.flat.clone(),
+            config: self.source.clone(),
             config_hash: vk_hub_proto::to_hex(&Sha256::digest(described.as_bytes()))[..16]
                 .to_string(),
         }
@@ -1395,6 +1426,10 @@ impl ServerConfig {
         // than silence, and the caller may have passed no flag on the next run.
         let file_addr = parse_addr(f.addr)?;
         let addr = addr.or(file_addr).unwrap_or(DEFAULT_ADDR);
+        let source = Source {
+            file: path.to_path_buf(),
+            root: root.clone(),
+        };
         let root = match root.or(f.root) {
             Some(r) => r,
             None => crate::default_root()?,
@@ -1478,6 +1513,16 @@ impl ServerConfig {
             import: ImportFrom::default(),
             // A registry with a config file is taken to serve other hosts.
             stored_frames: crate::StoredFrames::Served,
+            require_sharded: match f.store_layout.as_deref() {
+                None => false,
+                Some(crate::layout::SHARDED_V1) => true,
+                Some(other) => bail!(
+                    "{}: unknown store_layout {other:?} (expected \"{}\")",
+                    path.display(),
+                    crate::layout::SHARDED_V1
+                ),
+            },
+            source: Some(source),
         };
         cfg.check_connection_limits()?;
         cfg.check_hub()?;
@@ -1766,7 +1811,23 @@ impl ServerConfig {
         // create it — `Db::open` would otherwise bring it into being as a side effect of
         // making room for the db file under it.
         let db_path = self.resolved_accounts_db();
+        // Before either store is opened, which makes a new one sharded but leaves one from
+        // before as it is.
+        if self.require_sharded {
+            let roots = std::iter::once(&self.root).chain(self.artifacts.iter().map(|a| &a.root));
+            for root in roots {
+                crate::layout::check_sharded(root).context("store_layout = \"sharded-v1\"")?;
+            }
+        }
         let store = Arc::new(Store::new(self.root)?.with_stored_frames(self.stored_frames));
+        // Again as opened: a store made unsharded meanwhile is refused all the same.
+        let unsharded = |root: &Path| {
+            anyhow::anyhow!("{} is an unsharded store", root.display())
+                .context("store_layout = \"sharded-v1\"")
+        };
+        if self.require_sharded && !store.is_sharded() {
+            return Err(unsharded(&store.root));
+        }
         store.set_prefix_windows(
             self.gc_prefixes
                 .iter()
@@ -1779,8 +1840,12 @@ impl ServerConfig {
         if let Some(spec) = &self.artifacts {
             let artifacts = crate::artifacts::Artifacts::open(spec, &store.root)
                 .context("opening the [artifacts] store")?;
+            if self.require_sharded && !artifacts.is_sharded() {
+                return Err(unsharded(artifacts.root()));
+            }
             store.bind_artifacts(Arc::new(artifacts))?;
         }
+
         // `resolve_oidc` yields `Some` exactly in accounts mode, so it selects the arm as
         // well as supplying the provider.
         let auth = match oidc_cfg {
@@ -2917,6 +2982,93 @@ mod tests {
         }
         std::fs::write(&p, format!("root = {store:?}\n")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `store_layout = "sharded-v1"` serves only sharded stores, or new ones, which are; one
+    /// from before shards, the image store or the artifact store, is refused before either
+    /// is opened.
+    #[test]
+    fn a_store_layout_asserts_both_stores_are_sharded() {
+        let dir = crate::testtmp::root().join("config-store-layout");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("c.toml");
+        let load = |store: &Path, artifacts: &Path, layout: &str| {
+            std::fs::write(
+                &p,
+                format!(
+                    "root = {store:?}
+store_layout = {layout:?}
+                     [artifacts]
+root = {artifacts:?}
+cap = 1
+"
+                ),
+            )
+            .unwrap();
+            ServerConfig::load(&p, None, None)
+        };
+        let err = load(&dir.join("s"), &dir.join("a"), "sharded-v2")
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("unknown store_layout"),
+            "{err:#}"
+        );
+
+        let (store, artifacts) = (dir.join("store"), dir.join("artifacts"));
+        let state = load(&store, &artifacts, "sharded-v1")
+            .unwrap()
+            .into_state()
+            .unwrap();
+        assert!(state.store.is_sharded());
+        drop(state);
+        drop(
+            load(&store, &artifacts, "sharded-v1")
+                .unwrap()
+                .into_state()
+                .unwrap(),
+        );
+
+        for unsharded in ["old-store", "old-artifacts"] {
+            let old = dir.join(unsharded);
+            std::fs::create_dir_all(old.join("blobs/sha256")).unwrap();
+            let cfg = match unsharded {
+                "old-store" => load(&old, &dir.join("new-artifacts"), "sharded-v1"),
+                _ => load(&dir.join("new-store"), &old, "sharded-v1"),
+            };
+            let err = cfg.unwrap().into_state().map(|_| ()).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&format!("{} is an unsharded store", old.display())),
+                "{err:#}"
+            );
+            assert!(
+                !old.join(crate::layout::LAYOUT_LOCK).exists(),
+                "opened {unsharded}"
+            );
+        }
+        assert!(!dir.join("new-store").exists() && !dir.join("new-artifacts").exists());
+
+        // A store made unsharded past the check is refused as opened: a new image store, then
+        // a new artifact store beside a sharded image store.
+        let _unsharded = crate::layout::NewUnsharded::set();
+        for (store, artifacts, refused) in [
+            ("late-store", "late-artifacts", "late-store"),
+            ("store", "late-artifacts-2", "late-artifacts-2"),
+        ] {
+            let (store, artifacts) = (dir.join(store), dir.join(artifacts));
+            let err = load(&store, &artifacts, "sharded-v1")
+                .unwrap()
+                .into_state()
+                .map(|_| ())
+                .unwrap_err();
+            let refused = dir.join(refused);
+            assert!(
+                format!("{err:#}")
+                    .contains(&format!("{} is an unsharded store", refused.display())),
+                "{err:#}"
+            );
+        }
     }
 
     /// `[artifacts]` takes a root and a cap, nothing else; `serve` opens and binds it, and

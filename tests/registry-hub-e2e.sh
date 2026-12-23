@@ -67,7 +67,9 @@ HUB_PORT=$(port)
 UI_PORT=$(port)
 UI=http://127.0.0.1:$UI_PORT
 REG_PORT=$(port)
-mkdir -p "$WORK/hub" "$WORK/store" "$WORK/bin"
+# The store as a release before shards left it, unsharded: the updates below install releases of
+# this build's version, which a sharded store would refuse as older than the first that reads it.
+mkdir -p "$WORK/hub" "$WORK/store/blobs/sha256" "$WORK/bin"
 cat >"$WORK/hub.toml" <<EOF
 addr = "127.0.0.1:$HUB_PORT"
 data_dir = "$WORK/hub"

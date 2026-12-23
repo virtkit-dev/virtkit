@@ -523,7 +523,7 @@ fn resume_artifact_writes(state: &ServerState) {
 }
 
 /// [`take_back`] what was `handed`, off the runtime.
-async fn take_back_handed(state: &Arc<ServerState>, handed: Handed) {
+pub(crate) async fn take_back_handed(state: &Arc<ServerState>, handed: Handed) {
     let state = state.clone();
     let Handed { logins, at, .. } = handed;
     // A panic in there leaves nothing more to take back.

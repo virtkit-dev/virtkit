@@ -627,7 +627,11 @@ to maintenance without waiting for the jobs the hub placed on the node either; o
 already draining it waits for that drain. It is refused, too, for an older version than the
 node runs unless the node's own `[node] allow_downgrade = true` allows it, and even then for
 one older than 0.85.0, the first release that takes part in a trial; versions are compared as
-`MAJOR.MINOR.PATCH`, and an older one that is not of that form is refused.
+`MAJOR.MINOR.PATCH`, and an older one that is not of that form is refused. Whatever its
+configuration, a node refuses a release older than 0.142.0, which would find none of a
+sharded store's blobs, when its builtin `vk` cache, a `[registry]` or `[build]
+cache_registry` path, or the shared cache store is sharded; stores a command line names
+are not known to it.
 
 ## Release signing
 

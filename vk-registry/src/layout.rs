@@ -128,6 +128,34 @@ pub(crate) fn settled(root: &Path) -> Result<Option<Layout>> {
     })
 }
 
+/// That the store at `root` is sharded, or none yet, which a new store will be. A store being
+/// sharded is not: what holds it may still read it unsharded.
+pub(crate) fn check_sharded(root: &Path) -> Result<()> {
+    match settled(root)? {
+        None | Some(Layout::Sharded) => Ok(()),
+        Some(Layout::Unsharded) => bail!("{} is an unsharded store", root.display()),
+        Some(Layout::Migrating) => bail!(
+            "{}: a change of the store's layout was cut short; finish it before using the \
+             store",
+            root.display()
+        ),
+    }
+}
+
+/// The first release that reads a sharded store ([`Layout::Sharded`]): an update of a
+/// registry or a node using one refuses an older release, which would find none of its
+/// blobs.
+pub const SHARDED_SINCE: &str = "0.142.0";
+
+/// Whether the store at `root` may need a reader of [`SHARDED_SINCE`] or later: it has a
+/// [`LAYOUT_FILE`], whatever it holds, or one that cannot be looked at.
+pub fn needs_sharded_reader(root: &Path) -> bool {
+    match std::fs::symlink_metadata(root.join(LAYOUT_FILE)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Whether a store laid out as `layout` is sharded; an error for one no handle may open.
 pub(crate) fn opens_sharded(root: &Path, layout: Layout) -> Result<bool> {
     match layout {
@@ -657,6 +685,29 @@ mod tests {
             std::fs::read(root.join(LAYOUT_FILE)).unwrap(),
             b"sharded-v1\n"
         );
+    }
+
+    /// Any layout file, or one that cannot be looked at, may need a reader of shards; only a
+    /// store without one does not.
+    #[test]
+    fn any_layout_file_may_need_a_reader_of_shards() {
+        let root = area("reader");
+        assert!(!needs_sharded_reader(&root));
+        let path = root.join(LAYOUT_FILE);
+        for body in [&b"sharded-v1\n"[..], b"migrating-v1\n", b"garbage"] {
+            std::fs::write(&path, body).unwrap();
+            assert!(needs_sharded_reader(&root), "{body:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(needs_sharded_reader(&root));
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink("nowhere", &path).unwrap();
+        assert!(needs_sharded_reader(&root));
+        // A root that is a file: ENOTDIR, not a missing file.
+        let file = root.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(needs_sharded_reader(&file));
     }
 
     /// A strict marker listing, for quota and revocation, fails on what may hide markers: a

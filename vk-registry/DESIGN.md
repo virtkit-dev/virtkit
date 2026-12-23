@@ -84,6 +84,17 @@ lives; a user who may only read the store takes it on the file opened read-only.
 whose layout is changing does not open. The first opens of a new root record its layout
 under the store lock, so they agree on it.
 
+`store_layout = "sharded-v1"` in the config file serves only sharded stores: an unsharded
+image or `[artifacts]` store is refused before either is opened, and again as opened, and
+releases 0.43.0 to 0.141.x refuse the key itself, so they cannot serve a sharded store they
+would misread. An
+update from the hub refuses a release older than 0.142.0 to a registry whose stores are
+sharded, as a node does for a sharded `vk` cache store; only the running binary itself is
+taken whatever its version, as it replaces nothing. The registry checks the release again
+against its config file just before the release starts, once nothing is served any more,
+and takes everything back on a refusal; restarting during a trial, it checks the release
+against the stores its config names then, and rolls back one that cannot read them.
+
 Every listing of a pool, for gc, quota, revocation or statistics, follows the layout. In a
 sharded pool, gc sweeps a `.tmp.*` staging file past its grace period, keeps and reports
 any other file it does not know, and refuses to sweep at all on a digest outside its

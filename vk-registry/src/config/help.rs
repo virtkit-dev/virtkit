@@ -129,6 +129,13 @@ const KEYS: &[Key] = &[
     },
     Key {
         table: Table::Top,
+        name: "store_layout",
+        help: "\"sharded-v1\": serve only if the store and the\n\
+               [artifacts] store are sharded (or new); releases\n\
+               0.43.0 to 0.141.x refuse the key, so cannot serve them",
+    },
+    Key {
+        table: Table::Top,
         name: "oidc",
         help: "the [oidc] table below; required in accounts mode",
     },

@@ -185,6 +185,17 @@ pub fn signalled() -> bool {
 /// The release on trial arms its own deadline. A state that cannot be read or written is
 /// logged and the peer runs: what the hub asked must never stop it.
 pub fn on_start<L: Ledger>(dir: &Path, now: u64) -> Start {
+    on_start_admitting::<L>(dir, now, |_| Ok(()))
+}
+
+/// [`on_start`], where a release this binary would run or install must pass `admits` as the
+/// peer is now, which may have changed since the update was accepted: one refused is rolled
+/// back, confirmed or not.
+pub fn on_start_admitting<L: Ledger>(
+    dir: &Path,
+    now: u64,
+    admits: impl Fn(&Trial) -> Result<(), String>,
+) -> Start {
     if !dir.is_dir() {
         return Start::Run;
     }
@@ -203,14 +214,22 @@ pub fn on_start<L: Ledger>(dir: &Path, now: u64) -> Start {
     let Some(trial) = p.trial().clone() else {
         return Start::Run;
     };
-    if trial.passed() {
+    // The release itself is running already: nothing is left to refuse.
+    let refused = if running_is(&trial.next) {
+        None
+    } else {
+        admits(&trial).err()
+    };
+    if trial.passed() && refused.is_none() {
         return finish_install(dir, &mut p, &trial);
     }
     if running_is(&trial.next) {
         crate::update::alarm(Some(trial.deadline), now);
         return Start::Run;
     }
-    let failed = if trial.attempts >= MAX_ATTEMPTS {
+    let failed = if refused.is_some() {
+        refused
+    } else if trial.attempts >= MAX_ATTEMPTS {
         Some(format!(
             "the release did not reach the hub in {MAX_ATTEMPTS} starts"
         ))
@@ -447,6 +466,41 @@ pub fn check_version<L: Ledger>(
              MAJOR.MINOR.PATCH"
         )),
     }
+}
+
+/// Whether a peer, which does what `why` needs, may update to `candidate` hashing to
+/// `sha256`: `floor` or later, whatever its own version, a downgrade allowed or not. A release
+/// that cannot be ordered is refused; only the running binary itself, which replaces nothing,
+/// is taken whatever its version.
+pub fn check_floor(
+    program: &str,
+    candidate: &str,
+    sha256: &str,
+    floor: &str,
+    why: &str,
+) -> Result<(), String> {
+    if floor_admits(own_sha256().as_deref(), candidate, sha256, floor) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{program} {candidate} predates {floor}, which {why} needs"
+        ))
+    }
+}
+
+/// [`check_floor`] for a peer whose binary hashes to `own`.
+fn floor_admits(own: Option<&str>, candidate: &str, sha256: &str, floor: &str) -> bool {
+    fn fields(v: &str) -> Option<Vec<u64>> {
+        let v: Vec<u64> = v
+            .split('.')
+            .map(|f| f.parse().ok())
+            .collect::<Option<_>>()?;
+        (v.len() == 3).then_some(v)
+    }
+    if own == Some(sha256) {
+        return true;
+    }
+    matches!((fields(candidate), fields(floor)), (Some(c), Some(f)) if c >= f)
 }
 
 /// An update a hub asks of a peer.
@@ -846,6 +900,29 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_refuses_what_is_older_or_unordered() {
+        let (own, other) = ("a".repeat(64), "b".repeat(64));
+        let admits =
+            |candidate: &str, sha256: &str| floor_admits(Some(&own), candidate, sha256, "0.142.0");
+        assert!(admits("0.142.0", &other));
+        assert!(admits("0.142.1", &other));
+        assert!(admits("1.0.0", &other));
+        // Another binary of a version before the floor is refused, even of the peer's own
+        // version; the running binary itself replaces nothing.
+        assert!(!admits("0.141.0", &other));
+        assert!(admits("0.141.0", &own));
+        assert!(admits("dev", &own));
+        assert!(!floor_admits(None, "0.141.0", &other, "0.142.0"));
+        assert!(!admits("nightly", &other));
+        assert!(!admits("0.141", &other));
+        let older = check_floor("vk-fake", "0.141.0", &other, "0.142.0", "the store").unwrap_err();
+        assert_eq!(
+            older,
+            "vk-fake 0.141.0 predates 0.142.0, which the store needs"
+        );
+    }
+
+    #[test]
     fn a_trial_past_its_attempts_or_deadline_is_rolled_back_on_start() {
         for (tag, attempts, deadline) in [("attempts", MAX_ATTEMPTS, LATER), ("late", 1, 0)] {
             let dir = temp(tag);
@@ -894,6 +971,42 @@ mod tests {
         assert_eq!((binary.path(), deadline), (next.as_path(), Some(LATER)));
         assert_eq!(Fake::load(&dir).unwrap().trial.unwrap().attempts, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A release the peer no longer admits is rolled back rather than started again or
+    /// installed, confirmed or not.
+    #[test]
+    fn a_release_no_longer_admitted_is_rolled_back_on_start() {
+        for confirmed in [false, true] {
+            let dir = temp(&format!("refused-{confirmed}"));
+            let next = releases_dir(&dir).join("2".repeat(64));
+            std::fs::write(&next, b"release").unwrap();
+            let exe = dir.join("installed");
+            std::fs::write(&exe, b"previous").unwrap();
+            let p = Fake {
+                trial: Some(Trial {
+                    sha256: crate::update::hash_file(&next).unwrap(),
+                    next,
+                    exe: exe.clone(),
+                    confirmed,
+                    ..trial("c", &dir, 1, LATER)
+                }),
+                ..Fake::default()
+            };
+            p.save(&dir).unwrap();
+            let refuse = |t: &Trial| Err(format!("{} cannot read the store", t.version));
+            let started = on_start_admitting::<Fake>(&dir, 1, refuse);
+            assert!(matches!(started, Start::Run), "{confirmed}");
+            let p = Fake::load(&dir).unwrap();
+            assert!(p.trial.is_none(), "{confirmed}");
+            assert_eq!(p.update.as_ref().unwrap().phase, UpdatePhase::RolledBack);
+            let Some(Outcome::Failed { message }) = p.outcome("c") else {
+                panic!("the update is not failed");
+            };
+            assert!(message.contains("cannot read the store"), "{message}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"previous", "{confirmed}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A release whose file no longer hashes as recorded is rolled back, not run.

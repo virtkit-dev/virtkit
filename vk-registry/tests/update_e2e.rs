@@ -384,7 +384,11 @@ struct Setup {
 async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
     let dir = temp_dir(tag);
     let root = dir.join("store");
-    std::fs::create_dir_all(&root).unwrap();
+    // Stores from before shards: one sharded keeps out a release older than 0.142.0, this
+    // one too while it is not the running binary.
+    for store in [&root, &dir.join("artifacts")] {
+        std::fs::create_dir_all(store.join("blobs/sha256")).unwrap();
+    }
     // The installed binary, and the release: the same program, other bytes.
     let built = std::fs::read(env!("CARGO_BIN_EXE_vk-registry")).unwrap();
     let installed = dir.join("vk-registry");
@@ -838,8 +842,12 @@ async fn a_release_that_cannot_take_over_leaves_the_registry_serving() {
         .and_then(|r| r.split('"').next())
         .unwrap()
         .to_string();
-    // The release reads the config afresh, and cannot.
-    std::fs::write(dir.join("config.toml"), "not = [toml").unwrap();
+    // The release reads the config afresh, and refuses its address, which nothing reads
+    // before the release does.
+    let config = dir.join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.replace(&format!("addr = \"{addr}\""), "addr = \"no address\"");
+    std::fs::write(&config, text).unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
     let answered = Arc::new(AtomicUsize::new(0));

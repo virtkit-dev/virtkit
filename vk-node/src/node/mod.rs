@@ -524,6 +524,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let core = core::Core::open(&dir, issuer, runner)?;
     core.set_settings(held);
     core.set_allow_downgrade(cfg.node.allow_downgrade);
+    core.set_stores(update::configured_stores(&cfg));
     core.set_release_policy(policy);
     core.set_placed(vk_hub_proto::PlacedIntake {
         runner: local_runner,

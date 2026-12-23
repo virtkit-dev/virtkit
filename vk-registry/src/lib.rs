@@ -4498,7 +4498,11 @@ pub async fn serve(addr: SocketAddr, root: PathBuf) -> Result<()> {
 pub async fn serve_config(cfg: ServerConfig) -> Result<()> {
     // A registry its hub is updating: the release on trial, or the binary it replaces taking
     // its turn, before anything is bound.
-    if let hub::Start::Exec(binary, deadline) = hub::on_start(&cfg.root, vk_peer::now_secs()) {
+    if let hub::Start::Exec(binary, deadline) = hub::on_start(
+        &cfg.root,
+        cfg.artifacts.as_ref().map(|a| a.root.as_path()),
+        vk_peer::now_secs(),
+    ) {
         // What a hand-over passed this process goes on to that binary: the sockets, named
         // again, and the descriptors the `VK_REGISTRY_*` variables name, still open.
         let env: Vec<_> = std::env::var_os(vk_peer::handoff::ENV)

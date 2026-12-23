@@ -61,6 +61,9 @@ pub struct Core {
     /// Whether an update may install an older version than this one (`[node]
     /// allow_downgrade`).
     allow_downgrade: AtomicBool,
+    /// The local stores the node's configuration has its `vk` use beside its builtin cache
+    /// ([`super::update::configured_stores`]).
+    stores: Mutex<Vec<PathBuf>>,
     /// What an update's release must be signed with (`[node] release_keys`, or the keys
     /// pinned at enrollment).
     release_policy: Mutex<crate::release_key::Policy>,
@@ -113,6 +116,7 @@ impl Core {
             connected: watch::Sender::new(false),
             exec: super::update::exec,
             allow_downgrade: AtomicBool::new(false),
+            stores: Mutex::default(),
             release_policy: Mutex::new(crate::release_key::Policy::default()),
             placed: Mutex::new(PlacedIntake::default()),
             settings: Mutex::new(None),
@@ -229,6 +233,9 @@ impl Core {
                         )
                     })
                     .and_then(|()| {
+                        super::update::check_stores(&lock(&self.stores), version, sha256)
+                    })
+                    .and_then(|()| {
                         self.release_policy()
                             .check(sha256, version, signature.as_deref())
                     })
@@ -288,6 +295,11 @@ impl Core {
     /// Let updates install older versions, as `[node] allow_downgrade` says.
     pub fn set_allow_downgrade(&self, allow: bool) {
         self.allow_downgrade.store(allow, Ordering::Relaxed);
+    }
+
+    /// Refuse an update to a release that cannot read `stores` ([`super::update::check_stores`]).
+    pub fn set_stores(&self, stores: Vec<PathBuf>) {
+        *lock(&self.stores) = stores;
     }
 
     pub fn allow_downgrade(&self) -> bool {
