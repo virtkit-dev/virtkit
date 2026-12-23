@@ -8962,6 +8962,8 @@ pub fn system_unit(facts: &UnitFacts, account: &str, exe: &Path) -> Result<Strin
     let bin_dir = exe
         .parent()
         .with_context(|| format!("the binary {} has no directory", exe.display()))?;
+    // `OOMPolicy=continue`: when memory runs out and the kernel kills a process that rebuilds a
+    // file, only that rebuild fails. By default, systemd would stop the whole service.
     // The artifact store is never inside the image store, so it needs a grant of its own.
     let artifacts = match artifacts {
         Some(a) => format!("ReadWritePaths={}\n", unit_path("the artifact store", a)?),
@@ -8990,6 +8992,7 @@ pub fn system_unit(facts: &UnitFacts, account: &str, exe: &Path) -> Result<Strin
          Restart=on-failure\n\
          RestartSec=2\n\
          NotifyAccess=main\n\
+         OOMPolicy=continue\n\
          LimitNOFILE=1048576\n\
          \n\
          User={account}\n\
@@ -9030,6 +9033,30 @@ pub fn system_unit(facts: &UnitFacts, account: &str, exe: &Path) -> Result<Strin
     ))
 }
 
+/// The `systemd --user` unit running `exe serve`.
+fn user_unit(facts: &UnitFacts, exe: &Path) -> Result<String> {
+    // Two settings are the same as in [`system_unit`], for the same reasons.
+    // `NotifyAccess=main`: an update does not cut the transfers in progress.
+    // `OOMPolicy=continue`: the server keeps running when memory runs out and the kernel kills a
+    // process that rebuilds a file.
+    Ok(format!(
+        "[Unit]\n\
+         Description=virtkit local OCI registry (shared microVM bundle store)\n\
+         After=network.target\n\
+         \n\
+         [Service]\n\
+         ExecStart={exe} serve {args}\n\
+         Restart=on-failure\n\
+         NotifyAccess=main\n\
+         OOMPolicy=continue\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exe = unit_path("the binary", exe)?,
+        args = facts.exec_args()?,
+    ))
+}
+
 /// Install + start a `systemd --user` unit running `serve`, so the store comes back with
 /// the session — and, with `loginctl enable-linger`, without one.
 pub fn install_service(facts: &UnitFacts) -> Result<()> {
@@ -9047,22 +9074,7 @@ pub fn install_service(facts: &UnitFacts) -> Result<()> {
     std::fs::create_dir_all(&unit_dir)
         .with_context(|| format!("creating {}", unit_dir.display()))?;
     let unit_file = unit_dir.join(SERVICE_UNIT);
-    // `NotifyAccess=main`: as in [`system_unit`], for an update that cuts no transfer.
-    let unit = format!(
-        "[Unit]\n\
-         Description=virtkit local OCI registry (shared microVM bundle store)\n\
-         After=network.target\n\
-         \n\
-         [Service]\n\
-         ExecStart={exe} serve {args}\n\
-         Restart=on-failure\n\
-         NotifyAccess=main\n\
-         \n\
-         [Install]\n\
-         WantedBy=default.target\n",
-        exe = unit_path("the binary", &exe)?,
-        args = facts.exec_args()?,
-    );
+    let unit = user_unit(facts, &exe)?;
     std::fs::write(&unit_file, unit).with_context(|| format!("writing {}", unit_file.display()))?;
     println!("virtkit: wrote {}", unit_file.display());
 
@@ -9702,6 +9714,23 @@ mod tests {
                 warns,
                 "{addr}"
             );
+        }
+    }
+
+    /// Both units set `OOMPolicy=continue`, so that the server keeps running when the kernel kills
+    /// one of its child processes for lack of memory.
+    #[test]
+    fn a_unit_outlives_a_child_out_of_memory() {
+        let exe = Path::new("/usr/local/bin/vk-registry");
+        let store = Some(PathBuf::from("/srv/vk-registry"));
+        let facts = UnitFacts::resolve(None, "127.0.0.1:5000".parse().unwrap(), store).unwrap();
+        for unit in [
+            user_unit(&facts, exe).unwrap(),
+            system_unit(&facts, "vk-registry", exe).unwrap(),
+        ] {
+            let service = unit.split_once("[Service]\n").unwrap().1;
+            let service = service.split_once("[Install]").unwrap().0;
+            assert!(service.contains("\nOOMPolicy=continue\n"), "{unit}");
         }
     }
 

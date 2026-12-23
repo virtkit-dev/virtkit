@@ -1461,6 +1461,16 @@ socket, and sends the rebuilt bytes back through the same socket.
 | priority | a nice value 10 above the registry's, 19 at most |
 | when memory runs out | the first to be killed (`oom_score_adj` 1000) |
 
+When memory runs out and the kernel kills the child, only the rebuild of this file should fail.
+Under systemd and under Kubernetes, this requires a setting. Without it, the registry stops too:
+
+- Under systemd, the unit must set `OOMPolicy=continue`, as the units from `install-service` do. By
+  default, systemd stops the whole service.
+- Under Kubernetes, on nodes with cgroup v2, the kubelet must set `singleProcessOOMKill: true`. By
+  default, the kernel kills the whole container when the container reaches its memory limit. If you
+  cannot change the kubelet, give the container a memory limit that leaves 4 GiB for each rebuild
+  that can run at the same time.
+
 The registry kills a child when the rebuild is stopped, fails or runs out of time.
 
 The registry waits for each child by its pid. It never waits for whichever child ends first: during

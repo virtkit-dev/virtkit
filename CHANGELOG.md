@@ -4,6 +4,15 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **The systemd units from `vk-registry install-service` now set `OOMPolicy=continue`.** If memory
+  runs out and the kernel kills a process that the registry started, systemd no longer stops the
+  registry. To update a unit installed earlier, run `install-service` again with the same options.
+  With `--system`, the command only prints the unit: install the printed unit as you did the first
+  time. Or add `OOMPolicy=continue` to the `[Service]` section of the unit, then run
+  `systemctl daemon-reload` (`systemctl --user daemon-reload` for a user unit).
+
 ## [0.143.0] - 2026-12-24
 
 ### Added
