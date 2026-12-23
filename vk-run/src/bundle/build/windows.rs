@@ -723,7 +723,8 @@ fn prepare_script(vars: &[(String, String)], workdir: Option<&str>) -> Option<St
 mod tests {
     use super::*;
     use crate::bundle::build::Refs;
-    use crate::bundle::build::tests::{WINISO, layer, parsed, refusal, scratch};
+    use crate::bundle::build::tests::{WINISO, parsed, refusal, scratch};
+    use crate::bundle::build::testutil::layer;
 
     #[test]
     fn sysprep_reads_the_answer_file_a_generalize_step_writes() {

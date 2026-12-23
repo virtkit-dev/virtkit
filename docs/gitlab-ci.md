@@ -267,7 +267,8 @@ command channel. The host builds them as it builds a `dockerfile:` image — the
 `job-<job id>`, then moves `current` onto it. The build's output goes to stderr; stdout is one
 line, `pipeline/NAME:job-<job id>@sha256:…`. Pass that full reference on: a retried
 producer publishes under its own job ID, and `pipeline/NAME` alone names whichever
-image was published last, which may change between a consumer's preparation and its boot.
+image was published last. For the job's own image, that may change between the job's
+preparation and its boot; a service keeps the image found during preparation.
 
 During a fleet upgrade, pass `--as NAME`, which every release accepts, and that reference:
 upgraded nodes boot images built by earlier ones. Where a job names the image itself, use

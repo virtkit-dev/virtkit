@@ -39,6 +39,7 @@ pub mod regen;
 pub mod run;
 pub mod rundirs;
 pub mod runuser;
+pub mod servicecapture;
 pub mod services;
 pub mod snapshot;
 pub mod sshclient;

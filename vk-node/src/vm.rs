@@ -20,6 +20,7 @@ use crate::config::GuestCredential;
 use crate::hostexec::{HostForms, spawn_service_exec_serve_at, wait_child_gone};
 use crate::image::ResolvedImage;
 use crate::jobctx::JobCtx;
+use crate::pipeline::PipelineRef;
 
 /// The clean rootfs and runtime config the host agent boots through a CoW overlay.
 struct Media {
@@ -420,18 +421,19 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
     // Warm any git-defined service images into the build tier NOW, alongside the primary — a
     // stage build is far slower than a boot, so building it here (rather than in supervise's
     // plan_services) keeps the guest boot within the runner's readiness budget. supervise then
-    // just hits the fresh tier. Non-build services are left for supervise (a pull is quick).
+    // just hits the fresh tier. A captured service's disk is pulled here too; other images are
+    // left for supervise (a pull is quick).
     let image_ref = ctx.image_ref.as_deref().unwrap_or("local/default");
     // Each service, and whether it boots a system installed from an ISO.
     let mut service_names: Vec<(String, bool)> = Vec::new();
-    // Pass the supervisor the chunk directories backing the ISO services' pulled layers.
+    // Pass the supervisor the chunk directories backing the installed systems' pulled disks.
     let mut chunk_dirs = ChunkDirs::default();
     if let Some(spec) = image_ref.strip_prefix("compose:") {
         for unit in compose_service_units(&load_compose_fleet(ctx, spec)?)? {
             validate_service_egress(ctx, &unit)?;
-            let windows = windows_build(&unit)?;
-            if let Some(build) = &windows {
-                let (_, held) = build_windows_unit(ctx, &unit, build, &chunk_dirs)?;
+            let windows = installed(ctx, &unit)?;
+            if let Some(system) = &windows {
+                let (_, held) = installed_bundle(ctx, &unit, system, &chunk_dirs)?;
                 warm_guards.extend(held.guards);
                 chunk_dirs = held.chunk_dirs;
             } else if matches!(unit.source, crate::compose::Source::Build { .. }) {
@@ -445,6 +447,8 @@ async fn prepare_job(ctx: &JobCtx) -> Result<()> {
     } else {
         for unit in crate::services::to_units(crate::services::from_env()?) {
             validate_service_egress(ctx, &unit)?;
+            // Refuses a captured service.
+            installed(ctx, &unit)?;
             if let crate::compose::Source::Image(image) = &unit.source
                 && let Some(spec) = image.strip_prefix("dockerfile:")
             {
@@ -1231,13 +1235,7 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     };
     crate::bundle::build::check_confined(&text, context)
         .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?;
-    refuse_job_tap(unit)?;
-    refuse_job_usb(&unit.name, &unit.usb)?;
-    refuse_handoff(unit, "an installed system")?;
-    refuse_windows_nics(unit)?;
-    refuse_windows_boot(unit)?;
-    refuse_windows_kernel(unit)?;
-    refuse_windows_login_env(unit)?;
+    refuse_installed(unit)?;
     if dockerfiles.len() > 1 || !build_contexts.is_empty() || !args.is_empty() {
         bail!(
             "service {}: a build from an ISO takes one Dockerfile, without build args or \
@@ -1247,18 +1245,8 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     }
     let linux = crate::bundle::build::target_runs_linux(&text, target.as_deref(), context)
         .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?;
-    if linux && unit.entrypoint.is_some() {
-        bail!(
-            "service {}: a system installed from an ISO has no `entrypoint:`; `command:` says what \
-             provisions it",
-            unit.name
-        );
-    }
-    if linux && unit.user.is_some() {
-        bail!(
-            "service {}: `command:` runs as root in a system installed from an ISO, without `user:`",
-            unit.name
-        );
+    if linux {
+        refuse_installed_linux(unit)?;
     }
     Ok(Some(WindowsBuild {
         linux,
@@ -1268,10 +1256,175 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     }))
 }
 
-/// Bundle directory for service `name` in the job directory. Both Linux and Windows layers
-/// use the host's Windows cache and can be shared through the build cache registry.
-fn windows_bundle_dir(ctx: &JobCtx, name: &str) -> PathBuf {
-    ctx.job_dir.join(format!("win-{name}"))
+/// Refuse what no installed system can be asked.
+fn refuse_installed(unit: &crate::compose::Unit) -> Result<()> {
+    refuse_job_tap(unit)?;
+    refuse_job_usb(&unit.name, &unit.usb)?;
+    refuse_handoff(unit, "an installed system")?;
+    refuse_windows_nics(unit)?;
+    refuse_windows_boot(unit)?;
+    refuse_windows_kernel(unit)?;
+    refuse_windows_login_env(unit)
+}
+
+/// Refuse what an installed Linux system cannot be asked either.
+fn refuse_installed_linux(unit: &crate::compose::Unit) -> Result<()> {
+    if unit.entrypoint.is_some() {
+        bail!(
+            "service {}: a system installed from an ISO has no `entrypoint:`; `command:` says what \
+             provisions it",
+            unit.name
+        );
+    }
+    if unit.user.is_some() {
+        bail!(
+            "service {}: `command:` runs as root in a system installed from an ISO, without `user:`",
+            unit.name
+        );
+    }
+    Ok(())
+}
+
+/// A captured service, as a job found it in its pipeline.
+struct Captured {
+    image: PipelineRef,
+    registry: crate::config::Registry,
+    digest: String,
+    machine: crate::servicecapture::Capture,
+}
+
+/// The installed system a service boots.
+enum Installed {
+    Build(WindowsBuild),
+    /// A service another job of the pipeline captured, always Linux.
+    Capture(Box<Captured>),
+}
+
+impl Installed {
+    fn linux(&self) -> bool {
+        match self {
+            Installed::Build(build) => build.linux,
+            Installed::Capture(_) => true,
+        }
+    }
+}
+
+/// The installed system the service `unit` boots; `None` when it boots an image. A capture is
+/// refused in GitLab's `services:`.
+fn installed(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<Option<Installed>> {
+    let crate::compose::Source::Image(image) = &unit.source else {
+        return Ok(windows_build(unit)?.map(Installed::Build));
+    };
+    let Some(captured) = captured(ctx, image).with_context(|| format!("service {}", unit.name))?
+    else {
+        return Ok(None);
+    };
+    let compose = |image: &str| image.starts_with("compose:");
+    if !ctx.image_ref.as_deref().is_some_and(compose) {
+        bail!(
+            "service {}: image {image}: a captured service only boots as a service of a job's \
+             compose file",
+            unit.name
+        );
+    }
+    refuse_installed(unit)?;
+    refuse_installed_linux(unit)?;
+    Ok(Some(Installed::Capture(Box::new(captured))))
+}
+
+/// The bundle the service `unit` boots `system` from ([`windows_bundle_dir`]) and the cache
+/// entries it stands on: the one prepare's warm pass made if still usable, else made here.
+/// `dirs` as for [`build_windows_unit`].
+fn installed_bundle(
+    ctx: &JobCtx,
+    unit: &crate::compose::Unit,
+    system: &Installed,
+    dirs: &ChunkDirs,
+) -> Result<(PathBuf, crate::bundle::cache::HeldEntries)> {
+    if let Some(prepared) = prepared_bundle(ctx, &unit.name, dirs)? {
+        return Ok(prepared);
+    }
+    match system {
+        Installed::Build(build) => build_windows_unit(ctx, unit, build, dirs),
+        Installed::Capture(captured) => capture_bundle(ctx, unit, captured, dirs),
+    }
+}
+
+/// The pipeline image `r` a service boots. The digest `r` first resolves to is kept in the job
+/// directory and holds for all the job's services: another job may move `current` between this
+/// job's admission and their boot.
+fn pinned(ctx: &JobCtx, r: &PipelineRef) -> Result<crate::pipeline::Found> {
+    // By its hash: with a digest, a long name could exceed a file name's limit.
+    let key = crate::devstate::sha256_hex(r.to_string());
+    let pin = ctx.job_dir.join(format!("image-{key}"));
+    let digest = match std::fs::read_to_string(&pin) {
+        Ok(digest) => Some(digest),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", pin.display())),
+    };
+    let found = crate::pipeline::find(&ctx.cfg, ctx.job_registry.as_ref(), r, digest.as_deref())?;
+    if digest.is_none() {
+        vk_fs::write_atomic(&pin, found.digest.as_bytes(), 0o600)?;
+    }
+    Ok(found)
+}
+
+/// Resolve the `image` of a service as the job's own is
+/// ([`crate::pipeline::resolve_ref`]), a pipeline image as [`pinned`].
+fn resolve_service_image(ctx: &JobCtx, image: &str) -> Result<crate::image::ResolvedImage> {
+    let (cfg, state) = (&ctx.cfg, ctx.cfg.state_dir());
+    match PipelineRef::parse(image)? {
+        Some(r) => crate::pipeline::resolve_found(cfg, state, &r, pinned(ctx, &r)?),
+        None => crate::pipeline::resolve_ref(cfg, state, ctx.job_registry.as_ref(), image),
+    }
+}
+
+/// The capture a service boots when its `image` names one.
+fn captured(ctx: &JobCtx, image: &str) -> Result<Option<Captured>> {
+    let Some(r) = PipelineRef::parse(image)? else {
+        return Ok(None);
+    };
+    let found = pinned(ctx, &r)?;
+    let Some(recorded) = found.capture else {
+        return Ok(None);
+    };
+    let machine =
+        crate::servicecapture::Capture::parse(recorded).with_context(|| format!("image {r}"))?;
+    Ok(Some(Captured {
+        image: r,
+        registry: found.registry,
+        digest: found.digest,
+        machine,
+    }))
+}
+
+/// Make the bundle of the service `unit` from `captured`, its disk pulled into the job's Windows
+/// cache unless it is there.
+fn capture_bundle(
+    ctx: &JobCtx,
+    unit: &crate::compose::Unit,
+    captured: &Captured,
+    dirs: &ChunkDirs,
+) -> Result<(PathBuf, crate::bundle::cache::HeldEntries)> {
+    let Captured {
+        image, registry, ..
+    } = captured;
+    let out = windows_bundle_dir(&ctx.job_dir, &unit.name);
+    let root = job_windows_root(&ctx.cache_dest().local)?;
+    println!("virtkit: service {}: pulling {image}", unit.name);
+    let held = captured
+        .machine
+        .bundle(registry, &image.name, &captured.digest, &root, dirs, &out)
+        .with_context(|| format!("service {}: pulling {image}", unit.name))?;
+    crate::bundle::cache::gc_all(&crate::run::windows_cache()?, ctx.cfg.windows_cache_idle());
+    Ok((out, held))
+}
+
+/// Bundle directory for service `name` in the job directory. Linux and Windows layers and
+/// captured services use the host's Windows cache; layers can also be shared through the build
+/// cache registry.
+fn windows_bundle_dir(job_dir: &Path, name: &str) -> PathBuf {
+    job_dir.join(format!("win-{name}"))
 }
 
 /// Prepare's chunk directories, in the supervisor's environment ([`hand_chunk_dirs`]).
@@ -1309,32 +1462,39 @@ fn prepared_windows(
     Ok((!held.guards.is_empty()).then_some(held))
 }
 
-/// Build the service `unit` from its ISO into its bundle ([`windows_bundle_dir`]), unless prepare's
-/// warm pass did already. A layer it shares with a build before it is read from the directory
-/// `dirs` has for it; those held come back, added to by what it stands on. A step's network
-/// (`RUN --network=default`) follows the `[egress.build]` policy, as a Linux build step's does.
+/// The bundle prepare's warm pass made for the service `name`; `None` if it made none, or if the
+/// bundle's disk stands on nothing in the job's current Windows cache.
+fn prepared_bundle(
+    ctx: &JobCtx,
+    name: &str,
+    dirs: &ChunkDirs,
+) -> Result<Option<(PathBuf, crate::bundle::cache::HeldEntries)>> {
+    let out = windows_bundle_dir(&ctx.job_dir, name);
+    let made = [crate::uefi::MANIFEST, crate::bundle::build::LAYER_RECORD];
+    if !made.iter().all(|file| out.join(file).is_file()) {
+        return Ok(None);
+    }
+    let root = job_windows_root(&ctx.cache_dest().local)?;
+    if let Some(held) = prepared_windows(&root, &out.join("disk.qcow2"), dirs)? {
+        return Ok(Some((out, held)));
+    }
+    // The chain uses another cache than the job's now: its scope changed since prepare, or its
+    // token expired. Make it again rather than leave it to the sweep.
+    eprintln!("virtkit: {name}: its prepared disk stands on another cache now, making it again");
+    Ok(None)
+}
+
+/// Build the service `unit` from its ISO into its bundle ([`windows_bundle_dir`]). A layer it
+/// shares with a build before it is read from the directory `dirs` has for it; those held come
+/// back, added to by what it stands on. A step's network (`RUN --network=default`) follows the
+/// `[egress.build]` policy, as a Linux build step's does.
 fn build_windows_unit(
     ctx: &JobCtx,
     unit: &crate::compose::Unit,
     build: &WindowsBuild,
     dirs: &ChunkDirs,
 ) -> Result<(PathBuf, crate::bundle::cache::HeldEntries)> {
-    let out = windows_bundle_dir(ctx, &unit.name);
-    let disk = out.join("disk.qcow2");
-    if out.join(crate::uefi::MANIFEST).is_file()
-        && out.join(crate::bundle::build::LAYER_RECORD).is_file()
-    {
-        let root = job_windows_root(&ctx.cache_dest().local)?;
-        if let Some(held) = prepared_windows(&root, &disk, dirs)? {
-            return Ok((out, held));
-        }
-        // The chain uses another cache than the job's now: its scope changed since prepare, or
-        // its token expired. Rebuild rather than leave it to the sweep.
-        eprintln!(
-            "virtkit: {}: the prepared build stands on another cache now, building it again",
-            unit.name
-        );
-    }
+    let out = windows_bundle_dir(&ctx.job_dir, &unit.name);
     let cfg = &ctx.cfg;
     let (net, audit) = effective_build_egress(cfg, ctx)?;
     // ISO build steps run on a separate switch that cannot enforce the hub's egress rules.
@@ -2674,8 +2834,9 @@ fn service_media(source: &crate::compose::Source) -> ServiceMedia<'_> {
 /// services come from a `compose:<file>#<primary>` fleet (every enabled unit but the primary)
 /// or, otherwise, from the GitLab `services:` list (`CI_JOB_SERVICES`). A `dockerfile:` service
 /// (or a compose `build:` unit) is git-defined — built from the host checkout into the shared
-/// build tier; any other name resolves through the shared digest-keyed cache the job's own image
-/// uses (a job image and a service naming the same ref share one cache entry).
+/// build tier; a service captured in the pipeline boots its own disk ([`capture_bundle`]); any
+/// other name resolves through the shared digest-keyed cache the job's own image uses (a job
+/// image and a service naming the same ref share one cache entry).
 fn plan_services(
     ctx: &JobCtx,
     gateway: Ipv4Addr,
@@ -2697,8 +2858,8 @@ fn plan_services(
         // A compose service's declared sizing obeys the same host ceilings as the job's own.
         clamp_service_size(&ctx.cfg, &mut unit)?;
         // A service without an x-virtkit.reclaim of its own trims like the job guest does.
-        let windows_build = windows_build(&unit)?;
-        unit.reclaim = service_reclaim(unit.reclaim, reclaim, windows_build.is_some());
+        let system = installed(ctx, &unit)?;
+        unit.reclaim = service_reclaim(unit.reclaim, reclaim, system.is_some());
         // Likewise for its shares' DAX window.
         unit.dax = unit.dax.or(dax);
         refuse_job_usb(&unit.name, &unit.usb)?;
@@ -2710,8 +2871,8 @@ fn plan_services(
             slot: slot as u32,
             extra_ips,
         };
-        if let Some(build) = windows_build {
-            let (bundle, held) = build_windows_unit(ctx, &unit, &build, chunk_dirs)?;
+        if let Some(system) = system {
+            let (bundle, held) = installed_bundle(ctx, &unit, &system, chunk_dirs)?;
             // Held for the job's life: its machine's overlays stand on these layers.
             guards.extend(held.guards);
             let manifest = crate::uefi::Bundle::open(&bundle)?.manifest;
@@ -2721,7 +2882,7 @@ fn plan_services(
                 &mut unit,
                 manifest.cpus,
                 manifest.mem,
-                build.linux,
+                system.linux(),
             )?;
             let config = crate::compose::merged_config(&Default::default(), &unit);
             let mut prov =
@@ -2784,7 +2945,7 @@ fn plan_services(
                     rootfs,
                     config,
                     guard,
-                } = crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)
+                } = resolve_service_image(ctx, image)
                     .with_context(|| format!("service {}", unit.name))?;
                 guards.extend(guard);
                 let config = crate::compose::merged_config(&config.unwrap_or_default(), &unit);
@@ -4219,7 +4380,8 @@ fn job_service_units(ctx: &JobCtx) -> Result<Vec<crate::compose::Unit>> {
 /// Total service vCPUs and RAM in MiB, as in [`plan_services`]. Only switch mode boots services.
 /// Compose sizing takes precedence. For ISO builds, pass the target stage's `# vk: cpus=`/`mem=`
 /// or build defaults to [`size_windows_service`], which checks the Windows memory minimum
-/// before admission. [`clamp_service_size`] caps all sizes except default container vCPUs.
+/// before admission; for a captured service, the size recorded with it.
+/// [`clamp_service_size`] caps all sizes except default container vCPUs.
 fn services_size(ctx: &JobCtx) -> Result<(u32, u64)> {
     if ctx.cfg.net.mode != "switch" {
         return Ok((0, 0));
@@ -4227,8 +4389,12 @@ fn services_size(ctx: &JobCtx) -> Result<(u32, u64)> {
     let (mut cpus, mut mib) = (0u32, 0u64);
     for unit in job_service_units(ctx)? {
         let mut sized = unit.clone();
-        match windows_build(&unit)? {
-            Some(build) => {
+        match installed(ctx, &unit)? {
+            Some(Installed::Capture(captured)) => {
+                let was = captured.machine;
+                size_windows_service(&ctx.cfg, &mut sized, Some(was.cpus), Some(was.mem), true)?;
+            }
+            Some(Installed::Build(build)) => {
                 let (build_cpus, build_mem) = crate::bundle::build::default_size();
                 let (win_cpus, mem) = crate::bundle::build::target_size(
                     &build.dockerfile,
@@ -5805,6 +5971,191 @@ mod tests {
                 assert!(built(kept).unwrap(), "{target}: {kept}");
             }
         }
+    }
+
+    /// A `compose:` job of one pipeline, whose registry's store is in `dir` with its state.
+    fn pipeline_job(dir: &Path, job_id: &str) -> JobCtx {
+        let mut cfg = Config {
+            state_dir: Some(dir.join("state")),
+            registry: Some(crate::registry::testutil::served_store(&dir.join("store"))),
+            ..Config::default()
+        };
+        cfg.executor.host_checkout = true;
+        cfg.net.mode = "switch".into();
+        let mut ctx = JobCtx::new_for_job(cfg, job_id.into()).unwrap();
+        ctx.image_ref = Some("compose:c.yaml#job".into());
+        let registry = serde_json::json!({
+            "registry_id": "9c2f4e1a7b3d5e60f1a2b3c4d5e6f708",
+            "token": "vkt_x.y",
+            "expires_at": u64::MAX,
+            "pipeline_prefix": "ci-pipeline/gl/42/7",
+        });
+        ctx.job_registry = Some(serde_json::from_value(registry).unwrap());
+        std::fs::create_dir_all(&ctx.job_dir).unwrap();
+        ctx
+    }
+
+    /// Publish `pipeline/<name>` as the job of `ctx`: a disk of the byte `seed`, built or
+    /// captured. Returns its digest.
+    fn publish(ctx: &JobCtx, name: &str, seed: u8, captured: bool) -> String {
+        use crate::registry::Pushed;
+        let dir = ctx.job_dir.join(format!("made-{name}"));
+        std::fs::create_dir(&dir).unwrap();
+        let (ext4, disk) = (dir.join("runner.ext4"), dir.join("disk.qcow2"));
+        std::fs::write(&ext4, vec![seed; 100 << 10]).unwrap();
+        std::fs::write(dir.join("boot.kind"), "generic-disk").unwrap();
+        vk_disk::qcow2::create_overlay(&disk, &ext4).unwrap();
+        let what = match captured {
+            true => Pushed::Disk {
+                disk: &disk,
+                dirs: &ChunkDirs::default(),
+                meta: &serde_json::json!({
+                    "version": 1, "cpus": 3, "mem": "3G", "bios": true,
+                    "shell": ["/bin/sh", "-c"], "env": [], "workdir": null, "provision": null,
+                }),
+            },
+            false => Pushed::Bundle(&dir),
+        };
+        let job = ctx.job_registry.as_ref();
+        let made = crate::pipeline::publish(&ctx.cfg, job, &ctx.job_id, name, what).unwrap();
+        made.digest.unwrap()
+    }
+
+    /// The service `s` of a compose file with `settings`, booting `image`.
+    fn image_service(image: &str, settings: &str) -> crate::compose::Unit {
+        let yaml = format!("services:\n  s:\n    image: {image}\n{settings}");
+        let mut units = crate::compose::parse(&yaml, Path::new("/b"), &|_| None, None).unwrap();
+        units.pop().unwrap()
+    }
+
+    fn capture_digest(ctx: &JobCtx, unit: &crate::compose::Unit) -> String {
+        match installed(ctx, unit).unwrap() {
+            Some(Installed::Capture(captured)) => captured.digest,
+            _ => panic!("not a capture"),
+        }
+    }
+
+    /// What a service's image first names holds for the job, whatever is published under the
+    /// name before it boots; a later job gets the later one.
+    #[test]
+    fn a_service_keeps_the_pipeline_image_its_job_first_found() {
+        let dir = crate::testtmp::Scratch::dir("vk-service-pin");
+        let [first, second, job, later] = ["11", "12", "20", "21"].map(|id| pipeline_job(&dir, id));
+
+        let unit = image_service("pipeline/box", "");
+        let old = publish(&first, "box", 1, true);
+        assert_eq!(capture_digest(&job, &unit), old);
+        let new = publish(&second, "box", 2, true);
+        assert_ne!(old, new);
+        // A second service of the job boots what the first one does.
+        let twin = crate::compose::Unit {
+            name: "twin".into(),
+            ..image_service("pipeline/box", "")
+        };
+        assert_eq!(capture_digest(&job, &unit), old);
+        assert_eq!(capture_digest(&job, &twin), old);
+        assert_eq!(capture_digest(&later, &unit), new);
+
+        let unit = crate::compose::Unit {
+            name: "built".into(),
+            ..image_service("pipeline/tool", "")
+        };
+        let disk_of = |ctx: &JobCtx| {
+            let ResolvedImage::Disk { rootfs, .. } =
+                resolve_service_image(ctx, "pipeline/tool").unwrap();
+            std::fs::read(rootfs).unwrap()[0]
+        };
+        publish(&first, "tool", 3, false);
+        // Prepare finds what kind of image it is, supervise boots it.
+        assert!(installed(&job, &unit).unwrap().is_none());
+        publish(&second, "tool", 4, false);
+        assert_eq!(disk_of(&job), 3);
+        assert_eq!(disk_of(&later), 4);
+    }
+
+    /// Only a compose file's services boot a capture: one in GitLab's `services:` is refused, as
+    /// is the job's own image. What an installed Linux system cannot be asked is refused when the
+    /// job is prepared, as for one built from an ISO.
+    #[test]
+    fn a_captured_service_is_refused_where_it_cannot_boot_as_asked() {
+        let dir = crate::testtmp::Scratch::dir("vk-capture-refused");
+        let mut ctx = pipeline_job(&dir, "11");
+        publish(&ctx, "box", 1, true);
+        let refused = |ctx: &JobCtx, settings: &str| {
+            let unit = image_service("pipeline/box", settings);
+            format!("{:#}", installed(ctx, &unit).err().unwrap())
+        };
+        for (settings, why) in [
+            ("    entrypoint: /x\n", "has no `entrypoint:`"),
+            ("    user: www-data\n", "without `user:`"),
+            ("    x-virtkit: { nics: 2 }\n", "x-virtkit.nics"),
+            ("    x-virtkit: { kernel: /k }\n", "x-virtkit.kernel:"),
+            (
+                "    x-virtkit: { kernel_args: [quiet] }\n",
+                "x-virtkit.kernel_args",
+            ),
+            (
+                "    x-virtkit: { init: entrypoint }\n",
+                "x-virtkit.init does not apply",
+            ),
+            (
+                "    x-virtkit: { nested: true }\n",
+                "x-virtkit.nested does not apply",
+            ),
+            (
+                "    x-virtkit: { reclaim: auto }\n",
+                "x-virtkit.reclaim does not apply",
+            ),
+            (
+                "    x-virtkit: { tap: { name: t0, mac: '52:54:00:00:00:01' } }\n",
+                "x-virtkit.tap",
+            ),
+            ("    x-virtkit: { usb: ['1-2'] }\n", "USB passthrough"),
+        ] {
+            let err = refused(&ctx, settings);
+            assert!(err.contains(why), "{settings}: {err}");
+        }
+        installed(&ctx, &image_service("pipeline/box", "    command: /x\n"))
+            .unwrap()
+            .unwrap();
+
+        let unit = image_service("pipeline/box", "");
+        let err = format!("{:#}", compose_unit_media(&ctx, &unit).err().unwrap());
+        assert!(err.contains("only boots as a service"), "{err}");
+        for image_ref in [None, Some("alpine:3".to_string())] {
+            ctx.image_ref = image_ref;
+            let err = refused(&ctx, "");
+            assert!(err.contains("only boots as a service"), "{err}");
+        }
+    }
+
+    /// Admission counts a captured service at the size recorded with it, compose sizing over it,
+    /// both under the node's ceilings.
+    #[test]
+    fn a_captured_service_counts_at_its_recorded_size() {
+        let dir = crate::testtmp::Scratch::dir("vk-capture-size");
+        let mut ctx = pipeline_job(&dir, "11");
+        publish(&ctx, "box", 1, true);
+        let checkout = ctx.host_checkout_dir();
+        std::fs::create_dir_all(&checkout).unwrap();
+        let compose = |settings: &str| {
+            let yaml = format!(
+                "services:\n  job:\n    image: alpine:3.21\n  box:\n    \
+                 image: pipeline/box\n{settings}"
+            );
+            std::fs::write(checkout.join("c.yaml"), yaml).unwrap();
+        };
+        ctx.cfg.executor.vm.max_cpus = Some(8);
+        ctx.cfg.executor.vm.max_mem = Some("8G".into());
+        compose("");
+        assert_eq!(services_size(&ctx).unwrap(), (3, 3072));
+        // Linux: no Windows minimum.
+        compose("    x-virtkit: { mem: 1G }\n");
+        assert_eq!(services_size(&ctx).unwrap(), (3, 1024));
+        ctx.cfg.executor.vm.max_cpus = Some(2);
+        ctx.cfg.executor.vm.max_mem = Some("2G".into());
+        compose("");
+        assert_eq!(services_size(&ctx).unwrap(), (2, 2048));
     }
 
     /// Prepare waits for provisioning to succeed or report why it failed, the supervisor to

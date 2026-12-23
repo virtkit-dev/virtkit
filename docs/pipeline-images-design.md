@@ -136,7 +136,8 @@ preferred even where `builds/` has the later image.
 
 Resolution always asks the registry for the tag, even when the bundle is in the node's
 cache: the registry dates a tag's last use when it is read by tag (`Store::get_manifest`),
-not when its digest is read, and the request is one small manifest.
+not when its digest is read, and the request is one small manifest. A service boots the digest
+the job first found under its reference, even if the tag moves before the boot.
 
 The node's bundle cache is keyed by name and digest, not by repository: once a node holds
 `runner@sha256:…`, `virtkit/runner@sha256:…` boots it there without the registry being asked.

@@ -252,11 +252,8 @@ pub fn remote(rg: &Registry, key: &str) -> Result<Option<(String, serde_json::Va
         .map(|b| (b.digest, b.meta.unwrap_or_default())))
 }
 
-/// Pull layer `key` — the manifest `digest` names when given, else what its tag names now —
-/// into the unpublished layer `tmp`, the chunks into the chunk store `chunks` holds, one for
-/// every layer of its cache. Returns what the layer was pushed with and the directory
-/// its view reads, or `None` when the registry does not have it. [`HeldChunks::publish`] ends
-/// the pull.
+/// [`pull_from`] the build cache: layer `key`, the manifest `digest` names when given, else what
+/// its tag names now.
 pub fn pull(
     rg: &Registry,
     chunks: &HeldChunks,
@@ -266,6 +263,21 @@ pub fn pull(
 ) -> Result<Option<(serde_json::Value, Arc<Dir>)>> {
     let label = format!("bundle layer {}", &key[..12]);
     let reference = digest.map_or_else(|| tag(key), str::to_string);
+    pull_from(rg, CACHE_REPO, &reference, &label, chunks, tmp)
+}
+
+/// Pull the disk `repo`:`reference` of `rg`, `label` in messages, into the unpublished layer
+/// `tmp`, the chunks into the chunk store `chunks` holds, one for every layer of its cache.
+/// Returns what the disk was pushed with and the directory its view reads, or `None` when the
+/// registry says it does not have it. [`HeldChunks::publish`] ends the pull.
+pub fn pull_from(
+    rg: &Registry,
+    repo: &str,
+    reference: &str,
+    label: &str,
+    chunks: &HeldChunks,
+    tmp: &Scratch,
+) -> Result<Option<(serde_json::Value, Arc<Dir>)>> {
     // The view outlives this process, so it takes no lease: over a local store, what keeps
     // its chunks is the layer's `win-` tag, which `vk gc` never drops, but which a store gc
     // that does not keep that prefix — `vk registry gc`, `vk-registry gc`, a hub-run gc —
@@ -273,17 +285,17 @@ pub fn pull(
     let Some(crate::registry::LazyView { digest, dir, .. }) =
         crate::registry::try_pull_ext4_lazy_into(
             rg,
-            CACHE_REPO,
-            &reference,
+            repo,
+            reference,
             &tmp.dir().hold(PULLED_DISK.as_ref()),
-            &label,
+            label,
             &chunks.cache,
         )?
     else {
         return Ok(None);
     };
     // By digest: the tag may have moved since.
-    let meta = crate::registry::fetch_bundle(rg, CACHE_REPO, &digest)?
+    let meta = crate::registry::fetch_bundle(rg, repo, &digest)?
         .with_context(|| format!("{label}: {digest} vanished from the registry"))?
         .meta
         .unwrap_or_default();

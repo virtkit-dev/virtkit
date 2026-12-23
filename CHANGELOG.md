@@ -50,6 +50,10 @@ All notable changes to virtkit will be documented in this file.
   now kept.
 - **Windows builds warn when they cannot read the build cache**, for example because access is
   denied. They used to rebuild its layers without saying so.
+- **A CI service with `image: pipeline/NAME` keeps the image found when its job was prepared**,
+  even if another job publishes that name before the service boots.
+- **A build stops and says why when the build cache fails to serve its base image.** It used
+  to pull the image from its own registry again.
 - **CI jobs now fail early when Windows services request settings they previously ignored**,
   such as `x-virtkit.reclaim` or `x-virtkit.nested`. Remove those settings.
 - Updated the packet parser behind VM networking for two flaws in functions vk does not call

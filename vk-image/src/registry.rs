@@ -729,10 +729,10 @@ impl LazyView {
 /// present in the local chunk cache (fetching over the network on a miss, exactly like a
 /// normal restore would), then write a `.vk_ro_img` manifest at `dest` instead of
 /// reassembling a raw ext4 — the decompress-and-write of each chunk's bytes happens lazily,
-/// only for the ranges a guest boot actually reads. Returns `None` if the tag is absent,
-/// exactly like `try_pull_ext4`. `meter`, when set, counts the chunks in as they land; a
-/// local store reads no chunk here, so it leaves the meter alone. A view over a local store
-/// adds its chunks to `lease`.
+/// only for the ranges a guest boot actually reads. Returns `None` if the registry says it has
+/// no such tag; a lookup it refuses or fails is an error. `meter`, when set, counts the chunks
+/// in as they land; a local store reads no chunk here, so it leaves the meter alone. A view over
+/// a local store adds its chunks to `lease`.
 pub fn try_pull_ext4_lazy(
     rg: &Registry,
     name: &str,
@@ -885,8 +885,10 @@ async fn try_pull_ext4_lazy_async(
     } else {
         make_ref(rg, name, tag)?
     };
-    let Ok(digest) = resolve_digest(&client, &image, &auth).await else {
-        return Ok(None);
+    let digest = match resolve_digest(&client, &image, &auth).await {
+        Ok(digest) => digest,
+        Err(e) if is_manifest_unknown(&e) => return Ok(None),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("resolving {image}"))),
     };
     let dref = make_digest_ref(rg, name, &digest)?;
     let (manifest, _) =
@@ -7709,20 +7711,29 @@ mod tests {
     /// keeps its cause.
     #[test]
     fn a_refused_bundle_lookup_is_not_an_absent_bundle() {
+        let dir = retry_tmpdir("refused-lookup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let view = dir.join("img.vk_ro_img");
         let digest = format!("sha256:{}", "0".repeat(64));
         for by in ["t", digest.as_str()] {
-            let answered = |status| {
+            let refused = |status| {
                 let (authority, _) = serve_manifest_status(status);
-                let rg =
-                    Registry::for_share(authority, true, None, String::new(), None, None, None);
-                fetch_bundle(&rg, "img", by)
+                Registry::for_share(authority, true, None, String::new(), None, None, None)
             };
-            assert!(answered(404).unwrap().is_none(), "{by}");
-            let e = format!("{:#}", answered(500).err().unwrap());
-            assert!(e.contains("resolving ") && e.contains("500"), "{by}: {e}");
-            let e = format!("{:#}", answered(401).err().unwrap());
-            assert!(e.contains("Not authorized"), "{by}: {e}");
+            let fetched = |status| fetch_bundle(&refused(status), "img", by).map(|b| b.is_some());
+            let pulled = |status| {
+                try_pull_ext4_lazy(&refused(status), "img", by, &view, "img", None, None)
+                    .map(|v| v.is_some())
+            };
+            for answered in [&fetched as &dyn Fn(u16) -> Result<bool>, &pulled] {
+                assert!(!answered(404).unwrap(), "{by}");
+                let e = format!("{:#}", answered(500).unwrap_err());
+                assert!(e.contains("resolving ") && e.contains("500"), "{by}: {e}");
+                let e = format!("{:#}", answered(401).unwrap_err());
+                assert!(e.contains("Not authorized"), "{by}: {e}");
+            }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Only the registry saying it has no such manifest reads as an absent file: an
