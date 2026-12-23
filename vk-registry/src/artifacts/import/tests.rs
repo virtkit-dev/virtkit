@@ -462,6 +462,49 @@ fn the_commit_sees_what_changed_since_the_plan() {
     );
 }
 
+/// A file a job adds between the plan and the commit is present when it holds the same bytes,
+/// however the job cut them, and a conflict when it holds others of the same length or sits
+/// on a path created once.
+#[test]
+fn the_commit_compares_what_a_job_added_by_its_bytes() {
+    let fx = fx("between-bytes", |s| {
+        s.publish[0]
+            .create_once
+            .push(PathGlob::parse("iso/main/once").unwrap());
+    });
+    put(&fx.src, "recut", b"same bytes", 1);
+    put(&fx.src, "other", b"these bytes", 1);
+    put(&fx.src, "once", b"once bytes", 1);
+    let iso = top("iso");
+    let ci = job(20, "main", false);
+    let once = AtomicBool::new(false);
+    let hook = || {
+        if once.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ops = [
+            add("main/recut", &upload(&fx.a, &ci, b"same bytes")),
+            add("main/other", &upload(&fx.a, &ci, b"those bytes")),
+            add("main/once", &upload(&fx.a, &ci, b"once bytes")),
+        ];
+        let done = batch(&fx.a, &iso, "", &ci, &[grant("release:iso/")], &ops).unwrap();
+        assert_eq!(done.ops, [Outcome::Applied; 3]);
+    };
+    let ctl = Control {
+        before_commit: &hook,
+        ..IDLE
+    };
+    let ran = go_with(&fx, &req(&fx, "", "release:iso/main/"), &ctl);
+    assert_eq!(ran.status, Status::Incomplete, "{:?}", ran.lines);
+    assert_eq!(ran.action("main/recut"), Some("present"), "cut another way");
+    assert_eq!(ran.line("main/other").holder.as_deref(), Some("job"));
+    assert_eq!(ran.line("main/once").holder.as_deref(), Some("frozen"));
+    assert_eq!(
+        content(&fx.a, &iso, "main/other"),
+        Some(crate::sha256_hex_raw(b"those bytes"))
+    );
+}
+
 /// A file revoked while the run stores it is not added.
 #[test]
 fn a_file_revoked_meanwhile_is_skipped() {

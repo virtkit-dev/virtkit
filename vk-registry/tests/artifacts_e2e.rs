@@ -507,6 +507,50 @@ async fn a_job_uploads_completes_and_reads_its_files() {
     }
 }
 
+/// The same bytes cut another way are the same file to a batch: adding them again where
+/// they are is a retry, not a conflict, and other bytes of the same length are a conflict.
+/// The probe says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_is_its_bytes_however_cut() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("recut");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let job = token(&signer, Some(ci(100)), Vec::new());
+    let one = upload(&http, &url, &job, &[b"build ".as_slice(), b"two"]).await;
+    let other = upload(&http, &url, &job, &[b"build two".as_slice()]).await;
+    let changed = upload(&http, &url, &job, &[b"build tw0".as_slice()]).await;
+    assert_ne!(one, other);
+    let r = http
+        .post(format!("{url}/artifacts/chunks"))
+        .bearer_auth(&job)
+        .json(&serde_json::json!({ "chunks": [] }))
+        .send()
+        .await
+        .unwrap();
+    let answer: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        answer,
+        serde_json::json!({ "present": [], "any_cut": true })
+    );
+    let add = |file: &str| serde_json::json!([{ "op": "add", "path": "out.iso", "source": format!("file:{file}") }]);
+    let (status, done) = post_batch(&http, &url, &job, "space/", add(&one), None).await;
+    assert_eq!(
+        (status, &done["ops"]),
+        (200, &serde_json::json!(["applied"])),
+        "{done}"
+    );
+    let (status, done) = post_batch(&http, &url, &job, "space/", add(&other), None).await;
+    assert_eq!(
+        (status, &done["ops"]),
+        (200, &serde_json::json!(["unchanged"])),
+        "{done}"
+    );
+    let (status, done) = post_batch(&http, &url, &job, "space/", add(&changed), None).await;
+    assert_eq!(status, 409, "{done}");
+}
+
 /// What the image store's routes answer for names and digests the artifact store holds.
 async fn ordinary_routes_see_nothing(
     url: &str,
@@ -2185,7 +2229,12 @@ async fn probe(
         .await
         .unwrap();
     let status = r.status().as_u16();
-    (status, r.json().await.unwrap_or_default())
+    let mut json: serde_json::Value = r.json().await.unwrap_or_default();
+    // What the registry does, beside the answer.
+    if let Some(o) = json.as_object_mut().filter(|_| status == 200) {
+        assert_eq!(o.remove("any_cut"), Some(true.into()));
+    }
+    (status, json)
 }
 
 /// A probe finds staged chunks and chunks from readable bases. Completion reuses them

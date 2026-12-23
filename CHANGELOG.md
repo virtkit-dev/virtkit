@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **A registry batch adding a file where the same bytes already are, however they were
+  cut, is a retry** instead of a conflict: the entry stays as it is, unless the batch claims
+  it for its ref. An import finds such a file present.
+
 ## [0.141.2] - 2026-12-23
 
 ### Fixed

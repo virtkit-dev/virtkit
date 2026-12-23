@@ -254,7 +254,13 @@ pub(crate) async fn route(
             })
             .await?;
             return match present {
-                Ok(present) => json(StatusCode::OK, &serde_json::json!({ "present": present })),
+                Ok(present) => {
+                    let mut answer = serde_json::json!({ "present": present });
+                    if artifacts.advertised().any_cut {
+                        answer["any_cut"] = true.into();
+                    }
+                    json(StatusCode::OK, &answer)
+                }
                 Err(refused) => Ok(refused),
             };
         }

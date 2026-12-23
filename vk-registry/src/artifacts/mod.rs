@@ -135,6 +135,8 @@ pub struct Artifacts {
     drained: Condvar,
     /// Chunk uploads whose bodies may be held in memory now.
     uploads: tokio::sync::Semaphore,
+    /// What a probe's answer advertises.
+    advertised: Mutex<Advertised>,
     /// The distribution listener's state, when `[dist]` configures one.
     dist: Option<dist::Dist>,
     /// Reads being resolved on the distribution surfaces ([`dist::READ_SLOTS`]).
@@ -144,6 +146,21 @@ pub struct Artifacts {
     /// Slots shared by capability and `/public/` downloads on the registry listener
     /// ([`dist::REGISTRY_BODY_SLOTS`]).
     registry_body_slots: std::sync::Arc<dist::BodySlots>,
+}
+
+/// What a probe's answer tells an agent this registry does, beside what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Advertised {
+    /// A file is its size and SHA-256, however it was cut: a batch adding the same bytes cut
+    /// another way finds them there (`any_cut`). Without it an agent keeps the one cut older
+    /// registries saw, so that a retried `add` names the same file object.
+    pub any_cut: bool,
+}
+
+impl Default for Advertised {
+    fn default() -> Advertised {
+        Advertised { any_cut: true }
+    }
 }
 
 /// Bytes held against the cap for a write, released on drop unless charged.
@@ -262,6 +279,7 @@ impl Artifacts {
             writes: Mutex::default(),
             drained: Condvar::new(),
             uploads: tokio::sync::Semaphore::new(routes::CHUNK_UPLOADS),
+            advertised: Mutex::default(),
             dist,
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
@@ -300,6 +318,7 @@ impl Artifacts {
             writes: Mutex::default(),
             drained: Condvar::new(),
             uploads: tokio::sync::Semaphore::new(routes::CHUNK_UPLOADS),
+            advertised: Mutex::default(),
             dist: None,
             read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(dist::READ_SLOTS)),
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
@@ -309,6 +328,16 @@ impl Artifacts {
 
     pub fn root(&self) -> &Path {
         &self.store.root
+    }
+
+    pub fn advertised(&self) -> Advertised {
+        *self.advertised.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Advertise `a` instead, as an older registry would: for tests of the agents that read it.
+    #[doc(hidden)]
+    pub fn set_advertised(&self, a: Advertised) {
+        *self.advertised.lock().unwrap_or_else(|e| e.into_inner()) = a;
     }
 
     pub fn store(&self) -> &Store {

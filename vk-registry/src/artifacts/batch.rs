@@ -1523,18 +1523,22 @@ impl Work<'_, '_> {
                 let add = matches!(step.planned, Planned::Put { replace: false, .. });
                 let changed_below = node.children.get(name).is_some_and(Node::changed_below);
                 // The same content: a subtree copied from the same tree, which still holds what
-                // the copy made of it, unless this batch changed it below; a file or link of the
-                // same object, unless a replace or link takes an ordered path to a newer order.
-                let same = existing.as_ref().is_some_and(|e| match (&c.kind, &e.kind) {
-                    (Kind::Dir(_), Kind::Dir(_)) => e.origin.as_ref().is_some_and(|o| {
-                        o.from == c.object.digest
-                            && (fresh || (o.copy == e.object.digest && !changed_below))
-                    }),
-                    (Kind::Dir(_), _) | (_, Kind::Dir(_)) => false,
-                    _ => {
-                        e.object.digest == c.object.digest
-                            && (add || !ctx.ordered(path) || e.order >= Some(ctx.order))
-                    }
+                // the copy made of it, unless this batch changed it below; a file of the same
+                // bytes, however they were cut, or a link of the same object, unless a replace
+                // or link takes an ordered path to a newer order.
+                let same = existing.as_ref().is_some_and(|e| {
+                    let content = match (&c.kind, &e.kind) {
+                        (Kind::Dir(_), Kind::Dir(_)) => {
+                            return e.origin.as_ref().is_some_and(|o| {
+                                o.from == c.object.digest
+                                    && (fresh || (o.copy == e.object.digest && !changed_below))
+                            });
+                        }
+                        (Kind::Dir(_), _) | (_, Kind::Dir(_)) => false,
+                        (Kind::File(new), Kind::File(old)) => new == old,
+                        _ => e.object.digest == c.object.digest,
+                    };
+                    content && (add || !ctx.ordered(path) || e.order >= Some(ctx.order))
                 });
                 match existing {
                     // An add of what is there is a retry. A replace or link of it still needs
@@ -1824,13 +1828,18 @@ pub(crate) mod tests {
 
     /// A file of `bytes` the job `ci`'s pipeline staged and completed: `file:<digest>`.
     pub(crate) fn upload(a: &Artifacts, ci: &CiClaims, bytes: &[u8]) -> String {
+        upload_in(a, ci, bytes, 5)
+    }
+
+    /// [`upload`], cut in chunks of `size` bytes.
+    pub(crate) fn upload_in(a: &Artifacts, ci: &CiClaims, bytes: &[u8], size: usize) -> String {
         let staging = Staging {
             gitlab: ci.gitlab.clone(),
             project_id: ci.project_id,
             pipeline: ci.pipeline,
         };
         let digests: Vec<String> = bytes
-            .chunks(5)
+            .chunks(size)
             .map(|c| {
                 let d = format!("sha256:{}", crate::sha256_hex_raw(c));
                 a.put_chunk(&staging, &d, c).unwrap().unwrap();
@@ -2857,6 +2866,62 @@ pub(crate) mod tests {
         let kept = before.iter().filter(|s| after.contains(s)).count();
         assert_eq!(kept, before.len() - 1);
         assert_eq!(content(&a, &dir, &middle), sha(b"another package"));
+    }
+
+    /// A file is its bytes, however they were cut: added again cut another way, it leaves the
+    /// entry and the record as they are; other bytes of the same length conflict; a replace
+    /// of an ordered path cut another way still moves its order on, and an older pipeline's
+    /// does not move it back.
+    #[test]
+    fn a_file_is_its_bytes_however_cut() {
+        let a = open("recut");
+        let iso = top("iso");
+        let grants = [grant("release:iso/")];
+        let (p10, p30) = (job(10, "main", false), job(30, "main", false));
+        let bytes = b"build two!";
+        let (fives, whole) = (upload(&a, &p10, bytes), upload_in(&a, &p10, bytes, 64));
+        assert_ne!(fives, whole);
+        let done = run(
+            &a,
+            &iso,
+            "main",
+            &p10,
+            &grants,
+            &[add("v.iso", &fives), replace("latest.iso", &fives)],
+        )
+        .unwrap();
+        let (_, before) = provenance_at(&a, &iso, "main/v.iso");
+        let again = run(&a, &iso, "main", &p10, &grants, &[add("v.iso", &whole)]).unwrap();
+        assert_eq!(again.ops, [Outcome::Unchanged]);
+        assert_eq!(again.record, done.record);
+        assert_eq!(provenance_at(&a, &iso, "main/v.iso").1, before);
+        let other = upload(&a, &p10, b"build tw0!");
+        let r = run(&a, &iso, "main", &p10, &grants, &[add("v.iso", &other)]);
+        assert!(matches!(r, Err(Refused::Conflict { op: 0, .. })), "{r:?}");
+
+        let whole = upload_in(&a, &p30, bytes, 64);
+        let done = run(
+            &a,
+            &iso,
+            "main",
+            &p30,
+            &grants,
+            &[replace("latest.iso", &whole)],
+        )
+        .unwrap();
+        assert_eq!(done.ops, [Outcome::Applied], "the order moves on");
+        assert_eq!(provenance_at(&a, &iso, "main/latest.iso").1.order, Some(30));
+        let done = run(
+            &a,
+            &iso,
+            "main",
+            &p10,
+            &grants,
+            &[replace("latest.iso", &fives)],
+        )
+        .unwrap();
+        assert_eq!(done.ops, [Outcome::Stale]);
+        assert_eq!(provenance_at(&a, &iso, "main/latest.iso").1.order, Some(30));
     }
 
     /// An ordered path set again to what it holds takes the newer order, and a subtree added

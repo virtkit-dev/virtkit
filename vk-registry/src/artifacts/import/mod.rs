@@ -1169,11 +1169,21 @@ impl Run<'_, '_> {
             let now = self.classify(view, i)?;
             let p = &self.planned[i];
             let class = match (&before, now) {
-                // An add found in place: the same object is there, or another.
+                // A path frozen since the plan conflicts, whatever it holds.
+                (
+                    Class::Add,
+                    frozen @ Class::Conflict {
+                        holder: Holder::Frozen,
+                        ..
+                    },
+                ) => frozen,
+                // An add found in place: the same bytes are there, however cut, or others.
                 (Class::Add, Class::Present | Class::Conflict { .. }) if p.kind == PKind::File => {
                     let have = view.entry(&p.dest)?;
                     match (&p.ingested, have) {
-                        (Some(ing), Some(e)) if e.object == ing.object => Class::Present,
+                        (Some(ing), Some(e)) if e.kind == Kind::File(ing.info.clone()) => {
+                            Class::Present
+                        }
                         (_, Some(e)) => Class::Conflict {
                             holder: match self.state(view, &p.dest)? {
                                 State::Frozen => Holder::Frozen,

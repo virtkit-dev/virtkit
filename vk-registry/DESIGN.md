@@ -1210,7 +1210,7 @@ read-only registry refuses their writes as it refuses the image store's.
 | Route | Does |
 |---|---|
 | `PUT /artifacts/chunks/<digest>` | store a chunk of at most 16 MiB (`Content-Length` required) and stage it for the job's pipeline |
-| `POST /artifacts/chunks` | `{"chunks": [...], "bases": [...]}` → `{"present": [...]}`, for the pipeline's staging area and the bases |
+| `POST /artifacts/chunks` | `{"chunks": [...], "bases": [...]}` → `{"present": [...], "any_cut": true}`, for the pipeline's staging area and the bases |
 | `POST /artifacts/file` | `{"chunks": [...], "bases": [...]}` → 201 `{"digest", "size", "sha256"}`, or 409 `{"missing": [...]}` |
 | `GET`/`HEAD /artifacts/dir/space/<path>` | the pipeline's own space |
 | `GET`/`HEAD /artifacts/dir/<root>:<top>/<path>` | a publication path one of the token's own directory grants covers |
@@ -1242,6 +1242,12 @@ chunk bodies are held in memory at once. A probe checks only the pipeline's unex
 staging markers and the named bases. It holds the shared store lock through lookup and
 refresh so gc cannot intervene. It restarts each present chunk's grace period and reports
 the chunk missing if the refresh fails.
+
+**File identity.** A file is its size and SHA-256, however it was cut into chunks: a batch
+adding a file where the same bytes are already (below) is a retry, and an import racing a job
+finds them present. The probe's answer says so with `any_cut: true`. A registry before this
+compared file objects, so the same bytes cut another way conflicted: an agent that does not
+see `any_cut` cuts as agents did then.
 
 **Bases.** A probe or completion may name up to 16 bases (`bases`, else 400), each a path
 the job reads as `GET` would (`space/<path>`, `export:<id>/<path>`, `<root>:<top>/<path>`, or
@@ -1289,7 +1295,7 @@ adds in a stale batch (below).
 
 | Op | Does |
 |---|---|
-| `{"op": "add", "path", "source"}` | adds a file or subtree. Adding the same file or an unchanged copy of the same subtree returns `unchanged` unless the grant claims ownership for the ref. Different content conflicts. |
+| `{"op": "add", "path", "source"}` | adds a file or subtree. Adding a file of the same bytes, however cut, or an unchanged copy of the same subtree returns `unchanged` and leaves the entry as it is, unless the grant claims ownership for the ref. Different content conflicts. |
 | `{"op": "replace", "path", "source"}` | replaces a file or link with a file, or adds it |
 | `{"op": "link", "path", "target"}` | creates or moves a link |
 | `{"op": "remove", "path"}` | removes a file, link or empty directory; one already gone is unchanged |
@@ -1331,9 +1337,9 @@ anything, through the latter. Within that:
 - An entry is its pipeline's: a file or link outside the root's `mutable` paths is replaced or
   removed only by the pipeline whose set added it. Removing a non-empty directory, an ordered
   path or anything created once needs a maintenance key (below).
-- Adding identical content is a retry. Replacing it or setting the same link still requires
-  the usual permissions. Claiming an existing entry through a placeholder grant (below)
-  counts as a change.
+- Adding identical content, a file of the same bytes however cut, is a retry. Replacing it
+  or setting the same link still requires the usual permissions. Claiming an existing entry
+  through a placeholder grant (below) counts as a change.
 - A subtree added is the batch's throughout: every entry under it takes the batch's set, at its
   new path, and on ordered paths its writer's order. What came from an export is recorded in
   the set for each entry, with the export's ID, tree and sealing job as named in its token.
@@ -1759,7 +1765,9 @@ The import checks every path prefix from the top's root without following links.
 missing entries and descends into existing directories. Files count as present if their
 sizes match (`compare` also checks SHA-256), links if their targets match. Other entries
 conflict, as do paths below files or links and paths at or below copied subtrees or
-existing created-once paths, including the top itself.
+existing created-once paths, including the top itself. The commit looks every path up again:
+a file a job added meanwhile is present if it holds the same bytes, however cut, and a path
+that became a copy or created-once meanwhile conflicts.
 
 Links must be valid, relative and stay inside the top when a reader follows them in the
 resulting tree. A missing target skipped by the import also excludes the link. A target
