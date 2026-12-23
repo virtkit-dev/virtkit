@@ -76,10 +76,10 @@ pub fn request(argv: &[String]) -> Result<BuildRequest, ExitCode> {
             return Err(ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2)));
         }
     };
-    if !vk_hub_proto::token::valid_component(&name) {
+    if !crate::pipeline::valid_name(&name) {
         return Err(refuse(format!(
             "invalid image name {name:?} for --as: want one repository name component \
-             (lowercase letters, digits, `.`, `_`, `-`)"
+             (lowercase letters, digits, `.`, `_`, `-`) other than `tags`, `manifests`, `blobs`"
         )));
     }
     if let Some(stage) = target.as_deref().filter(|s| !stage_ok(s)) {

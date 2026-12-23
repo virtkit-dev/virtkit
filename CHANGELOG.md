@@ -6,6 +6,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **`vk-agent build --as` refuses `tags`, `manifests` and `blobs` before building.** The registry
+  cannot store images under these names.
 - **`ADD <url>` sends a `User-Agent`, `virtkit/<version>`.** Without one, sites such as
   fedorapeople.org returned an HTML page instead of the file.
 - **`vk exec` delivers the end of a command's output** when the client is slow or a signal

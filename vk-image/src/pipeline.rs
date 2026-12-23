@@ -53,7 +53,7 @@ impl BuildRef {
             },
             None => (rest, None),
         };
-        if !vk_hub_proto::token::valid_component(name) {
+        if !valid_name(name) {
             bail!("invalid pipeline image name {name:?} (want one repository name component)");
         }
         Ok(BuildRef {
@@ -83,6 +83,12 @@ impl std::fmt::Display for BuildRef {
         }
         Ok(())
     }
+}
+
+/// Whether a registry takes `name` as the last component of a pipeline image's repository.
+pub fn valid_name(name: &str) -> bool {
+    use vk_hub_proto::token::{MAX_PREFIX_LEN, RESERVED_COMPONENTS, valid_component};
+    name.len() <= MAX_PREFIX_LEN && valid_component(name) && !RESERVED_COMPONENTS.contains(&name)
 }
 
 /// GitLab job IDs are numbers, written without leading zeros so one job has one tag.
@@ -333,7 +339,7 @@ fn publication(
     job_id: &str,
     name: &str,
 ) -> Result<crate::config::Registry> {
-    if !vk_hub_proto::token::valid_component(name) {
+    if !valid_name(name) {
         bail!("invalid pipeline image name {name:?} (want one repository name component)");
     }
     if !job_id_ok(job_id) {
@@ -887,7 +893,8 @@ mod tests {
         let c = cfg("[registry]\nrepo = \"reg.example/team\"\n");
         let dir = std::env::temp_dir();
         let own = job(Some("ci-pipeline/gl/42/7"));
-        for bad in ["", "a/b", "Up", "x:y"] {
+        assert!(valid_name("files"));
+        for bad in ["", "a/b", "Up", "x:y", "tags", "blobs", &"n".repeat(256)] {
             assert!(
                 publish_build(&c, Some(&own), "7", bad, &dir).is_err(),
                 "{bad:?}"
