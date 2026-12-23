@@ -981,7 +981,9 @@ nonempty build-cache repository but no recorded stage tags across its build cach
 at most, not for a whole pass over a large store. One gc runs at a time, serialized by
 `.gc.lock` in the store root. It reads every tag and manifest, decides what to drop and marks
 what stays under the shared lock, alongside pushes and pulls. It then works in exclusive
-spells: the tag drops, the blob sweep, and last the sidecars, membership markers and uploads.
+spells. It first drops the tags. In an artifact store, it then removes the tags of the
+[folds](#folds-and-gc) whose file nothing reaches. The blob sweep comes next, and last the sidecars,
+membership markers and uploads.
 Each spell first brings the mark up to date with whatever was tagged or pushed since, then
 re-checks every item it works: a tag is dropped only if its bytes and mtime are as read, a
 blob only if still unmarked, unleased and idle. That refresh is the primary safeguard; a
@@ -1313,7 +1315,8 @@ A **fold** is a second form of a file: the decompressed content of the file, and
 turns this content back into the exact file. Trees, histories and exports go on naming the file
 object, which does not change. The tag `current` of the repository `folds/<hex>` names the fold,
 where `<hex>` is the sha256 of the file object. Directories, staging areas and the revocation list
-are under other top-level names. No release makes folds yet.
+are under other top-level names. No release makes folds yet. If a file has a sound fold, gc frees
+the chunks of the file that nothing else needs ([Folds and gc](#folds-and-gc)).
 
 | Object | Shape |
 |---|---|
@@ -1371,9 +1374,9 @@ sync its directory. They sync existing objects again in case a crash interrupted
 Before publishing the record, writers check and touch everything the tree adds so gc gives
 it a fresh grace period. This covers sets and their provenance, files, parts, chunks, links,
 subtrees and shards. If some chunks of a file are missing, the file is still accepted if it has a
-complete [fold](#publishing-and-removing-a-fold) whose engine this release knows. Writers check that
-the fold's objects and blobs are stored, but do not touch them: gc keeps them as long as the fold's
-tag exists. Without such a fold, the commit is refused, and the error names the first missing chunk.
+complete [fold](#folds-and-gc) whose engine this release knows. Writers check that the fold's
+objects and blobs are stored, but do not touch them: gc keeps them as long as something names the
+file. Without such a fold, the commit is refused, and the error names the first missing chunk.
 
 Writers stage and sync the tag in `uploads/` so a crash leaves no second tag in `tags/`.
 After renaming it, they sync both directories. A retry syncs the existing tag before
@@ -1391,7 +1394,8 @@ While a fold is published or removed, a lease protects these from gc: the file, 
 file already has, and every blob stored for the change.
 
 A change of the fold's tag takes `.gc.lock` first, then the store lock shared. A gc holds `.gc.lock`
-for its whole run, so no fold changes while a gc runs. If a gc is running, the blobs already stored
+for its whole run, so only this gc can change a fold meanwhile: it removes the folds of the files
+that nothing reaches ([Folds and gc](#folds-and-gc)). If a gc is running, the blobs already stored
 for the change are kept, and the change waits until the gc ends or the caller gives up. The caller
 can reserve space under the cap for the whole change before the first blob is written. If the store
 is full, the change is then refused before it has written anything.
@@ -1428,6 +1432,67 @@ such a file directly.
 sizes of stored and referenced blobs include the blobs of the folds. The logical size of a folded
 file counts in each repository that names the file, and not again under `folds`. A repository below
 `folds/` with a tag that names something other than a fold is shown like any other repository.
+
+### Folds and gc
+
+Gc of an artifact store frees the chunks of a file that has a sound fold. The fold is then the only
+form of the file.
+
+**Which folds count.** While it plans, gc checks the fold of each file that something reaches. The
+fold can stand in for the file's chunks if:
+
+- the objects of the fold and of the file match their digests;
+- the fold is a fold of that file and covers it;
+- this release has every engine that the fold names;
+- every blob of the fold is stored, and matches its size and digest.
+
+Gc reads the blobs only if the file still has a chunk to free, normally once per fold. It then syncs
+the blobs, the fold's objects and the fold's tag before it frees the chunks. Gc does not rebuild the
+file to check the fold. Whoever published the fold did that first. If a check fails, gc says why and
+keeps the chunks. If gc cannot tell whether a blob is stored, or cannot read it, the pass fails.
+
+If a check fails and some chunks are not stored, the file cannot be read. If the reason is a missing
+or damaged object of the file or of the fold, gc cannot tell which blobs the file needs. It then
+frees no blob at all until the object is restored or nothing names the file any more.
+
+**What gc keeps.**
+
+- The file object, its parts and its config are kept as long as something reaches the file.
+- A chunk of the file is kept if a raw span of a tagged fold names it, or if another file that has
+  no sound fold names it.
+- The blobs of every tagged fold are kept for the pass, even if nothing reaches the fold's file. Gc
+  finds these blobs in the fold's objects. So if an object of the fold is missing or damaged, and
+  the file's chunks are all stored, gc may free the blobs that only this object names.
+- If a file is published while gc runs, its chunks that are still stored stay until the next pass.
+- If a manifest that a tag or a directory needs is missing or damaged, gc keeps every fold, and all
+  the chunks of the files that have a fold. Gc cannot tell which files this manifest names, and the
+  manifest may come back before the pass ends. Each spell looks again for every such manifest. If a
+  manifest is back, the spell marks what it names.
+
+**When a fold is removed.** The tag of a fold does not keep the file. Retention and the grace window
+do not apply to this tag: the fold stays as long as something reaches its file. If nothing reaches
+the file, gc removes the tag of the fold, in separate spells after the tag drops. Each spell first
+refreshes the mark. Before each removal, gc checks that the file is still unreached and that the tag
+has not changed. The blobs of the fold stay marked in this pass. The next pass frees them, once the
+removal of the tag is on disk. To tell whether a file is reached, gc compares whole digests, not the
+hashes of the mark, which can collide.
+
+A gc with a size limit, which vk uses for its own caches, refuses a store with folded files.
+
+If the tag `current` of a repository below `folds/` names something else, an image for example, gc
+treats this tag like any other tag. If the manifest that the tag names is missing or is not a JSON
+object, gc still treats the tag as the tag of a fold.
+
+**Which stores.** These rules apply to artifact stores only. A store is an artifact store if it has
+the directory `dirlocks/`. Every release with artifacts makes and syncs this directory when it opens
+an artifact store, and an image store never has it. The marker is in the store and not in the
+configuration, so `gc --root`, `gc --config` and the hub's gc all behave the same. In a store
+without this directory, folds are ordinary tags whose manifests ask to be kept, and gc keeps both
+forms of every file. A release that does not know folds does the same.
+
+The ignored test `the_release_before_folds_collects_around_them` checks this with the 0.143.0 binary
+in `target/previous-release/`, for both layouts. Files whose chunks this release has already freed
+stay whole in their folds, but 0.143.0 cannot serve them.
 
 ### Rebuilding a folded file
 

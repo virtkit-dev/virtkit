@@ -1269,7 +1269,8 @@ impl<'a> Verifier<'a> {
             return Ok(());
         }
         // Some chunks are missing. The file can still be rebuilt if it has a complete fold. The
-        // fold does not need to be touched: gc keeps everything that the fold's tag names.
+        // fold does not need to be touched: gc keeps the fold as long as something names the file,
+        // and this commit is about to name it.
         let why_not = match self.artifacts.fold_of(file)? {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => None,
@@ -2738,7 +2739,7 @@ pub(crate) mod tests {
     /// The environment variable `var` can give the path. The default path is
     /// `target/previous-release/vk-registry-<release>`. To fetch the binary, run
     /// `gh release download v<release> -p vk-registry`.
-    fn released_binary(release: &str, published: &str, var: &str) -> PathBuf {
+    pub(crate) fn released_binary(release: &str, published: &str, var: &str) -> PathBuf {
         let binary = std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../target/previous-release/vk-registry-{release}"))
