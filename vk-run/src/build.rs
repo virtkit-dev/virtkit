@@ -1727,8 +1727,9 @@ fn resolve_stages(
             // `key` is already a `snap-` key; re-salting it just re-roots the chain.
             key = hash_key(&format!("{key}\nKERNEL=image"));
         }
-        // What was cached of a stage whose name is another's too, or of one that uses it, may
-        // have been made with the files of the other: those stages are keyed anew.
+        // Releases up to 0.141.x took two stages of one name for each other: what they cached
+        // of such a stage, or of one reading it, may hold the other's files. Not found under a
+        // key of its own, it is built again.
         if shares_name(plan, idx) {
             key = hash_key(&format!("{key}\nSTAGE NAME=shared"));
         }
@@ -2274,29 +2275,29 @@ fn stage_inits(
         .collect()
 }
 
-/// The name of stage `idx` of `plan`, or `stage<idx>` without one.
-fn stage_name(plan: &Plan, idx: usize) -> String {
-    let name = plan.stages[idx].name.clone();
-    name.unwrap_or_else(|| format!("stage{idx}"))
-}
-
-/// Whether another stage of `plan` has the name of stage `idx`: a Dockerfile may give one
-/// twice, or an unnamed stage's to another.
-fn shares_name(plan: &Plan, idx: usize) -> bool {
-    let own = stage_name(plan, idx);
-    (0..plan.stages.len()).any(|i| i != idx && stage_name(plan, i) == own)
-}
-
 /// What a build knows stage `idx` of `plan` by — its dashboard row, image, scratch files and
-/// pushes: its name, after `stage<idx>/` if another has it too. No name has a `/`
-/// ([`Plan::check_reserved_names`]), and what is before it is neither `image` nor `context`,
-/// which the sources that are no stage are known by.
+/// pushes: its name, or `stage<idx>` without one. A stage that shares it with another
+/// ([`shares_name`]) is `stage<idx>/<name>`: no name has a `/` ([`Plan::check_reserved_names`]),
+/// and what is before it is never the `image` or `context` a source that is no stage is under.
 fn stage_label(plan: &Plan, idx: usize) -> String {
-    let own = stage_name(plan, idx);
+    let own = own_name(plan, idx);
     match shares_name(plan, idx) {
         true => format!("stage{idx}/{own}"),
         false => own,
     }
+}
+
+/// The name of stage `idx`, or `stage<idx>` without one.
+fn own_name(plan: &Plan, idx: usize) -> String {
+    let name = plan.stages[idx].name.clone();
+    name.unwrap_or_else(|| format!("stage{idx}"))
+}
+
+/// Whether another stage has the name of stage `idx`: a Dockerfile may give a name twice, or an
+/// unnamed stage's to another.
+fn shares_name(plan: &Plan, idx: usize) -> bool {
+    let own = own_name(plan, idx);
+    (0..plan.stages.len()).any(|i| i != idx && own_name(plan, i) == own)
 }
 
 /// The `FROM …` line label for a stage's base.
@@ -2348,7 +2349,7 @@ fn build_stage(
     // is this `name`. A unified multi-service build prefixes it per service so same-named
     // stages across services (two `AS build`s, or two unnamed `stage0`s) stay distinct;
     // `display` is likewise a globally-unique progress id (a single build passes "" + idx).
-    let base_name = stage_name(plan, idx);
+    let base_name = own_name(plan, idx);
     let name = format!("{name_prefix}{}", stage_label(plan, idx));
     let steps = &resolved
         .get(&idx)
@@ -5434,7 +5435,7 @@ mod tests {
     }
 
     /// Two stages of a Dockerfile with one name, or one named as an unnamed one is called, are
-    /// two images, neither known as a build context is, and each is copied from as itself.
+    /// two images, and each is copied from as itself.
     #[test]
     fn stages_of_one_name_are_two_images() {
         let transcript = |src: &str| {
@@ -5452,9 +5453,9 @@ mod tests {
                 ["stage0/stage0", "stage1/stage0", "app"],
             ),
             (
-                "FROM scratch AS context\nRUN a\nFROM scratch AS context\nRUN b\n\
-                 FROM scratch AS app\nCOPY --from=0 /a /a\nCOPY --from=context /b /b\n",
-                ["stage0/context", "stage1/context", "app"],
+                "FROM scratch AS x\nRUN a\nFROM scratch AS x\nRUN b\n\
+                 FROM scratch AS app\nCOPY --from=0 /a /a\nCOPY --from=x /b /b\n",
+                ["stage0/x", "stage1/x", "app"],
             ),
         ] {
             let t = transcript(src);
@@ -5462,38 +5463,6 @@ mod tests {
             let sources = format!("stage-sources {:?}", &stages[..2]);
             assert!(t.contains(&sources), "{sources}: {t:#?}");
         }
-    }
-
-    /// Stages of one name, and what is made from them, are not taken from what was cached
-    /// before they were kept apart. The keys of other stages stay.
-    #[test]
-    fn stages_of_one_name_are_keyed_anew() {
-        let keys = |src: &str| -> Vec<String> {
-            let ba = Vars::new();
-            let plan = plan_one(src, &ba);
-            let order: Vec<usize> = (0..plan.stages.len()).collect();
-            let resolved = resolve_all(&plan, &order, &ba, &mut DryRun::new(), &order).unwrap();
-            order
-                .iter()
-                .map(|i| resolved[i].final_key.clone())
-                .collect()
-        };
-        let build = |second: &str| {
-            keys(&format!(
-                "FROM scratch AS x\nRUN a\nFROM scratch AS {second}\nRUN b\n\
-                 FROM scratch AS app\nCOPY --from=1 /b /b\n\
-                 FROM scratch AS other\nRUN c\n"
-            ))
-        };
-        let (apart, shared) = (build("y"), build("x"));
-        for (i, same) in [false, false, false, true].into_iter().enumerate() {
-            assert_eq!(apart[i] == shared[i], same, "stage {i}");
-        }
-        let key = hash_key(&format!("{}\nSTAGE NAME=shared", hash_key("FROM scratch")));
-        assert_eq!(
-            keys("FROM scratch AS x\nFROM scratch AS x\n"),
-            [&*key, &*key]
-        );
     }
 
     #[test]
@@ -5572,7 +5541,7 @@ mod tests {
 
     /// A single-file plan whose stages' context is `/nonexistent` (the tests' COPYs
     /// hash an empty file set — deterministic without touching the host).
-    fn plan_one(src: &str, ba: &Vars) -> Plan {
+    pub(super) fn plan_one(src: &str, ba: &Vars) -> Plan {
         Plan::from_dockerfiles(
             &[PlanInput {
                 dockerfile: parser::parse(src).unwrap(),
@@ -7756,6 +7725,36 @@ RUN ship
         let (lib2, app2) = keys(&a.replace("RUN one", "RUN two"));
         assert_ne!(lib1, lib2);
         assert_eq!(app1, app2);
+    }
+
+    /// What a release mixing up two stages of one name cached of them, and of a stage reading
+    /// one, is not restored. Every other stage keeps its key.
+    #[test]
+    fn stages_of_one_name_have_keys_of_their_own() {
+        let ba = Vars::new();
+        let keys = |names: [&str; 2]| {
+            let [a, b] = names;
+            let plan = plan_one(
+                &format!(
+                    "FROM scratch{a}\nRUN a\nFROM scratch{b}\nRUN b\n\
+                     FROM scratch AS app\nCOPY --from=0 /a /a\nCOPY --from=1 /b /b\n\
+                     FROM 0 AS child\nFROM scratch AS other\nRUN other\n"
+                ),
+                &ba,
+            );
+            let order = plan.all_order().unwrap();
+            let r = resolve_stages(&plan, &order, &ba, &mut DryRun::new(), None).unwrap();
+            (0..5).map(|i| r[&i].final_key.clone()).collect::<Vec<_>>()
+        };
+        let apart = keys([" AS x", " AS y"]);
+        assert_eq!(keys(["", " AS y"]), apart);
+        for one_name in [[" AS x", " AS x"], ["", " AS stage0"]] {
+            let shared = keys(one_name);
+            for i in 0..4 {
+                assert_ne!(shared[i], apart[i], "stage {i} of {one_name:?}");
+            }
+            assert_eq!(shared[4], apart[4], "{one_name:?}");
+        }
     }
 
     #[test]

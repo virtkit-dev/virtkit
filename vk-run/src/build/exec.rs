@@ -1333,7 +1333,7 @@ fn select_source_batch(
 /// prefix shares the backend's label namespace with the build stages without colliding: a
 /// stage's label is `<stage>` or `<unit>:<stage>`, a compose service name is a DNS label, and
 /// `Plan::check_reserved_names` rejects a `/` in a Dockerfile `AS` name — which the parser
-/// itself would otherwise accept.
+/// itself would otherwise accept. One of two stages of one name is `stage<index>/<stage>`.
 pub fn image_source_label(image: &str) -> String {
     format!("image/{image}")
 }
@@ -3659,9 +3659,10 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::stage_label;
     // Temp dirs are minted over in `build`'s tests, so the tags here share one namespace with
     // the tags there — keep any tag added here distinct from both.
-    use crate::build::tests::tmpdir;
+    use crate::build::tests::{plan_one, tmpdir};
 
     /// A RUN's guest command, heredoc script or not, run here under the host's `/bin/sh`: the
     /// script runs verbatim in the WORKDIR, without seeing the variable that carried it.
@@ -4227,6 +4228,12 @@ mod tests {
         // A stage — bare, or prefixed by its build unit — is a committed rootfs, not a context.
         assert!(!is_context_source(&fs("build")));
         assert!(!is_context_source(&fs("web:build")));
+        // Nor is one of two stages of one name, whatever the name.
+        let twice = "FROM scratch AS context\nFROM scratch AS context\n";
+        let plan = plan_one(twice, &Default::default());
+        for idx in 0..2 {
+            assert!(!is_context_source(&fs(&stage_label(&plan, idx))));
+        }
         // Nor is an external image, even one whose ref itself starts with `context/`.
         assert!(!is_context_source(&fs(&image_source_label(
             "context/shared:16"
