@@ -1466,6 +1466,13 @@ Server stages.
   `vk build --reinstall` repeats the installation. Only `vk build` and `vk run` support
   these stages or bundles. Compose services, CI jobs, `vk cp` and `vk snapshot` are unsupported.
 
+**Networking.** With `vk run --net`, the guest gets its address
+at every boot, even without DHCP. vk configures the interface after `network.target`.
+Unless a tap is present, vk adds a default route and a name server if missing. Only the
+`nameserver` line it appends to `/etc/resolv.conf` can persist. Check the `vk-network.service`
+journal for failures. Builds skip this setup. `RUN --network=default` gets connectivity if
+its guest requests a DHCP lease.
+
 ## Operational behavior
 
 ### Isolation and privilege

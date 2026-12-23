@@ -3,9 +3,11 @@
 //! A `FROM iso:` installer calls [`FINISH`] to install just the systemd launcher ([`UNIT`]).
 //! At each boot a small read-only disk ([`disk`]) triggers the unit and supplies the agent.
 //! By default the guest runs vk's own agent. As in other guests, it
-//! answers over vsock. The unit runs only the disk's [`START`] script.
+//! answers over vsock. The disk also supplies the unit's [`start_script`], which schedules
+//! address configuration when given a [`Network`].
 
 use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,8 +32,8 @@ pub const INSTALLED: &str = "virtkit: the installation is complete";
 /// Console line [`FAIL`] writes, up to the reason the installation failed.
 pub const FAILED: &str = "virtkit: the installation failed: ";
 
-/// What [`UNIT`] runs.
-const START: &str = "#!/bin/sh\nexec /run/vk-agent/vk-agent --socket vsock://4444 serve\n";
+/// Sets up a [`Network`] in the guest.
+const NETWORK: &str = include_str!("diskagent/network.sh");
 
 /// The agent disk's volume label, which [`UNIT`] waits for.
 const LABEL: &str = "VKAGENT";
@@ -62,15 +64,54 @@ pub fn tools_archive() -> Result<Vec<u8>> {
     Ok(cpio.finish()?)
 }
 
-/// Write the agent disk in `work` using `agent` if supplied or vk's own agent otherwise.
-pub fn disk(work: &Path, agent: Option<&Path>) -> Result<Disk> {
+/// The guest's switch address, assigned even if it never requests a lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Network {
+    pub addr: Ipv4Addr,
+    pub prefix: u8,
+    /// Use the switch as gateway and name server unless a host tap is present.
+    pub gateway: Option<Ipv4Addr>,
+}
+
+/// Start the agent and schedule network setup after `network.target` so udev can rename
+/// the interface while it is down. Setup failures appear in the `vk-network.service`
+/// journal and leave the agent running.
+fn start_script(network: Option<&Network>) -> String {
+    let mut script = "#!/bin/sh\n".to_string();
+    if let Some(Network {
+        addr,
+        prefix,
+        gateway,
+    }) = network
+    {
+        let mac = vk_core::net::mac_for_ip(*addr);
+        let gateway = gateway.map_or("none".to_string(), |ip| ip.to_string());
+        script.push_str(&format!(
+            "[ -e /run/vk-network ] || systemd-run --quiet --no-block --unit=vk-network \\\n\
+             \t-p After=network.target /run/vk-agent/network {mac} {addr}/{prefix} {gateway}\n"
+        ));
+    }
+    script.push_str(&format!(
+        "exec /run/vk-agent/vk-agent --socket vsock://{PORT} serve\n"
+    ));
+    script
+}
+
+/// Write the agent disk in `work` with the guest's `network` settings. Use `agent` if
+/// supplied or vk's own agent otherwise.
+pub fn disk(work: &Path, agent: Option<&Path>, network: Option<&Network>) -> Result<Disk> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let agent = crate::guesttrim::Agent::load(agent)?;
     // A user-supplied run directory may already contain an `agent` directory.
     let tree = work.join(format!("agent-{}", crate::scratch::random_nonce()?));
     std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
-    for (name, content) in [("vk-agent", agent.bytes()), ("start", START.as_bytes())] {
+    let start = start_script(network);
+    for (name, content) in [
+        ("vk-agent", agent.bytes()),
+        ("start", start.as_bytes()),
+        ("network", NETWORK.as_bytes()),
+    ] {
         let path = tree.join(name);
         std::fs::OpenOptions::new()
             .write(true)
@@ -323,7 +364,6 @@ mod tests {
     fn the_unit_is_wanted_by_the_disk_and_serves_the_port_vk_dials() {
         assert!(UNIT.contains(&format!("/dev/disk/by-label/{LABEL} ")));
         assert!(UNIT.contains("ExecStart=/run/vk-agent/start\n"));
-        assert!(START.contains(&format!("--socket vsock://{PORT} serve")));
         let device = format!(r"dev-disk-by\x2dlabel-{LABEL}.device");
         assert!(UNIT.contains(&format!("WantedBy={device} multi-user.target\n")));
         // The shell reads two backslashes as one.
@@ -339,6 +379,31 @@ mod tests {
         said.write_all(b"end").unwrap();
         assert_eq!(said.0.len(), Tail::KEPT);
         assert!(said.0.ends_with(b"aend"));
+    }
+
+    #[test]
+    fn the_agent_starts_with_or_without_a_network() {
+        let serve = "exec /run/vk-agent/vk-agent --socket vsock://4444 serve\n";
+        assert_eq!(start_script(None), format!("#!/bin/sh\n{serve}"));
+        let mut network = Network {
+            addr: Ipv4Addr::new(192, 168, 127, 2),
+            prefix: 24,
+            gateway: Some(Ipv4Addr::new(192, 168, 127, 1)),
+        };
+        let script = start_script(Some(&network));
+        assert!(script.ends_with(serve), "{script}");
+        let setup = "/run/vk-agent/network 52:54:00:a8:7f:02 192.168.127.2/24 192.168.127.1\n";
+        assert!(script.contains(setup), "{script}");
+        network.gateway = None;
+        let script = start_script(Some(&network));
+        assert!(script.contains(" 192.168.127.2/24 none\n"), "{script}");
+        for script in [script.as_str(), NETWORK] {
+            let parsed = std::process::Command::new("sh")
+                .args(["-n", "-c", script])
+                .status()
+                .unwrap();
+            assert!(parsed.success(), "{script}");
+        }
     }
 
     /// A directory for a test, with [`TOOLS`] that write to its `console` and read its `mounts`.
@@ -500,7 +565,7 @@ mod tests {
         std::fs::write(dir.join("agent/notes"), "").unwrap();
         // Twice, as when a machine starts again in its run directory.
         for _ in 0..2 {
-            let disk = disk(&dir, Some(&dir.join("bin"))).unwrap();
+            let disk = disk(&dir, Some(&dir.join("bin")), None).unwrap();
             assert!(disk.readonly);
         }
         assert!(dir.join("agent/notes").exists());

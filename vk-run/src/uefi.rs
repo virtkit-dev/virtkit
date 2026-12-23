@@ -1421,7 +1421,7 @@ impl Guest {
         agent: Agent,
     ) -> Result<Guest> {
         if agent == Agent::VkAgent {
-            disks.push(crate::diskagent::disk(work, None)?);
+            disks.push(crate::diskagent::disk(work, None, None)?);
         }
         let firmware = match bios {
             Some(_) => None,
@@ -1626,7 +1626,9 @@ pub async fn run(
     } = machine_files(work, &bundle, restore, &ChunkDirs::default())?;
     let vk_agent = bundle.manifest.agent == Agent::VkAgent;
     if vk_agent {
-        disks.push(crate::diskagent::disk(work, args.agent.as_deref())?);
+        let network = switch_network(guest_ip, args.tap.is_some())?;
+        let agent = args.agent.as_deref();
+        disks.push(crate::diskagent::disk(work, agent, network.as_ref())?);
     } else {
         // A stale agent disk in a reused state directory would identify the wrong agent.
         remove_files(work, [crate::diskagent::DISK])?;
@@ -1943,6 +1945,22 @@ pub fn set_clock(ga: &mut crate::qga::Client) -> Result<()> {
         crate::qga::DEFAULT_TIMEOUT,
     )?;
     Ok(())
+}
+
+/// Configure `guest_ip` if the guest has a switch port. Omit the gateway with a `tap`.
+fn switch_network(
+    guest_ip: Option<Ipv4Addr>,
+    tap: bool,
+) -> Result<Option<crate::diskagent::Network>> {
+    let Some(addr) = guest_ip else {
+        return Ok(None);
+    };
+    let (gateway, prefix, _) = crate::net::switch_addrs(crate::run::RUN_SUBNET)?;
+    Ok(Some(crate::diskagent::Network {
+        addr,
+        prefix,
+        gateway: (!tap).then_some(gateway),
+    }))
 }
 
 /// Whether vk-agent answers at `agent`; true of a guest without it.
