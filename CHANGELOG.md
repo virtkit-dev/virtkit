@@ -62,6 +62,9 @@ All notable changes to virtkit will be documented in this file.
   interrupted there no longer has the registry refuse every other one.
 - **A `vk-registry join` or `leave` waits for another under way.** Of two `join --replace` at
   once, the second could report success for an enrollment lost once the hub refused the first.
+- **A registry started while `join --replace` runs waits for it, 40 seconds at most**, before
+  it serves. It served without what the hub had last asked for: an upload it took then could
+  not be found later.
 - **`vk-registry accounts` never makes an accounts database.** Run as a registry starting for
   the first time after an upgrade moved it, it could make an empty one in its place and list
   no users.

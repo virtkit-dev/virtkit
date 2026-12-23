@@ -319,6 +319,49 @@ fn wait_change(kept: &ServerDir) -> Result<vk_fs::LockFile> {
     lock_change(at.dir(), true)
 }
 
+/// How long `serve` waits for a `join` to be done: longer than that waits for its hub.
+const JOIN_LIMIT: Duration = Duration::from_secs(40);
+
+/// Wait for a `join` or a `leave` under way on the store open on `root`, up to [`JOIN_LIMIT`],
+/// and keep the next one out while the lock returned is held: a `join --replace` that fails puts
+/// back the enrollment, and what its hub asked. `None` when none was under way, or it is still.
+pub(crate) fn settled(root: &Arc<Dir>) -> Option<vk_fs::LockFile> {
+    use crate::layout::Busy;
+    let kept = ServerDir::adopted(root, HUB_DIR);
+    // Made by the first of them, before anything else.
+    let dir = match &kept {
+        ServerDir::InStore(at) => at.dir().clone(),
+        ServerDir::Outside(path) => Arc::new(Dir::open(path.parent()?).ok()?),
+    };
+    if !dir.at(CHANGE_LOCK).exists().unwrap_or(false) {
+        return None;
+    }
+    let start = Instant::now();
+    let mut said = false;
+    loop {
+        match lock_change(&dir, false) {
+            Ok(lock) => return Some(lock),
+            Err(e) if e.is::<Busy>() && start.elapsed() < JOIN_LIMIT => {
+                if !said {
+                    eprintln!(
+                        "vk-registry: hub: waiting for the `join` or `leave` under way, {} s at \
+                         most",
+                        JOIN_LIMIT.as_secs()
+                    );
+                    said = true;
+                }
+                #[cfg(test)]
+                let _ = crate::layout::fire(&dir, crate::layout::hook::CHANGE_AWAITED);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                eprintln!("vk-registry: hub: going on with the enrollment as it is: {e:#}");
+                return None;
+            }
+        }
+    }
+}
+
 /// Move the enrollment open as `dir`, at `place`, to a sibling of its own,
 /// `hub.replaced-<time>`, and return where. Another there by now, as of a `join` of an older
 /// release, which takes no [`lock_change`], is left as it is.
@@ -501,14 +544,22 @@ pub(crate) struct Link {
     flat_binding: Mutex<()>,
 }
 
-/// Hold the hub link for as long as `serve` runs: wait for an enrollment if there is none,
-/// then apply what the hub last asked and keep a session with it.
-pub fn start(state: Arc<ServerState>, ctx: Facts) -> Result<()> {
+/// Apply what the hub last asked, by the enrollment a `join` under way leaves.
+fn restore(state: &Arc<ServerState>, ctx: &Facts) -> Result<()> {
+    let _change = settled(&state.store.root);
     let dir = state_dir(&state.store.root);
-    restore_read_only(&dir, &state, &ctx.settings);
-    restore_prefix_windows(&dir, &state, &ctx);
-    restore_flat(&dir, &state, &ctx)?;
-    restore_token_keys(&dir, &state, &ctx);
+    restore_read_only(&dir, state, &ctx.settings);
+    restore_prefix_windows(&dir, state, ctx);
+    restore_flat(&dir, state, ctx)?;
+    restore_token_keys(&dir, state, ctx);
+    Ok(())
+}
+
+/// Hold the hub link for as long as `serve` runs: wait for an enrollment if there is none,
+/// then apply what the hub last asked and keep a session with it. Blocks while a `join` is under
+/// way, in a runtime.
+pub fn start(state: Arc<ServerState>, ctx: Facts) -> Result<()> {
+    restore(&state, &ctx)?;
     // Whatever becomes of the link, which may open on another enrollment or on none.
     let root = state.store.root.clone();
     tokio::spawn(async move {
@@ -2978,6 +3029,50 @@ mod tests {
         }
     }
 
+    /// A registry started while a `join --replace` waits for its hub restores what the hub asked
+    /// of the enrollment that one, refused, puts back.
+    #[test]
+    fn a_start_waits_for_a_join_under_way() {
+        let settings = HubSettings {
+            allow: vec![ALLOW_READ_ONLY.into()],
+            ..HubSettings::default()
+        };
+        let root = enrolled("start-joining");
+        let link = open_link(&root, settings.clone());
+        link.apply_desired(DesiredState {
+            read_only: Some(true),
+            gc: None,
+            ..schedule(1, 1, 1)
+        })
+        .unwrap();
+        drop(link);
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = joining(&root, hub.local_addr().unwrap());
+        let (asked, _) = hub.accept().unwrap();
+        let (waits, waiting) = std::sync::mpsc::channel();
+        let hooks = vk_fs::Hooks::new();
+        hooks.once(crate::layout::hook::CHANGE_AWAITED, move || {
+            waits.send(()).map_err(std::io::Error::other)
+        });
+        let dir = Dir::open(&root).unwrap().with_hooks(hooks.clone());
+        let state = state_over(crate::Store::new_in(Arc::new(dir)).unwrap());
+        let starting = std::thread::spawn({
+            let state = state.clone();
+            move || {
+                let restored = restore(&state, &facts(settings, Vec::new()));
+                // Not waited for: the test fails rather than waits.
+                hooks.clear(crate::layout::hook::CHANGE_AWAITED);
+                restored
+            }
+        });
+        let waited = waiting.recv();
+        answer(asked, None);
+        assert!(first.join().unwrap().is_err());
+        starting.join().unwrap().unwrap();
+        assert!(waited.is_ok(), "started while another joins");
+        assert!(state.store.read_only());
+    }
+
     /// A registry whose `hub/` is a symlink does not start, rather than serve without its hub.
     #[tokio::test]
     async fn a_linked_enrollment_is_refused() {
@@ -3016,45 +3111,6 @@ mod tests {
         put_back(&place, &made, &aside).unwrap();
         assert_eq!(std::fs::read(root.join("hub/old")).unwrap(), b"old");
         assert!(!root.join("aside").exists());
-    }
-
-    /// An enrollment kept in the default store, aside as `serve` starts, is found once a
-    /// `join --replace` that failed put it back.
-    #[test]
-    fn an_enrollment_aside_at_the_start_is_found_once_back() {
-        // Alone: the default store is the process's.
-        if vk_testchild::rerun_alone(
-            "hub::tests::an_enrollment_aside_at_the_start_is_found_once_back",
-        ) {
-            return;
-        }
-        let _ = vk_tls::install_default();
-        let root = crate::cachehome::cache_base().unwrap().join("registry");
-        std::fs::create_dir_all(&root).unwrap();
-        let hub = root.join("hub");
-        enrolled_at(&hub);
-        assert_eq!(dir(&root), hub);
-        let aside = moved_aside(&root);
-        // On a clock that moves only once every task waits: the link is looked for before the
-        // first sleep here ends, then once during the second.
-        let runtime = (tokio::runtime::Builder::new_current_thread().enable_all())
-            .start_paused(true)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            start(
-                server_state(&root),
-                facts(HubSettings::default(), Vec::new()),
-            )
-            .unwrap();
-            tokio::time::sleep(POLL / 2).await;
-            std::fs::rename(root.join(aside.name()), &hub).unwrap();
-            assert!(!hub.join("state.json").exists());
-            tokio::time::sleep(POLL).await;
-        });
-        runtime.shutdown_background();
-        // The link opened there saves the installed binary.
-        assert!(hub.join("state.json").exists());
     }
 
     #[test]

@@ -289,6 +289,8 @@ pub(crate) mod hook {
     /// A gc pass has planned what to sweep, on the thread it planned on, before any
     /// exclusive spell.
     pub(crate) const PLANNED: &str = "vk-registry.planned";
+    /// `serve` found a change of its enrollment under way, and waits for it.
+    pub(crate) const CHANGE_AWAITED: &str = "vk-registry.change-awaited";
     /// A shard of a flat area is open, not watched yet.
     pub(crate) const SHARD_OPENED: &str = "vk-registry.shard-opened";
 }

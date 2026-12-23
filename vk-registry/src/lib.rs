@@ -4861,6 +4861,9 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
     if let Some(root) = &cfg.root_dir
         && std::env::var_os(vk_peer::handoff::ENV).is_none()
     {
+        // For what a `join` under way leaves to be moved.
+        let settling = root.clone();
+        tokio::task::spawn_blocking(move || drop(hub::settled(&settling))).await?;
         cachehome::adopt_server_state(root, cfg.accounts_db.as_deref());
     }
     hub::check_dir(cfg.root_dir.as_ref(), &cfg.root)?;
@@ -5053,7 +5056,11 @@ pub async fn serve_config(mut cfg: ServerConfig) -> Result<()> {
     if let Some(keys) = state.store.artifacts().and_then(|a| a.dist()?.keys()) {
         keys.spawn_reloader()?;
     }
-    hub::start(state.clone(), facts)?;
+    tokio::task::spawn_blocking({
+        let state = state.clone();
+        move || hub::start(state, facts)
+    })
+    .await??;
     // Restore any permitted read-only setting from the hub before accepting imports.
     if let Some(i) = &importer {
         i.serving();
