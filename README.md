@@ -268,7 +268,8 @@ Control, bulk and interrupt transfers are relayed; isochronous ones (audio, vide
 Hubs are refused: pass the devices behind them. A device that is unplugged disappears from
 the guest and is found again when the guest next boots (`vk reboot`), as is one that changes
 identity on reset, such as a device loading firmware. After the run the device stays without
-a host driver until it is plugged in again. A VM with a USB device cannot be snapshotted.
+a host driver until it is plugged in again. A VM with a USB device cannot be snapshotted with
+its memory.
 
 #### Kernel modules
 
@@ -1365,6 +1366,19 @@ services without provisioning (the AD lab in 8 s). Each needs its original addre
 vCPUs and memory. Kerberos may fail until qemu-ga sets the restored guest's clock.
 A snapshot depends on its source bundle and must be written on the run's filesystem.
 
+With `--offline`, `vk snapshot` powers the VM off and saves its disks without its memory. This is
+the only way to snapshot a Linux guest running vk-agent. The new bundle boots like its source and
+keeps the `CMD`, `ENV` and `WORKDIR` a compose service uses. Any number of VMs can run it, all with
+the guest's identity (host keys, machine id). It depends on the source bundle and must be on the
+run's filesystem. A Dockerfile cannot start `FROM` it. VMs with a TPM are refused.
+
+The disks move out of the run: the next run with the same `--state-dir` starts again from the
+source bundle. If the guest does not power off by itself or the host fails to write a disk, there
+is no snapshot. The error says whether the disks are still in the run directory or `--out` is kept
+because it may hold the only copy. To boot that copy, make sure the run has ended and its directory
+has none of the disks, then rename `vm.json.pending` to `vm.json` in `--out`. Unless the guest had
+powered off, the disks are as after a power cut.
+
 **Persistent bundles.** With `"persistent": true` in its `vm.json`, a bundle is its machine: a
 run writes the bundle's disks themselves instead of overlays, so they hold what the guest
 wrote and a guest's trims (`fstrim`) give the space back to the host. A run holds each disk
@@ -1478,7 +1492,8 @@ Server stages.
   inside a copied tree. End the destination with `/` to copy a file into an existing directory.
 - vk shares the installed base and layers through the same build cache registry as Windows.
   `vk build --reinstall` repeats the installation. Use `vk run` or a compose service to boot the
-  bundle, `vk exec` to run commands and `vk cp` to copy files. `vk snapshot` is unsupported.
+  bundle, `vk exec` to run commands and `vk cp` to copy files. `vk snapshot` needs
+  `--offline`.
 
 **Networking.** With `vk run --net` or a compose service, vk assigns the guest an address
 at every boot, even without DHCP. vk waits for the guest's network setup or a timeout, then

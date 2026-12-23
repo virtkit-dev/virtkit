@@ -179,7 +179,7 @@ FROM winiso:ws2003.iso@sha256:<digest> --edition="Windows Server 2003" \
 
 The bundle's `vm.json` selects the NT 5 platform with `"nt5": true`. The VM exposes the
 VGA I/O registers that `vga.sys` probes and puts the COM ports under the PCI host bridge
-to avoid an `acpi.sys` bugcheck. These VMs cannot take snapshots.
+to avoid an `acpi.sys` bugcheck. The VM's memory cannot be saved in a snapshot.
 
 Support is limited to a bare `FROM winiso:` and its bundle. Server 2003 lacks PowerShell,
 so the settle step uses VBScript. Build steps (`RUN`, `COPY`, `ENV`, `WORKDIR`), `vk exec`

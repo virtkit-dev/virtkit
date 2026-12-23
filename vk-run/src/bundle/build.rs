@@ -196,6 +196,8 @@ pub struct Options {
 struct Layer {
     #[serde(skip)]
     disk: PathBuf,
+    /// Empty in the record of a captured machine's bundle ([`carry_record`]), which no build can
+    /// start from.
     key: String,
     /// Administrator password. Empty for Linux, where vk sets no password.
     #[serde(skip)]
@@ -812,6 +814,12 @@ fn bundle_layer(
     refs: &Refs,
 ) -> Result<Layer> {
     let mut layer = read_layer(dir)?;
+    if layer.key.is_empty() {
+        bail!(
+            "it holds the disks of a VM saved by `vk snapshot --offline`, which no build can start \
+             from"
+        );
+    }
     let step = cache.join("layers").join(&layer.key);
     let settled = cache.join("winiso").join("settled").join(&layer.key);
     // Each referenced before it is looked at, so a sweep cannot take it between the two.
@@ -879,11 +887,12 @@ fn read_layer(dir: &Path) -> Result<Layer> {
     }
     let layer: Layer =
         serde_json::from_value(value).with_context(|| format!("{}", record.display()))?;
-    if layer.key.len() != 64
-        || !layer
-            .key
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    if !layer.key.is_empty()
+        && (layer.key.len() != 64
+            || !layer
+                .key
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
     {
         bail!("{}: not a layer key: {:?}", record.display(), layer.key);
     }
@@ -935,6 +944,29 @@ pub fn provisioning(dir: &Path) -> Result<Provisioning> {
         linux: layer.linux,
         env: layer.env,
     })
+}
+
+/// Copy the Administrator password and [`LAYER_RECORD`] (provisioning and evaluation deadline), if
+/// any, from the bundle `dir` to `out`, a bundle of the disks of a machine run from `dir`. The copy
+/// names no layer: a build on the original's would lack what the machine wrote.
+pub fn carry_record(dir: &Path, out: &Path) -> Result<()> {
+    let read = |name: &str| match std::fs::read(dir.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", dir.join(name).display())),
+    };
+    if let Some(password) = read("admin-password")? {
+        vk_fs::write_atomic(&out.join("admin-password"), &password, 0o600)?;
+    }
+    // A stray `layer.json` is no record, but one that cannot be read may be.
+    read(LAYER_RECORD)?;
+    let Some(mut record) = layer_record(dir) else {
+        return Ok(());
+    };
+    read_layer(dir)?;
+    record["key"] = "".into();
+    let text = serde_json::to_string_pretty(&record)?;
+    vk_fs::write_atomic(&out.join(LAYER_RECORD), text.as_bytes(), 0o600)
 }
 
 /// Read [`LAYER_RECORD`] from bundle `dir` only if it has a `version`, so a stray
@@ -2183,6 +2215,68 @@ mod tests {
             );
             assert!(err.contains(want), "{want}: {err}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A captured machine's bundle provisions as the original does, but no build starts from it:
+    /// one on the original's layer would lack what the machine wrote.
+    #[test]
+    fn a_captured_bundle_keeps_its_record_without_the_layer() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("carry");
+        let (source, out, cache) = (root.join("source"), root.join("out"), root.join("cache"));
+        std::fs::create_dir_all(&out).unwrap();
+        // Neither a record nor a password: a bundle made by hand, or beside a stray layer.json.
+        std::fs::create_dir_all(&source).unwrap();
+        carry_record(&source, &out).unwrap();
+        std::fs::write(source.join(LAYER_RECORD), "{}").unwrap();
+        carry_record(&source, &out).unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+
+        let key = "a".repeat(64);
+        let step = cache.join("layers").join(&key);
+        std::fs::create_dir_all(&step).unwrap();
+        std::fs::write(step.join("disk.qcow2"), vec![0; 1 << 20]).unwrap();
+        std::fs::write(step.join("complete"), "").unwrap();
+        let built = Layer {
+            key,
+            disk: step.join("disk.qcow2"),
+            password: "secret".into(),
+            env: vec![("A".into(), "1".into())],
+            workdir: Some("C:\\app".into()),
+            provision: Some("cmd /S /C setup.cmd".into()),
+            ..layer()
+        };
+        let evaluation = crate::wineval::Evaluation {
+            eval_expires: Some(1_000_000_000),
+            activate_by: None,
+        };
+        write_bundle(&built, 2, "4G", evaluation, &source).unwrap();
+        bundle_layer(&source, &cache, None, &Refs::default()).unwrap();
+        carry_record(&source, &out).unwrap();
+
+        let read = provisioning(&out).unwrap();
+        assert_eq!(
+            (read.provision, read.workdir),
+            (built.provision, built.workdir)
+        );
+        assert_eq!((read.env, read.linux), (built.env, false));
+        assert_eq!(windows::bundle_evaluation(&out), evaluation);
+        let password = out.join("admin-password");
+        assert_eq!(std::fs::read_to_string(&password).unwrap(), "secret\n");
+        let mode = std::fs::metadata(&password).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A build takes the bundle for one of its own, to refuse it.
+        assert!(builds_bundle("FROM out\n", &root).unwrap());
+        let e = bundle_layer(&out, &cache, None, &Refs::default()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("no build can start from"),
+            "{e:#}"
+        );
+
+        // A record this vk does not read is not carried in part.
+        std::fs::write(source.join(LAYER_RECORD), r#"{"version": 2}"#).unwrap();
+        assert!(carry_record(&source, &out).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -3171,6 +3171,13 @@ enum Cmd {
     /// `--out/<service>`, for `vk run --compose … --from-snapshot`. A machine
     /// (`x-virtkit.machine`) is left running: it keeps its own disks.
     ///
+    /// `--offline` powers the VM off and saves its disks without its memory, for `vk run` to
+    /// boot. A Linux guest running vk-agent can only be saved this way. The disks move out of the
+    /// run: the next run with its `--state-dir` starts again from the source bundle. If the guest
+    /// does not power off by itself or a disk write fails, there is no snapshot: the error says
+    /// where the disks are and, if `--out` may have the only copy, how to boot them. A VM with a
+    /// TPM is refused.
+    ///
     /// A snapshot's disks are overlays of the bundle the VM ran (and of any snapshot that one
     /// came from), named by path: moving or deleting that bundle breaks the snapshot. A
     /// restored guest's clock is set through qemu-ga once it answers; until then, or if that
@@ -3183,6 +3190,9 @@ enum Cmd {
         /// snapshot the Windows services of the compose run with this state directory
         #[arg(long, value_name = "DIR")]
         run_dir: Option<PathBuf>,
+        /// power the VM off and save its disks, without its memory
+        #[arg(long, conflicts_with = "run_dir")]
+        offline: bool,
         /// the bundle directory to create, on the run's filesystem
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
@@ -4689,7 +4699,13 @@ async fn cli_main(cli: Cli) -> ExitCode {
             Err(e) => fail(&e, 1),
         };
     }
-    if let Cmd::Snapshot { target, out, .. } = &cli.cmd {
+    if let Cmd::Snapshot {
+        target,
+        offline,
+        out,
+        ..
+    } = &cli.cmd
+    {
         let selector = match target.as_deref().map(vms::Selector::parse).transpose() {
             Ok(sel) => sel,
             Err(e) => {
@@ -4697,7 +4713,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 return exit_code(2);
             }
         };
-        return match vms::snapshot_cmd(selector, out) {
+        return match vms::snapshot_cmd(selector, *offline, out) {
             Ok(report) => write_report(&report),
             Err(e) => fail(&e, 1),
         };
@@ -9533,6 +9549,7 @@ mod tests {
                 stale_recipe: None,
             }],
             guest_agent: None,
+            bundle: None,
             control: None,
             created_by: None,
         };

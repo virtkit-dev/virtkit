@@ -18,6 +18,8 @@ All notable changes to virtkit will be documented in this file.
   succeed as root before the service is ready.
 - **CI jobs can build Linux compose services from an ISO** with `FROM iso:`.
 - **`vk cp` copies files as root to and from Linux guests running vk-agent.**
+- **`vk snapshot --offline` powers a bundle VM off and saves its disks as a new bundle.** It also
+  works for Linux guests running vk-agent.
 
 ### Fixed
 

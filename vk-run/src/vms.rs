@@ -102,6 +102,11 @@ pub struct VmEntry {
     /// exec address. Guests booted from images have no qemu-ga socket here.
     #[serde(default, with = "crate::names::opt_os_string")]
     pub guest_agent: Option<PathBuf>,
+    /// The bundle directory the VM was started from, for `vk snapshot --offline`
+    /// ([`crate::capture`]). `None` for an image or a compose run, and on an entry recorded before
+    /// the field existed.
+    #[serde(default, with = "crate::names::opt_os_string")]
+    pub bundle: Option<PathBuf>,
     /// Control socket for `vk pause`, `vk resume` and `vk snapshot` ([`crate::vmmctl`]).
     #[serde(default, with = "crate::names::opt_os_string")]
     pub control: Option<PathBuf>,
@@ -3105,23 +3110,28 @@ fn snapshot_control(entry: &VmEntry) -> Result<&Path> {
 }
 
 /// Snapshot the bundle VM (UEFI or BIOS) selected by a pid or project directory (the current
-/// directory by default) into the new bundle `out`, ending the VM ([`crate::snapshot`]).
-pub fn snapshot_cmd(target: Option<Selector>, out: &Path) -> Result<String> {
+/// directory by default) into the new bundle `out`, ending the VM: its memory and disks
+/// ([`crate::snapshot`]) or, `offline`, its disks after a power-off ([`crate::capture`]).
+pub fn snapshot_cmd(target: Option<Selector>, offline: bool, out: &Path) -> Result<String> {
     let entry = match select_vms(target, false)? {
         Selection::Matched(mut v) if v.len() == 1 => v.remove(0),
         Selection::Matched(_) => bail!("more than one VM matches; name one by its pid"),
         Selection::Empty(out, _) => bail!("{}", out.trim()),
     };
-    let control = snapshot_control(&entry)?;
-    let machine = |_: &Path| {
-        Ok(crate::snapshot::Machine {
-            cpus: entry.cpus,
-            mem: entry.mem.clone(),
-            addr: entry.guest_ip,
-        })
-    };
-    let if_paused = format!("`vk resume {}` runs it again", entry.pid);
-    crate::snapshot::snapshot_vm(control, out, machine, || !alive(&entry), &if_paused)?;
+    if offline {
+        crate::capture::capture(&entry, out)?;
+    } else {
+        let control = snapshot_control(&entry)?;
+        let machine = |_: &Path| {
+            Ok(crate::snapshot::Machine {
+                cpus: entry.cpus,
+                mem: entry.mem.clone(),
+                addr: entry.guest_ip,
+            })
+        };
+        let if_paused = format!("`vk resume {}` runs it again", entry.pid);
+        crate::snapshot::snapshot_vm(control, out, machine, || !alive(&entry), &if_paused)?;
+    }
     Ok(format!(
         "snapshotted {} (pid {}) into {}\n",
         entry.label,
@@ -3202,6 +3212,7 @@ pub mod testutil {
             stale_recipe: None,
             services: Vec::new(),
             guest_agent: None,
+            bundle: None,
             control: None,
             created_by: None,
         }

@@ -375,7 +375,23 @@ pub fn firmware() -> Result<crate::embed::Resolved> {
 /// One overlay per bundle disk in `work`, reused when it is already there (a `--state-dir`
 /// run picks up the guest's disk where the last one left it) and over the same disk. A chunk
 /// view under one is read from the directory `dirs` holds for it.
+///
+/// Refuse a directory that has a disk but lacks an earlier one. Disks are made first to last and a
+/// snapshot takes them in the same order, so one was interrupted and what is left is no machine.
 fn overlays(disks: &[PathBuf], work: &Path, dirs: &ChunkDirs) -> Result<Vec<Disk>> {
+    let there = |i: &usize| work.join(format!("disk{i}.qcow2")).exists();
+    if let Some(missing) = (0..disks.len()).find(|i| !there(i))
+        && let Some(left) = (missing..disks.len()).find(there)
+    {
+        bail!(
+            "{} has disk{left}.qcow2 but not disk{missing}.qcow2, as when a snapshot is \
+             interrupted while it moves the disks to its bundle, or when vk 0.142.1 or older failed \
+             to merge them into a persistent bundle. Put the missing disks back from the snapshot, \
+             or set `\"persistent\": true` again to finish the merge. If it was neither, remove \
+             the others to start again from the source bundle",
+            work.display()
+        );
+    }
     remove_files(work, [PERSISTENT])?;
     disks
         .iter()
@@ -421,7 +437,8 @@ fn check_overlay(overlay: &Path, base: &Path, dirs: &ChunkDirs) -> Result<()> {
 /// A persistent bundle's disks, attached writable as they are, each locked for as long as the
 /// returned files stay open ([`lock_disk`]). An overlay a run kept in `work` before the bundle
 /// was persistent is merged into its disk first ([`merge_overlay`]), so the machine goes on from
-/// where it was. `dirs` as for [`overlays`].
+/// where it was. The last disk goes first: should a merge fail, the overlays left are those
+/// [`overlays`] takes if the bundle is made not persistent again. `dirs` as for [`overlays`].
 fn persistent_disks(
     disks: &[PathBuf],
     work: &Path,
@@ -429,7 +446,7 @@ fn persistent_disks(
 ) -> Result<(Vec<Disk>, Vec<File>)> {
     let mut attached = Vec::new();
     let mut locks = Vec::new();
-    for (i, base) in disks.iter().enumerate() {
+    for (i, base) in disks.iter().enumerate().rev() {
         let mut lock = lock_disk(base)?;
         let overlay = work.join(format!("disk{i}.qcow2"));
         if overlay.exists() {
@@ -439,6 +456,8 @@ fn persistent_disks(
         attached.push(Disk::for_image(base.clone(), false)?);
         locks.push(lock);
     }
+    attached.reverse();
+    locks.reverse();
     std::fs::write(work.join(PERSISTENT), b"")
         .with_context(|| format!("writing {}", work.join(PERSISTENT).display()))?;
     Ok((attached, locks))
@@ -511,7 +530,7 @@ fn merge_overlay(overlay: &Path, base: &Path, work: &Path, dirs: &ChunkDirs) -> 
 }
 
 /// Sync the directory `dir`, so the renames and removals in it are durable.
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)
         .and_then(|dir| dir.sync_all())
         .with_context(|| format!("syncing {}", dir.display()))
@@ -875,7 +894,7 @@ fn vars_template(asset: crate::embed::Asset) -> Result<Option<Vec<u8>>> {
 }
 
 /// Write the variable store `bytes` as the new file `path`, whole or not at all.
-fn write_vars(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_vars(path: &Path, bytes: &[u8]) -> Result<()> {
     if bytes.len() as u64 != UEFI_VARS_LEN {
         bail!(
             "a UEFI variable store of {} bytes, not {UEFI_VARS_LEN}",
@@ -1638,6 +1657,7 @@ pub async fn run(
     )?;
     let usb = usb_devices(&bundle.manifest, &args.usb)?;
     record_tap(work, args.tap.as_ref())?;
+    crate::capture::clear(work)?;
     // A snapshot's memory goes with its disks, variable store and TPM state as they were:
     // never with a previous run's.
     let MachineFiles {
@@ -1803,12 +1823,15 @@ pub async fn run(
         stale_recipe: None,
         services: Vec::new(),
         guest_agent: Some(work.join(GUEST_AGENT_SOCKET)),
+        bundle: Some(bundle.dir.clone()),
         control: Some(crate::vmm::vm_control_socket(work)),
         created_by: Some(crate::version::own_version()),
     });
 
     let agent = vk_agent.then(|| crate::diskagent::addr(work));
     let result = hold(&mut ch, &console, agent.as_ref(), args).await;
+    crate::capture::drop_abandoned(work);
+    let mut ended = None;
     // On a vk-agent guest, skip graceful shutdown if `hold` fails, including on boot timeout.
     if (result.is_ok() || !vk_agent) && ch.try_wait().ok().flatten().is_none() {
         // Stopped: the power button, then its agent's shutdown; the VM ended ([`force_off`]) once
@@ -1822,19 +1845,48 @@ pub async fn run(
                         "virtkit: guest powered off ({after:.0?} after the power button)"
                     )
                 }
-                None => eprintln!(
-                    "virtkit: guest still up {}s after the power button; ending the VM",
-                    crate::bundle::service::STOP_GRACE.as_secs()
-                ),
+                None => {
+                    let why = if crate::shutdown::ending_now() {
+                        "stopped again before the guest powered off".to_string()
+                    } else {
+                        format!(
+                            "guest still up {}s after the power button",
+                            crate::bundle::service::STOP_GRACE.as_secs()
+                        )
+                    };
+                    eprintln!("virtkit: {why}; ending the VM");
+                    ended = Some(why);
+                }
             },
-            _ = tokio::signal::ctrl_c() => eprintln!("virtkit: Ctrl-C again; ending the VM"),
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("virtkit: Ctrl-C again; ending the VM");
+                ended = Some("Ctrl-C ended the VM".to_string());
+            }
         }
     }
     force_off(&mut ch, work).await;
+    let off = match (&result, ended) {
+        (Err(e), _) => Err(anyhow::anyhow!("{e:#}")),
+        (Ok(()), Some(why)) => Err(anyhow::anyhow!(why)),
+        (Ok(()), None) => powered_off(&mut ch, &console),
+    };
+    crate::capture::answer(work, &bundle, cpus, &mem, off);
     if let Some(child) = switch.take() {
         crate::run::stop_switch(child);
     }
     result
+}
+
+/// Check that the VMM `ch`, which this run did not end, exited as it does when its guest powers
+/// off, and that the host wrote the guest's disks. `console` is the guest's serial log.
+fn powered_off(ch: &mut Child, console: &Path) -> Result<()> {
+    let status = ch.wait().context("waiting for the VMM")?;
+    // First: a disk that failed its last flush fails the exit too.
+    check_disks(console)?;
+    if !status.success() {
+        bail!("the guest did not power off cleanly: the VMM ended with {status}");
+    }
+    Ok(())
 }
 
 /// Whether the VMM `ch` exits by `deadline`. An unreadable status is taken as alive: the
@@ -2052,6 +2104,33 @@ async fn hold(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a VMM that ends by itself, well, with no disk error in its log, leaves disks to
+    /// capture.
+    #[test]
+    fn a_failed_vmm_or_disk_write_is_no_clean_power_off() {
+        let work = Scratch::new("powered-off");
+        let console = work.path().join(crate::run::CONSOLE_LOG);
+        let off = |script: &str, log: &str| {
+            std::fs::write(console.with_extension("vmm.log"), log).unwrap();
+            let mut ch = std::process::Command::new("sh")
+                .args(["-c", script])
+                .spawn()
+                .unwrap();
+            powered_off(&mut ch, &console).map_err(|e| format!("{e:#}"))
+        };
+        off("exit 0", "").unwrap();
+        let lost = "[x ERROR devices::virtio::block] write failed: No space left on device";
+        for (script, log, why) in [
+            ("exit 0", lost, "failed disk requests"),
+            // The last flush failed.
+            ("exit 1", "", "did not power off cleanly"),
+            ("kill -9 $$", "", "did not power off cleanly"),
+        ] {
+            let e = off(script, log).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
 
     /// Probe a mock agent that drops the first `drops` OS queries to simulate startup,
     /// then replies with `osinfo` or rejects the command if `osinfo` is `None`. Return the
@@ -3025,6 +3104,57 @@ mod tests {
             panic!("an overlay over another disk was reused");
         };
         assert!(format!("{err:#}").contains("another bundle"), "{err:#}");
+    }
+
+    /// A machine without its first disks was cut short by a snapshot; one without its last disks
+    /// is starting, or its bundle has a new one.
+    #[test]
+    fn a_missing_disk_before_another_is_not_made_anew() {
+        let tmp = Scratch::new("overlays-gap");
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bases = ["a.raw", "b.raw", "c.raw"].map(|name| tmp.path().join(name));
+        for base in &bases {
+            std::fs::write(base, vec![0u8; 1 << 20]).unwrap();
+        }
+        overlays(&bases[..2], &work, &ChunkDirs::default()).unwrap();
+        overlays(&bases, &work, &ChunkDirs::default()).unwrap();
+        for (gone, left) in [("disk0.qcow2", "disk1"), ("disk1.qcow2", "disk2")] {
+            std::fs::remove_file(work.join(gone)).unwrap();
+            let Err(err) = overlays(&bases, &work, &ChunkDirs::default()) else {
+                panic!("made {gone} anew");
+            };
+            let want = format!("{left}.qcow2 but not disk0.qcow2");
+            assert!(format!("{err:#}").contains(&want), "{err:#}");
+            assert!(!work.join("disk0.qcow2").exists());
+        }
+        std::fs::remove_file(work.join("disk2.qcow2")).unwrap();
+        assert_eq!(
+            overlays(&bases, &work, &ChunkDirs::default())
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    /// A merge that fails leaves the overlays of the first disks, which the bundle still runs on
+    /// once it is not persistent again.
+    #[test]
+    fn a_failed_merge_leaves_a_machine_to_go_back_to() {
+        let tmp = Scratch::new("merge-fails");
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bases = ["a.raw", "b.raw"].map(|name| tmp.path().join(name));
+        for base in &bases {
+            std::fs::write(base, vec![0u8; 1 << 20]).unwrap();
+        }
+        overlays(&bases, &work, &ChunkDirs::default()).unwrap();
+        // In the way of the first disk's merge.
+        let in_the_way = tmp.path().join(".a.raw.merge");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(persistent_disks(&bases, &work, &ChunkDirs::default()).is_err());
+        assert!(work.join("disk0.qcow2").exists() && !work.join("disk1.qcow2").exists());
+        overlays(&bases, &work, &ChunkDirs::default()).unwrap();
     }
 
     #[test]
