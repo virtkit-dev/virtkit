@@ -2450,6 +2450,7 @@ async fn resolve_async(
         pulled,
     } = bundle;
     if pulled {
+        image::sweep_orphaned_pulls(cache.tier(), image::Leftovers::Quiet);
         image::gc_idle_in(cache.tier(), cfg.image_cache_idle());
         image::sweep_chunks(&cache);
     }
@@ -2523,6 +2524,7 @@ async fn pull_into(
         bail!("creating {staged}: another pull made it meanwhile");
     }
     let tmp = made.into_dir();
+    let _staging = Staging::of(&staged, &tmp)?;
 
     // The chunk digests this bundle is made of. Record them into the staging bundle *now*,
     // before any chunk is fetched into the shared store, so a concurrent `sweep_chunks`
@@ -2605,11 +2607,10 @@ async fn pull_into(
     let promoting = || format!("promoting {staged} to {bundle}");
     // Another pull is only there by what names another pull lock ([`image::acquire_pull_lock`]):
     // a bundle it finished stays, and nothing is cleared for a staging it took.
-    let ours = staged.binds(&tmp).with_context(promoting)?;
     if bundle_present(bundle)? {
-        return if ours { remove_bundle(&staged) } else { Ok(()) };
+        return Ok(());
     }
-    if !ours {
+    if !staged.binds(&tmp).with_context(promoting)? {
         bail!("{staged} was replaced or removed during the pull");
     }
     remove_bundle(bundle).with_context(promoting)?;
@@ -2619,6 +2620,43 @@ async fn pull_into(
 /// The point at which a pull has staged its bundle, in the hooks of its tier.
 #[cfg(test)]
 const STAGED_BUNDLE: &str = "vk-image.bundle-staged";
+
+/// A bundle being pulled: its directory is removed when this drops, or on a signal that ends the
+/// process, unless it was renamed to the bundle by then. The claim on it tells a sweep that the
+/// pull lives ([`image::sweep_orphaned_pulls`]), as the pull lock does.
+struct Staging<'a> {
+    at: &'a Held,
+    dir: &'a Dir,
+    _claim: vk_fs::LockFile,
+    _on_signal: crate::termclean::Registration,
+}
+
+impl<'a> Staging<'a> {
+    /// The directory open as `dir`, just made by the name `at`.
+    fn of(at: &'a Held, dir: &'a Dir) -> Result<Self> {
+        let claim = vk_fs::reopen_dir(dir.as_fd()).with_context(|| format!("opening {at}"))?;
+        let claim = vk_fs::LockFile::new(claim.into());
+        // Refused where the filesystem has no `flock`: the pull lock holds alone.
+        let _ = image::flock_nb(&claim);
+        Ok(Staging {
+            at,
+            dir,
+            _claim: claim,
+            _on_signal: crate::termclean::remove_on_signal(dir.shown(), dir.as_fd()),
+        })
+    }
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        // Not one put in its place, nor what it was renamed to.
+        if self.at.binds(self.dir).unwrap_or(false)
+            && let Err(e) = remove_bundle(self.at)
+        {
+            eprintln!("virtkit: {e:#}");
+        }
+    }
+}
 
 /// Make the file `name` in the open `dir`, for writing.
 fn create_new(dir: &Dir, name: &str) -> Result<std::fs::File> {
@@ -9535,6 +9573,31 @@ mod tests {
             assert_eq!(disk, "theirs", "case {n}");
             assert_eq!(staged.exists(), taken, "case {n}");
         }
+    }
+
+    /// A pull that fails leaves no staging directory, which nothing but a pull of the same
+    /// bundle would remove otherwise.
+    #[test]
+    fn a_failed_pull_leaves_no_staging() {
+        let dir = crate::testtmp::Scratch::dir("vk-pull-failed");
+        let (rg, digest) = served_bundle(&dir);
+        let (client, auth) = client(&rg).unwrap();
+        let tier = dir.join("tier");
+        std::fs::create_dir(&tier).unwrap();
+        let hooks = vk_fs::Hooks::new();
+        let staged = tier.join("img").join(format!("{}.tmp", &digest[7..]));
+        let there = staged.clone();
+        hooks.once(STAGED_BUNDLE, move || {
+            assert!(there.join("runner.ext4").exists());
+            Err(std::io::Error::other("stopped here"))
+        });
+        let pin = Dir::open(&tier).unwrap().with_hooks(hooks);
+        let cache = ChunkCache::new_in(Arc::new(pin)).unwrap();
+        let reference = Reference::Digest(digest);
+        let pull = ensure_bundle_pulled(&client, &auth, &rg, &cache, "img", &reference);
+        let err = format!("{:#}", block_on(pull).err().unwrap());
+        assert!(err.contains("stopped here"), "{err}");
+        assert!(!staged.exists());
     }
 
     /// An image of zeros has no chunk: its view needs the cache's directory all the same.

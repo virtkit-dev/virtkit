@@ -1162,7 +1162,7 @@ impl Drop for TmpGuard<'_> {
 }
 
 /// Take an exclusive `flock` on `file` without waiting: `WouldBlock` when another holds one.
-fn flock_nb(file: &std::fs::File) -> std::io::Result<()> {
+pub(crate) fn flock_nb(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
     // SAFETY: the fd is open for the borrow; flock returns 0 or -1 and does not block under
@@ -1264,9 +1264,18 @@ pub fn sweep_orphaned_build_tmp(root: &Path, leftovers: Leftovers) -> Swept {
     swept
 }
 
-/// [`sweep_orphaned_build_tmp`] on both tiers under `state_dir` that stage: built stages and
+/// [`sweep_orphaned_build_tmp`] for the registry tier open as `tier`, whose pulls stage a bundle
+/// beside the others of its name.
+pub fn sweep_orphaned_pulls(tier: &Dir, leftovers: Leftovers) {
+    collect_orphaned_pulls(tier, false).report(tier.shown(), leftovers);
+}
+
+/// [`sweep_orphaned_build_tmp`] on the tiers under `state_dir`: pulled bundles, built stages and
 /// pulled docker images.
 pub fn sweep_orphaned_staging(state_dir: &Path, leftovers: Leftovers) {
+    if let Ok(registry) = Dir::open(&state_dir.join("registry")) {
+        sweep_orphaned_pulls(&registry, leftovers);
+    }
     for tier in ["build", "docker"] {
         sweep_orphaned_build_tmp(&state_dir.join(tier), leftovers);
     }
@@ -1278,14 +1287,33 @@ pub fn collect_orphaned_staging(root: &Path, dry_run: bool) -> Swept {
     sweep_dead_tmp(root, DEAD_TMP_GRACE, dry_run)
 }
 
+/// [`collect_orphaned_staging`] for the registry tier open as `tier`. Only `<name>/<digest>.tmp`
+/// is looked at: a name may end in `.tmp`, and the tier also holds the pulled chunks.
+pub fn collect_orphaned_pulls(tier: &Dir, dry_run: bool) -> Swept {
+    use std::os::fd::AsFd;
+
+    let mut sweep = TmpSweep::new(DEAD_TMP_GRACE, dry_run);
+    let is_staged = |e: &vk_fs::DirEntry| {
+        let digest = e.name().to_str().and_then(|n| n.strip_suffix(".tmp"));
+        digest.is_some_and(|hex| digest_hex(&format!("sha256:{hex}")).is_ok())
+    };
+    for image in tier.entries().into_iter().flatten().flatten() {
+        // Refuses a symlink and anything but a directory.
+        let Ok(image) = tier.dir(image.name().as_ref()) else {
+            continue;
+        };
+        let staged = image.entries().into_iter().flatten().flatten();
+        for staged in staged.filter(is_staged) {
+            let at = image.shown().join(staged.name());
+            sweep.reclaim_if_dead(image.as_fd(), staged.name(), &at);
+        }
+    }
+    sweep.swept
+}
+
 /// [`sweep_orphaned_build_tmp`] with the grace spelled out, without the report.
 fn sweep_dead_tmp(root: &Path, grace: std::time::Duration, dry_run: bool) -> Swept {
-    let mut sweep = TmpSweep {
-        grace,
-        dry_run,
-        now: std::time::SystemTime::now(),
-        swept: Swept::default(),
-    };
+    let mut sweep = TmpSweep::new(grace, dry_run);
     // The root may be reached through a link of the operator's; nothing below it is.
     if let Ok(top) = vk_fs::open_dir(root) {
         sweep.level(&top, root, 0);
@@ -1303,6 +1331,15 @@ struct TmpSweep {
 }
 
 impl TmpSweep {
+    fn new(grace: std::time::Duration, dry_run: bool) -> TmpSweep {
+        TmpSweep {
+            grace,
+            dry_run,
+            now: std::time::SystemTime::now(),
+            swept: Swept::default(),
+        }
+    }
+
     /// Reclaim the dead staging dirs in the open dir `dir`, shown as `path` and `depth` levels
     /// below the tier root, and descend into its other dirs but a promoted base. Names are
     /// read first and each opened in turn, so one descriptor per level is open at a time.
@@ -1315,7 +1352,7 @@ impl TmpSweep {
         for name in names {
             let at = path.join(&name);
             if Path::new(&name).extension() == Some(std::ffi::OsStr::new("tmp")) {
-                self.reclaim_if_dead(dir, &name, &at);
+                self.reclaim_if_dead(dir.as_fd(), &name, &at);
                 continue;
             }
             if depth + 1 >= TMP_SWEEP_DEPTH {
@@ -1336,14 +1373,14 @@ impl TmpSweep {
     /// [`sweep_orphaned_build_tmp`] — and account for it.
     fn reclaim_if_dead(
         &mut self,
-        parent: &std::os::fd::OwnedFd,
+        parent: std::os::fd::BorrowedFd<'_>,
         name: &std::ffi::OsStr,
         at: &Path,
     ) {
         use std::os::fd::{AsFd, AsRawFd};
         use std::os::unix::fs::MetadataExt;
 
-        let Ok(dir) = vk_fs::open_dir_in(parent.as_fd(), name) else {
+        let Ok(dir) = vk_fs::open_dir_in(parent, name) else {
             return; // gone, not a directory, or a symlink
         };
         // Hold the lock and answer waiters throughout removal. A dry run only probes it.
@@ -1394,7 +1431,7 @@ impl TmpSweep {
             swept.bytes = swept.bytes.saturating_add(held);
             return;
         }
-        match vk_fs::remove_tree_in(parent.as_fd(), name, dir.as_fd()) {
+        match vk_fs::remove_tree_in(parent, name, dir.as_fd()) {
             Ok(done) => {
                 swept.bytes = swept.bytes.saturating_add(done.bytes);
                 if done.skipped.is_empty() {
@@ -2232,6 +2269,37 @@ mod tests {
         assert!(!pulling.exists(), "released, the dir is dead");
         assert!(!claimed.exists(), "a dropped guard removes its own dir");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// In the registry tier only a dead pull's staging goes, wherever the sweep starts from: not
+    /// one whose pull lives, by either of its locks, nor an image whose name ends as one does.
+    #[test]
+    fn a_dead_pulls_staging_is_swept_from_the_registry_tier() {
+        let state = crate::testtmp::Scratch::dir("vk-sweep-pulls");
+        let img = state.join("registry/img");
+        let staged = |c: char| img.join(format!("{}.tmp", c.to_string().repeat(64)));
+        let named = state.join("registry/named.tmp");
+        let bundle = named.join("a".repeat(64));
+        for dir in [&staged('a'), &staged('b'), &staged('c'), &bundle] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("runner.ext4"), noise(8192)).unwrap();
+            age(&dir.join("runner.ext4"));
+            age(dir);
+        }
+        age(&named);
+        let _pull =
+            acquire_pull_lock(&staged('b').with_extension(""), "pull", "img", "sha256:x").unwrap();
+        let claim = vk_fs::LockFile::new(std::fs::File::open(staged('c')).unwrap());
+        flock_nb(&claim).unwrap();
+
+        let tier = Dir::open(&state.join("registry")).unwrap();
+        let dry = collect_orphaned_pulls(&tier, true);
+        assert_eq!(dry.dirs, 1);
+        assert!(dry.bytes >= 8192 && staged('a').exists());
+        sweep_orphaned_staging(&state, Leftovers::Quiet);
+        assert!(!staged('a').exists());
+        assert!(staged('b').exists() && staged('c').exists());
+        assert!(bundle.join("runner.ext4").exists());
     }
 
     /// A dry run spares a dir whose pull lock is bound but not listening, as a real sweep's

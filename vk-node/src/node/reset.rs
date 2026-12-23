@@ -233,10 +233,10 @@ fn clear(cfg: &Config, images: bool, ours: &Binaries) -> Result<String> {
         }
     }
     crate::checkout::gc_idle(&cfg.checkout_root(), Duration::ZERO);
+    crate::image::sweep_orphaned_staging(cfg.state_dir(), crate::image::Leftovers::Name);
     if images {
         crate::image::evict_idle_images(cfg.state_dir(), Duration::ZERO);
     }
-    crate::image::sweep_orphaned_staging(cfg.state_dir(), crate::image::Leftovers::Name);
     // The sweeps say themselves what they evicted; a tree in use is left.
     Ok(format!(
         "stopped {stopped} process(es) left by past jobs, removed {removed} of {} job dir(s){}, \

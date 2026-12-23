@@ -1325,7 +1325,7 @@ too.
 
 **Dead builds.** A job killed while it builds or pulls its image — the service stopped, the job
 cancelled, the node taken out of its pool — runs no cleanup and leaves the image's staging dir,
-`<state_dir>/{build,docker}/…/<name>.tmp`, on the jobs' filesystem, whose free space the hub
+`<state_dir>/{registry,build,docker}/…/<name>.tmp`, on the jobs' filesystem, whose free space the hub
 places by. Each staging dir is locked by the build that fills it until it is renamed to the
 image's name, with an `flock` on the dir and the pull lock of the image it becomes, and the
 kernel drops both however that build ends; on a filesystem without `flock` the pull lock alone

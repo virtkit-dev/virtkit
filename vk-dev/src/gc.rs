@@ -78,6 +78,17 @@ pub fn run(cfg: &Config, state_dir: &Path, req: &Request) -> Summary {
 
     // Opened once: its chunks are swept from where its images and dead pulls were.
     let registry = crate::image::registry_tier(&tiers[0]);
+    // Before the images: a look at whether one is idle makes its lock file in a dead pull's
+    // staging too, which then looks alive.
+    let pulls = registry
+        .as_ref()
+        .map(|tier| crate::image::collect_orphaned_pulls(tier, req.dry_run));
+    let built = |tier: &PathBuf| crate::image::collect_orphaned_staging(tier, req.dry_run);
+    let dead = [
+        pulls.unwrap_or_default(),
+        built(&tiers[1]),
+        built(&tiers[2]),
+    ];
     // Each tier's bytes on its own filesystem: one may be a link to another.
     let mut images = crate::image::Evicted::default();
     let mut freed = Vec::new();
@@ -111,8 +122,7 @@ pub fn run(cfg: &Config, state_dir: &Path, req: &Request) -> Summary {
     );
     let mut staging = crate::image::Swept::default();
     let mut freed = Vec::new();
-    for tier in &tiers[1..] {
-        let got = crate::image::collect_orphaned_staging(tier, req.dry_run);
+    for (tier, got) in tiers.iter().zip(dead) {
         staging.dirs += got.dirs;
         freed.push((tier.as_path(), got.bytes));
         staging.foreign.extend(got.foreign);
@@ -1655,6 +1665,41 @@ mod tests {
         assert!(!run_dir.join("root.qcow2").exists());
         assert!(!dev_dir.join("root.qcow2").exists());
         assert!(crate::vms::registered().1.is_empty(), "a real pass prunes");
+    }
+
+    /// A pass takes what a killed pull of a bundle staged, and then the chunks only it names.
+    #[test]
+    fn a_pass_takes_a_dead_pulls_staging_and_its_chunks() {
+        let homes = crate::testutil::Homes::new("gc-dead-pull");
+        let state = homes.dir().join("state");
+        let (hex, chunk) = ("a".repeat(64), "b".repeat(64));
+        let staged = state.join(format!("registry/img/{hex}.tmp"));
+        let chunk = state.join("registry/chunks").join(chunk);
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(chunk.parent().unwrap()).unwrap();
+        std::fs::write(&chunk, "chunk").unwrap();
+        std::fs::write(staged.join("runner.ext4"), "disk").unwrap();
+        let named = chunk.file_name().unwrap().as_encoded_bytes();
+        std::fs::write(staged.join("chunks.list"), named).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for path in ["runner.ext4", "chunks.list", ""] {
+            let path = std::fs::File::open(staged.join(path)).unwrap();
+            path.set_modified(old).unwrap();
+        }
+        let cfg = Config {
+            state_dir: Some(state.clone()),
+            ..Config::default()
+        };
+        let req = Request {
+            dry_run: false,
+            all_unused: false,
+            auto: false,
+            image_idle: Duration::from_secs(3600),
+            checkout_idle: Duration::from_secs(3600),
+        };
+        let sum = run(&cfg, &state, &req);
+        assert!(!staged.exists(), "{}", sum.render());
+        assert!(!chunk.exists(), "{}", sum.render());
     }
 
     /// Dry-run and real GC each count the migrated build entry once and preserve the old link.
