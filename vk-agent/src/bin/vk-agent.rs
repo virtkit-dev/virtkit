@@ -85,9 +85,8 @@ enum ArtifactCmd {
     /// CHANGES are `add NAME SOURCE`, `replace NAME SOURCE`, `link NAME TARGET` and
     /// `remove NAME`, in any number: all land, or none, but where a newer pipeline already
     /// set an ordered path, which skips changes and says so. NAME is relative to DIR. SOURCE is
-    /// a file or directory of the pipeline (`pipeline/<path>`), of an export (`export:<id>/<path>`), of
-    /// what a handoff ticket in VK_HANDOFF hands over (`handoff:<path>`), or of a
-    /// delegated path (`delegated:<path>`). A job handed a delegation presents it: it then
+    /// a file or directory of the pipeline (`pipeline/<path>`), of an export (`export:<id>/<path>`) or of
+    /// a delegated path (`delegated:<path>`). A job handed a delegation presents it: it then
     /// publishes what the delegation covers as its parent pipeline.
     #[command(arg_required_else_help = true)]
     Publish {
@@ -119,24 +118,6 @@ enum ArtifactCmd {
         revoke: bool,
         /// The directory, or with --revoke the URL
         source: String,
-    },
-    /// Issue a ticket handing an export to the branch this pipeline pushes to, and print it
-    ///
-    /// Only the job a handoff rule of the hub names issues one, on a ref the rule takes
-    /// handoffs from. Pass the ticket to the push
-    /// (`git push -o ci.variable=VK_HANDOFF=<ticket>`): the publisher jobs of the pipeline
-    /// that push starts then read and publish the export as `handoff:<path>`. The ticket is a
-    /// secret until then: capture it into a variable, and keep it out of the job's log.
-    #[command(arg_required_else_help = true)]
-    Handoff {
-        /// The commit the push starts from: the branch's head before it
-        #[arg(long, value_name = "SHA")]
-        base: String,
-        /// The branch the push moves [default: the one the hub's rules have this job hand to]
-        #[arg(long, value_name = "BRANCH")]
-        target: Option<String>,
-        /// The export, export:<id>
-        export: String,
     },
 }
 
@@ -240,6 +221,24 @@ enum Commands {
         #[arg(short, long)]
         recursive: bool,
         /// The paths to remove, pipeline/<path>
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Share files of this pipeline with the one a push starts, and print the token
+    ///
+    /// The paths are shared as they are now, for 3 days. Pass the token to the push of this
+    /// pipeline's commit (`git push -o ci.variable=VK_SHARE_TOKEN=<token>`): the jobs of the
+    /// pipeline it starts on the protected branch then find the same files under `pipeline/`,
+    /// where they read and publish them but do not change them. No other pipeline receives them.
+    ///
+    /// Only the job a handoff rule of the hub names shares, on a ref the rule takes handoffs
+    /// from. The token is a secret: capture it into a variable, and keep it out of the job's log.
+    #[command(arg_required_else_help = true)]
+    Share {
+        /// The branch the push moves [default: the one the hub's rules name for this job]
+        #[arg(long, value_name = "BRANCH")]
+        to: Option<String>,
+        /// The files and directories to share, pipeline/<path>
         #[arg(required = true)]
         paths: Vec<String>,
     },
@@ -579,8 +578,11 @@ fn main() {
             std::process::exit(service_exec(cli_args.socket, argv, tty));
         }
     }
-    if let Commands::Cp { .. } | Commands::Ls { .. } | Commands::Rm { .. } | Commands::Artifact(_) =
-        cli_args.command
+    if let Commands::Cp { .. }
+    | Commands::Ls { .. }
+    | Commands::Rm { .. }
+    | Commands::Share { .. }
+    | Commands::Artifact(_) = cli_args.command
     {
         std::process::exit(pipeline_files(cli_args.command));
     }
@@ -790,6 +792,13 @@ fn pipeline_files(cmd: Commands) -> i32 {
                 artifacts.rm(&parsed(&paths)?, recursive).await?;
                 return Ok(());
             }
+            Commands::Share { to, paths } => {
+                println!(
+                    "{}",
+                    artifacts.share(&parsed(&paths)?, to.as_deref()).await?
+                );
+                return Ok(());
+            }
             Commands::Artifact(cmd) => cmd,
             _ => unreachable!("not a command on the pipeline's files"),
         };
@@ -868,16 +877,6 @@ fn pipeline_files(cmd: Commands) -> i32 {
                 let minted = artifacts.url(&source, ttl).await?;
                 let env = std::env::var("VK_ARTIFACT_ORIGIN").ok();
                 println!("{}", minted.printed(origin.as_deref(), env.as_deref()));
-            }
-            ArtifactCmd::Handoff {
-                base,
-                target,
-                export,
-            } => {
-                let ticket = artifacts
-                    .hand_off(&export, target.as_deref(), &base)
-                    .await?;
-                println!("{ticket}");
             }
         }
         anyhow::Ok(())
@@ -1245,6 +1244,7 @@ async fn async_main(socket: SocketAddr, command: Commands) {
         | Commands::Cp { .. }
         | Commands::Ls { .. }
         | Commands::Rm { .. }
+        | Commands::Share { .. }
         | Commands::Artifact(_) => unreachable!(),
     }
 }

@@ -36,6 +36,12 @@ All notable changes to virtkit will be documented in this file.
   `pipeline/build/NAME`, which a job now refuses. Jobs passing on the reference the command
   prints need no change. Upgrade the nodes of a fleet together: one of an earlier release finds
   no image published by this one, nor the reverse.
+- **`vk-agent share --to BRANCH pipeline/PATH…` replaces `vk-agent artifact handoff`.** Pass
+  the token it prints to `git push -o ci.variable=VK_SHARE_TOKEN=…`. The resulting pipeline
+  can read the same `pipeline/PATH` and publish it under `trust = ["promoted"]`. The files
+  are read-only. You can skip sealing an export, naming a base commit and using `handoff:` paths.
+  Upgrade the relay, hub, registry and agents to this release. Rolling back the registry makes
+  received files writable. You can now name a publication root `handoff`.
 
 ### Fixed
 

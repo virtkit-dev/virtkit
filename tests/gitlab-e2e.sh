@@ -20,7 +20,7 @@
 #   --vk-hub PATH        the vk-hub under test (default: beside --vk)
 #   --vk-registry PATH   vk-registry for the node's [registry] (default: beside --vk-hub);
 #                        without one the cache, registry, pipeline_build, pipeline_capture, build_cache,
-#                        pipeline_artifacts, child_pipeline_artifacts and artifact_handoff
+#                        pipeline_artifacts, child_pipeline_artifacts and share
 #                        scenarios are skipped
 #   --vk-gitlab PATH     the vk-gitlab under test (default: beside --vk-hub)
 #   --vk-boot PATH       the vk that boots GitLab (default: vk on PATH, else --vk)
@@ -35,7 +35,7 @@
 # instance; GL_MEM (6G) and GL_CPUS (4) size its VM; GL_BOOT_TIMEOUT (1500 s). E2E_TOKENS=0
 # runs the fleet without hub registry tokens: the registry not enrolled, the node's own
 # credential for caches, and the `registry`, `pipeline_build`, `pipeline_capture`,
-# `build_cache`, `pipeline_artifacts`, `child_pipeline_artifacts` and `artifact_handoff`
+# `build_cache`, `pipeline_artifacts`, `child_pipeline_artifacts` and `share`
 # scenarios skipped. `pipeline_capture` also needs E2E_CAPTURE_DIR, a directory whose Dockerfile
 # installs a Linux system with `FROM iso:` (as examples/iso does), and 5 GiB more of free RAM.
 #
@@ -57,7 +57,7 @@ REPO=$(cd "$E2E/../.." && pwd)
 . "$E2E/scenarios.sh"
 
 ALL_SCENARIOS=(basic scripts variables exit_codes artifacts cache registry pipeline_build
-  pipeline_capture build_cache pipeline_artifacts child_pipeline_artifacts artifact_handoff services timeout
+  pipeline_capture build_cache pipeline_artifacts child_pipeline_artifacts share services timeout
   cancel restart)
 
 usage() {
@@ -139,8 +139,8 @@ LOGS=$RUN/logs
 mkdir -p "$LOGS" "$RUN/results"
 E2E_MASKED_VALUE="e2eMasked$(openssl rand -hex 8)"
 E2E_FILE_VALUE="e2e-file-content-$RUN_ID"
-# The protected branch of the `artifact_handoff` scenario, which the hub's handoff rule names.
-HANDOFF_TARGET=e2e-handoff-main
+# The protected branch of the `share` scenario, which the hub's handoff rule names.
+SHARE_TARGET=e2e-share-main
 log "run dir: $RUN"
 
 T0=$(date +%s)
@@ -221,7 +221,7 @@ for s in "${SCENARIOS[@]}"; do
   case $s in
     restart) ;;
     registry | pipeline_build | pipeline_capture | build_cache | pipeline_artifacts | \
-      child_pipeline_artifacts | artifact_handoff)
+      child_pipeline_artifacts | share)
       if [ -z "$VK_REGISTRY" ] || [ "$E2E_TOKENS" = 0 ]; then
         echo "SKIP|needs a vk-registry taking hub tokens" >"$RUN/results/$s"
       elif [ "$s" = pipeline_capture ] && [ -z "${E2E_CAPTURE_DIR:-}" ]; then

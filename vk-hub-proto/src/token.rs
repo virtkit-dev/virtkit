@@ -335,7 +335,7 @@ pub fn valid_top_name(name: &str) -> bool {
 /// Prefixes reserved for batch sources and paths outside publication roots
 /// (`space:<path>`, `delegated:<path>`). Grants naming these roots still decode
 /// but give no access because the registry rejects the roots.
-pub const RESERVED_ROOTS: [&str; 5] = ["file", "space", "export", "delegated", "handoff"];
+pub const RESERVED_ROOTS: [&str; 4] = ["file", "space", "export", "delegated"];
 
 /// Whether `name` may name a publication root: a repository name component
 /// ([`valid_component`]) that is not one of a repository's own directories (`tags`,

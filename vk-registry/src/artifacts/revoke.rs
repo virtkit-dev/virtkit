@@ -434,7 +434,7 @@ mod tests {
             ci,
             grants: &grants,
             delegation: None,
-            handoff: None,
+            receiving: None,
         };
         a.apply(dir, "", ops, &w, None).unwrap()
     }

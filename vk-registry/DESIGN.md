@@ -124,10 +124,10 @@ directory than the one it serves, or none, for its supervisor to start it again 
 there. It looks at each request, and before an import, an accounts change from the admin
 socket, a hub's command, a gc and a background eviction, not on a timer; a path that cannot
 be looked at is no reason to end. What found it changes nothing: a write, a sign-in, a
-`POST /vk/manifests/exists`, a read an upstream may fill or one that presents a handoff
-ticket is answered 503 with `Retry-After: 1`, another read from the directory served, and no
+`POST /vk/manifests/exists`, a read an upstream may fill or one that presents a
+share's token is answered 503 with `Retry-After: 1`, another read from the directory served, and no
 lock is granted, renewed or released any more. The requests open then have five seconds to
-finish there. A write, or a read with a ticket, is looked at again once done, and answered
+finish there. A write, or a read with a share's token, is looked at again once done, and answered
 the same 503 if the store or accounts db it went to was displaced meanwhile: best effort, as
 the path may be replaced just after. One that went elsewhere, as an API key minted in a db
 outside the store displaced, is answered as done; one made through the admin socket is
@@ -1346,8 +1346,7 @@ read-only registry refuses their writes as it refuses the image store's.
 | `POST /artifacts/capabilities` | `{"source", "ttl"}` → 201 `{"capability", "path", "expires"[, "url"]}`: a capability URL reading a directory the job reads, below |
 | `POST /artifacts/capabilities/revoke` | `{"capability"}` or `{"all": true}` → `{"revoked": <count>}`; a maintenance key's `{"capability"}` or `{"gitlab", "project", "pipeline"}`, below |
 | `GET`/`HEAD /c/<handle>/<path>` | The handle grants access to a file in its tree. `GET` supports a single byte range |
-| `POST /artifacts/handoffs` | `{"export", "target", "base"}` → 201 `{"ticket", "target", "expires"}`: a handoff ticket for an export of the job's pipeline, below |
-| `GET`/`HEAD /artifacts/dir/handoff/<path>` | with `x-vk-handoff`, the export the ticket hands over |
+| `POST /artifacts/shares` | `{"paths", "target"}` → 201 `{"token", "target", "expires"}`: a share of paths of the job's pipeline, below |
 | `POST /artifacts/delegations` | `{"write", "publish", "read", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
 | `POST /artifacts/delegations/revoke` | `{"delegation"}` or `{"all": true}` → `{"revoked": <count>}` |
 | `GET`/`HEAD`/`POST /artifacts/dir/delegated/<path>` | with `x-vk-delegation`, the delegated path of the parent pipeline's space |
@@ -1480,8 +1479,7 @@ reading of the job's space, a subtree only if none of its links leads out of it,
 `export:<id>/<path>`, a file or subtree of a live [export](#exports) of the job's pipeline,
 or of its parent's that a delegation presented with the batch reads (else 409), each export
 read once, or `delegated:<path>`, what such a delegation reaches in its parent's space
-(below), or `handoff:<path>`, a file or subtree of the export a handoff ticket presented
-with the batch hands over (below). A file that
+(below). A file that
 is revoked, or holds a chunk a revocation blocked, is 409. Operations
 never follow links in their paths; missing directories are created. `If-Match: "<record>"`
 accepts one digest from `x-vk-record`, quoted or bare (otherwise 400). A mismatch returns
@@ -1501,9 +1499,10 @@ immediately (above). Spaces keep no history.
 **Publication directories.** Every path must lie within one of the token's own directory
 grants; one held for delegations (`via = "delegation"`) counts only in a batch presenting a
 delegation (below). A grant naming an entry (no trailing `/`) covers a file or link
-there, never a subtree added there nor anything below it. One with `trust` takes no `file:` or
-`space:` source and no link, only what an export it trusts holds: with `protected`, one a job
-of a protected ref sealed; with `promoted`, one a handoff hands over, named as `handoff:`. A path such a grant and one without `trust` both cover takes
+there, never a subtree added there nor anything below it. One with `trust` takes no `file:`
+source and no link, only what an export it trusts holds: with `protected`, one a job of a
+protected ref sealed; with `promoted`, one the pipeline received as a [share](#shares), named
+where it is in the space (`space:<path>`). A path such a grant and one without `trust` both cover takes
 anything, through the latter. Within that:
 
 - An entry is its pipeline's: a file or link outside the root's `mutable` paths is replaced or
@@ -1515,7 +1514,8 @@ anything, through the latter. Within that:
 - A subtree added is the batch's throughout: every entry under it takes the batch's set, at its
   new path, and on ordered paths its writer's order. What came from an export is recorded in
   the set for each entry, with the export's ID, tree and sealing job as named in its token.
-  A promotion also records the ticket hash and the issuing and redeeming pipelines.
+  A promotion also records the hash of the share's token and the pipelines that shared and
+  received it.
   These records determine whether the grant's `trust` applies and survive once the export is
   gone.
 - Ordered paths carry the order of the pipeline that last set them, its ID, even to what they
@@ -1655,58 +1655,61 @@ The pipeline's jobs can read the entire export at `dir/export:<id>/<path>` and u
 as a batch source or a base. With its own token alone, a job in another pipeline finds
 nothing under that ID.
 
-### Handoffs
+### Shares
 
-An integration pipeline builds and tests a commit, seals the result and pushes the commit
-to a protected branch. A ticket lets the branch's pipeline publish the sealed export
-without rebuilding it.
+An integration pipeline builds and tests a commit, then pushes it to a protected branch.
+The pipeline that push starts receives the integration pipeline's shared files
+at their original paths.
 
-The hub derives each job's token from its [handoff rules](../docs/registry-hub.md) in
-`[[subject]]`. `handoff.issue` lists the branches the job can issue tickets for.
-Each `handoff.redeem` entry pairs a source ref glob (`from`) with an issuing job name
-glob (`issuer`) from the same rule.
+The hub derives from its [handoff rules](../docs/registry-hub.md) in `[[subject]]` the
+branches a job may share with, `handoff.issue` in its token.
 
-- **Issuing.** `POST /artifacts/handoffs`
-  `{"export": "export:<id>", "target": "<branch>", "base": "<commit>"}` takes a token whose
-  `issue` names the target (403 otherwise; the target may be left out where `issue` names
-  one branch), of a confirmed branch at a known commit, a live export of the job's own
-  pipeline, sealed at that commit, and the full hash of the commit the push starts from,
-  which is neither all zeroes nor the job's own (400). The ticket,
-  `vkh_<gitlab>_<project>_<pipeline>_<64 hex digits>`, names the export and its tree, the
-  pipeline's ref and commit, the job that asked, the target and the base. It lasts as long
-  as the export, and a pipeline holds 16 live ones (409 `TOO_MANY`). The registry checks who
-  issues, not what ran before: that the build was tested first is the pipeline's to arrange,
-  by running its issuer job only after its tests. The job passes the ticket to the push
-  (`git push -o ci.variable=VK_HANDOFF=…`).
-- **Redeeming.** A job presents the ticket in `x-vk-handoff`. After checking the job token
-  and any delegation, the registry redeems the ticket before dispatching the job's request.
-  A read counts, and a later batch refusal does not undo redemption.
-  A malformed ticket returns 400. The registry returns 403 unless the job belongs to the
-  same GitLab instance and project, on the confirmed, protected target branch, with one
-  `redeem` entry matching both the source ref and issuer. The job's commit and `before_sha`
-  must match the ticket's commit and base. GitLab sets `before_sha` to all zeroes for
-  manual, API and scheduled pipelines. The hub omits that value, so they cannot redeem.
-  A compare-and-swap under the ticket's lock records the first pipeline durably before
-  acknowledging redemption. Its eligible jobs can redeem again, including on retries,
-  in any directory. Other pipelines cannot, even a child that inherited the variable.
-- **Publishing.** With the ticket, the job reads the export at `dir/handoff/<path>` and
-  names it in a batch as `handoff:<path>`. The batch reads the export again as it applies:
-  one that expired since the ticket was presented is 409. Every entry so published records
-  the promotion beside the sealer, which stays the integration pipeline's job: a grant
-  trusting `promoted` takes it, and one trusting only `protected` takes it where that sealer
-  was a protected pipeline's job, as it takes any export. Promotion covers what the export's
-  tree holds and nothing else: the same export named as `export:<id>` by its own pipeline is
-  not promoted.
+- **Sharing.** `POST /artifacts/shares` `{"paths": ["<path>"], "target": "<branch>"}` requires a
+  job on a confirmed branch at a known commit. Its token must list the target in `issue`
+  (403 otherwise). Omit `target` only for a single branch. Supply 1 to 64 distinct paths
+  in the pipeline's space. Invalid counts return 400. Missing paths return 409, as do
+  selections that are links or traverse links. A directory can include internal links.
+  The registry seals just these paths in an [export](#exports) for the default 3 days.
+  Later changes to the space leave the export intact. The token
+  `vks_<gitlab>_<project>_<pipeline>_<64 hex digits>` identifies the export and its tree,
+  the source ref and commit, the issuing job and the target. Each pipeline can have 16
+  live shares (409 `TOO_MANY`). The registry checks the issuer. The pipeline must run that
+  job after tests pass. The job passes the token to `git push -o ci.variable=VK_SHARE_TOKEN=…`.
+- **Receiving.** A job presents the token in `x-vk-share`. After checking the job's own token
+  and any delegation, the registry has the job's pipeline receive the share before it
+  dispatches the request, even for reads. Malformed tokens return 400. The registry returns
+  403 unless the job belongs to the same GitLab instance and project, on the confirmed,
+  protected target branch at the shared commit, with `push` as the pipeline source.
+  The relay gets the source from GitLab. Pipeline variables cannot override it.
 
-`promoted` records that the named issuer issued the ticket and GitLab accepted a push
-of the integration pipeline's commit to the protected branch. The pipeline must ensure
-it tested the published bytes. The project must restrict the variable to users allowed
-to push to the branch (GitLab's *Minimum role to use pipeline variables*).
+  For files, the registry serializes three durable steps per pipeline. First the pipeline
+  records its choice of share. Then the share records its recipient. Finally a single batch
+  adds the paths and records their origin. The next request with the token resumes the work.
+  If the pipeline already chose another share, this one stays available. Conflicting
+  content returns 409 and blocks receipt until the pipeline removes it. After receipt,
+  any job in that pipeline can present the token again, even after expiry. A read-only
+  registry serves retries but returns 503 for pending shares. Other pipelines get 403,
+  including children that inherit the variable.
+- **Received files.** Jobs can read the paths without the token. Changes to a received path,
+  its descendants or its ancestors return 403. Other paths remain writable. Rolling back
+  to an older registry allows those changes and loses the receipt information on the next
+  write to the space.
+- **Publishing.** Use `space:<path>` in a batch. For each received path and its descendants,
+  the entry records the promotion and the integration job that sealed the export. A grant
+  trusting `promoted` accepts it. A grant trusting only `protected` requires that job to have
+  run on a protected ref. Copies elsewhere in the space, directories containing additional
+  content and newly sealed exports belong to the receiving pipeline.
 
-Tickets are kept hashed, one file a pipeline under `handoffs/` of the artifact store,
-replaced whole under one of 256 locks the files share; gc drops the expired ones. A row
-holding a field this release does not know, as a later one may write to restrict a ticket,
-is redeemed by no one, and kept as it is until it expires.
+`promoted` records that the job the rule names shared the files and that GitLab accepted a push
+of the integration pipeline's commit to the protected branch. The integration pipeline must
+ensure it tested them. The project must restrict the variable to users allowed to push to the
+branch (GitLab's *Minimum role to use pipeline variables*).
+
+The artifact store keys shares by token hash in one file per pipeline under `shares/`.
+It records each pipeline's choice under `receipts/` the same way. The registry replaces
+whole files under one of 256 shared locks. Garbage collection removes expired rows.
+An unknown field may impose a restriction from a later release, so the registry refuses
+the share and preserves the row unchanged until expiry.
 
 ### Capability URLs
 
@@ -1841,8 +1844,8 @@ quota = { iso = "2T", repo = "500G", qa = "1T", "qa/scratch" = "200G", "*" = "20
 
 Each pattern is a path from the root, its top directory first; `*` stands for any run of
 characters within a name and `**` for any number of names, none included. `atomic` lists top
-directories. A root is not named `file`, `space`, `export`, `delegated` or `handoff`, which
-name other things where a path is written `<root>:<top>/…`.
+directories. A root is not named `file`, `space`, `export` or `delegated`,
+which name other things where a path is written `<root>:<top>/…`.
 
 ### Quotas
 
@@ -2091,8 +2094,8 @@ with a trailing `/` for directories. Links resolve from the requested path so ho
 already taken count as they do for a `GET`. Only JSON shows dangling links.
 
 JSON adds file hashes (SHA-256), directory entry counts and the publishing job, ref
-and source (written, exported or promoted). It omits export IDs, tickets and the
-sealer's claims. The registry parses one set at a time, up to 256 sets per listing.
+and source (written, exported or promoted). It omits export IDs, share hashes and
+the sealer's claims. The registry parses one set at a time, up to 256 sets per listing.
 It omits provenance for later sets and flags `provenance_partial`. Below the top
 directory, `Accept: application/vnd.virtkit.entry+json` on a path without a trailing
 `/` returns one row. The lookup follows links in the parent path and preserves the

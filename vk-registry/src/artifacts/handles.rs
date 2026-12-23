@@ -1,4 +1,4 @@
-//! Expiring handles a pipeline's jobs mint: capability URLs and handoff tickets.
+//! Expiring handles a pipeline's jobs mint: capability URLs and shares.
 //!
 //! A handle is a secret, `<prefix><gitlab>_<project>_<pipeline>_<64 hex digits>`, naming the
 //! pipeline that minted it. The pipelines of a kind each have a file,
@@ -11,9 +11,7 @@
 //! rows with unknown fields. They still count against the pipeline's limit and survive
 //! unchanged until expiry or revocation, individually or in bulk.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -37,43 +35,6 @@ pub(super) type Row = serde_json::Value;
 /// The handle files share 256 locks: each file changes under the one named by the first hex
 /// digits of its path's sha256, in this process or another.
 const LOCK_STRIPE_DIGITS: usize = 2;
-
-/// Durable, irreversible states such as ticket redemptions, by store. This process synced each
-/// row after writing it or reading it under lock.
-static SETTLED: Mutex<Vec<Settled>> = Mutex::new(Vec::new());
-
-/// The states settled in one store, by file and state: forgotten past [`SETTLED_MAX`], and once
-/// the handle that noted the first is gone, which costs only extra syncs.
-struct Settled {
-    /// The directory the store is open on: every handle on it shares the entry, whatever path
-    /// it was opened by, and one on another directory put at that path does not.
-    root: Weak<vk_fs::Dir>,
-    states: HashSet<(PathBuf, String)>,
-}
-
-const SETTLED_MAX: usize = 1 << 16;
-
-/// Run `f` on the states settled in the store open on `root`.
-fn settled_in<T>(
-    root: &Arc<vk_fs::Dir>,
-    f: impl FnOnce(&mut HashSet<(PathBuf, String)>) -> T,
-) -> T {
-    let mut stores = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
-    stores.retain(|s| s.root.strong_count() > 0);
-    let found = stores.iter().position(|s| {
-        s.root
-            .upgrade()
-            .is_some_and(|r| Arc::ptr_eq(&r, root) || r.same(root).unwrap_or(false))
-    });
-    let i = found.unwrap_or_else(|| {
-        stores.push(Settled {
-            root: Arc::downgrade(root),
-            states: HashSet::new(),
-        });
-        stores.len() - 1
-    });
-    f(&mut stores[i].states)
-}
 
 /// Sync the directory `dir` below `root`, if there is one: what was removed from it stays
 /// removed.
@@ -238,32 +199,6 @@ impl Artifacts {
         sync_if_there(&self.store.root, &dir)
     }
 
-    /// Whether this process knows `owner`'s row of `kind` durable in the state `state` names
-    /// ([`Artifacts::note_settled`]).
-    pub(super) fn settled(&self, kind: &Kind, owner: &DirOwner, state: &str) -> bool {
-        let row = (self.handles_file(kind, owner), state.to_string());
-        settled_in(&self.store.root, |states| states.contains(&row))
-    }
-
-    /// Note that `owner`'s row of `kind` is durable in the state `state` names, one it never
-    /// leaves: written and synced, or read under its lock and synced
-    /// ([`Artifacts::settle_handles`]).
-    pub(super) fn note_settled(&self, kind: &Kind, owner: &DirOwner, state: &str) {
-        let row = (self.handles_file(kind, owner), state.to_string());
-        settled_in(&self.store.root, |states| {
-            if states.len() >= SETTLED_MAX {
-                states.clear();
-            }
-            states.insert(row);
-        });
-    }
-
-    /// Forget what this process knows durable, as one just started does.
-    #[cfg(test)]
-    pub(super) fn forget_settled() {
-        SETTLED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-
     /// The pipelines of project `project_id` of instance `gitlab` that have a file of `kind`.
     pub(super) fn handle_owners(
         &self,
@@ -378,28 +313,6 @@ mod tests {
         prefix: "vkc_",
         longest: 3600,
     };
-
-    /// What is known durable is known of a directory: by every handle on it, and by none on
-    /// another put at its path.
-    #[test]
-    fn a_settled_state_is_of_the_directory_it_was_settled_in() {
-        // Alone: other tests forget what the process knows.
-        if vk_testchild::rerun_alone(
-            "artifacts::handles::tests::a_settled_state_is_of_the_directory_it_was_settled_in",
-        ) {
-            return;
-        }
-        let a = super::super::dirs::tests::open("handles-settled");
-        let base = a.root().parent().unwrap().to_path_buf();
-        a.note_settled(&KIND, &owner(), "x");
-        let again = super::super::dirs::tests::open_at(&base);
-        assert!(again.settled(&KIND, &owner(), "x"));
-        std::fs::rename(a.root(), base.join("moved")).unwrap();
-        let other = super::super::dirs::tests::open_at(&base);
-        assert_eq!(other.root(), a.root());
-        assert!(!other.settled(&KIND, &owner(), "x"));
-        assert!(a.settled(&KIND, &owner(), "x"));
-    }
 
     fn owner() -> DirOwner {
         DirOwner {

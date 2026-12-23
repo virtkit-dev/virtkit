@@ -186,7 +186,7 @@ gl_seed() {
   api POST "/projects/$GL_PROJECT_ID/variables" -d key=E2E_FILE \
     --data-urlencode "value=$E2E_FILE_VALUE" -d variable_type=file >/dev/null ||
     die "creating E2E_FILE failed"
-  # artifact_handoff needs `git push -o ci.variable=…`. Set the minimum role to
+  # share needs `git push -o ci.variable=…`. Set the minimum role to
   # Maintainer instead of relying on GitLab's default. Older releases lack the
   # setting and allow anyone who can push to set pipeline variables.
   local role

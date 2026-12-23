@@ -21,7 +21,6 @@ mod edit;
 pub mod exports;
 pub mod files;
 mod handles;
-pub mod handoffs;
 pub(crate) mod import;
 pub mod maintenance;
 pub mod objects;
@@ -30,6 +29,7 @@ pub mod policy;
 pub mod quota;
 pub mod revoke;
 pub(crate) mod routes;
+pub mod shares;
 pub(crate) mod uploads;
 
 /// `[artifacts]`: where the store lives and how much of its filesystem it may take.
@@ -126,6 +126,10 @@ pub struct Artifacts {
     renewing: Mutex<()>,
     /// The delegation files read lately.
     delegations: delegations::Cache,
+    /// The spaces known to hold durably what they received.
+    receipts: shares::Durable,
+    /// Held while a pipeline shares or receives.
+    sharing: shares::Turns,
     /// What pipelines and projects hold, against their quotas.
     quota: quota::Tracker,
     /// Reserved and charged under one lock, so concurrent writes cannot pass the cap
@@ -339,6 +343,8 @@ impl Artifacts {
             pending: Mutex::default(),
             renewing: Mutex::default(),
             delegations: delegations::Cache::default(),
+            receipts: shares::Durable::default(),
+            sharing: shares::Turns::default(),
             quota: quota::Tracker::new(spec.quota),
             usage: Mutex::new(Usage {
                 used: 0,
@@ -381,6 +387,8 @@ impl Artifacts {
             pending: Mutex::default(),
             renewing: Mutex::default(),
             delegations: delegations::Cache::default(),
+            receipts: shares::Durable::default(),
+            sharing: shares::Turns::default(),
             quota: quota::Tracker::default(),
             usage: Mutex::new(Usage {
                 used: 0,
@@ -692,7 +700,7 @@ impl Artifacts {
         let swept = [
             ("delegations", self.sweep_delegations(now)),
             ("capabilities", self.sweep_capabilities(now)),
-            ("handoff tickets", self.sweep_tickets(now)),
+            ("shares", self.sweep_shares(now)),
         ];
         let mut all = true;
         for (what, swept) in swept {

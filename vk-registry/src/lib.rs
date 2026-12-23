@@ -5951,14 +5951,14 @@ async fn handle(
     }
     // Kept for the log line; `route` consumes the request.
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
-    // A handoff ticket is redeemed before the request it comes with, even a read.
-    let redeems = path.starts_with(artifacts::routes::PREFIX)
-        && (req.headers()).contains_key(artifacts::handoffs::HEADER);
+    // A share is received before the request it comes with, even a read.
+    let receives = path.starts_with(artifacts::routes::PREFIX)
+        && (req.headers()).contains_key(artifacts::shares::HEADER);
     let has_body = !hyper::body::Body::is_end_stream(req.body());
     let tls = state.tls.is_some();
     let s3 = state.s3 && s3::is_s3_path(&path);
     let refused = displaced
-        .filter(|_| redeems || may_change(&method, &path, !state.upstreams.is_empty()))
+        .filter(|_| receives || may_change(&method, &path, !state.upstreams.is_empty()))
         .map(|_| restarting());
     let routed = if let Some(refused) = refused {
         Ok(refused)
@@ -5976,7 +5976,7 @@ async fn handle(
     // serve is not acknowledged. A ticket is redeemed whatever its request came to.
     let done = (routed.as_ref())
         .is_ok_and(|resp| resp.status().is_success() || resp.status().is_redirection());
-    let changed_any = redeems || (done && may_change(&method, &path, false));
+    let changed_any = receives || (done && may_change(&method, &path, false));
     let routed = if changed_any && state.change_lost(changed(&path)) {
         Ok(restarting())
     } else {
