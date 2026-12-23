@@ -6,6 +6,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **`ADD <url>` sends a `User-Agent`, `virtkit/<version>`.** Without one, sites such as
+  fedorapeople.org returned an HTML page instead of the file.
 - Updated the packet parser behind VM networking for two flaws in functions vk does not call
   (RUSTSEC-2026-0720, RUSTSEC-2026-0721).
 
