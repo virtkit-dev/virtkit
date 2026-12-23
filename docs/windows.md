@@ -272,8 +272,8 @@ references and nobody used for `[executor] windows_cache_idle_secs` (7 days by d
 refused, as a build drops its reference to the install under a layer it is publishing) goes
 (layers, installs, media, fetched ISOs), never one a kept layer stands on, then the chunks no
 remaining pulled layer reads, and what a process that is gone left half made and has not
-touched for as long. The sweep first locks every idle entry nobody references, and keeps the
-chain of every other one. If listing layers, settled bases or installs fails, the sweep warns
+touched for as long. The sweep locks the idle entries nobody references, a batch at a time when they
+are many, and keeps the chain of every other one. If listing layers, settled bases or installs fails, the sweep warns
 and skips that cache. A dangling symlink can hide a layer on an unmounted disk. An empty mount
 point looks like an empty cache, so link to a directory inside the mount when storing part of
 the cache on another disk. Only `layers`, `winiso`, a directory in `winiso`, `registry`,

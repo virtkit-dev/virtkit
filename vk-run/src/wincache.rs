@@ -1025,7 +1025,7 @@ fn gc(root: &Dir, idle: std::time::Duration) {
             unseen = Some(format!("{e:#}"));
             None
         });
-        let swept = sweep_entries(&cache, idle, now, &mut freed);
+        let swept = sweep_cache(&cache, idle, now, locked_at_once(), &mut freed);
         if let Err(e) = &swept {
             warn(&format!("{e:#}"));
         }
@@ -1054,6 +1054,19 @@ fn gc(root: &Dir, idle: std::time::Duration) {
     }
 }
 
+/// How many idle entries a sweep locks at a time, each with a descriptor: at most a quarter of
+/// those this process may have, as it reads disks and removes directories meanwhile.
+fn locked_at_once() -> usize {
+    const MOST: usize = 256;
+    // SAFETY: zeroed, a `rlimit` is a valid one, for the kernel to fill.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `limit` is live and writable.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return MOST;
+    }
+    usize::try_from(limit.rlim_cur / 4).map_or(MOST, |quarter| quarter.clamp(1, MOST))
+}
+
 /// The chunk store of one or more caches ([`TIER`]).
 #[derive(Default)]
 struct Store {
@@ -1076,13 +1089,42 @@ fn id_of(dir: &Dir) -> Result<(u64, u64)> {
     Ok((st.dev, st.ino))
 }
 
-/// [`gc`] but for the chunks; what goes is counted in `freed`. An error leaves every entry.
+/// [`gc`] of the entries of the cache open as `root`, `most` idle ones at a time; what goes is
+/// counted in `freed`. As one may be kept only by one of another batch, it goes on until all
+/// were looked at and none went.
+fn sweep_cache(
+    root: &Dir,
+    idle: std::time::Duration,
+    now: std::time::SystemTime,
+    most: usize,
+    freed: &mut usize,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut before = *freed;
+    loop {
+        let whole = seen.is_empty();
+        if sweep_entries(root, idle, now, most, &mut seen, freed)? {
+            continue;
+        }
+        if whole || *freed == before {
+            return Ok(());
+        }
+        seen.clear();
+        before = *freed;
+    }
+}
+
+/// One batch of [`sweep_cache`]: at most `most` idle entries that are not in `seen`, where they
+/// are put. Returns whether idle entries were left as there were more. An error leaves every
+/// entry.
 fn sweep_entries(
     root: &Dir,
     idle: std::time::Duration,
     now: std::time::SystemTime,
+    most: usize,
+    seen: &mut std::collections::HashSet<PathBuf>,
     freed: &mut usize,
-) -> Result<()> {
+) -> Result<bool> {
     let mut kinds = list_chained(root).context("not swept")?;
     let chained = kinds.len();
     let ids = kind_ids(&kinds).context("not swept")?;
@@ -1093,9 +1135,10 @@ fn sweep_entries(
             Err(e) => warn(&format!("{} alone not swept: {e:#}", root.at(*kind))),
         }
     }
-    // First every idle entry nobody holds is locked, and stays locked to the end: a build
-    // waits for the sweep before it references one, then finds it kept or gone. Every other
-    // entry — held, used lately, or undated — keeps what it stands on.
+    // First the idle entries nobody holds are locked, up to `most`, and stay locked to the end:
+    // a build waits for the sweep before it references one, then finds it kept or gone. Every
+    // other entry — held, used lately, undated or of another batch — keeps what it stands on.
+    let mut more = false;
     let mut candidates = Vec::new();
     let mut standing = Vec::new();
     for (n, (kind, entries)) in kinds.iter().enumerate() {
@@ -1119,14 +1162,14 @@ fn sweep_entries(
                     && gone(kind, &sidecars(key).1)
                 {
                     // An interrupted removal can leave just the lock file.
-                    let held = try_exclusive(kind, key);
+                    let held = try_exclusive(kind, key)?;
                     clear_taken(kind, key, held.as_ref());
                 }
                 continue;
             }
             // Finish interrupted removals under the original key's lock.
             if let Some(key) = name.strip_suffix(DOOMED) {
-                let held = try_exclusive(kind, key);
+                let held = try_exclusive(kind, key)?;
                 if held.is_some() {
                     match clear_doomed(kind, key) {
                         Ok(()) => *freed = freed.saturating_add(1),
@@ -1141,7 +1184,7 @@ fn sweep_entries(
                 continue;
             }
             let (lock, used) = sidecars(name);
-            let held = try_exclusive(kind, name);
+            let held = try_exclusive(kind, name)?;
             if clear_taken(kind, name, held.as_ref()) {
                 continue;
             }
@@ -1153,13 +1196,20 @@ fn sweep_entries(
                 // Judged under the lock: a user dates its entry before it lets go.
                 && crate::cachelock::is_idle_in(kind, &used, idle, now)
             {
-                let chain = if n < chained {
-                    chain_of(&ids, &entry)
+                if seen.contains(&entry) {
+                    // Of an earlier batch.
+                } else if candidates.len() < most {
+                    seen.insert(entry.clone());
+                    let chain = if n < chained {
+                        chain_of(&ids, &entry)
+                    } else {
+                        Some(Vec::new())
+                    };
+                    candidates.push((kind, name, held, chain));
+                    continue;
                 } else {
-                    Some(Vec::new())
-                };
-                candidates.push((kind, name, held, chain));
-                continue;
+                    more = true;
+                }
             }
             if n < chained {
                 standing.push(entry);
@@ -1212,7 +1262,7 @@ fn sweep_entries(
         // Released only once the entry and its sidecars are gone.
         drop(held);
     }
-    Ok(())
+    Ok(more)
 }
 
 /// What a chain is matched against in the directories of `kinds`.
@@ -1244,11 +1294,21 @@ fn gone(kind: &Dir, key: &str) -> bool {
 }
 
 /// Lock the entry `key` of `kind` against its users. Best effort: one that cannot be locked is
-/// kept, as one held is.
-fn try_exclusive(kind: &Arc<Dir>, key: &str) -> Option<crate::cachelock::Exclusive> {
-    crate::cachelock::try_exclusive_in(kind, &sidecars(key).0)
-        .ok()
-        .flatten()
+/// kept, as one held is, with a warning. Out of descriptors is an error: it says nothing of the
+/// entry, and nothing further could be read either.
+fn try_exclusive(kind: &Arc<Dir>, key: &str) -> Result<Option<crate::cachelock::Exclusive>> {
+    let out_of_them = |e: &anyhow::Error| {
+        let mut causes = e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>());
+        causes.any(|e| matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)))
+    };
+    match crate::cachelock::try_exclusive_in(kind, &sidecars(key).0) {
+        Err(e) if out_of_them(&e) => Err(e.context("not swept")),
+        Err(e) => {
+            warn(&format!("{} not swept: {e:#}", kind.at(key)));
+            Ok(None)
+        }
+        Ok(locked) => Ok(locked),
+    }
 }
 
 /// If another sweep removed the entry `key` of `kind` after listing, clear its sidecars under
@@ -1544,7 +1604,7 @@ fn clear_dead_scratch_in(
         // covers it.
         let entry_lock = (left.unnumbered && !gone(kind, &sidecars(left.key).0))
             .then(|| try_exclusive(kind, left.key));
-        if matches!(entry_lock, Some(None)) {
+        if !matches!(entry_lock, None | Some(Ok(Some(_)))) {
             continue;
         }
         let quiet = dir
@@ -2400,6 +2460,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A cache with more idle entries than this process may have descriptors is swept whole, but
+    /// for what is used.
+    #[test]
+    fn a_sweep_takes_more_entries_than_descriptors() {
+        let test = "wincache::tests::a_sweep_takes_more_entries_than_descriptors";
+        if vk_testchild::rerun_alone(test) {
+            return;
+        }
+        let tmp = crate::testtmp::Scratch::dir("wincache-descriptors");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        let layers = root.join("layers");
+        for n in 0..200 {
+            let dir = layers.join(format!("{n:064x}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(BUILT_DISK), [0; 512]).unwrap();
+            drop(reference(&dir).unwrap());
+            age(&dir);
+        }
+        drop(reference(&step).unwrap());
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: `limit` is a live, whole `rlimit`; the process is this test's alone.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        gc(&root, IDLE);
+        assert!(step.exists() && install.exists());
+        let left = std::fs::read_dir(&layers).unwrap().map(|e| e.unwrap());
+        assert_eq!(left.filter(|e| e.path().is_dir()).count(), 1);
+    }
+
+    /// Idle entries locked one at a time go though the first ones found are those the others
+    /// stand on.
+    #[test]
+    fn a_sweep_goes_past_a_batch_of_which_nothing_goes() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-batches");
+        let root = tmp.join("root");
+        let layers = root.join(LAYERS);
+        for n in 0..8 {
+            std::fs::create_dir_all(layers.join(key(n))).unwrap();
+        }
+        let raw = tmp.join("raw");
+        std::fs::write(&raw, vec![0; 1 << 16]).unwrap();
+        // Each on the one listed before it.
+        let mut under = raw;
+        let listed: Vec<PathBuf> = (std::fs::read_dir(&layers).unwrap())
+            .map(|e| e.unwrap().path())
+            .collect();
+        for dir in &listed {
+            let disk = dir.join(BUILT_DISK);
+            crate::qcow2::create_overlay(&disk, &under).unwrap();
+            drop(reference(dir).unwrap());
+            age(dir);
+            under = disk;
+        }
+        let root = Dir::open(&root).unwrap();
+        let sweep = |freed: &mut usize| {
+            sweep_cache(&root, IDLE, std::time::SystemTime::now(), 1, freed).unwrap();
+        };
+        // One in use keeps those under it, and the sweep ends.
+        let used = reference(&listed[4]).unwrap();
+        let mut freed = 0;
+        sweep(&mut freed);
+        assert_eq!(freed, 3);
+        assert!(listed[..5].iter().all(|dir| dir.exists()));
+        drop(used);
+        listed
+            .iter()
+            .filter(|dir| dir.exists())
+            .for_each(|d| age(d));
+        sweep(&mut freed);
+        assert_eq!(freed, 8);
+    }
+
     /// A kept layer whose backing is gone ends its chain there: the sweep goes on with the rest.
     #[test]
     fn a_missing_backing_ends_a_chain_without_stopping_the_sweep() {
@@ -2664,6 +2799,32 @@ mod tests {
         assert!(first_time("a_warning_is_given_once: one"));
         assert!(!first_time("a_warning_is_given_once: one"));
         assert!(first_time("a_warning_is_given_once: another"));
+    }
+
+    /// An entry whose lock cannot be opened is kept, with a warning that says why; one held is no
+    /// news.
+    #[test]
+    fn an_entry_that_cannot_be_locked_is_told_of() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-unlockable");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        let (layers, name) = opened(&step);
+        let told = |held: &str| !first_time(&format!("{} not swept: {held}", step.display()));
+        let held = reference(&step).unwrap();
+        gc(&root, IDLE);
+        drop(held);
+        age(&step);
+        let lock = sidecars(&step).0;
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let why = crate::cachelock::try_exclusive_in(&layers, &super::sidecars(name).0);
+        let why = format!("{:#}", why.err().unwrap());
+        gc(&root, IDLE);
+        assert!(step.exists() && install.exists());
+        assert!(told(&why));
+        std::fs::remove_dir(&lock).unwrap();
+        gc(&root, IDLE);
+        assert!(!step.exists() && !install.exists());
     }
 
     /// Remove layers top down regardless of listing order so a layer that survives
