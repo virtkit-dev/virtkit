@@ -34,6 +34,10 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   pipeline by full reference and as `pipeline/runner`; a second build of the name, a
   symlink in the context or as the Dockerfile, a direct reference into the pipeline
   namespace and the image from another pipeline refused),
+  `pipeline_capture` (only with `E2E_CAPTURE_DIR`, a directory whose Dockerfile installs a Linux
+  system with `FROM iso:`: `vk-agent snapshot` of that service in one job, which goes on without
+  it, and the captured disk booted as `pipeline/box` by a later job; a second capture, a
+  container service and the capture from another pipeline refused),
   `build_cache` (the hub's `ci-build` replaced by one isolating a branch; a `vk-agent build`
   image built once for two pipelines of another branch and apart for the isolated one, each
   scope's layers in the registry, each job's token reading and locking its own scope's and

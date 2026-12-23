@@ -5,7 +5,10 @@ the installer's kernel and initrd directly from the unmodified ISO. The stage su
 the distribution-specific boot paths, answers and hooks ([examples](../examples/iso)).
 The hooks call vk's `finish` at the end of the installation. The installed system
 starts vk-agent as in §1 (`diskagent.rs`) for `vk run`, `vk exec`, `vk cp` and compose
-services, including those built in CI. The capture described in §3 remains unimplemented.
+services, including those built in CI. Capture (§3) is implemented for these services in jobs
+a hub placed (`guestcapture.rs`): it publishes the whole disk, so a capture does not depend on
+the build cache's retention, and stores what its Dockerfile recorded instead of UEFI variables.
+OCI services cannot be captured yet.
 
 Two CI needs, one mechanism:
 
@@ -130,50 +133,39 @@ builder node, and trusted through its provenance ([the trust model](trust-model.
 
 ### 3. Service capture, scoped to a pipeline
 
-A CI job captures a stopped compose service's disk as a bundle:
+A CI job stops one of its compose services and captures its disk:
 
 ```sh
-vk-agent snapshot cypress-runner --offline --as runner    # in the job VM
+vk-agent snapshot bastion --offline --as pipeline/bastion    # in the job VM
 ```
 
-- **Host side.** The request goes over the job's host command channel, so the executor does
-  the work: it asks the service's guest for a clean power-off, waits for the VMM to exit (a
-  timeout or a kill fails the commit), then pushes the root overlay as a diff over the
-  service image's chunks (the build stage's diff push: no flatten), together with the boot
-  descriptor the service ran with (kernel, init, cmdline for an OCI service; firmware,
-  agent and UEFI variables for a disk guest).
-- **Scope.** `pipeline/<name>` is a reference the executor resolves from the job's own
-  identity as the node received it, never from the guest. A pipeline's captures live in
-  its pipeline namespace, laid out as in
-  [the registry hub design](registry-hub.md#4c-pipeline-caches-and-captures):
-  `ci-pipeline/<gitlab>/<project id>/<pipeline id>/images/<name>`. Where the identity
-  and the credential come from depends on how the job reached the node:
-  - **Placed by the hub.** The job's start names its pipeline namespace, and the push uses
-    the job's registry token, which only reaches that pipeline's namespace and those the
-    hub grants it. The registry enforces the isolation on pushes. Pulls keep the node's
-    credential until image pulls use the job's token; until then, the resolver is a
-    consumer's only guard.
-  - **Run by gitlab-runner, without a hub.** The executor builds the same path under its
-    `[registry] repo` and pushes with the node's credential. It takes the GitLab URL from
-    the runner's config and the project ID from the job response, never from
-    `CUSTOM_ENV_CI_SERVER_URL` or `CUSTOM_ENV_CI_PROJECT_ID`, which a pipeline's own
-    variables can override. The pipeline ID comes only from `CUSTOM_ENV_CI_PIPELINE_ID`,
-    which they can override too, and cannot be verified off the hub. The isolation is then
-    the executor's alone: it holds between projects, and is best effort between pipelines
-    of one project.
+It applies to Linux systems installed with `FROM iso:`, without a TPM or Secure Boot. A service
+that runs an OCI image is refused.
 
-  In both cases the resolver refuses any reference into `ci-pipeline/` written directly,
-  by tag or by digest, so a job reaches captures only through `pipeline/`, and another
-  pipeline's are out of reach within the limits above.
-- **Publication** is atomic and immutable per job: the commit pushes under the tag
-  `job-<job id>` and moves the tag `current`, which `pipeline/<name>` names, last. A retried
-  producer job publishes a new capture; consumers started before see the old one whole.
+- **Host side.** The request goes over the job's host command channel to the job's supervisor,
+  which checks it while the service runs: a refusal (exit 2) leaves the service up. The
+  supervisor then takes the VM over, powers the guest off and publishes the disk. It publishes
+  nothing (exit 1) unless the guest powered off by itself and the host wrote all of its disk.
+  The service stays down and the job goes on. A job that ends first takes the VM with it.
+- **Contents.** The whole disk is published, so a capture does not depend on the layers of the
+  image it started from; the registry already holds most of its chunks. The machine is recorded
+  with it (CPUs, memory, firmware), with the environment, the working directory and the start
+  command (`CMD`) of the service's image.
+- **Scope.** `pipeline/<name>` is a reference the node resolves from the job's start, which names
+  the pipeline namespace
+  ([the registry hub design](registry-hub.md#4c-pipeline-caches-and-captures)); a job the hub did
+  not place has none. Pushes and pulls use the job's registry token, which only reaches that
+  pipeline's namespace and those the hub grants it. A reference written straight into the
+  namespace, by tag or by digest, is refused.
+- **Publication** is as for a built image: once per job and name, under the tag `job-<job id>`,
+  then `current`, which `pipeline/<name>` names. A build and a capture of a job take turns.
 - **Lifetime.** Captures expire when they sit idle past the registry's window for
   `ci-pipeline` (2 days by default, `[[gc.prefix]]` in the registry's config, which the hub
   may lengthen), and go with gc; a job that boots one keeps it alive. A job starting after
-  expiry fails with a message naming the producer job to rerun.
-- **Consumers** name it like any bundle: `image: virtkit/pipeline/runner` in a compose
-  service, or `MICROVM_IMAGE`.
+  expiry fails with a message naming the producer job to rerun, when the reference names it.
+- **Consumers** are compose services: `image: pipeline/bastion`. The digest found when the job is
+  prepared holds until the service boots. A capture is refused as a job's own image
+  (`MICROVM_IMAGE`) and in GitLab's `services:`.
 
 What makes a captured state valid to reboot belongs to the image, not to vk: a one-off
 provisioning step separate from a per-boot adaptation (addresses, DNS, keys handed to the

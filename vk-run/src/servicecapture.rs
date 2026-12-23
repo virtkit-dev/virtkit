@@ -127,6 +127,34 @@ impl Capture {
     }
 }
 
+/// Power off the compose service in the runtime directory `dir`, whose VMM is `child`, so that
+/// its disks can be copied: an error unless the guest did it by itself and the host wrote all of
+/// its disks. It may still run then, as when `given_up` comes first.
+pub fn power_off_service(
+    child: &mut std::process::Child,
+    dir: &Path,
+    given_up: impl Future<Output = ()>,
+) -> Result<()> {
+    let grace = crate::winsvc::STOP_GRACE;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting a runtime to stop the guest")?;
+    let off = rt.block_on(async {
+        tokio::select! {
+            off = crate::uefi::power_off(child, dir, grace) => Some(off),
+            () = given_up => None,
+        }
+    });
+    // Do not wait for a pending request to its agent.
+    rt.shutdown_background();
+    match off {
+        Some(Some(_)) => crate::uefi::powered_off(child, &dir.join(crate::run::CONSOLE_LOG)),
+        Some(None) => bail!("the guest did not power off within {}s", grace.as_secs()),
+        None => bail!("the job is ending"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -250,5 +278,31 @@ mod tests {
         assert!(Capture::parse(serde_json::Value::Null).is_err());
         Capture::parse(good).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a VMM that ends by itself, well, with nothing in its log, leaves a disk to copy.
+    #[test]
+    fn a_service_is_captured_only_after_a_clean_power_off() {
+        let dir = crate::testtmp::Scratch::dir("capture-service");
+        let dir: &Path = &dir;
+        let off = |script: &str, log: &str| {
+            std::fs::write(dir.join("console.vmm.log"), log).unwrap();
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", script])
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            power_off_service(&mut child, dir, std::future::pending())
+        };
+        off("exit 0", "").unwrap();
+        let lost = "[x ERROR devices::virtio::block] write failed: No space left on device";
+        for (script, log, why) in [
+            ("exit 0", lost, "failed disk requests"),
+            ("exit 1", "", "did not power off"),
+            ("kill -9 $$", "", "did not power off"),
+        ] {
+            let e = off(script, log).unwrap_err();
+            assert!(format!("{e:#}").contains(why), "{e:#}");
+        }
     }
 }

@@ -166,9 +166,15 @@ node_up() {
     printf 'state_dir = "%s"\n\n' "$NODE_STATE"
     # Job VMs need the per-job switch: the in-guest clone, artifact transfers and services.
     printf '[net]\nmode = "switch"\n\n'
-    printf '[executor]\natop = false\n\n'
+    printf '[executor]\natop = false\n'
+    # pipeline_capture's jobs are compose files of the repository, with a 4G service.
+    [ -z "${E2E_CAPTURE_DIR:-}" ] ||
+      printf 'host_checkout = true\nwindows_media = ["%s"]\n' \
+        "$(grep -oE '@sha256:[0-9a-f]{64}' "$E2E_CAPTURE_DIR/Dockerfile" | head -1 | cut -d: -f2)"
     # The node sizes a job's VM by its own template, not by the envelope (4G otherwise).
-    printf '[executor.vm]\ncpus = 2\nmem = "1G"\n\n'
+    printf '\n[executor.vm]\ncpus = 2\nmem = "1G"\n'
+    [ -z "${E2E_CAPTURE_DIR:-}" ] || printf 'max_mem = "4G"\n'
+    printf '\n'
     if [ -n "${REG_PORT:-}" ]; then
       printf '\n[registry]\nrepo = "127.0.0.1:%s/vk"\ninsecure = true\n' "$REG_PORT"
       [ "$E2E_TOKENS" = 0 ] || printf 'guest_credential = "job"\n'

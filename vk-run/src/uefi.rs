@@ -1160,7 +1160,7 @@ pub fn tap_net(tap: Option<&TapNet>) -> Net {
 /// request qemu-ga shutdown after [`BUTTON_GRACE`]. Return the elapsed time since the button,
 /// or `None` if still running after `grace` or [`crate::shutdown::end_now`]; the caller then
 /// ends it ([`force_off`]).
-async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Duration> {
+pub async fn power_off(ch: &mut Child, work: &Path, grace: Duration) -> Option<Duration> {
     tokio::select! {
         off = power_off_within(ch, work, grace) => off,
         () = crate::shutdown::ended_now() => None,
@@ -1832,7 +1832,7 @@ pub async fn run(
 
 /// Check that the VMM `ch`, which this run did not end, exited as it does when its guest powers
 /// off, and that the host wrote the guest's disks. `console` is the guest's serial log.
-fn powered_off(ch: &mut Child, console: &Path) -> Result<()> {
+pub fn powered_off(ch: &mut Child, console: &Path) -> Result<()> {
     let status = ch.wait().context("waiting for the VMM")?;
     // First: a disk that failed its last flush fails the exit too.
     check_disks(console)?;

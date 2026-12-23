@@ -136,9 +136,21 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Why [`admit`] turned a build away: a refusal of the request (exit 2), or a failure on the
 /// host's side, a config that does not load or a registry that does not answer (exit 1).
 #[derive(Debug)]
-enum Denied {
+pub enum Denied {
     Refused(anyhow::Error),
     Failed(anyhow::Error),
+}
+
+impl Denied {
+    /// Say why on stderr; the exit status to end with.
+    pub fn report(self) -> ExitCode {
+        let (why, code) = match self {
+            Denied::Refused(why) => (why, 2),
+            Denied::Failed(why) => (why, 1),
+        };
+        eprintln!("vk: {why:#}");
+        ExitCode::from(code)
+    }
 }
 
 /// `vk service-exec <dir> --allow build [--config <file>] -- vk build …`: build `req` for the CI
@@ -158,16 +170,13 @@ pub fn serve(dir: &Path, config: Option<&Path>, req: BuildRequest) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let (ctx, lock) = match admit(dir, config, &req) {
+    let admitted = admit(dir, config).and_then(|ctx| {
+        let lock = claim(&ctx, &req.name)?;
+        Ok((ctx, lock))
+    });
+    let (ctx, lock) = match admitted {
         Ok(admitted) => admitted,
-        Err(Denied::Refused(e)) => {
-            eprintln!("vk: {e:#}");
-            return ExitCode::from(2);
-        }
-        Err(Denied::Failed(e)) => {
-            eprintln!("vk: {e:#}");
-            return ExitCode::from(1);
-        }
+        Err(denied) => return denied.report(),
     };
     let mut reaper = Command::new(crate::spawn::self_exe());
     reaper.arg(REAP_CMD);
@@ -214,32 +223,28 @@ fn stdout_to_stderr() -> std::io::Result<std::fs::File> {
     Ok(saved)
 }
 
-/// The job in `dir` with the config at `config`, tied to the job's life, and the job's build
-/// lock, once every refusal that needs no context is past.
-fn admit(
-    dir: &Path,
-    config: Option<&Path>,
-    req: &BuildRequest,
-) -> Result<(JobCtx, std::fs::File), Denied> {
+/// The job in `dir` with the config at `config`, tied to the job's life, once every refusal
+/// that needs no lock is past. `vk-agent snapshot` is taken on the same terms.
+pub fn admit(dir: &Path, config: Option<&Path>) -> Result<JobCtx, Denied> {
     let cfg = Config::load(config, crate::node::layer::lay).map_err(Denied::Failed)?;
     let ctx = JobCtx::new(cfg).map_err(Denied::Failed)?;
     offered(&ctx, dir).map_err(Denied::Refused)?;
     tie_to_job(&ctx)?;
-    // Before the publication check: a build waiting on the lock may be the one publishing the
-    // name.
+    Ok(ctx)
+}
+
+/// The job's publication lock, taken by a build and a capture alike, once `name` is found free
+/// to publish.
+pub fn claim(ctx: &JobCtx, name: &str) -> Result<std::fs::File, Denied> {
+    // Before the check: whoever holds the lock may be publishing the name.
     let job = vk_fs::open_dir_nofollow(&ctx.job_dir).map_err(Denied::Failed)?;
     let lock = lock(job.as_fd(), LOCK_WAIT)?;
-    match crate::pipeline::check_publishable(
-        &ctx.cfg,
-        ctx.job_registry.as_ref(),
-        &ctx.job_id,
-        &req.name,
-    ) {
-        Ok(Ok(())) => {}
-        Ok(Err(why)) => return Err(Denied::Refused(why)),
-        Err(e) => return Err(Denied::Failed(e)),
+    match crate::pipeline::check_publishable(&ctx.cfg, ctx.job_registry.as_ref(), &ctx.job_id, name)
+    {
+        Ok(Ok(())) => Ok(lock),
+        Ok(Err(why)) => Err(Denied::Refused(why)),
+        Err(e) => Err(Denied::Failed(e)),
     }
-    Ok((ctx, lock))
 }
 
 /// Refuse a build asked for a dir other than `ctx`'s job dir, or on a node that does not
@@ -247,13 +252,13 @@ fn admit(
 fn offered(ctx: &JobCtx, dir: &Path) -> Result<()> {
     if !same_dir(dir, &ctx.job_dir) {
         bail!(
-            "the build was asked for {}, not this job's dir {}",
+            "the request was made for {}, not this job's dir {}",
             dir.display(),
             ctx.job_dir.display()
         );
     }
     if !ctx.cfg.guest_build() {
-        bail!("this node does not offer `vk-agent build` ([executor] guest_build)");
+        bail!("this node does not offer `vk-agent build` or `snapshot` ([executor] guest_build)");
     }
     Ok(())
 }
@@ -361,8 +366,8 @@ fn lock_with(
         }
         if std::time::Instant::now() >= deadline {
             return Err(Denied::Refused(anyhow::anyhow!(
-                "another `vk-agent build` of this job is running, or its context is still being \
-                 removed: a job runs one at a time"
+                "another `vk-agent build` or `snapshot` of this job is running, or a build's context \
+                 is still being removed: a job runs one at a time"
             )));
         }
         pause();

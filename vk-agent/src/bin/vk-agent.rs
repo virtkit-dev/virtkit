@@ -25,7 +25,7 @@ struct Cli {
     /// systemd:// is socket activation (serve only); vsock://[cid:]port; vsock-auto://path:port
     /// is a VMM's per-port socket for a guest port (connect only). tcp://host:port carries raw
     /// bytes only — a forward end, `connect` or `ssh-serve` — and the agent protocol refuses it.
-    /// Required, except by `exec --service` and `build`, which default to the host command
+    /// Required, except by `exec --service`, `build` and `snapshot`, which default to the host command
     /// channel, and `artifact`, which uses the guest registry proxy.
     #[arg(short, long, value_name = "ADDR")]
     socket: Option<SocketAddr>,
@@ -276,6 +276,21 @@ enum Commands {
         name: String,
         /// The build context directory
         context: PathBuf,
+    },
+    /// Capture a compose service of a CI job for later jobs of its pipeline
+    ///
+    /// Later jobs start a service from it with `image: pipeline/NAME` in their compose file, or
+    /// with the full reference printed on stdout. For systems installed from an ISO (`FROM
+    /// iso:`). The service is powered off and stays so.
+    Snapshot {
+        /// The service, as the compose file names it
+        service: String,
+        /// Power the service off and save its disk alone, the only way in a CI job
+        #[arg(long, required = true)]
+        offline: bool,
+        /// The capture's name in the pipeline: pipeline/NAME, or NAME alone
+        #[arg(long = "as", value_name = "pipeline/NAME")]
+        name: String,
     },
     /// Serve the exec channel on --socket
     Serve {
@@ -583,6 +598,15 @@ fn main() {
     {
         let req = vk_agent::guestbuild::Request::new(file, target, &build_arg, name, context);
         std::process::exit(guest_build(cli_args.socket, req));
+    }
+    if let Commands::Snapshot { service, name, .. } = cli_args.command {
+        let argv = ["vk", "snapshot", "--offline", "--as", &name, "--", &service];
+        null_stdin();
+        let argv = argv.map(String::from).to_vec();
+        std::process::exit(match pipeline_host(cli_args.socket, "snapshot") {
+            Some(socket) => ask_pipeline_host(socket, argv),
+            None => 1,
+        });
     }
     let Some(socket) = cli_args.socket else {
         <Cli as clap::CommandFactory>::command()
@@ -893,14 +917,9 @@ fn guest_build(socket: Option<SocketAddr>, req: vk_agent::guestbuild::Request) -
             return 1;
         }
     };
-    if socket.is_none() && std::fs::symlink_metadata(HOST_SOCK).is_err() {
-        eprintln!(
-            "vk-agent: this VM has no host command channel {HOST_SOCK}: `build` is for CI jobs a \
-             fleet hub placed with a pipeline namespace, on a node with `[executor] guest_build`"
-        );
+    let Some(socket) = pipeline_host(socket, "build") else {
         return 1;
-    }
-    let socket = socket.unwrap_or_else(|| SocketAddr::Unix(HOST_SOCK.into()));
+    };
     // The tar is the request's stdin: written to a pipe that stands in for fd 0, which the
     // exec client forwards, from a thread of its own.
     let (read, write) = match std::io::pipe() {
@@ -926,7 +945,50 @@ fn guest_build(socket: Option<SocketAddr>, req: vk_agent::guestbuild::Request) -
         // The receiver may be gone: the host answered already.
         let _ = sent_tx.send(r);
     });
-    let mut argv = req.argv.into_iter();
+    let code = ask_pipeline_host(socket, req.argv);
+    // Why the context stopped short, when it did and the host failed for it. Closing the
+    // pipe's read end first ends a write the host stopped reading, which would otherwise hold
+    // the writer until the timeout; that write's broken pipe says nothing the host did not.
+    if code != 0 {
+        null_stdin();
+        if let Ok(Err(e)) = sent.recv_timeout(Duration::from_secs(1))
+            && !broken_pipe(&e)
+        {
+            eprintln!("vk-agent: {e:#}");
+        }
+    }
+    code
+}
+
+/// Put /dev/null on fd 0, once nothing here reads it.
+fn null_stdin() {
+    // SAFETY: open(2) and dup2(2) onto fd 0, which only the exec client reads.
+    unsafe {
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if null >= 0 {
+            libc::dup2(null, 0);
+            libc::close(null);
+        }
+    }
+}
+
+/// The host command channel `verb` goes through: `socket`, or this VM's own. Says so when it has
+/// none.
+fn pipeline_host(socket: Option<SocketAddr>, verb: &str) -> Option<SocketAddr> {
+    if socket.is_none() && std::fs::symlink_metadata(HOST_SOCK).is_err() {
+        eprintln!(
+            "vk-agent: this VM has no host command channel {HOST_SOCK}: `{verb}` is for CI jobs a \
+             fleet hub placed with a pipeline namespace, on a node with `[executor] guest_build`"
+        );
+        return None;
+    }
+    Some(socket.unwrap_or_else(|| SocketAddr::Unix(HOST_SOCK.into())))
+}
+
+/// Have the host at `socket` run `argv`, a request to publish in the job's pipeline, with this
+/// process's stdio. The host's exit status, or 1 when it cannot be reached.
+fn ask_pipeline_host(socket: SocketAddr, argv: Vec<String>) -> i32 {
+    let mut argv = argv.into_iter();
     let name = argv.next().unwrap_or_default();
     let ran = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -943,7 +1005,7 @@ fn guest_build(socket: Option<SocketAddr>, req: vk_agent::guestbuild::Request) -
             None,
             None,
         ));
-    let code = match ran {
+    match ran {
         Ok(result) => match (result.code, result.signal) {
             (Some(code), _) => code,
             (None, Some(signal)) => 128 + signal,
@@ -953,26 +1015,7 @@ fn guest_build(socket: Option<SocketAddr>, req: vk_agent::guestbuild::Request) -
             eprintln!("vk-agent: {e:#}");
             1
         }
-    };
-    // Why the context stopped short, when it did and the host failed for it. Closing the
-    // pipe's read end first ends a write the host stopped reading, which would otherwise hold
-    // the writer until the timeout; that write's broken pipe says nothing the host did not.
-    if code != 0 {
-        // SAFETY: open(2) and dup2(2) onto fd 0, which nothing reads any more.
-        unsafe {
-            let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-            if null >= 0 {
-                libc::dup2(null, 0);
-                libc::close(null);
-            }
-        }
-        if let Ok(Err(e)) = sent.recv_timeout(Duration::from_secs(1))
-            && !broken_pipe(&e)
-        {
-            eprintln!("vk-agent: {e:#}");
-        }
     }
-    code
 }
 
 /// Whether `e` comes from writing to a pipe whose reader is gone.
@@ -1200,7 +1243,10 @@ async fn async_main(socket: SocketAddr, command: Commands) {
             }
         }
         // handled synchronously in main(), before the runtime is built
-        Commands::Init { .. } | Commands::Build { .. } | Commands::Artifact(_) => unreachable!(),
+        Commands::Init { .. }
+        | Commands::Build { .. }
+        | Commands::Snapshot { .. }
+        | Commands::Artifact(_) => unreachable!(),
     }
 }
 

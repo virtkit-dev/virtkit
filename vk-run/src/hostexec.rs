@@ -16,7 +16,8 @@ use anyhow::{Context, Result};
 pub struct HostForms {
     /// `vk-agent exec --service`: an exec into one of the VM's services.
     pub exec: bool,
-    /// `vk-agent build`: an image built from a context the guest sends.
+    /// `vk-agent build`: an image built from a context the guest sends; `vk-agent snapshot`: the
+    /// disk of one of the VM's services. Both are published in the job's pipeline.
     pub build: bool,
 }
 

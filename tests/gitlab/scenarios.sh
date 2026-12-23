@@ -793,6 +793,83 @@ EOF
   SC_DETAIL="built in $p1 ($ref), refused in $p2"
 }
 
+# A job builds a `FROM iso:` service, changes it, captures it (`vk-agent snapshot`) and goes on
+# without it; a later job of the pipeline starts the service from pipeline/box and finds the
+# change. Refused: a second capture of the service, one of the job's container service, which
+# keeps running, and the capture from another pipeline. The system installed is
+# E2E_CAPTURE_DIR's: a directory whose Dockerfile makes a Linux guest with `FROM iso:`.
+sc_pipeline_capture() {
+  local p1 p2 b j ref want files
+  files=$(mktemp -d "$RUN/capture.XXXXXX")
+  mkdir "$files/ci"
+  cp -R "$E2E_CAPTURE_DIR" "$files/box"
+  cat >"$files/ci/make.compose.yaml" <<EOF
+services:
+  job: { image: "$JOB_IMAGE" }
+  web: { image: "$SERVICE_IMAGE" }
+  box:
+    build: ../box
+    x-virtkit: { cpus: 2, mem: 4G }
+EOF
+  cat >"$files/ci/use.compose.yaml" <<EOF
+services:
+  job: { image: "$JOB_IMAGE" }
+  box:
+    image: pipeline/box
+    x-virtkit: { cpus: 2, mem: 4G }
+EOF
+  p1=$({
+    ci_header
+    cat <<EOF
+stages: [build, test]
+capture:
+  stage: build
+  variables:
+    MICROVM_IMAGE: compose:ci/make.compose.yaml#job
+  script:
+    - vk-agent exec --service box -- sh -c "echo capture-marker-\$CI_PIPELINE_ID > /etc/vk-e2e-marker"
+    - rc=0; vk-agent snapshot web --offline --as web || rc=\$?; echo "web-rc=\$rc"
+    - wget -qO /tmp/page http://web/ && echo web-still-runs
+    - ref=\$(vk-agent snapshot box --offline --as pipeline/box)
+    - echo "captured=\$ref"
+    - rc=0; vk-agent snapshot box --offline --as again || rc=\$?; echo "again-rc=\$rc"
+    - sleep 5; echo job-goes-on
+use:
+  stage: test
+  variables:
+    MICROVM_IMAGE: compose:ci/use.compose.yaml#job
+  script:
+    - vk-agent exec --service box -- cat /etc/vk-e2e-marker
+EOF
+  } | PUSH_FILES=$files push_scenario pipeline_capture) || return 1
+  wait_pipeline "$p1" success 3600 || return 1
+  b=$(job "$p1" capture)
+  ref=$(grep -oE "${LINE}captured=pipeline/box:job-$b@sha256:[0-9a-f]{64}\$" \
+    "$RUN/jobs/$b.log" | sed 's/.*captured=//')
+  [ -n "$ref" ] || bad "job $b's trace lacks a line 'captured=pipeline/box:job-$b@sha256:…'"
+  for want in web-rc=2 web-still-runs again-rc=2 job-goes-on; do
+    grep -qE "${LINE}${want}\$" "$RUN/jobs/$b.log" || bad "job $b's trace lacks a line '$want'"
+  done
+  j=$(job "$p1" use)
+  grep -qE "${LINE}capture-marker-$p1\$" "$RUN/jobs/$j.log" ||
+    bad "job $j's trace lacks a line 'capture-marker-$p1'"
+
+  p2=$({
+    ci_header
+    cat <<EOF
+other:
+  variables:
+    MICROVM_IMAGE: compose:ci/use.compose.yaml#job
+  script: [echo never-marker]
+EOF
+  } | PUSH_FILES=$files push_scenario pipeline_capture -second) || return 1
+  wait_pipeline "$p2" failed || return 1
+  j=$(job "$p2" other)
+  trace_has "$j" "image pipeline/box is not in this pipeline"
+  trace_lacks "$j" never-marker
+  SC_DETAIL="captured in $p1 ($ref), refused in $p2"
+}
+
 # A job's builds are cached per project, protection and scope: a second pipeline of a branch
 # boots the layer the first built (`vk-agent build`), and a branch the ci-build namespace
 # isolates builds its own, though the Dockerfile is the same. The RUN step writes a random
