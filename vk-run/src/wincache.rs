@@ -1080,33 +1080,24 @@ fn sweep_chunks(root: &Path, idle: std::time::Duration, now: std::time::SystemTi
         }
     };
     let mut removed = 0usize;
-    let entries = crate::registry::chunk_cache_dirs(&registry.join("chunks"))
-        .into_iter()
-        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten());
-    for entry in entries {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        // A chunk is named by its hex digest; anything else is not one.
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
+    // A chunk is named by its hex digest, in any generation of the cache.
+    crate::registry::for_each_chunk_file(&registry.join("chunks"), |entry, name| {
         if name.ends_with(".tmp") {
-            if crate::image::staging_writer_is_gone(&name)
+            if crate::image::staging_writer_is_gone(name)
                 && std::fs::remove_file(entry.path()).is_ok()
             {
                 removed = removed.saturating_add(1);
             }
-            continue;
+            return;
         }
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|t| now.duration_since(t).unwrap_or_default() >= idle);
-        if old && !live.contains(&name) && std::fs::remove_file(entry.path()).is_ok() {
+        if old && !live.contains(name) && std::fs::remove_file(entry.path()).is_ok() {
             removed = removed.saturating_add(1);
         }
-    }
+    });
     removed
 }
 
@@ -1287,14 +1278,9 @@ mod tests {
         assert_eq!(contents(&layer_disk(&pulled), tmp), contents(&step, tmp));
         if over_http {
             let chunks = host_b.join("registry").join("chunks");
-            let [zstd, raw, _] = crate::registry::chunk_cache_dirs(&chunks);
-            assert!(
-                [zstd, raw]
-                    .iter()
-                    .any(|d| std::fs::read_dir(d).is_ok_and(|mut d| d.next().is_some())),
-                "no chunk in {}",
-                chunks.display()
-            );
+            let mut found = 0;
+            crate::registry::for_each_chunk_file(&chunks, |_, _| found += 1);
+            assert!(found > 0, "no chunk in {}", chunks.display());
         }
 
         // Host B makes a step over the pulled one, with a password of its own; its diff push
@@ -1341,8 +1327,9 @@ mod tests {
         ] {
             std::fs::create_dir_all(&dir).unwrap();
         }
-        // The view reads raw chunk 7 and zstd chunk 10. Chunk 7 also has a legacy flat link.
-        // A dead pull left a staging file in the zstd directory.
+        // The view reads raw chunk 7, zstd chunk 10 and, in its shard, zstd chunk 14. Chunk 7
+        // also has a legacy root link. Dead pulls left staging files in the zstd directory and
+        // in a shard.
         let chunks = root.join("registry/chunks");
         let [zstd, raw, _] = crate::registry::chunk_cache_dirs(&chunks);
         for dir in [&zstd, &raw] {
@@ -1355,15 +1342,26 @@ mod tests {
         for (dir, c) in [(&zstd, key(10)), (&zstd, key(11)), (&raw, key(12))] {
             std::fs::write(dir.join(c), b"chunk").unwrap();
         }
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
+        // No process has this pid, past the largest pid_max: a writer gone for good.
+        let dead = i32::MAX;
         let dead_tmp = format!("{}.{dead}-0.tmp", key(13));
         std::fs::write(zstd.join(&dead_tmp), b"chunk").unwrap();
+        let (zshard, rshard) = (zstd.join("0e"), raw.join("0f"));
+        for dir in [&zshard, &rshard] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let dead_shard_tmp = format!("{}.{dead}-1.tmp", key(14));
+        for (dir, c) in [
+            (&zshard, key(14)),
+            (&rshard, key(15)),
+            (&zshard, dead_shard_tmp.clone()),
+        ] {
+            std::fs::write(dir.join(c), b"chunk").unwrap();
+        }
         let pulled = layers.join(key(4));
         crate::registry::write_vk_ro_img(
             &pulled.join(PULLED_DISK),
-            8192,
+            12288,
             crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT,
             &chunks,
             &[
@@ -1379,13 +1377,19 @@ mod tests {
                     codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
                     digest: [0x0a; 32],
                 },
+                crate::registry::LazyChunk {
+                    offset: 8192,
+                    length: 4096,
+                    codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                    digest: [0x0e; 32],
+                },
             ],
         )
         .unwrap();
         let view = crate::qcow2::VkRoImg::open(&pulled.join(PULLED_DISK)).unwrap();
         assert_eq!(
             view.digests().collect::<Vec<_>>(),
-            [&[0x07; 32], &[0x0a; 32]]
+            [&[0x07; 32], &[0x0a; 32], &[0x0e; 32]]
         );
 
         // Referenced before anything made its kind's directory, as a first install is.
@@ -1407,13 +1411,25 @@ mod tests {
             !layers.join(key(2)).exists() && !root.join("winiso/settled").join(key(3)).exists()
         );
         assert!(layers.join(key(1)).exists() && pulled.exists());
-        for c in [chunks.join(key(7)), raw.join(key(7)), zstd.join(key(10))] {
+        for c in [
+            chunks.join(key(7)),
+            raw.join(key(7)),
+            zstd.join(key(10)),
+            zshard.join(key(14)),
+        ] {
             assert!(c.exists(), "a pulled layer's chunk stays: {}", c.display());
         }
-        for c in [chunks.join(key(8)), zstd.join(key(11)), raw.join(key(12))] {
+        for c in [
+            chunks.join(key(8)),
+            zstd.join(key(11)),
+            raw.join(key(12)),
+            rshard.join(key(15)),
+        ] {
             assert!(!c.exists(), "an unread chunk goes: {}", c.display());
         }
-        assert!(!zstd.join(&dead_tmp).exists(), "a dead pull's staging goes");
+        for t in [zstd.join(&dead_tmp), zshard.join(&dead_shard_tmp)] {
+            assert!(!t.exists(), "a dead pull's staging goes: {}", t.display());
+        }
 
         drop(held);
         gc(&root, idle);
@@ -2137,6 +2153,136 @@ mod tests {
         let (_, pid) = name.rsplit_once(".tmp-").unwrap();
         assert!(pid.parse::<i32>().is_err(), "{name}");
         assert!(name.contains('.'), "{name}");
+    }
+
+    /// A layer directory that cannot be listed, or an entry in it that cannot be looked at,
+    /// may hide a view: no chunk is swept, the sharded one that view reads included.
+    #[test]
+    fn a_view_listing_that_fails_sweeps_no_chunk() {
+        let root =
+            std::env::temp_dir().join(format!("vk-wincache-unlisted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chunks = root.join("registry/chunks");
+        let [zstd, _, _] = crate::registry::chunk_cache_dirs(&chunks);
+        let (idle, now) = (
+            std::time::Duration::from_secs(60),
+            std::time::SystemTime::now(),
+        );
+        let (read, unread) = (zstd.join("0e").join(key(14)), zstd.join("0f").join(key(15)));
+        for c in [&read, &unread] {
+            std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+            std::fs::write(c, b"chunk").unwrap();
+            let f = std::fs::File::options().write(true).open(c).unwrap();
+            f.set_modified(now - idle * 60).unwrap();
+        }
+        let [layers, ..] = chained_kinds(&root);
+        let pulled = layers.join(key(4));
+        std::fs::create_dir_all(&pulled).unwrap();
+        crate::registry::write_vk_ro_img(
+            &pulled.join(PULLED_DISK),
+            4096,
+            crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT,
+            &chunks,
+            &[crate::registry::LazyChunk {
+                offset: 0,
+                length: 4096,
+                codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                digest: [0x0e; 32],
+            }],
+        )
+        .unwrap();
+        let sweep = || sweep_chunks(&root, idle, now);
+
+        // The layers' directory a link to itself: listing it fails.
+        let hidden = layers.with_extension("hidden");
+        std::fs::rename(&layers, &hidden).unwrap();
+        std::os::unix::fs::symlink(&layers, &layers).unwrap();
+        assert_eq!(sweep(), 0);
+        assert!(read.exists() && unread.exists(), "no chunk goes");
+        std::fs::remove_file(&layers).unwrap();
+        std::fs::rename(&hidden, &layers).unwrap();
+
+        // An entry beside the view that cannot be looked at.
+        let looped = layers.join(key(5));
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        assert_eq!(sweep(), 0);
+        assert!(read.exists() && unread.exists(), "no chunk goes");
+        std::fs::remove_file(&looped).unwrap();
+
+        // Listed in full, the view keeps its chunk and the unread one goes.
+        assert_eq!(sweep(), 1);
+        assert!(read.exists() && !unread.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A Windows cache at `root` holding two idle chunks: key 14's, which a published view
+    /// reads, and key 15's, which none does. Their paths.
+    fn read_and_unread(root: &Path) -> [PathBuf; 2] {
+        let chunks = root.join("registry/chunks");
+        let [zstd, ..] = crate::registry::chunk_cache_dirs(&chunks);
+        let paths = [("0e", 14), ("0f", 15)].map(|(shard, n)| zstd.join(shard).join(key(n)));
+        for c in &paths {
+            std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+            std::fs::write(c, b"chunk").unwrap();
+            set_old(c);
+        }
+        let pulled = root.join("layers").join(key(4));
+        std::fs::create_dir_all(&pulled).unwrap();
+        crate::registry::write_vk_ro_img(
+            &pulled.join(PULLED_DISK),
+            4096,
+            crate::registry::VK_RO_IMG_LAYOUT_STORE_ROOT,
+            &chunks,
+            &[crate::registry::LazyChunk {
+                offset: 0,
+                length: 4096,
+                codec: crate::registry::VK_RO_IMG_CODEC_ZSTD,
+                digest: [0x0e; 32],
+            }],
+        )
+        .unwrap();
+        paths
+    }
+
+    /// A symlink where a shard, or the directory of the codecs, goes is no chunk: a view may
+    /// read through it, and the sweep leaves it and what it names.
+    #[test]
+    fn a_sweep_leaves_a_symlink_in_place_of_a_shard() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-linked-shard");
+        let root = tmp.join("root");
+        let [read, unread] = read_and_unread(&root);
+        let (idle, now) = (
+            std::time::Duration::from_secs(60),
+            std::time::SystemTime::now(),
+        );
+        // As old as a chunk that goes, or the sweep would leave it for that alone.
+        let swap = |dir: &Path, to: &Path| {
+            std::fs::rename(dir, to).unwrap();
+            std::os::unix::fs::symlink(to, dir).unwrap();
+            let link = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+            let epoch = [libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }; 2];
+            // SAFETY: a NUL-terminated path and an array of two times, alive for the call.
+            let set = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    link.as_ptr(),
+                    epoch.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            assert_eq!(set, 0);
+        };
+        let shard = read.parent().unwrap();
+        swap(shard, &tmp.join("shard"));
+        assert_eq!(sweep_chunks(&root, idle, now), 1);
+        assert!(shard.is_symlink() && read.exists() && !unread.exists());
+        let blobs = root.join("registry/chunks/blobs");
+        swap(&blobs, &tmp.join("blobs"));
+        assert_eq!(sweep_chunks(&root, idle, now), 0);
+        assert!(blobs.is_symlink() && read.exists());
     }
 
     /// A backing chain that loops is an error, not a hang.

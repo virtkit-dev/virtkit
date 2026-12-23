@@ -25,6 +25,11 @@ All notable changes to virtkit will be documented in this file.
   A registry or node using a sharded store refuses a hub update to a release older than
   0.142.0, `allow_downgrade` or not; a registry also rolls back such a release still on
   trial when it restarts with a sharded store configured.
+- **Chunks `vk` pulls for lazy images are kept in subdirectories** of the pulled-chunk
+  cache; those a `vk` from before pulled are read where they are, and swept with the rest.
+  A node whose job or Windows chunk cache holds such subdirectories refuses a hub update
+  to a release older than 0.142.0, whose lazy images would not find their chunks, and,
+  restarting during a trial, rolls back such a release when any store it uses is sharded.
 - **Artifact uploads can deduplicate better between builds.** `vk-agent artifact put` cuts
   most files into smaller chunks than before, so a small change in a rebuilt file can cost
   less to upload and store. Against a registry older than this release it cuts files as

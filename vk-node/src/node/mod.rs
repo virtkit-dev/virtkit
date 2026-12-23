@@ -444,7 +444,9 @@ pub async fn run(cfg: Config) -> Result<()> {
     let _lock = lock(&dir).map_err(not_enrolled)?;
     // Before anything else: this may be the previous binary of an update on trial, whose part
     // is to count the attempt and hand over, or to take the node back.
-    match update::on_start(&dir, session::now_secs())? {
+    let stores = update::configured_stores(&cfg);
+    let readable = |version: &str, sha256: &str| update::check_stores(&stores, version, sha256);
+    match update::on_start(&dir, session::now_secs(), readable)? {
         update::Start::Run => {}
         update::Start::Exec(binary, alarm_at) => {
             drop(_lock);

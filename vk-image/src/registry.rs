@@ -2461,8 +2461,10 @@ async fn pull_into(
 /// `state_dir/registry/<name>/<digest>/`, so the cache is two levels up.
 ///
 /// Lazy views read this `.vk_ro_img` store root directly. The descriptor digest names each
-/// chunk under `blobs/zstd/` or `blobs/sha256/` according to its stored codec. Older `vk`
-/// stored chunks as received at the root. Pulls reuse those entries and sweeps reclaim them.
+/// chunk under `blobs/zstd/` or `blobs/sha256/` according to its stored codec, in the shard
+/// named by the digest's first two hex digits. `vk` up to 0.141.x kept chunks directly in
+/// the codec directory, and older still as received at the root. Pulls reuse those entries
+/// and sweeps reclaim them ([`for_each_chunk_file`]).
 fn chunks_cache_dir(dir: &Path) -> std::path::PathBuf {
     dir.parent()
         .and_then(Path::parent)
@@ -2478,13 +2480,154 @@ fn chunk_codec_dir(cache: &Path, codec: u8) -> PathBuf {
     })
 }
 
-/// Both codec directories followed by the legacy flat cache.
+/// Both codec directories followed by the legacy root cache: where the chunks of the
+/// generations before shards are.
 pub fn chunk_cache_dirs(cache: &Path) -> [PathBuf; 3] {
     [
         chunk_codec_dir(cache, VK_RO_IMG_CODEC_ZSTD),
         chunk_codec_dir(cache, VK_RO_IMG_CODEC_RAW),
         cache.to_path_buf(),
     ]
+}
+
+/// Where a chunk is published: its shard of the codec directory.
+fn chunk_path(cache: &Path, codec: u8, hex: &str) -> PathBuf {
+    vk_registry::shard_path(&chunk_codec_dir(cache, codec), hex)
+}
+
+/// The directory whose [`vk_registry::layout::LAYOUT_FILE`] says the pulled-chunk cache
+/// `cache` holds shards, which a `vk` up to 0.141.x does not read:
+/// [`vk_registry::layout::needs_sharded_reader`] of it is whether it may. The file is beside
+/// the codec directories, where no sweep, of this release or one before, looks.
+pub fn chunk_layout_root(cache: &Path) -> PathBuf {
+    cache.join("blobs")
+}
+
+/// The layout files this process found or made and synced with their directory, by path,
+/// each held open: held, a file keeps its inode even once removed, so one made there again,
+/// by any process, is told apart. Bounded: past it, the set starts over, which costs syncs,
+/// never safety.
+static DURABLE_MARKS: std::sync::Mutex<Vec<(PathBuf, std::fs::File)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The layout files [`DURABLE_MARKS`] holds open at most; tests, side by side, never start
+/// over, which would change what the others sync.
+const DURABLE_MARKS_MAX: usize = if cfg!(test) { 1 << 10 } else { 16 };
+
+/// The layout files a test saw synced.
+#[cfg(test)]
+static SYNCED_MARKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Make the shard `path` goes in, first recording that the cache holds shards, as before
+/// anything goes into one, even one there already.
+fn make_chunk_shard(cache: &Path, path: &Path) -> std::io::Result<()> {
+    let Some(shard) = path.parent() else {
+        return Ok(());
+    };
+    mark_chunks_sharded(cache)?;
+    if shard.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(shard)
+}
+
+/// Record that the pulled-chunk cache `cache` holds shards, durably before any shard is
+/// used: a shard a power cut leaves is never unmarked. A layout file found, which another
+/// writer may have made and not synced yet, is synced too, once per process. Under one lock,
+/// so the writers of a process wait for the first to sync rather than each sync.
+fn mark_chunks_sharded(cache: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let id = |m: &std::fs::Metadata| (m.dev(), m.ino());
+    let root = chunk_layout_root(cache);
+    let mark = root.join(vk_registry::layout::LAYOUT_FILE);
+    let mut marks = DURABLE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let found = std::fs::symlink_metadata(&mark)
+        .ok()
+        .filter(|m| m.is_file());
+    let held = marks.iter().find(|(p, _)| *p == mark).map(|(_, f)| f);
+    if let (Some(found), Some(held)) = (&found, held)
+        && held.metadata().is_ok_and(|m| id(&m) == id(found))
+    {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&root)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&mark)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular file",
+            mark.display()
+        )));
+    }
+    f.sync_all()?;
+    std::fs::File::open(&root)?.sync_all()?;
+    #[cfg(test)]
+    SYNCED_MARKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(mark.clone());
+    marks.retain(|(p, _)| *p != mark);
+    if marks.len() >= DURABLE_MARKS_MAX {
+        marks.clear();
+    }
+    marks.push((mark, f));
+    Ok(())
+}
+
+/// Whether a regular file is at `path`; only a missing one is not. Anything else there, or
+/// an error looking, a file where a shard goes, is no miss: a lazy view would not read past
+/// it.
+fn chunk_at(path: &Path) -> Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => bail!("looking for chunk {}: not a file", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("looking for chunk {}", path.display())),
+    }
+}
+
+/// Call `f` on every file of the pulled-chunk cache `cache`, of any generation: in a shard
+/// of a codec directory, directly in one, or at the root. Streaming: a cache may hold
+/// millions. A directory other than a shard, a name not UTF-8, and the layout file are
+/// skipped; what cannot be listed is skipped as well, which leaves its chunks in place.
+pub fn for_each_chunk_file(cache: &Path, mut f: impl FnMut(&std::fs::DirEntry, &str)) {
+    let mut visit = |dir: &Path, shards: bool| {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Some(name) = e.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name == vk_registry::layout::LAYOUT_FILE {
+                continue;
+            }
+            let is_shard =
+                name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            match e.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if shards && is_shard {
+                        for e in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                            let Some(n) = e.file_name().to_str().map(str::to_string) else {
+                                continue;
+                            };
+                            if e.file_type().is_ok_and(|t| !t.is_dir()) {
+                                f(&e, &n);
+                            }
+                        }
+                    }
+                }
+                // One in place of a shard, or of the codecs' directory, which a view may read
+                // through, is no chunk.
+                Ok(t) if t.is_symlink() && (if shards { is_shard } else { name == "blobs" }) => {}
+                Ok(_) => f(&e, &name),
+                Err(_) => {}
+            }
+        }
+    };
+    visit(&chunk_codec_dir(cache, VK_RO_IMG_CODEC_ZSTD), true);
+    visit(&chunk_codec_dir(cache, VK_RO_IMG_CODEC_RAW), true);
+    visit(cache, false);
 }
 
 /// The codec of a chunk received unencoded, and of a legacy flat entry: a frame for a
@@ -2501,34 +2644,49 @@ fn is_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
-/// Return the stored codec without reading the chunk. Hard-link a legacy entry into the
-/// directory named by its media type. If linking fails, the caller fetches the chunk unless
-/// another pull already published the file there.
+/// Return the stored codec and the chunk's path without reading it: in its shard, else
+/// directly in the codec directory, where `vk` up to 0.141.x put it and a lazy view finds it
+/// as well. Hard-link a legacy entry into the shard named by its media type. If linking
+/// fails, the caller fetches the chunk unless another pull already published the file there.
 ///
 /// Hits need no timestamp refresh. Windows callers hold `wincache::hold_chunks` through view
 /// publication, excluding `wincache::sweep_chunks`. Linux pulls list live chunks in
 /// `chunks.list` before fetching them.
-fn find_cached_chunk(cache: &Path, hex: &str, layer: &OciDescriptor) -> Option<u8> {
+fn find_cached_chunk(
+    cache: &Path,
+    hex: &str,
+    layer: &OciDescriptor,
+) -> Result<Option<(u8, PathBuf)>> {
     for codec in [VK_RO_IMG_CODEC_ZSTD, VK_RO_IMG_CODEC_RAW] {
-        if is_file(&chunk_codec_dir(cache, codec).join(hex)) {
-            return Some(codec);
+        let sharded = chunk_path(cache, codec, hex);
+        if chunk_at(&sharded)? {
+            // A view reading a shard needs the cache marked, whoever made the shard.
+            mark_chunks_sharded(cache)
+                .with_context(|| format!("marking {} sharded", cache.display()))?;
+            return Ok(Some((codec, sharded)));
+        }
+        let unsharded = chunk_codec_dir(cache, codec).join(hex);
+        if chunk_at(&unsharded)? {
+            return Ok(Some((codec, unsharded)));
         }
     }
     let legacy = cache.join(hex);
     if !is_file(&legacy) {
-        return None;
+        return Ok(None);
     }
     let codec = received_codec(layer);
-    let dir = chunk_codec_dir(cache, codec);
-    std::fs::create_dir_all(&dir).ok()?;
-    match std::fs::hard_link(&legacy, dir.join(hex)) {
-        Ok(()) => Some(codec),
+    let path = chunk_path(cache, codec, hex);
+    if make_chunk_shard(cache, &path).is_err() {
+        return Ok(None);
+    }
+    Ok(match std::fs::hard_link(&legacy, &path) {
+        Ok(()) => Some((codec, path)),
         // Another pull published or linked it first.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            is_file(&dir.join(hex)).then_some(codec)
+            is_file(&path).then_some((codec, path))
         }
         Err(_) => None,
-    }
+    })
 }
 
 /// Request zstd and verify the descriptor digest. For raw-digest chunks, check the decoded
@@ -2575,15 +2733,36 @@ fn stored_codec(layer: &OciDescriptor, received: &chunks::Received) -> u8 {
 /// Each writer needs its own staging name (see `image::staging_chunk_name`). A failed
 /// rename costs only the cache entry because the caller already holds the bytes.
 fn publish_chunk(cache: &Path, hex: &str, codec: u8, wire: &[u8]) -> Result<()> {
-    let dir = chunk_codec_dir(cache, codec);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = dir.join(image::staging_chunk_name(hex));
-    if let Err(e) = std::fs::write(&tmp, wire) {
+    let path = chunk_path(cache, codec, hex);
+    make_chunk_shard(cache, &path)
+        .with_context(|| format!("creating the shard of {}", path.display()))?;
+    // A name of its own, never through what is there already: a name taken, by a writer of
+    // a pid since reused, is left to it, and another tried.
+    let (tmp, mut file) = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut tries = 0;
+        loop {
+            let tmp = path.with_file_name(image::staging_chunk_name(hex));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp)
+            {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 8 => {
+                    tries += 1;
+                }
+                Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
+            }
+        }
+    };
+    if let Err(e) = std::io::Write::write_all(&mut file, wire) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("writing {}", tmp.display()));
     }
     // No other writer reuses this name. `image::sweep_chunks` can reclaim it only after exit.
-    if std::fs::rename(&tmp, dir.join(hex)).is_err() {
+    if std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(())
@@ -2753,11 +2932,11 @@ async fn ensure_chunk(source: &ChunkSource, layer: &OciDescriptor, len: u64) -> 
         pool,
     } = source;
     let hex = image::digest_hex(&layer.digest)?;
-    if let Some(codec) = find_cached_chunk(cache, hex, layer) {
+    if let Some((codec, _)) = find_cached_chunk(cache, hex, layer)? {
         return Ok((codec, false));
     }
     let turn = Fetching::wait(cache.join(hex)).await;
-    if let Some(codec) = find_cached_chunk(cache, hex, layer) {
+    if let Some((codec, _)) = find_cached_chunk(cache, hex, layer)? {
         return Ok((codec, false));
     }
     let received = receive_chunk(client, image, layer, len, pool).await?;
@@ -2771,7 +2950,7 @@ async fn ensure_chunk(source: &ChunkSource, layer: &OciDescriptor, len: u64) -> 
     .await
     .context("a chunk-caching worker panicked")??;
     // publish_chunk tolerates a failed rename. A lazy view needs the cached file.
-    let stored = chunk_codec_dir(cache, codec).join(hex);
+    let stored = chunk_path(cache, codec, hex);
     if !is_file(&stored) {
         bail!(
             "chunk {} could not be cached at {}",
@@ -2788,11 +2967,10 @@ async fn read_cached(
     hex: &str,
     layer: &OciDescriptor,
 ) -> Result<Option<(u8, chunks::Lent)>> {
-    let Some(codec) = find_cached_chunk(&source.cache, hex, layer) else {
+    let Some((codec, path)) = find_cached_chunk(&source.cache, hex, layer)? else {
         return Ok(None);
     };
     let pool = Arc::clone(&source.pool);
-    let path = chunk_codec_dir(&source.cache, codec).join(hex);
     let read = tokio::task::spawn_blocking(move || chunks::read_file(&pool, &path).ok())
         .await
         .context("a chunk-reading worker panicked")?;
@@ -6651,7 +6829,7 @@ mod tests {
         assert_eq!((codec, zstd, decodes), (VK_RO_IMG_CODEC_ZSTD, true, 1));
         assert!(canonical == raw);
         assert_eq!(seen[0].accept_encoding.as_deref(), Some("zstd"));
-        let kept = std::fs::read(chunk_codec_dir(&cache, VK_RO_IMG_CODEC_ZSTD).join(hex));
+        let kept = std::fs::read(chunk_path(&cache, VK_RO_IMG_CODEC_ZSTD, hex));
         assert!(kept.unwrap() == frame);
         assert!(!chunk_codec_dir(&cache, VK_RO_IMG_CODEC_RAW).exists());
         std::fs::remove_dir_all(cache).unwrap();
@@ -6662,7 +6840,7 @@ mod tests {
         assert_eq!((codec, zstd, decodes), (VK_RO_IMG_CODEC_RAW, false, 0));
         assert!(canonical == raw);
         assert_eq!(seen[0].accept_encoding.as_deref(), Some("zstd"));
-        let kept = std::fs::read(chunk_codec_dir(&cache, VK_RO_IMG_CODEC_RAW).join(hex));
+        let kept = std::fs::read(chunk_path(&cache, VK_RO_IMG_CODEC_RAW, hex));
         assert!(kept.unwrap() == raw);
         std::fs::remove_dir_all(cache).unwrap();
 
@@ -6683,7 +6861,7 @@ mod tests {
             );
             assert!(canonical == frame);
             assert_eq!(seen[0].accept_encoding.as_deref(), Some("zstd"));
-            let kept = std::fs::read(chunk_codec_dir(&cache, VK_RO_IMG_CODEC_ZSTD).join(hex));
+            let kept = std::fs::read(chunk_path(&cache, VK_RO_IMG_CODEC_ZSTD, hex));
             assert!(kept.unwrap() == frame);
             std::fs::remove_dir_all(cache).unwrap();
         }
@@ -8421,28 +8599,176 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             let perms = std::fs::Permissions::from_mode;
             std::fs::set_permissions(&sha256, perms(0o555)).unwrap();
-            assert_eq!(find_cached_chunk(&cache, &raw_hex, &raw), None);
+            assert_eq!(find_cached_chunk(&cache, &raw_hex, &raw).unwrap(), None);
             std::fs::set_permissions(&sha256, perms(0o755)).unwrap();
         }
         assert_eq!(
-            find_cached_chunk(&cache, &raw_hex, &raw),
-            Some(VK_RO_IMG_CODEC_RAW)
+            find_cached_chunk(&cache, &raw_hex, &raw).unwrap(),
+            Some((
+                VK_RO_IMG_CODEC_RAW,
+                chunk_path(&cache, VK_RO_IMG_CODEC_RAW, &raw_hex)
+            ))
         );
         let frame = layer(CHUNK_MEDIA_TYPE, &frame_hex);
         assert_eq!(
-            find_cached_chunk(&cache, &frame_hex, &frame),
-            Some(VK_RO_IMG_CODEC_ZSTD)
+            find_cached_chunk(&cache, &frame_hex, &frame).unwrap(),
+            Some((
+                VK_RO_IMG_CODEC_ZSTD,
+                chunk_path(&cache, VK_RO_IMG_CODEC_ZSTD, &frame_hex)
+            ))
         );
         for (codec, hex) in [
             (VK_RO_IMG_CODEC_RAW, &raw_hex),
             (VK_RO_IMG_CODEC_ZSTD, &frame_hex),
         ] {
-            let linked = std::fs::metadata(chunk_codec_dir(&cache, codec).join(hex)).unwrap();
+            let linked = std::fs::metadata(chunk_path(&cache, codec, hex)).unwrap();
             assert_eq!(
                 linked.ino(),
                 std::fs::metadata(cache.join(hex)).unwrap().ino()
             );
         }
+        // Linking into a shard records that the cache holds shards.
+        assert!(vk_registry::layout::needs_sharded_reader(
+            &chunk_layout_root(&cache)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A chunk a `vk` up to 0.141.x left directly in its codec directory is found there, not
+    /// fetched again; one in its shard is found first.
+    #[test]
+    fn a_chunk_of_any_generation_is_found() {
+        let dir = retry_tmpdir("unsharded-chunk");
+        let cache = dir.join("chunks");
+        let layer = |hex: &str| OciDescriptor {
+            media_type: CHUNK_MEDIA_TYPE_RAW.to_string(),
+            digest: format!("sha256:{hex}"),
+            ..Default::default()
+        };
+        let hex = "ef".repeat(32);
+        let unsharded = chunk_codec_dir(&cache, VK_RO_IMG_CODEC_RAW).join(&hex);
+        std::fs::create_dir_all(unsharded.parent().unwrap()).unwrap();
+        std::fs::write(&unsharded, b"chunk").unwrap();
+        assert_eq!(
+            find_cached_chunk(&cache, &hex, &layer(&hex)).unwrap(),
+            Some((VK_RO_IMG_CODEC_RAW, unsharded.clone()))
+        );
+        assert!(
+            !chunk_layout_root(&cache)
+                .join(vk_registry::layout::LAYOUT_FILE)
+                .exists()
+        );
+        publish_chunk(&cache, &hex, VK_RO_IMG_CODEC_RAW, b"chunk").unwrap();
+        let sharded = chunk_path(&cache, VK_RO_IMG_CODEC_RAW, &hex);
+        assert!(sharded.ends_with(format!("blobs/sha256/ef/{hex}")));
+        assert_eq!(
+            find_cached_chunk(&cache, &hex, &layer(&hex)).unwrap(),
+            Some((VK_RO_IMG_CODEC_RAW, sharded.clone()))
+        );
+        assert!(vk_registry::layout::needs_sharded_reader(
+            &chunk_layout_root(&cache)
+        ));
+        // A hit in a shard of a cache whose layout file is gone records it again.
+        let mark = chunk_layout_root(&cache).join(vk_registry::layout::LAYOUT_FILE);
+        std::fs::remove_file(&mark).unwrap();
+        assert_eq!(
+            find_cached_chunk(&cache, &hex, &layer(&hex)).unwrap(),
+            Some((VK_RO_IMG_CODEC_RAW, sharded))
+        );
+        assert!(mark.is_file());
+        // A file where the shard goes is no miss, which a lazy view would not read past.
+        let other = "e0".repeat(32);
+        let unsharded = chunk_codec_dir(&cache, VK_RO_IMG_CODEC_RAW).join(&other);
+        std::fs::write(&unsharded, b"chunk").unwrap();
+        let zstd = chunk_codec_dir(&cache, VK_RO_IMG_CODEC_ZSTD);
+        std::fs::create_dir_all(&zstd).unwrap();
+        std::fs::write(zstd.join("e0"), b"").unwrap();
+        let err = find_cached_chunk(&cache, &other, &layer(&other)).unwrap_err();
+        assert!(format!("{err:#}").contains("looking for chunk"), "{err:#}");
+        // As is a directory where the chunk goes.
+        std::fs::remove_file(zstd.join("e0")).unwrap();
+        std::fs::create_dir_all(chunk_path(&cache, VK_RO_IMG_CODEC_RAW, &other)).unwrap();
+        let err = find_cached_chunk(&cache, &other, &layer(&other)).unwrap_err();
+        assert!(format!("{err:#}").contains("not a file"), "{err:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A layout file another writer made and stopped before syncing is synced before a chunk
+    /// goes into a shard, once per process for one file.
+    #[test]
+    fn a_layout_file_found_unsynced_is_synced_before_a_shard_is_used() {
+        let dir = retry_tmpdir("unsynced-mark");
+        let cache = dir.join("chunks");
+        let mark = chunk_layout_root(&cache).join(vk_registry::layout::LAYOUT_FILE);
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(&mark, b"").unwrap();
+        let synced = || {
+            let marks = SYNCED_MARKS.lock().unwrap();
+            marks.iter().filter(|m| **m == mark).count()
+        };
+        let hex = "d4".repeat(32);
+        publish_chunk(&cache, &hex, VK_RO_IMG_CODEC_RAW, b"chunk").unwrap();
+        assert_eq!(synced(), 1);
+        publish_chunk(&cache, &"d5".repeat(32), VK_RO_IMG_CODEC_RAW, b"chunk").unwrap();
+        assert_eq!(synced(), 1, "synced once");
+        // Made again, by a writer cut short before its sync: synced again, on a hit too.
+        let fresh = mark.with_extension("new");
+        std::fs::write(&fresh, b"").unwrap();
+        std::fs::rename(&fresh, &mark).unwrap();
+        let layer = OciDescriptor {
+            media_type: CHUNK_MEDIA_TYPE_RAW.to_string(),
+            digest: format!("sha256:{hex}"),
+            ..Default::default()
+        };
+        assert!(find_cached_chunk(&cache, &hex, &layer).unwrap().is_some());
+        assert_eq!(synced(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every generation of the cache is listed, and nothing else: a chunk in a shard, one
+    /// directly in a codec directory, one at the root, a staging file; not the layout file,
+    /// nor a directory other than a shard.
+    #[test]
+    fn every_chunk_file_is_listed_once() {
+        let dir = retry_tmpdir("chunk-listing");
+        let cache = dir.join("chunks");
+        let (a, b, c) = ("a1".repeat(32), "b2".repeat(32), "c3".repeat(32));
+        publish_chunk(&cache, &a, VK_RO_IMG_CODEC_ZSTD, b"a").unwrap();
+        let raw = chunk_codec_dir(&cache, VK_RO_IMG_CODEC_RAW);
+        std::fs::create_dir_all(raw.join("not-a-shard")).unwrap();
+        std::fs::write(raw.join("not-a-shard").join(&c), b"c").unwrap();
+        std::fs::write(raw.join(&b), b"b").unwrap();
+        std::fs::write(cache.join(&c), b"c").unwrap();
+        let staged = image::staging_chunk_name(&a);
+        std::fs::write(
+            chunk_path(&cache, VK_RO_IMG_CODEC_ZSTD, &a).with_file_name(&staged),
+            b"",
+        )
+        .unwrap();
+        // A shard there already gets the cache marked all the same.
+        std::fs::remove_file(chunk_layout_root(&cache).join(vk_registry::layout::LAYOUT_FILE))
+            .unwrap();
+        publish_chunk(&cache, &a, VK_RO_IMG_CODEC_ZSTD, b"a").unwrap();
+        assert!(vk_registry::layout::needs_sharded_reader(
+            &chunk_layout_root(&cache)
+        ));
+        let mut seen = Vec::new();
+        for_each_chunk_file(&cache, |e, name| {
+            assert_eq!(e.file_name().to_str(), Some(name));
+            seen.push(e.path().strip_prefix(&cache).unwrap().to_path_buf());
+        });
+        seen.sort();
+        let mut want: Vec<PathBuf> = [
+            format!("blobs/zstd/a1/{a}"),
+            format!("blobs/zstd/a1/{staged}"),
+            format!("blobs/sha256/{b}"),
+            c.clone(),
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        want.sort();
+        assert_eq!(seen, want);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8585,11 +8911,11 @@ mod tests {
                 assert_eq!(eager, (frames, eager_reads), "eager, first: {lazy_first}");
                 let cache = state.join("chunks");
                 for (h, (codec, blob)) in hexes.iter().zip(&stored) {
-                    let kept = std::fs::read(chunk_codec_dir(&cache, *codec).join(h)).unwrap();
+                    let kept = std::fs::read(chunk_path(&cache, *codec, h)).unwrap();
                     assert!(kept == *blob, "kept as the registry stores it");
                     assert!(!cache.join(h).exists());
                     if *codec == VK_RO_IMG_CODEC_ZSTD {
-                        let raw = chunk_codec_dir(&cache, VK_RO_IMG_CODEC_RAW).join(h);
+                        let raw = chunk_path(&cache, VK_RO_IMG_CODEC_RAW, h);
                         assert!(!raw.exists(), "a frame is never kept decoded");
                     }
                 }
@@ -8633,7 +8959,7 @@ mod tests {
             );
             for h in &hexes {
                 let old = std::fs::metadata(cache.join(h)).unwrap();
-                let new = std::fs::metadata(chunk_codec_dir(&cache, codec).join(h)).unwrap();
+                let new = std::fs::metadata(chunk_path(&cache, codec, h)).unwrap();
                 assert_eq!((old.dev(), old.ino()), (new.dev(), new.ino()), "linked");
             }
             let out = state.join("img/older.raw");

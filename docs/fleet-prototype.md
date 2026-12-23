@@ -630,8 +630,11 @@ one older than 0.85.0, the first release that takes part in a trial; versions ar
 `MAJOR.MINOR.PATCH`, and an older one that is not of that form is refused. Whatever its
 configuration, a node refuses a release older than 0.142.0, which would find none of a
 sharded store's blobs, when its builtin `vk` cache, a `[registry]` or `[build]
-cache_registry` path, or the shared cache store is sharded; stores a command line names
-are not known to it.
+cache_registry` path, the shared cache store, or a cache of the chunks its jobs or Windows
+builds pulled is sharded, or is behind a link that leads nowhere, as to a disk not mounted;
+stores a command line names are not known to it. It checks again
+just before the switch, against its config as it reads then, and the previous binary,
+restarted during a trial, rolls back such a release rather than run or install it.
 
 ## Release signing
 

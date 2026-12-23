@@ -81,6 +81,10 @@ pub struct Config {
     /// found). Set by [`Config::load`], not a config key.
     #[serde(skip)]
     pub source: Option<PathBuf>,
+    /// Whether `source` was named, by `--config` or `$VIRTKIT_CONFIG`, rather than found
+    /// ([`Config::reload`]). Not a config key.
+    #[serde(skip)]
+    pub source_named: bool,
     /// The layers used by [`Config::load`]. Not a config key.
     #[serde(skip)]
     pub layers: Layers,
@@ -1428,11 +1432,20 @@ pub fn user_path() -> Option<PathBuf> {
 /// adds under the file, as [`Config::load`]'s does. The loaded file is recorded in
 /// `Config::source`. Split from `load` so tests can drive it without mutating the process
 /// environment.
+/// Where [`Config::load`] looks for a file none names: the user's, then the system's.
+fn fallbacks() -> Vec<PathBuf> {
+    user_path()
+        .into_iter()
+        .chain([PathBuf::from(DEFAULT_PATH)])
+        .collect()
+}
+
 pub fn load_resolved(
     explicit: Option<PathBuf>,
     fallbacks: &[PathBuf],
     layer: impl FnOnce(&mut Config),
 ) -> Result<Config> {
+    let named = explicit.is_some();
     let path = match explicit {
         Some(p) => Some(p),
         None => fallbacks.iter().find(|p| p.is_file()).cloned(),
@@ -1456,6 +1469,7 @@ pub fn load_resolved(
         }
     }
     cfg.source = path;
+    cfg.source_named = named;
     Ok(cfg)
 }
 
@@ -1591,11 +1605,24 @@ impl Config {
         let explicit = flag
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("VIRTKIT_CONFIG").map(PathBuf::from));
-        let fallbacks: Vec<PathBuf> = user_path()
-            .into_iter()
-            .chain([PathBuf::from(DEFAULT_PATH)])
-            .collect();
-        load_resolved(explicit, &fallbacks, layer)
+        load_resolved(explicit, &fallbacks(), layer)
+    }
+
+    /// The config as [`Config::load`] would load it now, for a binary started with the same
+    /// flag and environment as the one that loaded `self`: from the file named then, or from
+    /// the first found now.
+    pub fn reload(&self, layer: impl FnOnce(&mut Config)) -> Result<Config> {
+        self.reload_among(&fallbacks(), layer)
+    }
+
+    /// [`Config::reload`], looking among `fallbacks` for a file not named.
+    fn reload_among(
+        &self,
+        fallbacks: &[PathBuf],
+        layer: impl FnOnce(&mut Config),
+    ) -> Result<Config> {
+        let named = self.source.clone().filter(|_| self.source_named);
+        load_resolved(named, fallbacks, layer)
     }
 
     /// Whether a job may ask for `vk-agent build` (`[executor] guest_build`): unset, unless
@@ -1826,6 +1853,24 @@ mod tests {
         let cfg = load_file(Some(explicit.clone()), std::slice::from_ref(&fallback)).unwrap();
         assert_eq!(cfg.executor.vm.cpus, 7);
         assert_eq!(cfg.source.as_deref(), Some(explicit.as_path()));
+    }
+
+    /// Loaded again, a config read from a file found looks for one again, the user's before
+    /// the system's; one read from a file named reads that file again.
+    #[test]
+    fn a_reload_looks_for_the_file_as_the_load_did() {
+        let dir = Dir::new("reload");
+        let (user, system) = (dir.0.join("user.toml"), dir.file("system.toml", ""));
+        let fallbacks = [user.clone(), system.clone()];
+        let found = load_file(None, &fallbacks).unwrap();
+        assert_eq!(found.source.as_deref(), Some(system.as_path()));
+        dir.file("user.toml", "[executor.vm]\ncpus = 7\n");
+        let again = found.reload_among(&fallbacks, |_| {}).unwrap();
+        assert_eq!(again.source.as_deref(), Some(user.as_path()));
+        assert_eq!(again.executor.vm.cpus, 7);
+        let named = load_file(Some(system.clone()), &fallbacks).unwrap();
+        let again = named.reload_among(&fallbacks, |_| {}).unwrap();
+        assert_eq!(again.source.as_deref(), Some(system.as_path()));
     }
 
     /// A vCPU overcommit ratio must be positive.

@@ -84,8 +84,14 @@ pub enum Start {
 /// before anything else: count the start and hand over to the release, or — past
 /// [`MAX_ATTEMPTS`] or the deadline, or when the release on disk is no longer what was
 /// downloaded — end the trial and run on as the node's binary. A trial confirmed and stopped
-/// while it was being installed is finished here.
-pub fn on_start(dir: &Path, now: u64) -> Result<Start> {
+/// while it was being installed is finished here. Either way the release must still read the
+/// node's stores as `stores` judges of its version and sha256 ([`check_stores`]): a job may
+/// have sharded one since.
+pub fn on_start(
+    dir: &Path,
+    now: u64,
+    stores: impl Fn(&str, &str) -> Result<(), String>,
+) -> Result<Start> {
     let mut p = Persisted::load(dir)?;
     let Some(job) = p.job.clone() else {
         return Ok(Start::Run);
@@ -108,6 +114,9 @@ pub fn on_start(dir: &Path, now: u64) -> Result<Start> {
         prune(dir, std::slice::from_ref(&trial.previous));
         Ok(Start::Run)
     };
+    if let Err(why) = stores(&release.version, &release.sha256) {
+        return roll_back(&mut p, &why);
+    }
     if trial.confirmed {
         sweep_staging(&trial.exe);
         match install(&trial.next, &release.sha256, &trial) {
@@ -301,18 +310,96 @@ pub fn check_stores(
     candidate: &str,
     sha256: &str,
 ) -> Result<(), String> {
+    let mut stores = configured.to_vec();
+    if !host_stores_seen() {
+        return check_stores_at(&stores, candidate, sha256);
+    }
     // No builtin cache to be found is none to read.
-    let mut stores: Vec<_> = vk_registry::located_default_root().into_iter().collect();
-    stores.extend_from_slice(configured);
+    stores.extend(vk_registry::located_default_root());
+    // The Windows caches, the host's and each local scope's, as they are now; located without
+    // moving the cache, as only a run does.
+    if let Ok(root) = vk_registry::cachehome::locate("windows", &[]) {
+        match windows_chunk_caches(&root.into_path()) {
+            Ok(caches) => stores.extend(caches),
+            // A cache that cannot be listed may hold shards.
+            Err(e) => {
+                return vk_peer::trial::check_floor(
+                    "vk",
+                    candidate,
+                    sha256,
+                    vk_registry::layout::SHARDED_SINCE,
+                    &format!("{e:#}"),
+                );
+            }
+        }
+    }
     check_stores_at(&stores, candidate, sha256)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether [`check_stores`] leaves out the caches it finds on the host, on this thread: a
+    /// test controls only the stores it names.
+    static HOST_STORES_UNSEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`check_stores`] looks at the caches it finds on the host.
+fn host_stores_seen() -> bool {
+    #[cfg(test)]
+    return !HOST_STORES_UNSEEN.get();
+    #[cfg(not(test))]
+    true
+}
+
+/// The layout roots ([`vk_image::registry::chunk_layout_root`]) of the pulled-chunk caches of
+/// the Windows cache at `root` and of each local scope's under it. A missing scopes directory
+/// has none; one that cannot be listed, or a link that leads nowhere, is an error.
+fn windows_chunk_caches(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let dir = root.join(crate::winbuild::SCOPES);
+    let mut roots = vec![root.to_path_buf()];
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => {
+            for e in entries {
+                let e = e.with_context(|| format!("listing {}", dir.display()))?;
+                let t = e
+                    .file_type()
+                    .with_context(|| format!("looking at {}", e.path().display()))?;
+                // A scope linked elsewhere is used through its link.
+                if t.is_dir() || t.is_symlink() {
+                    roots.push(e.path());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !leads_nowhere(&dir) => {}
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    }
+    Ok(roots
+        .into_iter()
+        .map(|r| vk_image::registry::chunk_layout_root(&r.join("registry/chunks")))
+        .collect())
+}
+
 /// The local stores `cfg` has this node's `vk` use beside its builtin cache: a `[registry]`
-/// or `[build] cache_registry` that is a path, and the shared cache's store.
+/// or `[build] cache_registry` that is a path, the shared cache's store, and the cache of
+/// the chunks jobs pull, which lazy images read.
 pub fn configured_stores(cfg: &Config) -> Vec<std::path::PathBuf> {
     let mut stores = configured_paths(cfg);
     stores.extend(vk_image::sharedcache::store_root().ok());
+    stores.push(vk_image::registry::chunk_layout_root(
+        &cfg.state_dir().join("registry/chunks"),
+    ));
     stores
+}
+
+/// [`configured_stores`] of `cfg` and of the config as it is now, looked for as `cfg` was: the
+/// release reads it afresh, and it may name another store since.
+fn stores_now(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
+    let current = cfg
+        .reload(super::layer::lay)
+        .context("reading the config again")?;
+    let mut stores = configured_stores(cfg);
+    stores.extend(configured_stores(&current));
+    Ok(stores)
 }
 
 /// The stores `cfg` names by path.
@@ -326,6 +413,15 @@ fn configured_paths(cfg: &Config) -> Vec<std::path::PathBuf> {
     registry.into_iter().chain(cache).collect()
 }
 
+/// Whether `path`, or a directory above it, is a link to nothing: on a disk not mounted for
+/// now, it may be, where a missing one holds nothing.
+fn leads_nowhere(path: &Path) -> bool {
+    path.ancestors().any(|at| {
+        at.is_symlink()
+            && matches!(at.metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// [`check_stores`] over the stores at `roots`.
 fn check_stores_at(
     roots: &[std::path::PathBuf],
@@ -334,7 +430,7 @@ fn check_stores_at(
 ) -> Result<(), String> {
     match roots
         .iter()
-        .find(|r| vk_registry::layout::needs_sharded_reader(r))
+        .find(|r| vk_registry::layout::needs_sharded_reader(r) || leads_nowhere(r))
     {
         Some(root) => vk_peer::trial::check_floor(
             "vk",
@@ -514,6 +610,8 @@ async fn prepare(core: &Core, cfg: &Config, node: &Node, job: &Job) -> Result<()
         deadline,
         confirmed: false,
     };
+    // Again last: a job may have made the first shard of a store meanwhile.
+    check_stores(&stores_now(cfg)?, &release.version, &release.sha256).map_err(|e| anyhow!(e))?;
     say!(
         "switching to vk {} on trial, for at most {}s",
         release.version,
@@ -1040,12 +1138,43 @@ mod tests {
         left
     }
 
+    /// Any release reads the stores.
+    fn any(_: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A store sharded since the trial began takes the node back from a release that cannot
+    /// read it, on trial or confirmed.
+    #[test]
+    fn a_store_sharded_during_a_trial_takes_the_node_back() {
+        for confirmed in [false, true] {
+            let dir = scratch(&format!("sharded-{confirmed}"));
+            let trial = on_trial(&dir, 1, u64::MAX, confirmed);
+            let store = dir.join("store");
+            drop(vk_registry::Store::new(store.clone()).unwrap());
+            let stores = [store];
+            let check = |v: &str, sha256: &str| check_stores_at(&stores, v, sha256);
+            assert!(matches!(on_start(&dir, 10, check).unwrap(), Start::Run));
+            let (o, state, phase) = outcome(&dir);
+            assert!(
+                matches!(&o, Outcome::Failed { message } if message.contains("predates")),
+                "{o:?}"
+            );
+            assert_eq!(
+                (state, phase),
+                (NodeState::Ready, Some(UpdatePhase::RolledBack))
+            );
+            assert_eq!(std::fs::read(&trial.exe).unwrap(), b"old");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn the_previous_binary_hands_over_counting_attempts_then_takes_the_node_back() {
         let dir = scratch("attempts");
         let trial = on_trial(&dir, 1, u64::MAX, false);
         for attempt in 2..=MAX_ATTEMPTS {
-            let Start::Exec(binary, alarm_at) = on_start(&dir, 10).unwrap() else {
+            let Start::Exec(binary, alarm_at) = on_start(&dir, 10, any).unwrap() else {
                 panic!("expected a hand-over");
             };
             assert_eq!(binary.path(), trial.next);
@@ -1055,7 +1184,7 @@ mod tests {
             assert_eq!(p.job.unwrap().trial.unwrap().attempts, attempt);
         }
         // One start too many: the node is back on the previous binary, the update failed.
-        assert!(matches!(on_start(&dir, 10).unwrap(), Start::Run));
+        assert!(matches!(on_start(&dir, 10, any).unwrap(), Start::Run));
         let (o, state, phase) = outcome(&dir);
         assert!(
             matches!(&o, Outcome::Failed { message } if message.starts_with("rolled back")),
@@ -1073,7 +1202,7 @@ mod tests {
         assert_eq!(std::fs::read(&trial.exe).unwrap(), b"old");
         // The rejected release goes; the binary running stays.
         assert_eq!(releases_left(&dir), [sha(b"old")]);
-        assert!(matches!(on_start(&dir, 10).unwrap(), Start::Run));
+        assert!(matches!(on_start(&dir, 10, any).unwrap(), Start::Run));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1081,7 +1210,7 @@ mod tests {
     fn a_trial_past_its_deadline_or_with_its_release_altered_is_rolled_back_at_start() {
         let dir = scratch("deadline");
         on_trial(&dir, 1, 100, false);
-        assert!(matches!(on_start(&dir, 100).unwrap(), Start::Run));
+        assert!(matches!(on_start(&dir, 100, any).unwrap(), Start::Run));
         let (o, _, phase) = outcome(&dir);
         assert!(
             matches!(&o, Outcome::Failed { message } if message.contains("deadline")),
@@ -1091,7 +1220,7 @@ mod tests {
 
         let trial = on_trial(&dir, 1, u64::MAX, false);
         std::fs::write(&trial.next, b"tampered").unwrap();
-        assert!(matches!(on_start(&dir, 10).unwrap(), Start::Run));
+        assert!(matches!(on_start(&dir, 10, any).unwrap(), Start::Run));
         let (o, _, _) = outcome(&dir);
         assert!(
             matches!(&o, Outcome::Failed { message } if message.contains("no longer hashes")),
@@ -1117,7 +1246,7 @@ mod tests {
         ] {
             std::fs::write(bin.join(foreign), b"theirs").unwrap();
         }
-        let Start::Exec(binary, None) = on_start(&dir, 10).unwrap() else {
+        let Start::Exec(binary, None) = on_start(&dir, 10, any).unwrap() else {
             panic!("expected the installed binary to run, with no alarm");
         };
         assert_eq!(binary.path(), trial.exe);
@@ -1146,7 +1275,7 @@ mod tests {
         // release in place and ends the update done.
         let trial = on_trial(&dir, 1, u64::MAX, true);
         install(&trial.next, &sha(b"new"), &trial).unwrap();
-        let Start::Exec(binary, None) = on_start(&dir, 10).unwrap() else {
+        let Start::Exec(binary, None) = on_start(&dir, 10, any).unwrap() else {
             panic!("expected the installed binary to run, with no alarm");
         };
         assert_eq!(binary.path(), trial.exe);
@@ -1159,7 +1288,7 @@ mod tests {
         let other = dir.join("bin").join("other");
         std::fs::write(&other, b"someone else's vk").unwrap();
         std::fs::rename(&other, &trial.exe).unwrap();
-        let Start::Exec(binary, _) = on_start(&dir, 10).unwrap() else {
+        let Start::Exec(binary, _) = on_start(&dir, 10, any).unwrap() else {
             panic!("expected the binary now installed to run");
         };
         assert_eq!(binary.path(), trial.exe);
@@ -1255,7 +1384,56 @@ mod tests {
             none.display()
         ))
         .unwrap();
-        assert_eq!(configured_paths(&cfg), [new, none]);
+        assert_eq!(configured_paths(&cfg), [new.clone(), none]);
+
+        // A store the config file names since it was read is checked too.
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        let read = Config::load(Some(&file), |_| {}).unwrap();
+        assert!(!stores_now(&read).unwrap().contains(&new));
+        std::fs::write(
+            &file,
+            format!("[registry]\nrepo = \"file://{}\"\n", new.display()),
+        )
+        .unwrap();
+        assert!(stores_now(&read).unwrap().contains(&new));
+
+        // A pulled-chunk cache holding shards, of a scope's Windows cache here.
+        let win = dir.join("win");
+        let cache = crate::winbuild::scope_root(&win, "ab12").join("registry/chunks");
+        let marker = vk_image::registry::chunk_layout_root(&cache);
+        let caches = windows_chunk_caches(&win).unwrap();
+        assert!(!caches.contains(&marker));
+        std::fs::create_dir_all(&marker).unwrap();
+        let caches = windows_chunk_caches(&win).unwrap();
+        assert!(caches.contains(&marker), "{caches:?}");
+        check_stores_at(&caches, "0.141.0", &sha).unwrap();
+        std::fs::write(marker.join(vk_registry::layout::LAYOUT_FILE), b"").unwrap();
+        assert!(check_stores_at(&caches, "0.141.0", &sha).is_err());
+        // So may what a link leads to once its disk is mounted: a tier, a scope.
+        let scopes = win.join(crate::winbuild::SCOPES);
+        let tier = cache.parent().unwrap();
+        let scope = tier.parent().unwrap();
+        std::fs::remove_dir_all(tier).unwrap();
+        check_stores_at(&windows_chunk_caches(&win).unwrap(), "0.141.0", &sha).unwrap();
+        for link in [tier, scope] {
+            std::fs::remove_dir_all(link).ok();
+            std::os::unix::fs::symlink(dir.join("unmounted"), link).unwrap();
+            let caches = windows_chunk_caches(&win).unwrap();
+            assert!(
+                check_stores_at(&caches, "0.141.0", &sha).is_err(),
+                "{link:?}"
+            );
+        }
+        std::fs::remove_dir_all(&scopes).unwrap();
+        std::os::unix::fs::symlink(dir.join("unmounted"), &scopes).unwrap();
+        assert!(windows_chunk_caches(&win).is_err());
+        std::fs::remove_file(&scopes).unwrap();
+        std::fs::create_dir(&scopes).unwrap();
+        // Scopes that cannot be listed may hold one.
+        std::fs::remove_dir_all(&scopes).unwrap();
+        std::fs::write(&scopes, b"").unwrap();
+        assert!(windows_chunk_caches(&win).is_err());
     }
 
     static EXECUTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -1795,6 +1973,54 @@ mod tests {
         assert!(format!("{err:#}").contains("unsigned"), "{err:#}");
         assert!(!PathBuf::from(format!("{}.ran", held.display())).exists());
         assert!(executed(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A config changed after the update was accepted to name a sharded store keeps a release
+    /// that cannot read it from running.
+    #[tokio::test]
+    async fn a_store_configured_since_acceptance_keeps_the_release_from_running() {
+        HOST_STORES_UNSEEN.set(true);
+        let dir = scratch("config-again");
+        let (core, _) = signing_node(&dir);
+        core.set_allow_downgrade(true);
+        let version = "0.141.0";
+        let new = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo vk-driver {version}; exit 0; }}\necho ran > \"$0.ran\"\n"
+        );
+        let new = new.as_bytes();
+        std::fs::write(dir.join("new"), new).unwrap();
+        let held = releases_dir(&dir.join("node")).join(sha(new));
+        vk_fs::write_executable(&held, new, 0o700).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        let cfg = Config::load(Some(&file), |_| {}).unwrap();
+        let ack = core
+            .command(update_to("u", &dir, version, None), 1)
+            .unwrap();
+        assert_eq!(ack.outcome, Outcome::Accepted);
+        let job = core.persisted().job.unwrap();
+
+        let store = dir.join("store");
+        drop(vk_registry::Store::new(store.clone()).unwrap());
+        std::fs::write(
+            &file,
+            format!("[registry]\nrepo = \"file://{}\"\n", store.display()),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = dir.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let node = node_of(&session, listener.local_addr().unwrap());
+        let err = prepare(&core, &cfg, &node, &job).await.unwrap_err();
+        let why = format!("{err:#}");
+        assert!(
+            why.contains(&format!("the sharded store at {}", store.display())),
+            "{why}"
+        );
+        assert!(!PathBuf::from(format!("{}.ran", held.display())).exists());
+        assert!(executed(&dir).is_empty());
+        HOST_STORES_UNSEEN.set(false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

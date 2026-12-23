@@ -1459,8 +1459,8 @@ fn live_chunks(
     Ok(live)
 }
 
-/// List files in the `<registry_root>/chunks/` directories returned by
-/// [`crate::registry::chunk_cache_dirs`] that no bundle accepted by `counts` references,
+/// List the files of the `<registry_root>/chunks/` cache, of any generation
+/// ([`crate::registry::for_each_chunk_file`]), that no bundle accepted by `counts` references,
 /// with the space each holds. These are what [`drop_unreferenced_chunks`] would remove
 /// if the other bundles were gone. An error if what is referenced is not known ([`live_chunks`]).
 fn dead_chunks(
@@ -1478,17 +1478,8 @@ fn dead_chunks(
     // A legacy entry and its codec link share an inode. Charge its blocks to the last
     // dead link only if the sweep accounts for every link.
     let mut links = std::collections::HashMap::<(u64, u64), u64>::new();
-    let entries = crate::registry::chunk_cache_dirs(&cache)
-        .into_iter()
-        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten());
-    for e in entries {
-        if e.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
+    crate::registry::for_each_chunk_file(&cache, |e, name| {
         let p = e.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
         // A chunk being staged into the store right now (a pull writes `<hex>.<pid>-<seq>.tmp`
         // beside its entry, then renames) is left alone; one whose writer is gone is
         // reclaimed, since nothing will ever rename it into place. An in-flight *bundle* is
@@ -1500,7 +1491,7 @@ fn dead_chunks(
             !live.contains(name)
         };
         if !is_dead {
-            continue;
+            return;
         }
         let held = e.metadata().ok().map_or(0, |m| {
             let seen = links.entry((m.dev(), m.ino())).or_default();
@@ -1512,7 +1503,7 @@ fn dead_chunks(
             }
         });
         dead.push((p, held));
-    }
+    });
     Ok(dead)
 }
 
@@ -2900,18 +2891,23 @@ mod tests {
         let bundle = root.join("img").join("deadbeef");
         std::fs::create_dir_all(&bundle).unwrap();
         std::fs::write(bundle.join("runner.ext4"), b"x").unwrap();
-        std::fs::write(bundle.join("chunks.list"), "aaa\nbbb\nccc\n").unwrap();
+        std::fs::write(bundle.join("chunks.list"), "aaa\nbbb\nccc\na1live\n").unwrap();
         let chunks = root.join("chunks");
         let [zstd, raw, _] = crate::registry::chunk_cache_dirs(&chunks);
-        for dir in [&zstd, &raw] {
+        // Chunks in shards beside those of the generations before.
+        let (zshard, rshard) = (zstd.join("a1"), raw.join("b2"));
+        for dir in [&zstd, &raw, &zshard, &rshard] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
+        // No process has this pid, past the largest pid_max: a writer gone for good.
+        let dead = i32::MAX;
         let live_tmp = staging_chunk_name("ddd");
         let dead_tmp = format!("eee.{dead}-0.tmp");
+        let dead_shard_tmp = format!("a1dead.{dead}-1.tmp");
         for (dir, name) in [
+            (&zshard, "a1live"),
+            (&rshard, "b2dead"),
+            (&zshard, dead_shard_tmp.as_str()),
             (&zstd, "aaa"),
             (&raw, "bbb"),
             (&chunks, "ccc"),
@@ -2928,13 +2924,13 @@ mod tests {
 
         let (dry, dry_bytes) = collect_chunks(&root, true, &[]);
         let (real, real_bytes) = collect_chunks(&root, false, &[]);
-        // fff, ggg, both links of hhh, and the dead pull's staging.
-        assert_eq!((dry, real), (5, 5));
+        // fff, ggg, both links of hhh, b2dead, and the dead pulls' staging.
+        assert_eq!((dry, real), (7, 7));
         assert_eq!(dry_bytes, real_bytes);
         let each = std::fs::metadata(zstd.join("aaa")).unwrap().blocks() * 512;
         assert_eq!(
             real_bytes,
-            4 * each,
+            6 * each,
             "a linked chunk's space is counted once"
         );
         for kept in [
@@ -2943,6 +2939,7 @@ mod tests {
             chunks.join("ccc"),
             raw.join("ccc"),
             zstd.join(&live_tmp),
+            zshard.join("a1live"),
         ] {
             assert!(kept.exists(), "{}", kept.display());
         }
@@ -2952,6 +2949,8 @@ mod tests {
             chunks.join("hhh"),
             zstd.join("hhh"),
             raw.join(&dead_tmp),
+            rshard.join("b2dead"),
+            zshard.join(&dead_shard_tmp),
         ] {
             assert!(!gone.exists(), "{}", gone.display());
         }
