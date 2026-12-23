@@ -27,9 +27,9 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use fuser::{
-    BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEntry, ReplyOpen, ReplyWrite, SessionACL, TimeOrNow, WriteFlags,
+    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
+    ReplyWrite, SessionACL, SetAttr, WriteFlags,
 };
 use log::warn;
 use vk_core::fleetctl::{Client, Reply, Request};
@@ -257,23 +257,12 @@ impl Filesystem for CtlFs {
 
     /// `> ctl` from a shell opens with O_TRUNC, which arrives as a size-0
     /// setattr; there is nothing to truncate, so acknowledge it.
-    #[allow(clippy::too_many_arguments)]
     fn setattr(
         &self,
         _req: &fuser::Request,
         ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        _size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        _changes: SetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {

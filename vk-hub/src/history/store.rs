@@ -164,12 +164,9 @@ impl Store {
     /// Open the history file at `path`, creating it if absent.
     pub(crate) fn open(path: &Path) -> Result<Store> {
         let file = crate::store::open_file(path, "usage history")?;
-        let db = redb::backends::FileBackend::new(file)
-            .and_then(|backend| {
-                Database::builder()
-                    .set_cache_size(CACHE_BYTES)
-                    .create_with_backend(backend)
-            })
+        let db = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .create_with_backend(redb::backends::FileBackend::new(file))
             .with_context(|| {
                 format!(
                     "opening the usage history at {}: only one vk-hub may hold it",

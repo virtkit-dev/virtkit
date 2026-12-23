@@ -116,6 +116,11 @@ All notable changes to virtkit will be documented in this file.
 - **Low guest memory no longer causes `/sbin/init` or a shell to run instead of the
   service.** A guest with too little memory to unpack its boot archive could lose the
   boot config containing the service's command, environment and user.
+- **The guest agent's SSH server fixes denial-of-service vulnerabilities.** Unauthenticated
+  clients could exhaust its CPU with repeated key exchanges or costly finite-field
+  Diffie-Hellman groups. The server no longer offers groups 15 to 18, so only
+  clients restricted to them lose access. A limit of 1024 simultaneous channels per
+  connection prevents unbounded memory growth from opening channels.
 
 ## [0.141.2] - 2026-12-23
 

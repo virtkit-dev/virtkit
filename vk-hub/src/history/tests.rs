@@ -639,23 +639,23 @@ struct Counted {
 }
 
 impl redb::StorageBackend for Counted {
-    fn len(&self) -> std::io::Result<u64> {
+    fn len(&self) -> Result<u64, redb::BackendError> {
         self.file.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
         self.file.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> std::io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
         self.file.set_len(len)
     }
 
-    fn sync_data(&self) -> std::io::Result<()> {
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
         self.file.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
         self.written
             .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.file.write(offset, data)
@@ -759,7 +759,7 @@ fn replay_200_nodes() {
         .unwrap();
     let written = Arc::new(AtomicU64::new(0));
     let store = Store::with_backend(Counted {
-        file: redb::backends::FileBackend::new(file).unwrap(),
+        file: redb::backends::FileBackend::new(file),
         written: written.clone(),
     });
     let ids: Vec<String> = (0..NODES).map(|n| format!("{n:032x}")).collect();

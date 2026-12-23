@@ -605,7 +605,7 @@ impl Db {
             let specs = txn.open_table(JOB_SPECS)?;
             let dicts = txn.open_table(SPEC_DICTS)?;
             let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-            let mut range = specs.range::<&str>((from, Bound::Unbounded))?;
+            let mut range = specs.range((from, Bound::Unbounded))?;
             let mut read = 0usize;
             loop {
                 if read >= max_scan || packed.len() >= max_specs {

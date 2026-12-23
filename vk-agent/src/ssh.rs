@@ -76,12 +76,11 @@ pub async fn run_ssh_server(
     let host_key =
         russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
             .map_err(|e| anyhow!("generating host key: {e}"))?;
-    let config = Arc::new(Config {
-        inactivity_timeout: None, // a dev editor session may idle for hours
-        auth_rejection_time: Duration::from_secs(1),
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    let mut config = Config::default();
+    config.inactivity_timeout = None; // a dev editor session may idle for hours
+    config.auth_rejection_time = Duration::from_secs(1);
+    config.keys = vec![host_key];
+    let config = Arc::new(config);
 
     let listener = raw_listen(socket)
         .await

@@ -1042,8 +1042,8 @@ impl Db {
     /// ([`open_file`]).
     pub fn open(path: &Path) -> Result<Self> {
         let file = open_file(path, "hub database")?;
-        let db = redb::backends::FileBackend::new(file)
-            .and_then(|backend| Database::builder().create_with_backend(backend))
+        let db = Database::builder()
+            .create_with_backend(redb::backends::FileBackend::new(file))
             .with_context(|| {
                 format!(
                     "opening the hub database at {}: only one vk-hub may hold it",
@@ -3443,7 +3443,8 @@ fn nodes_in(txn: &redb::ReadTransaction) -> Result<Vec<(String, NodeRow)>> {
 /// Node `id`'s workloads in `txn`, with their memory readings; `None` until a report listed
 /// them.
 fn workloads_in(txn: &redb::ReadTransaction, id: &str) -> Result<Option<Workloads>> {
-    let Some(listed) = txn.open_table(WORKLOADS)?.get(id)? else {
+    let workloads = txn.open_table(WORKLOADS)?;
+    let Some(listed) = workloads.get(id)? else {
         return Ok(None);
     };
     // One that does not decode is left out rather than failing the whole listing, as

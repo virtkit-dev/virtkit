@@ -696,7 +696,7 @@ impl Db {
         let table = txn.open_table(GITLAB_PROJECTS)?;
         let range = match gitlab {
             Some(g) => table.range((g, 0)..=(g, u64::MAX))?,
-            None => table.range::<(&str, u64)>(..)?,
+            None => table.range(..)?,
         };
         let mut out = Vec::new();
         for entry in range {
