@@ -3,7 +3,7 @@ use crate::framing::{DeSink, SerStream, wrap_stream};
 use crate::unixpath;
 use anyhow::{Context, anyhow, bail};
 use listenfd::ListenFd;
-use log::{debug, info};
+use log::{debug, info, warn};
 use std::net::Ipv4Addr;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -90,17 +90,17 @@ impl Listener {
                 let (stream, _addr) = listener.accept().await?;
                 Ok(wrap_stream(stream))
             }
-            Listener::Vsock(listener) => {
-                // vsock has no file permissions: log who connects (host = cid 2;
-                // in-guest peers would need the vsock_loopback module)
+            Listener::Vsock(listener) => loop {
+                // vsock has no file permissions. With vsock_loopback, any guest user can
+                // connect, so check the host CID before serving the connection.
                 let (stream, addr) = listener.accept().await?;
-                debug!(
-                    "vsock connection from cid {} port {}",
-                    addr.cid(),
-                    addr.port()
-                );
-                Ok(wrap_stream(stream))
-            }
+                if addr.cid() != VMADDR_CID_HOST {
+                    warn!("vsock connection from cid {} refused", addr.cid());
+                    continue;
+                }
+                debug!("vsock connection from the host's port {}", addr.port());
+                return Ok(wrap_stream(stream));
+            },
         }
     }
 }

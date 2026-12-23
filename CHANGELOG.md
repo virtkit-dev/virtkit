@@ -103,6 +103,8 @@ All notable changes to virtkit will be documented in this file.
   kernels such as Debian 12's in bundles with `"firmware": "bios"`.
 - **Windows builds fail if the host kills the VM during shutdown.** For example, if the host
   runs out of memory, vk leaves the potentially incomplete step out of the cache.
+- **The guest agent takes commands over vsock only from the host.** Guests using their own
+  kernel could load `vsock_loopback`, letting local users run commands as root through the agent.
 
 ## [0.141.2] - 2026-12-23
 
