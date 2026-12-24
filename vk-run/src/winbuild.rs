@@ -131,7 +131,7 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
             let drivers = from
                 .extra_flags
                 .iter()
-                .filter(|(k, _)| k == "drivers" || k == "serial-rng-drivers")
+                .filter(|(k, _)| DRIVER_FLAGS.contains(&k.as_str()))
                 .map(|(_, v)| v.as_str());
             paths.extend(std::iter::once(iso).chain(drivers).filter_map(medium_path));
         } else if let Some(iso) = from.image.strip_prefix(crate::iso::SCHEME) {
@@ -164,8 +164,82 @@ pub fn check_confined(text: &str, context: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Return the local path of a pinned medium, or `None` for a URL.
+/// The media a stage's `from` installs from: its ISO and its drivers.
+fn media_specs(from: &mut parser::From) -> impl Iterator<Item = Medium<'_>> {
+    let scheme = [crate::winiso::SCHEME, crate::iso::SCHEME]
+        .into_iter()
+        .find(|s| from.image.starts_with(s));
+    let drivers = (from.extra_flags.iter_mut())
+        .filter(move |(k, _)| {
+            scheme == Some(crate::winiso::SCHEME) && DRIVER_FLAGS.contains(&k.as_str())
+        })
+        .map(|(_, v)| ("", v));
+    scheme
+        .map(|scheme| (scheme, &mut from.image))
+        .into_iter()
+        .chain(drivers)
+}
+
+/// A scheme and the word holding it, then the medium.
+type Medium<'a> = (&'static str, &'a mut String);
+
+/// The flags of a `winiso:` stage naming driver ISOs.
+const DRIVER_FLAGS: [&str; 2] = ["drivers", "serial-rng-drivers"];
+
+/// List pipeline media for `target` in Dockerfile `text`, stripping `pipeline/`.
+/// Files used only in unrelated stages may be absent.
+pub fn pipeline_files(text: &str, target: Option<&str>) -> Result<Vec<String>> {
+    let mut stages = stages(parser::parse(text)?)?;
+    let target = target_index(&stages, target)?;
+    let mut paths = Vec::new();
+    for stage in built_for(&stages, target) {
+        let media = media_specs(&mut stages[stage].from);
+        paths.extend(media.filter_map(|(scheme, word)| {
+            crate::winiso::pipeline_path(&word[scheme.len()..]).map(str::to_string)
+        }));
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// The stage `target` and those it builds on.
+fn built_for(stages: &[Stage], target: usize) -> Vec<usize> {
+    let parent = |stage: &usize| named_stage(stages, *stage, &stages[*stage].from.image);
+    std::iter::successors(Some(target), parent).collect()
+}
+
+/// Pin what the stage `target` installs from the job's pipeline to the digests in `pins`.
+fn pin_pipeline_files(
+    stages: &mut [Stage],
+    target: usize,
+    pins: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<()> {
+    for stage in built_for(stages, target) {
+        let stage = &mut stages[stage];
+        let what = format!("FROM {}", stage.from.image);
+        for (scheme, word) in media_specs(&mut stage.from) {
+            let mut spec = word[scheme.len()..].to_string();
+            crate::winiso::pin_pipeline(&mut spec, pins).with_context(|| what.clone())?;
+            *word = format!("{scheme}{spec}");
+        }
+    }
+    Ok(())
+}
+
+/// The files of a CI job's pipeline a build may install from.
+#[derive(Clone)]
+pub struct PipelineMedia {
+    pub space: crate::space::Space,
+    /// The sha256 of each file the build installs from ([`pipeline_files`]).
+    pub pins: std::collections::BTreeMap<String, String>,
+}
+
+/// Return the local path of a pinned medium, or `None` for a URL or a pipeline's file.
 fn medium_path(spec: &str) -> Option<&str> {
+    if crate::winiso::pipeline_path(spec).is_some() {
+        return None;
+    }
     let path = spec.rsplit_once("@sha256:").map_or(spec, |(path, _)| path);
     (!parser::is_url(path)).then_some(path)
 }
@@ -194,6 +268,8 @@ pub struct Options {
     /// The only media digests a medium outside the build context may have, for a placed job
     /// ([`crate::winiso::MediaSource::approved`]); `None` for any.
     pub approved_media: Option<Vec<String>>,
+    /// The files of the job's pipeline the Dockerfile installs from; `None` outside a CI job.
+    pub pipeline: Option<PipelineMedia>,
     /// The local scope whose Windows cache holds this build's layers, bases and installs
     /// ([`scope_root`]); `None` for the unscoped cache. Media stay in the unscoped cache.
     pub scope: Option<String>,
@@ -620,9 +696,12 @@ pub const SCOPES: &str = "scopes";
 fn build_with(opts: &Options) -> Result<crate::wincache::HeldEntries> {
     let text = std::fs::read_to_string(&opts.dockerfile)
         .with_context(|| format!("reading {}", opts.dockerfile.display()))?;
-    let stages =
+    let mut stages =
         stages(parser::parse(&text)?).with_context(|| format!("{}", opts.dockerfile.display()))?;
     let target = target_index(&stages, opts.target.as_deref())
+        .with_context(|| format!("{}", opts.dockerfile.display()))?;
+    let pins = opts.pipeline.as_ref().map(|p| &p.pins);
+    pin_pipeline_files(&mut stages, target, pins)
         .with_context(|| format!("{}", opts.dockerfile.display()))?;
     let shared = crate::run::windows_cache()?;
     let cache = match &opts.scope {
@@ -636,6 +715,7 @@ fn build_with(opts: &Options) -> Result<crate::wincache::HeldEntries> {
         registry: opts.media_registry.as_ref().map_err(String::as_str),
         approved: opts.approved_media.as_deref(),
         downloads: &downloads,
+        space: opts.pipeline.as_ref().map(|p| &p.space),
     };
     let started = Instant::now();
     let refs = Refs::with_dirs(opts.chunk_dirs.clone());
@@ -2180,6 +2260,7 @@ mod tests {
             registry: None,
             media_registry: Err(crate::winiso::NO_REGISTRY.to_string()),
             approved_media: None,
+            pipeline: None,
             scope: None,
             chunk_dirs: ChunkDirs::default(),
             pull_layers: true,
@@ -3089,6 +3170,7 @@ mod tests {
             registry: None,
             media_registry: Err(crate::winiso::NO_REGISTRY.to_string()),
             approved_media: None,
+            pipeline: None,
             scope: None,
             chunk_dirs: ChunkDirs::default(),
             pull_layers: true,
@@ -3104,6 +3186,7 @@ mod tests {
                 dir: &media_dir,
                 registry: Err(crate::winiso::NO_REGISTRY),
                 approved: None,
+                space: None,
                 downloads: &downloads,
             },
             built: HashMap::new(),
@@ -3155,6 +3238,7 @@ mod tests {
                 registry: None,
                 media_registry: Err(crate::winiso::NO_REGISTRY.to_string()),
                 approved_media: None,
+                pipeline: None,
                 scope: None,
                 chunk_dirs,
                 pull_layers: true,
@@ -3529,5 +3613,65 @@ mod tests {
         };
         assert_ne!(key("one"), key("two"));
         assert_eq!(key("one"), key("one"));
+    }
+
+    /// A medium of the job's pipeline is pinned to what the job read there, and only that way.
+    #[test]
+    fn a_stage_installs_from_the_pipeline_s_files() {
+        let pin = "ab".repeat(32);
+        let text = format!(
+            "FROM iso:pipeline/iso/b.iso --kernel=/k --initrd=/i AS linux\n\
+             FROM winiso:pipeline/ws.iso --drivers=pipeline/iso/v.iso AS dc\n\
+             FROM iso:pipeline/kept.iso@sha256:{pin} --kernel=/k --initrd=/i AS local\n\
+             FROM linux\nRUN true\n"
+        );
+        let files = |target| pipeline_files(&text, target).unwrap();
+        // What another stage names may not be there, and is not looked for.
+        assert_eq!(files(None), ["iso/b.iso"], "through the stage it builds on");
+        assert_eq!(files(Some("dc")), ["iso/v.iso", "ws.iso"]);
+        assert!(files(Some("local")).is_empty());
+        // Not the build context's to hold.
+        check_confined(&text, Path::new("/")).unwrap();
+
+        let of = |text: &str| stages(parser::parse(text).unwrap()).unwrap();
+        let pins = (["iso/b.iso", "iso/v.iso", "ws.iso"].iter())
+            .enumerate()
+            .map(|(i, path)| (path.to_string(), format!("{i}").repeat(64)))
+            .collect();
+        let mut pinned = of(&text);
+        pin_pipeline_files(&mut pinned, 3, Some(&pins)).unwrap();
+        assert!(pinned[1].from.image.ends_with("pipeline/ws.iso"), "not its");
+        for stage in [1, 2] {
+            pin_pipeline_files(&mut pinned, stage, Some(&pins)).unwrap();
+        }
+        let install = |i: usize| match pinned[i].install(Path::new("/ctx")).unwrap() {
+            Some(Install::Linux(source)) => vec![source.iso],
+            Some(Install::Windows(source)) => vec![source.iso, source.drivers],
+            None => panic!("stage {i} installs nothing"),
+        };
+        let named = |p: &crate::winiso::Pinned| (p.pipeline.clone(), p.sha256.clone());
+        assert_eq!(
+            named(&install(0)[0]),
+            (Some("iso/b.iso".into()), "0".repeat(64))
+        );
+        let windows = install(1);
+        assert_eq!(named(&windows[0]), (Some("ws.iso".into()), "2".repeat(64)));
+        assert_eq!(
+            named(&windows[1]),
+            (Some("iso/v.iso".into()), "1".repeat(64))
+        );
+        // One the Dockerfile pins is the context's, whatever its directory is called.
+        assert_eq!(named(&install(2)[0]), (None, pin.clone()));
+
+        let refused = |text: &str| {
+            format!(
+                "{:#}",
+                pin_pipeline_files(&mut of(text), 0, None).unwrap_err()
+            )
+        };
+        let outside = refused(&text);
+        assert!(outside.contains("a CI job's pipeline"), "{outside}");
+        let forged = refused(&format!("FROM iso:pipeline://iso/b.iso@sha256:{pin}\n"));
+        assert!(forged.contains("write pipeline/<path>"), "{forged}");
     }
 }

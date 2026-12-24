@@ -138,6 +138,44 @@ const SETTLE_ATTEMPTS: u32 = 6;
 /// The directory of the digest stamps ([`Pinned::verify`]) in the cache of media.
 const VERIFIED: &str = "verified";
 
+/// What a Dockerfile names a file of its job's pipeline by: `iso:pipeline/<path>`, unpinned.
+const PIPELINE_REF: &str = crate::pipeline::PIPELINE_REF;
+
+/// Internal replacement for [`PIPELINE_REF`] after [`pin_pipeline`]. Reject it in
+/// Dockerfiles so only the job can supply the digest it read.
+const PIPELINE_SCHEME: &str = "pipeline://";
+
+/// The path of the pipeline's file `spec` names, `None` for any other medium.
+pub fn pipeline_path(spec: &str) -> Option<&str> {
+    spec.strip_prefix(PIPELINE_REF)
+        .filter(|path| !path.contains("@sha256:"))
+}
+
+/// Pin `spec`, when it names a file of the job's pipeline, to the digest `pins` has for it.
+/// Outside a CI job there are none.
+pub(crate) fn pin_pipeline(
+    spec: &mut String,
+    pins: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<()> {
+    if spec.starts_with(PIPELINE_SCHEME) {
+        bail!("{spec}: write {PIPELINE_REF}<path>");
+    }
+    let Some(path) = pipeline_path(spec) else {
+        return Ok(());
+    };
+    let Some(pins) = pins else {
+        bail!(
+            "{spec} is a file of a CI job's pipeline: only a service that job builds installs from \
+             it. Pin a file of the build context as {spec}@sha256:<hex digest>"
+        );
+    };
+    let sha256 = pins
+        .get(path)
+        .with_context(|| format!("{spec}: its digest was not read"))?;
+    *spec = format!("{PIPELINE_SCHEME}{path}@sha256:{sha256}");
+    Ok(())
+}
+
 /// A file named with the digest it must have: `<path or URL>@sha256:<hex>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pinned {
@@ -145,6 +183,8 @@ pub struct Pinned {
     pub path: PathBuf,
     /// HTTP(S) fallback when neither the media cache nor the registry has the file.
     pub url: Option<String>,
+    /// The file's path among those of the job's pipeline, for one given as `pipeline/<path>`.
+    pub pipeline: Option<String>,
     pub sha256: String,
 }
 
@@ -158,6 +198,17 @@ impl Pinned {
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("{spec}: the sha256 digest must be 64 hex digits");
         }
+        if let Some(path) = path.strip_prefix(PIPELINE_SCHEME) {
+            let name = Path::new(path)
+                .file_name()
+                .with_context(|| format!("{spec}: it names no file"))?;
+            return Ok(Pinned {
+                path: name.into(),
+                url: None,
+                pipeline: Some(path.to_string()),
+                sha256,
+            });
+        }
         let url = parser::is_url(path).then(|| path.to_string());
         let path = match &url {
             Some(url) => match add::url_file_name(url).as_str() {
@@ -167,19 +218,25 @@ impl Pinned {
             None if path.contains("://") => bail!("{spec}: only http and https are fetched"),
             None => context.join(path),
         };
-        Ok(Pinned { path, url, sha256 })
+        Ok(Pinned {
+            path,
+            url,
+            pipeline: None,
+            sha256,
+        })
     }
 
     /// Whether the Dockerfile names an existing local file.
     pub(crate) fn is_here(&self) -> bool {
-        self.url.is_none() && self.path.exists()
+        self.url.is_none() && self.pipeline.is_none() && self.path.exists()
     }
 
     /// The file as the Dockerfile names it.
     fn shown(&self) -> String {
-        match &self.url {
-            Some(url) => url.clone(),
-            None => self.path.display().to_string(),
+        match (&self.pipeline, &self.url) {
+            (Some(path), _) => format!("{PIPELINE_REF}{path}"),
+            (None, Some(url)) => url.clone(),
+            (None, None) => self.path.display().to_string(),
         }
     }
 
@@ -275,6 +332,7 @@ impl Pinned {
         let dir = cache.join("iso").join(&self.sha256);
         let local = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join(name),
             sha256: self.sha256.clone(),
         };
@@ -288,6 +346,7 @@ impl Pinned {
         if let Some(path) = crate::wincache::any_file(&dir)? {
             let other = Pinned {
                 url: None,
+                pipeline: None,
                 path,
                 sha256: self.sha256.clone(),
             };
@@ -301,6 +360,14 @@ impl Pinned {
                 other.remember(cache, &meta)?;
                 return Ok(local);
             }
+        }
+        if let Some(path) = &self.pipeline {
+            let space = from.space.context("no pipeline to fetch it from")?;
+            std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+            eprintln!("virtkit: fetching {}", self.shown());
+            let file = space.fetch(path, &self.sha256, &local.path)?;
+            local.remember(cache, &file.metadata()?)?;
+            return Ok(local);
         }
         let rg = match (from.registry, &self.url) {
             (Ok(rg), _) => Some(rg),
@@ -346,8 +413,10 @@ impl Pinned {
 
     /// Refuse the medium when `approved` is given and lacks its digest: the registry's file
     /// store holds whatever anyone put there, and a placed job's Dockerfile names the digest.
+    /// Pipeline files belong to the job like its build context. The registry supplies
+    /// their digests.
     fn check_approved(&self, approved: Option<&[String]>) -> Result<()> {
-        if approved.is_some_and(|a| !a.contains(&self.sha256)) {
+        if self.pipeline.is_none() && approved.is_some_and(|a| !a.contains(&self.sha256)) {
             bail!(
                 "{}: not in the build context, and its digest {} is not one this node takes \
                  for a job: list it in [executor] windows_media",
@@ -1048,6 +1117,8 @@ pub struct MediaSource<'a> {
     pub approved: Option<&'a [String]>,
     /// The network policy of the media's URLs.
     pub downloads: &'a add::Fetch,
+    /// The files of the job's pipeline, for a medium that is one of them.
+    pub space: Option<&'a crate::space::Space>,
 }
 
 /// Why a build outside a placed job has no registry to fetch media from.
@@ -1056,10 +1127,11 @@ pub const NO_REGISTRY: &str = "no build cache registry to fetch it from";
 /// Mark the media `source` pins as in use in `rg`, so the registry's retention keeps them for
 /// as long as builds use what was installed from them. Best effort: only the asking matters,
 /// not the answer, and an unreachable registry costs each build the client's timeout per
-/// medium, not the build. With `approved`, only those digests are asked for.
+/// medium, not the build. With `approved`, only those digests are asked for. A pipeline's file
+/// is kept by its pipeline.
 fn keep_media(rg: &crate::config::Registry, source: &dyn Installer, approved: Option<&[String]>) {
     for pinned in source.pins() {
-        if approved.is_none_or(|a| a.contains(&pinned.sha256)) {
+        if pinned.pipeline.is_none() && approved.is_none_or(|a| a.contains(&pinned.sha256)) {
             crate::files::exists(rg, &pinned.sha256);
         }
     }
@@ -1957,6 +2029,7 @@ mod tests {
             registry,
             approved,
             downloads: &OFFLINE,
+            space: None,
         }
     }
 
@@ -2910,6 +2983,7 @@ mod tests {
         let cache = dir.join("cache");
         let missing = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/ws2025.iso"),
             sha256: sha256.clone(),
         };
@@ -2947,6 +3021,7 @@ mod tests {
         // Nor for the same bytes pinned under another name.
         let renamed = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/renamed.iso"),
             sha256: sha256.clone(),
         }
@@ -2962,6 +3037,7 @@ mod tests {
         // Other bytes than those of its digest are not taken for them, whatever their directory.
         let wrong = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/wrong.iso"),
             sha256: "ef".repeat(32),
         };
@@ -2978,6 +3054,7 @@ mod tests {
         assert_eq!(
             Pinned {
                 url: None,
+                pipeline: None,
                 path: src.clone(),
                 sha256: sha256.clone()
             }
@@ -2989,6 +3066,7 @@ mod tests {
 
         let absent = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/other.iso"),
             sha256: "ab".repeat(32),
         };
@@ -3022,6 +3100,7 @@ mod tests {
         assert_eq!(
             Pinned {
                 url: None,
+                pipeline: None,
                 path: src.clone(),
                 sha256: sha256.clone()
             }
@@ -3088,6 +3167,7 @@ mod tests {
         let approved = [sha256.clone()];
         let missing = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/ws2025.iso"),
             sha256: sha256.clone(),
         };
@@ -3141,6 +3221,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file of the job's pipeline needs no approval, nor is it looked for in the build
+    /// context or the registry's files.
+    #[test]
+    fn a_pipeline_s_medium_is_the_job_s_own() {
+        let dir = crate::testtmp::root().join("winiso-pipeline");
+        let pinned = Pinned::parse(
+            &format!("{PIPELINE_SCHEME}iso/a.iso@sha256:{DIGEST}"),
+            &dir.join("ctx"),
+        )
+        .unwrap();
+        assert_eq!(pinned.shown(), "pipeline/iso/a.iso");
+        let from = || media_from(&dir, Err(NO_REGISTRY), Some(&[]));
+        let err = pinned.local_or_fetched(from()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no pipeline to fetch it from"),
+            "{err:#}"
+        );
+        let kept = dir.join("iso").join(DIGEST);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("a.iso"), b"").unwrap();
+        let local = pinned.local_or_fetched(from()).unwrap();
+        assert_eq!((local.path, local.pipeline), (kept.join("a.iso"), None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A medium outside the build context is taken only with an approved digest, whether it
     /// would be fetched or is in the media cache already; one in the context only when its
     /// bytes have the pinned digest.
@@ -3153,11 +3258,13 @@ mod tests {
         let source = Source {
             iso: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("context/ws.iso"),
                 sha256: iso.clone(),
             },
             drivers: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("context/virtio.iso"),
                 sha256: drivers.clone(),
             },
@@ -3222,11 +3329,13 @@ mod tests {
         let source = Source {
             iso: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("absent.iso"),
                 sha256: "11".repeat(32),
             },
             drivers: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("absent-drivers.iso"),
                 sha256: "22".repeat(32),
             },
@@ -3309,11 +3418,13 @@ mod tests {
         let source = Source {
             iso: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("absent.iso"),
                 sha256: "11".repeat(32),
             },
             drivers: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("absent-drivers.iso"),
                 sha256: "22".repeat(32),
             },
@@ -3356,6 +3467,7 @@ mod tests {
         let tmp = crate::testtmp::Scratch::dir("winiso-broken-install");
         let absent = |n: &str| Pinned {
             url: None,
+            pipeline: None,
             path: tmp.join(n),
             sha256: "11".repeat(32),
         };
@@ -3430,11 +3542,13 @@ mod tests {
         let source = Source {
             iso: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("context/ws.iso"),
                 sha256: iso,
             },
             drivers: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("context/virtio.iso"),
                 sha256: drivers,
             },

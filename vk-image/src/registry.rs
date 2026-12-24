@@ -4049,14 +4049,8 @@ async fn detect_transparent_zstd(rg: &Registry, image: &OciReference) -> bool {
     .unwrap_or(false)
 }
 
-/// Receive `token` for the job authenticated by `rg`. Return the received image names
-/// or the registry's reason for refusing the share. Repeated receipt is safe.
-pub fn receive_share(rg: &Registry, token: &str) -> Result<Vec<String>> {
-    use vk_registry::artifacts::shares::{HEADER, RECEIVE_PATH};
-    #[derive(serde::Deserialize)]
-    struct Received {
-        images: Vec<String>,
-    }
+/// Why the registry refused a request, from the body of its answer.
+pub(crate) async fn refusal(resp: reqwest::Response) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Refusal {
         errors: Vec<Reason>,
@@ -4064,6 +4058,18 @@ pub fn receive_share(rg: &Registry, token: &str) -> Result<Vec<String>> {
     #[derive(serde::Deserialize)]
     struct Reason {
         message: String,
+    }
+    let body = resp.json::<Refusal>().await.ok()?;
+    body.errors.into_iter().next().map(|r| r.message)
+}
+
+/// Receive `token` for the job authenticated by `rg`. Return the received image names
+/// or the registry's reason for refusing the share. Repeated receipt is safe.
+pub fn receive_share(rg: &Registry, token: &str) -> Result<Vec<String>> {
+    use vk_registry::artifacts::shares::{HEADER, RECEIVE_PATH};
+    #[derive(serde::Deserialize)]
+    struct Received {
+        images: Vec<String>,
     }
     let mut value = reqwest::header::HeaderValue::from_str(token).context("not a share's token")?;
     value.set_sensitive(true);
@@ -4080,10 +4086,7 @@ pub fn receive_share(rg: &Registry, token: &str) -> Result<Vec<String>> {
         if status.is_success() {
             return Ok(resp.json::<Received>().await?.images);
         }
-        let why = (resp.json::<Refusal>().await.ok())
-            .and_then(|r| r.errors.into_iter().next())
-            .map(|r| r.message);
-        match why {
+        match refusal(resp).await {
             Some(why) => bail!("the registry refused the share ({status}): {why}"),
             None => bail!("the registry refused the share: {status}"),
         }

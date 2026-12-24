@@ -322,6 +322,28 @@ services:
 - Only compose services boot a capture, not a job's own image nor GitLab's `services:`.
 - The node offers it with `vk-agent build`: `[executor] guest_build` above.
 
+### Services installed from the pipeline's files
+
+To install a compose service from an ISO built by an earlier job, use the same path
+in the Dockerfile as in `vk-agent cp`. Omit the digest.
+
+```sh
+vk-agent cp product.iso pipeline/iso/
+```
+
+```dockerfile
+FROM iso:pipeline/iso/product.iso --kernel=/install.amd/vmlinuz --initrd=/install.amd/initrd.gz
+```
+
+- `FROM winiso:`, `--drivers=` and `--serial-rng-drivers=` also accept pipeline paths,
+  including files [shared by another pipeline](#pipeline-files).
+- During job preparation the node uses the job token to read each digest from the registry.
+  All services in the job use that digest. The job fails if the downloaded file has changed.
+  The install cache key includes the digest, so identical installs can reuse the result.
+- Pipeline media need no `[executor] windows_media` approval. The node downloads the file
+  only when needed for installation and caches it like other media.
+- Adding `@sha256:<digest>` makes `pipeline/…` a path in the build context.
+
 ### Build caches of placed jobs
 
 A node announces `job_build_cache` unless its guests' registry proxy lends its own credential.

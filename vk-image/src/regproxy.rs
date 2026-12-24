@@ -295,6 +295,17 @@ impl ProxyCfg {
         Ok(self)
     }
 
+    /// What reaches the job's pipeline files: a client, the registry's base URL and the token to
+    /// send. `None` when `/artifacts/` is not forwarded.
+    pub fn artifacts(self) -> Option<(reqwest::Client, String, String)> {
+        let to = match self.artifact_registry {
+            Some(to) => *to,
+            None if self.artifacts => self,
+            None => return None,
+        };
+        Some((to.client, to.upstream, to.creds.token?))
+    }
+
     /// Build to lend `creds` within `areas` only ([`Scope::Areas`]): `upstream` is the
     /// registry's base URL, `creds` both what to inject and what TLS to trust. An area
     /// [`usable_areas`] rejects is an error, as is a prefix the registry serves no

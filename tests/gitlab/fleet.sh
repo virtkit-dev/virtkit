@@ -167,7 +167,8 @@ node_up() {
     # Job VMs need the per-job switch: the in-guest clone, artifact transfers and services.
     printf '[net]\nmode = "switch"\n\n'
     printf '[executor]\natop = false\n'
-    # pipeline_capture's jobs are compose files of the repository, with a 4G service.
+    # pipeline_capture's and pipeline_iso's jobs are compose files of the repository, with a 4G
+    # service.
     [ -z "${E2E_CAPTURE_DIR:-}" ] ||
       printf 'host_checkout = true\nwindows_media = ["%s"]\n' \
         "$(grep -oE '@sha256:[0-9a-f]{64}' "$E2E_CAPTURE_DIR/Dockerfile" | head -1 | cut -d: -f2)"

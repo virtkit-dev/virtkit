@@ -23,9 +23,9 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
 - **Binaries.** The node runs `--vk` (default `$VK`, else `dist/vk`); `vk-hub`, `vk-registry`
   and `vk-gitlab` default to the ones beside it, and `--vk-hub`, `--vk-registry` and
   `--vk-gitlab` override each. Without a `vk-registry` the `cache`, `registry`,
-  `pipeline_build`, `build_cache`, `pipeline_artifacts`, `child_pipeline_artifacts` and
-  `share` scenarios are skipped. With `E2E_TOKENS=0`, only `cache` runs
-  among these. GitLab boots with the `vk` on `PATH`, else `--vk` (`--vk-boot`).
+  `pipeline_build`, `pipeline_capture`, `pipeline_iso`, `build_cache`, `pipeline_artifacts`,
+  `child_pipeline_artifacts` and `share` scenarios are skipped. With `E2E_TOKENS=0`, only `cache`
+  runs among these. GitLab boots with the `vk` on `PATH`, else `--vk` (`--vk-boot`).
 - **Scenarios.** `basic`, `scripts` (before/after_script), `variables` (masked, file),
   `exit_codes` (`allow_failure: exit_codes`), `artifacts` (upload, exclude, dependency
   download), `cache` (miss then hit across two pipelines), `registry` (a job's token through
@@ -38,6 +38,9 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   system with `FROM iso:`: `vk-agent snapshot` of that service in one job, which goes on without
   it, and the captured disk booted as `pipeline/box` by a later job; a second capture, a
   container service and the capture from another pipeline refused),
+  `pipeline_iso` (requires `E2E_CAPTURE_DIR` with an ISO URL. A job changes the ISO so no
+  node has approved its digest, then uploads it. A later job builds the service with
+  `FROM iso:pipeline/iso/box.iso`. The build fails in a pipeline without the file),
   `build_cache` (the hub's `ci-build` replaced by one isolating a branch; a `vk-agent build`
   image built once for two pipelines of another branch and apart for the isolated one, each
   scope's layers in the registry, each job's token reading and locking its own scope's and

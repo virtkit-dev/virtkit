@@ -1362,6 +1362,40 @@ fn pinned(
     Ok(found)
 }
 
+/// Pin the first digest seen for each pipeline file `build` installs from. All services
+/// in the job use that digest even if another job replaces the file.
+fn pipeline_media(
+    ctx: &JobCtx,
+    build: &WindowsBuild,
+) -> Result<Option<crate::winbuild::PipelineMedia>> {
+    let text = std::fs::read_to_string(&build.dockerfile)
+        .with_context(|| format!("reading {}", build.dockerfile.display()))?;
+    let paths = crate::winbuild::pipeline_files(&text, build.target.as_deref())
+        .with_context(|| format!("{}", build.dockerfile.display()))?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let space = crate::space::Space::of(&ctx.cfg, ctx.job_registry.as_ref(), ctx.share.as_deref())?;
+    let record = ctx.job_dir.join("pipeline-media");
+    let mut pins: std::collections::BTreeMap<String, String> = match std::fs::read(&record) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("reading {}", record.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", record.display())),
+    };
+    let known = pins.len();
+    for path in paths {
+        if let std::collections::btree_map::Entry::Vacant(pin) = pins.entry(path) {
+            let sha256 = space.sha256(pin.key())?;
+            pin.insert(sha256);
+        }
+    }
+    if pins.len() != known {
+        vk_fs::write_atomic(&record, &serde_json::to_vec(&pins)?, 0o600)?;
+    }
+    Ok(Some(crate::winbuild::PipelineMedia { space, pins }))
+}
+
 /// Resolve the `image` of the service `unit` as the job's own is
 /// ([`crate::pipeline::resolve_ref`]), a pipeline image as [`pinned`].
 fn resolve_service_image(
@@ -1539,6 +1573,8 @@ fn build_windows_unit(
         registry,
         media_registry,
         approved_media: approved.then(|| cfg.executor.windows_media.clone()),
+        pipeline: pipeline_media(ctx, build)
+            .with_context(|| format!("service {}: its install media", unit.name))?,
         scope: job_cache.local.key().map(str::to_string),
         chunk_dirs: dirs.clone(),
         pull_layers: true,

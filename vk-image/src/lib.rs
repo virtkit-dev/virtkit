@@ -15,6 +15,7 @@ pub mod registry;
 pub mod regproxy;
 pub mod sharedcache;
 pub mod source;
+pub mod space;
 
 // Reachable as `crate::config` and so on, as in vk-driver.
 use vk_accounting::{admit, usage};
