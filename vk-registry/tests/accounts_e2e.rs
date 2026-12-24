@@ -2119,6 +2119,16 @@ async fn settings_tags_delete_is_admin_only_and_drops_the_pointer() {
     .await;
     assert_eq!(r.status(), 303);
 
+    // Not even an admin deletes a tag that records a share.
+    let r = post(
+        &admin_session,
+        format!("repo=held/ci-pipeline/gl/42/7&tag=received&csrf={admin_csrf}"),
+    )
+    .await;
+    assert_eq!(r.status(), 403);
+    let page = r.text().await.unwrap();
+    assert!(page.contains("only the registry can write"), "{page}");
+
     // There is no page here to GET; the control lives on `/browse`.
     let r = client
         .get(format!("{url}/settings/tags/delete"))

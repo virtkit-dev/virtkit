@@ -1658,8 +1658,9 @@ nothing under that ID.
 ### Shares
 
 An integration pipeline builds and tests a commit, then pushes it to a protected branch.
-With a share, the pipeline that this push starts receives files of the integration pipeline,
-at the same paths of its own space.
+With a share, the pipeline that this push starts receives files and images of the integration
+pipeline. It finds the files at the same paths of its own space, and the images under the same
+names.
 
 The hub's [share rules](../docs/registry-hub.md) in `[[subject]]` decide which branches a
 job may share with. The job's token lists them in `share.to`.
@@ -1669,7 +1670,7 @@ job may share with. The job's token lists them in `share.to`.
   confirmed branch at a known commit, and `share.to` must list the target (403
   otherwise). `target` may be left out if `share.to` lists one branch. A path that does not
   exist, is a link or goes through a link is 409. A directory may contain links that stay
-  within it.
+  within it. A path can also be the name of an image ([below](#shared-images)).
 
   The registry seals these paths alone in an [export](#exports) that lasts 3 days, so later
   changes to the space do not affect the share. The response holds the share token,
@@ -1686,10 +1687,11 @@ job may share with. The job's token lists them in `share.to`.
   source is `push`. The relay gets the source from GitLab's API, so pipeline variables cannot
   change it.
 
-  Receiving takes three durable steps, one request at a time for each pipeline. The pipeline
-  records which share it chose. The share records which pipeline receives it. One batch then
-  adds the paths to the space and records where they came from. If a request is interrupted,
-  the next one that presents the token finishes the work. A pipeline receives a single share,
+  Receiving takes up to four durable steps, one request at a time for each pipeline. The
+  pipeline records which share it chose. The share records which pipeline receives it. If the
+  share contains images, the registry adds them to the pipeline's images. If the share contains
+  files, one batch then adds the paths to the space and records where they came from. If a
+  request is interrupted, the next one that presents the token finishes the work. A pipeline receives a single share,
   and a share goes to a single pipeline. If the pipeline chose another share before, the
   refused share can still go to another pipeline.
 
@@ -1720,6 +1722,51 @@ job may share with. The job's token lists them in `share.to`.
 push of the integration pipeline's commit to the protected branch. The integration pipeline
 must make sure that it tested the files it shares. The project must allow only users who can
 push to the branch to set the variable (GitLab's *Minimum role to use pipeline variables*).
+
+#### Shared images
+
+A path of a share can be the name of an image that the pipeline published: the name `box` stands
+for the repository `<prefix>/images/box`. `<prefix>` is the path of the hub's `ci-pipeline`
+namespace for this pipeline, which the hub signs as `images` in the job's token. The hub signs it
+only for the registry that holds both the images and the files.
+
+- **Sharing.** The registry shares the image that the tag `current` points to at that time. The
+  following requests are refused:
+  - 400: the name is also that of a file or directory of the space;
+  - 409: the pipeline received the image from another pipeline, the image is an index of several
+    images, the tag `current` is missing, or the registry no longer has every blob of the image;
+  - 409: the name is not in the space, and the job's token has no `images`.
+
+  The token of a share that contains images starts with `vksi_` instead of `vks_`.
+- **Receiving.** The registry receives the images before the files. It adds all the images in one
+  durable write. If the files are then refused, it removes the images again. The token of the
+  receiving job must also have `images` (403 otherwise). If the pipeline already has its own image
+  under one of the names, receiving the share is 409.
+
+  `POST /artifacts/shares/receive`, with the share token in `x-vk-share`, receives a share and does
+  nothing else. The response lists the images that the pipeline received:
+  200 `{"images": ["<name>"]}`.
+- **Received images.** In the receiving pipeline, `<prefix>/images/<name>` has two tags: `current`,
+  and the `job-<id>` of the job that built the image. A request that writes or deletes a manifest or
+  a tag of this repository is 403, whoever sends it. The images last 7 days. When a request
+  presents the share token, the registry keeps the images for 7 days from that moment. It does so
+  at most once a day. If the registry cannot write the new expiry, it logs the error and still
+  handles the request. Once the images have expired, a request that presents the token is 403.
+- **Storage.** The registry records shared and received images under `held/<prefix>`, as OCI
+  indexes that contain their expiry. The tag `share-<key>` lists the images of one share and
+  expires with this share. The tag `received` lists the images that the pipeline received. gc keeps
+  the images of an index until the index expires, whatever the retention windows say. Only the
+  registry writes under `held/`. A token, a namespace or a `[[gc.prefix]]` cannot name `held/`, and
+  a write from any client is 403.
+- **Updates.** Before it shares an image, the registry syncs each blob of the image to disk. Before
+  a pipeline receives an image, the registry syncs its record of each blob. This can take minutes
+  for a large image. When the registry hands over to an update, it stops this work and answers 503.
+  A retry starts the work again. The registry writes the index last, so a request that stopped has
+  shared or added no image. If the stopped request was receiving a share, the share stays reserved
+  for its pipeline, and this pipeline can receive no other share.
+
+After a rollback to a registry release without shared images, the received images are gone, and
+jobs can publish other images under their names.
 
 The registry keeps shares under `shares/` in the artifact store, in one file for each pipeline
 that shares, with the hash of each token instead of the token. It keeps the share chosen by

@@ -592,11 +592,30 @@ vk-agent rm -r pipeline/qa/
   it. A symlink cannot be shared: share its target. `--to` is optional if the hub's rules
   allow only one branch.
 
+  `share` also takes the name of an image that a job of the pipeline built or captured
+  (`vk-agent build` or `snapshot`). The new pipeline receives it as `pipeline/NAME`:
+
+  ```sh
+  token=$(vk-agent share --to main pipeline/appliance pipeline/iso/)
+  ```
+
+  To share images:
+
+  - images and files must be in the same registry;
+  - the path of the hub's `ci-pipeline` namespace must contain `{gitlab}`, `{project_id}` and
+    `{pipeline_id}`, as it does by default;
+  - the new pipeline must not publish its own image under the same name.
+
+  The new pipeline cannot replace a received image. A received image lasts 7 days. When a
+  `vk-agent` command sends the token, the registry keeps the image for 7 days from that moment.
+  It does so at most once a day.
+
   Only one pipeline can receive the files: the one started by the push of the tested commit to
   the protected branch. Pipelines started manually, by the API, by a schedule or by a trigger
-  job cannot. The pipeline receives all the shared files at its first `vk-agent` command, which
-  must run within 3 days of `share`. After that, any job of the pipeline can use them, retried
-  jobs included.
+  job cannot. The pipeline receives all the shared files and images at its first `vk-agent`
+  command that sends the token (`cp`, `ls`, `rm`, `share` or `artifact`). This command must run
+  within 3 days of `share`. After that, any job of the pipeline can use the files and images,
+  retried jobs included.
 
   The pipeline cannot change or remove the files it received, but it can write other files
   beside them. To publish to a directory granted with `trust = ["promoted"]`, name the received
@@ -609,7 +628,8 @@ vk-agent rm -r pipeline/qa/
 
   - the registry no longer accepts the token. This happens 3 days after `share` if the pipeline
     has not received the files yet. Otherwise it happens when the pipeline's files expire, 7 days
-    after their last change. A deployment job started by hand can run that late;
+    after their last change, or when the received images expire. A deployment job started by hand
+    can run that late;
   - the pipeline already has another file at a shared path. Remove it with
     `env -u VK_SHARE_TOKEN vk-agent rm pipeline/<path>`, then run the failed command again;
   - another pipeline, such as a child pipeline, was given the variable.

@@ -809,8 +809,8 @@ impl Artifacts {
         Ok(self)
     }
 
-    /// Send the share token `token` with every request. At the first one, the registry adds the
-    /// shared files to the space of the job's pipeline.
+    /// Send the share token `token` with every request. At the first request, the registry
+    /// gives the shared files and images to the job's pipeline.
     pub fn with_share(mut self, token: &str) -> Result<Artifacts> {
         if token.bytes().any(|b| !b.is_ascii_graphic()) {
             bail!("{SHARE_VAR} does not hold a share token");
@@ -1127,7 +1127,7 @@ impl Artifacts {
             .await
             .context(UNSEEN)?;
         if a.status != StatusCode::CREATED {
-            return Err(refused("sharing files", &a));
+            return Err(refused("sharing", &a));
         }
         match a.json()["token"].as_str() {
             Some(token) => Ok(token.to_string()),

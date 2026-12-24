@@ -13,6 +13,7 @@ use crate::accounts::{self, Action, Db, Principal, User};
 use crate::forms::{
     csrf_of, csrf_ok, csrf_rejected, form_body, see_other, server_error, too_large,
 };
+use crate::held::Reserved;
 use crate::html;
 use crate::{Store, query_param, valid_name, valid_tag};
 
@@ -112,6 +113,15 @@ async fn delete(
         }
         Ok(false) => see_other(&format!("/browse/{repo}")),
         Err(e) => {
+            if let Some(reserved) = e.downcast_ref::<Reserved>() {
+                return Ok(html::error(
+                    StatusCode::FORBIDDEN,
+                    Some(principal),
+                    csrf_of(db, session_id.as_deref()).as_deref(),
+                    "This tag cannot be deleted",
+                    &reserved.to_string(),
+                ));
+            }
             eprintln!("vk-registry: deleting the tag {repo}:{tag}: {e:#}");
             Ok(server_error(db, user, session_id.as_deref()))
         }

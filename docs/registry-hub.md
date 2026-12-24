@@ -616,7 +616,8 @@ namespace ci-build     path = "ci-build/{gitlab}/{project_id}/{protection}/{scop
 
   The hub checks a path at its longest filling against the registry's names (255
   characters, 16 components, none named `tags`, `manifests` or `blobs`), so no job's filling
-  is refused for its length.
+  is refused for its length. A path cannot start with `held/`, where the registry records
+  [shared images](../vk-registry/DESIGN.md#shared-images).
 
   Project paths select jobs but never name a namespace: they are not unique across GitLab
   instances, and a project's path changes when it is renamed or moved.
@@ -700,9 +701,9 @@ though within them it can claim protection.
   - `dirs`, optional, lists `<root>:<path>` publication grants, each with `owned`, the number
     of path names making the entry a ref placeholder resolved to, when one did. They require
     `ci` with a commit;
-  - `share`, optional, lists in `to` the branches the job may share its pipeline's files with.
-    It requires `ci` with a commit on a relay-confirmed branch, and a registry advertising
-    `shares`;
+  - `share`, optional, lists in `to` the branches the job may share its pipeline's files and
+    images with. It requires `ci` with a commit on a relay-confirmed branch, and a registry
+    advertising `shares`;
   - `images`, optional, gives the `ci-pipeline` image prefix of the job's pipeline. The hub
     adds it only when the namespace's path contains `{gitlab}`, `{project_id}` and
     `{pipeline_id}`, so that no other pipeline has the same prefix, and when the job can read

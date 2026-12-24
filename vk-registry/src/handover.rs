@@ -89,8 +89,10 @@ const FORMAT: u32 = 1;
 /// failure records of at most 4 KiB, escaped, plus its leases and the logins under way, fits.
 const MAX_CARRIED: u64 = 256 << 20;
 
-/// How long the artifact writes under way have to end before a hand-over gives up. Each is
-/// at most a chunk or a directory change, or a file's completion, which stops between chunks.
+/// How long the artifact writes under way have to end before a hand-over gives up. A write is
+/// either short, such as a chunk or a directory change, or stops by itself when a hand-over
+/// begins. Completing a file, revoking a file and importing stop between chunks or directories.
+/// Sharing and receiving images stop between blobs.
 const ARTIFACT_WRITES_DRAIN: Duration = Duration::from_secs(30);
 
 /// How long the requests open have to end before the registry executes its release.
@@ -244,6 +246,8 @@ fn displaced(dir: &vk_fs::Dir, path: &Path) -> Option<String> {
 pub(crate) enum Changed {
     Image,
     Artifacts,
+    /// Both the image store and the artifact store: a share can contain images and files.
+    Both,
     /// The accounts db, in a store or outside both.
     Accounts,
 }
@@ -272,6 +276,9 @@ impl ServerState {
         let _ = self.displaced();
         let shown = |root: &Arc<vk_fs::Dir>| self.handover.lost(root, root.shown());
         match (what, &self.auth) {
+            (Changed::Both, _) => {
+                self.change_lost(Changed::Image) || self.change_lost(Changed::Artifacts)
+            }
             (Changed::Image, _) => shown(&self.store.root),
             (Changed::Artifacts, _) => {
                 (self.store.artifacts()).is_some_and(|a| shown(&a.store().root))

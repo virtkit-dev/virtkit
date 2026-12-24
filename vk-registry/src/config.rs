@@ -2022,7 +2022,7 @@ fn check_gc_prefixes(prefixes: &[GcPrefix]) -> Result<()> {
         if !vk_hub_proto::token::valid_prefix(&p.path) {
             bail!(
                 "[[gc.prefix]] path = {:?} is not a repository prefix (lowercase \
-                 components, not under files/)",
+                 components, not under files/ or held/)",
                 p.path
             );
         }

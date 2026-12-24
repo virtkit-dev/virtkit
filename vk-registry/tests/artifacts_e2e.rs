@@ -3849,6 +3849,127 @@ async fn an_integration_branch_shares_its_build_with_the_target_s_pipeline() {
     );
 }
 
+/// A pipeline shares an image by its name. The pipeline that the push starts receives the image
+/// with a request that does nothing else, reads it under the same name, and cannot replace it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pushed_pipeline_receives_an_image_under_its_name() {
+    use vk_hub_proto::token::Shares;
+    const TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+    let _ = vk_tls::install_default();
+    let dir = tmp("shares-images");
+    let (state, signer, _) = open_state(&dir);
+    let prefix = |pipeline: u64| format!("ci-pipeline/gl/7/{pipeline}");
+    let layer = state.store.put_blob(b"a disk").unwrap();
+    let repository = format!("{}/images/box", prefix(100));
+    state.store.record_blob(&repository, &layer[7..]).unwrap();
+    let manifest = serde_json::json!({
+        "schemaVersion": 2, "mediaType": TYPE, "layers": [{ "digest": layer, "size": 6 }],
+    })
+    .to_string();
+    for tag in ["job-1", "current"] {
+        (state.store)
+            .put_manifest(&repository, tag, TYPE, manifest.as_bytes())
+            .unwrap();
+    }
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let now = vk_peer::now_secs();
+    let token = |ci: CiClaims, share: Option<Shares>, images: bool| {
+        let prefix = prefix(ci.pipeline);
+        signer
+            .sign(Claims {
+                images: images.then(|| prefix.clone()),
+                share,
+                kid: String::new(),
+                aud: AUD.into(),
+                sub: "job:j1".into(),
+                jti: vk_peer::token::new_jti().unwrap(),
+                pipeline: None,
+                iat: now - 1,
+                exp: now + 600,
+                grants: vec![Grant {
+                    prefix,
+                    read: true,
+                    write: true,
+                    lock: true,
+                }],
+                ci: Some(ci),
+                dirs: Vec::new(),
+            })
+            .unwrap()
+    };
+    let push = |images| {
+        let part = Shares {
+            to: vec!["main".into()],
+        };
+        token(
+            branch_ci(100, "integration/main/fix", false),
+            Some(part),
+            images,
+        )
+    };
+    let ask = |t: String| {
+        (http.post(format!("{url}/artifacts/shares")))
+            .bearer_auth(t)
+            .json(&serde_json::json!({ "paths": ["box"] }))
+            .send()
+    };
+    let refused = ask(push(false)).await.unwrap();
+    assert_eq!(refused.status(), 409);
+    let why = refused.text().await.unwrap();
+    assert!(why.contains("ci-pipeline"), "{why}");
+    let shared = ask(push(true)).await.unwrap();
+    assert_eq!(shared.status(), 201);
+    let shared: serde_json::Value = shared.json().await.unwrap();
+    let share = shared["token"].as_str().unwrap();
+    assert!(share.starts_with("vksi_"));
+
+    let pushed = |images| {
+        let ci = CiClaims {
+            source: Some("push".into()),
+            ..branch_ci(300, "main", true)
+        };
+        token(ci, None, images)
+    };
+    let receive = format!("{url}/artifacts/shares/receive");
+    let nothing = http.post(&receive).bearer_auth(pushed(true));
+    assert_eq!(
+        nothing.send().await.unwrap().status(),
+        400,
+        "no share token"
+    );
+    let presenting = |r: reqwest::RequestBuilder, images| {
+        r.bearer_auth(pushed(images)).header("x-vk-share", share)
+    };
+    let no_prefix = presenting(http.post(&receive), false).send().await.unwrap();
+    assert_eq!(no_prefix.status(), 403);
+    let received = presenting(http.post(&receive), true).send().await.unwrap();
+    assert_eq!(received.status(), 200);
+    let names: serde_json::Value = received.json().await.unwrap();
+    assert_eq!(names, serde_json::json!({ "images": ["box"] }));
+    let read = presenting(http.get(&receive), true).send().await.unwrap();
+    assert_eq!(read.status(), 405);
+
+    // Every job of the pipeline then reads the image without the share token.
+    let current = format!("{url}/v2/{}/images/box/manifests/current", prefix(300));
+    let read = (http.get(&current).bearer_auth(pushed(true)).send().await).unwrap();
+    assert_eq!(read.status(), 200);
+    assert_eq!(read.text().await.unwrap(), manifest);
+    let blob = format!("{url}/v2/{}/images/box/blobs/{layer}", prefix(300));
+    let read = (http.get(&blob).bearer_auth(pushed(true)).send().await).unwrap();
+    assert_eq!(read.bytes().await.unwrap().as_ref(), b"a disk");
+    let replace = (http.put(&current).bearer_auth(pushed(true)))
+        .header("Content-Type", TYPE)
+        .body(manifest.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replace.status(), 403);
+    let why = replace.text().await.unwrap();
+    assert!(why.contains("cannot change it"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With `[dist] url`, the registry returns both the capability path and the full URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_minted_capability_names_its_url() {

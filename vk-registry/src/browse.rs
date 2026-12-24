@@ -201,11 +201,12 @@ fn tag_list(
     // opening this page never renews the gc retention a resolve would.
     let (sizes, total) = store.repo_size_report(name, shown);
     // The delete control is a CSRF-carrying POST an admin session may make — the exact gate
-    // `tags::route` enforces, so the button appears only where the POST would be accepted.
+    // `tags::route` enforces, so the button appears only where the POST would be accepted: not
+    // under `held/`, where only the registry writes.
     // `None` leaves the whole column out.
     let delete_token = match (principal, csrf) {
         (accounts::Principal::Session(_), Some(token))
-            if authorize(principal, Action::Write, name) =>
+            if authorize(principal, Action::Write, name) && !crate::held::is_held(name) =>
         {
             Some(token)
         }
@@ -1261,6 +1262,22 @@ mod tests {
         assert!(!plain.contains("/settings/tags/delete"), "{plain}");
         let unarmed = page(&admin_p, None).await;
         assert!(!unarmed.contains("/settings/tags/delete"), "{unarmed}");
+
+        // Nobody can delete a tag that records a share.
+        let held = "held/ci-pipeline/gl/42/7";
+        let tags = dir.join("repos").join(held).join("tags");
+        std::fs::create_dir_all(&tags).unwrap();
+        std::fs::write(tags.join("received"), format!("sha256:{}", "a".repeat(64))).unwrap();
+        let page = page_at_db(
+            &store,
+            &db,
+            &format!("/browse/{held}"),
+            &admin_p,
+            Some("tok"),
+        );
+        let shown = body_text(page.unwrap()).await;
+        assert!(shown.contains("received</a>"), "{shown}");
+        assert!(!shown.contains("/settings/tags/delete"), "{shown}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

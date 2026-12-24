@@ -334,6 +334,37 @@ pub(crate) fn sync_dir(dir: &Dir) -> Result<()> {
     log::event(Event::SyncedDir(dir.shown().to_path_buf()))
 }
 
+/// [`sync_existing`] for many files, given in the order of their directories. The directory of
+/// consecutive files is synced once, after these files. The files are durable once
+/// [`SyncRun::end`] returns.
+#[derive(Default)]
+pub(crate) struct SyncRun {
+    /// The last file synced. The sync of its directory is still to come.
+    last: Option<Held>,
+}
+
+impl SyncRun {
+    /// Sync the file at `path`, and first the directory of the files before it, if it is another.
+    pub(crate) fn file(&mut self, path: Held) -> Result<()> {
+        if let Some(last) = &self.last
+            && identity(&last.dir().stat()?) != identity(&path.dir().stat()?)
+        {
+            sync_dir(last.dir())?;
+        }
+        path.at()
+            .and_then(|at| at.sync())
+            .with_context(|| format!("syncing {path}"))?;
+        log::event(Event::Synced(shown(&path)))?;
+        self.last = Some(path);
+        Ok(())
+    }
+
+    /// Sync the directory of the last files.
+    pub(crate) fn end(self) -> Result<()> {
+        self.last.map_or(Ok(()), |last| sync_dir(last.dir()))
+    }
+}
+
 /// What a test reads back of the writes this thread made, in order, and where it makes the
 /// thread stop as a crash would.
 pub(crate) mod log {
@@ -357,7 +388,12 @@ pub(crate) mod log {
     thread_local! {
         static LOG: std::cell::RefCell<Option<Vec<Event>>> = const { std::cell::RefCell::new(None) };
         static CRASH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        static CALL: std::cell::RefCell<Option<Call>> = const { std::cell::RefCell::new(None) };
     }
+
+    /// The function that [`call_after`] calls, and the number of events left before the call.
+    #[cfg(test)]
+    type Call = (usize, Box<dyn FnOnce()>);
 
     /// Record `e`, which has happened. Past the crash point [`crash_after`] set, the write
     /// stops there with an error, as if the process had died.
@@ -368,6 +404,16 @@ pub(crate) mod log {
                 log.push(e);
             }
         });
+        let call = CALL.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some((left, _)) = c.as_mut() {
+                *left -= 1;
+            }
+            c.take_if(|(left, _)| *left == 0)
+        });
+        if let Some((_, call)) = call {
+            call();
+        }
         CRASH.with(|c| match c.get() {
             Some(0) => anyhow::bail!("{}", CRASHED),
             Some(n) => {
@@ -399,6 +445,7 @@ pub(crate) mod log {
     #[cfg(test)]
     pub(crate) fn take() -> Vec<Event> {
         CRASH.with(|c| c.set(None));
+        CALL.with(|c| c.borrow_mut().take());
         LOG.with(|l| l.borrow_mut().take().unwrap_or_default())
     }
 
@@ -407,6 +454,14 @@ pub(crate) mod log {
     #[cfg(test)]
     pub(crate) fn crash_after(n: usize) {
         CRASH.with(|c| c.set(Some(n)));
+    }
+
+    /// Call `f` on this thread right after its `n`th event from now, in the middle of the write
+    /// that made it, unless [`take`] comes first.
+    #[cfg(test)]
+    pub(crate) fn call_after(n: usize, f: impl FnOnce() + 'static) {
+        assert!(n > 0, "the event a call follows");
+        CALL.with(|c| *c.borrow_mut() = Some((n, Box::new(f))));
     }
 }
 
@@ -463,6 +518,35 @@ mod tests {
         let events = log::take();
         assert_eq!(events[0], Event::SyncedDir(base.join("a/root")));
         assert_eq!(events.last(), Some(&Event::SyncedDir("/".into())));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The files of a directory are synced one by one, then the directory once, before the next.
+    #[test]
+    fn a_run_syncs_each_directory_once_after_its_files() {
+        let base = crate::testtmp::root().join("artifact-durable-run");
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::create_dir_all(base.join("b")).unwrap();
+        let files = ["a/1", "a/2", "b/1"].map(|f| base.join(f));
+        let mut run = SyncRun::default();
+        log::start();
+        for f in &files {
+            std::fs::write(f, b"x").unwrap();
+            // Each file is held in a directory opened for it alone, as a lookup returns it.
+            let dir = Arc::new(Dir::open(f.parent().unwrap()).unwrap());
+            run.file(dir.hold(f.file_name().unwrap())).unwrap();
+        }
+        run.end().unwrap();
+        SyncRun::default().end().unwrap();
+        let [a1, a2, b1] = files;
+        let expected = [
+            Event::Synced(a1),
+            Event::Synced(a2),
+            Event::SyncedDir(base.join("a")),
+            Event::Synced(b1),
+            Event::SyncedDir(base.join("b")),
+        ];
+        assert_eq!(log::take(), expected);
         let _ = std::fs::remove_dir_all(&base);
     }
 

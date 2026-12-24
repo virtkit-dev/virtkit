@@ -30,11 +30,7 @@ fn target(pipeline: u64) -> CiClaims {
 }
 
 fn space_of(ci: &CiClaims) -> Directory {
-    Directory::Space {
-        gitlab: ci.gitlab.clone(),
-        project_id: ci.project_id,
-        pipeline: ci.pipeline,
-    }
+    super::space_of(&owner_of(ci))
 }
 
 fn paths(paths: &[&str]) -> Vec<String> {
@@ -80,7 +76,7 @@ fn shared(a: &Artifacts, pipeline: u64) -> String {
     ];
     put(a, &ci, &files);
     let what = paths(&["out/iso/", "notes"]);
-    (a.share(&ci, Some(&part), (&what, None)))
+    (a.share(&ci, Some(&part), (&what, None), None))
         .unwrap()
         .unwrap()
         .token
@@ -91,7 +87,12 @@ fn try_receive(
     token: &str,
     ci: &CiClaims,
 ) -> Result<std::result::Result<(), Refused>> {
-    a.receive(token, (ci, ci.source.as_deref()), vk_peer::now_secs(), true)
+    a.receive(
+        token,
+        (ci, ci.source.as_deref()),
+        None,
+        (vk_peer::now_secs(), true),
+    )
 }
 
 fn receive(a: &Artifacts, token: &str, ci: &CiClaims) -> std::result::Result<(), Refused> {
@@ -128,7 +129,7 @@ fn the_rule_s_issuer_shares_paths_of_its_own_space() {
     let (ci, part) = source(100);
     put(&a, &ci, &[("out/a.iso", b"the image"), ("out/b", b"b")]);
     let share = |ci: &CiClaims, part: Option<&Shares>, what: &[&str], target: Option<&str>| {
-        a.share(ci, part, (&paths(what), target)).unwrap()
+        a.share(ci, part, (&paths(what), target), None).unwrap()
     };
     let shared = share(&ci, Some(&part), &["out/a.iso"], None).unwrap();
     assert!(shared.token.starts_with("vks_"));
@@ -147,7 +148,7 @@ fn the_rule_s_issuer_shares_paths_of_its_own_space() {
         assert!(matches!(bad, Err(Refused::Invalid(_))), "{what:?}: {bad:?}");
     }
     let many: Vec<String> = (0..=MAX_PATHS).map(|i| format!("p{i}")).collect();
-    let bad = a.share(&ci, Some(&part), (&many, None)).unwrap();
+    let bad = a.share(&ci, Some(&part), (&many, None), None).unwrap();
     assert!(matches!(bad, Err(Refused::Invalid(_))), "{bad:?}");
     // A path that the space does not have is refused, even if the space has the other paths.
     let (other, _) = source(101);
@@ -202,7 +203,9 @@ fn a_share_names_no_link() {
     ];
     batch(&a, &ci, (&space_of(&ci), &[]), &ops).unwrap();
     for what in ["latest", "isos/a.iso", "iso/latest"] {
-        let refused = a.share(&ci, Some(&part), (&paths(&[what]), None)).unwrap();
+        let refused = a
+            .share(&ci, Some(&part), (&paths(&[what]), None), None)
+            .unwrap();
         match refused {
             Err(Refused::Conflict(why)) => assert!(why.contains("a symlink"), "{what}: {why}"),
             other => panic!("{what}: {other:?}"),
@@ -216,9 +219,9 @@ fn a_share_names_no_link() {
         &[link("iso/x86/up", "../a.iso")],
     )
     .unwrap();
-    let alone = a.share(&ci, Some(&part), (&paths(&["iso/x86"]), None));
+    let alone = a.share(&ci, Some(&part), (&paths(&["iso/x86"]), None), None);
     assert!(matches!(alone.unwrap(), Err(Refused::Conflict(_))));
-    let token = (a.share(&ci, Some(&part), (&paths(&["iso/x86", "iso"]), None)))
+    let token = (a.share(&ci, Some(&part), (&paths(&["iso/x86", "iso"]), None), None))
         .unwrap()
         .unwrap()
         .token;
@@ -285,7 +288,7 @@ fn the_pushed_pipeline_receives_what_was_shared() {
     let record = a.current(&space).unwrap().unwrap().0;
     let ends = vk_peer::now_secs() + exports::EXPORT_TTL + 60;
     let push = Some("push");
-    a.receive(&token, (&retried, push), ends, false)
+    a.receive(&token, (&retried, push), None, (ends, false))
         .unwrap()
         .unwrap();
     assert_eq!(a.current(&space).unwrap().unwrap().0, record);
@@ -298,10 +301,15 @@ fn the_pushed_pipeline_receives_what_was_shared() {
     assert!(why.contains("another share"), "{why}");
     receive(&a, &second, &target(301)).unwrap();
     // A share that expires before any pipeline receives it is gone.
-    let late = (a.share(&ci, Some(&part), (&paths(&["notes"]), None)))
+    let late = (a.share(&ci, Some(&part), (&paths(&["notes"]), None), None))
         .unwrap()
         .unwrap();
-    let expired = a.receive(&late.token, (&target(302), push), late.expires, true);
+    let expired = a.receive(
+        &late.token,
+        (&target(302), push),
+        None,
+        (late.expires, true),
+    );
     denied(expired.unwrap());
 }
 
@@ -358,10 +366,12 @@ fn a_token_is_refused_once_the_space_and_the_share_expired() {
     let push = to.source.as_deref();
     let late = vk_peer::now_secs() + exports::EXPORT_TTL + 60;
     // The share has expired, and the space has not.
-    a.receive(&token, (&to, push), late, true).unwrap().unwrap();
+    a.receive(&token, (&to, push), None, (late, true))
+        .unwrap()
+        .unwrap();
     expire(&a, &space);
     assert!(a.current(&space).unwrap().is_none());
-    let why = denied(a.receive(&token, (&to, push), late, true).unwrap());
+    let why = denied(a.receive(&token, (&to, push), None, (late, true)).unwrap());
     assert!(why.contains("unknown or expired"), "{why}");
     assert!(a.current(&space).unwrap().is_none());
 }
@@ -404,7 +414,7 @@ fn a_share_replaces_nothing_the_pipeline_wrote() {
     // The same goes when every shared file is already there.
     let (ci, part) = source(102);
     put(&a, &ci, &[("notes", b"notes")]);
-    let token = (a.share(&ci, Some(&part), (&paths(&["notes"]), None)))
+    let token = (a.share(&ci, Some(&part), (&paths(&["notes"]), None), None))
         .unwrap()
         .unwrap()
         .token;
@@ -578,7 +588,7 @@ fn a_share_kept_in_another_shape_is_never_received() {
     let why = denied(receive(&a, &token, &target(300)));
     assert!(why.contains("unknown or expired"), "{why}");
     let (ci, part) = source(100);
-    (a.share(&ci, Some(&part), (&paths(&["notes"]), None)))
+    (a.share(&ci, Some(&part), (&paths(&["notes"]), None), None))
         .unwrap()
         .unwrap();
     assert_eq!(a.sweep_shares(vk_peer::now_secs()).unwrap(), 0);
@@ -684,7 +694,7 @@ fn a_read_only_registry_receives_nothing_new() {
     let to = target(300);
     let ask = |writes| {
         let push = to.source.as_deref();
-        (a.receive(&token, (&to, push), vk_peer::now_secs(), writes)).unwrap()
+        (a.receive(&token, (&to, push), None, (vk_peer::now_secs(), writes))).unwrap()
     };
     assert_eq!(ask(false), Err(Refused::ReadOnly));
     // A request that would be refused anyway is refused, not told to try again later.
@@ -695,9 +705,14 @@ fn a_read_only_registry_receives_nothing_new() {
         ..other.clone()
     };
     let now = vk_peer::now_secs();
-    denied(a.receive(&token, (&stray, push), now, false).unwrap());
+    denied(
+        a.receive(&token, (&stray, push), None, (now, false))
+            .unwrap(),
+    );
     let unknown = format!("{}x", &token[..token.len() - 1]);
-    let refused = a.receive(&unknown, (&other, push), now, false).unwrap();
+    let refused = a
+        .receive(&unknown, (&other, push), None, (now, false))
+        .unwrap();
     assert!(
         matches!(refused, Err(Refused::Denied(_) | Refused::Invalid(_))),
         "{refused:?}"
@@ -858,4 +873,424 @@ async fn a_share_received_in_a_store_displaced_is_not_acknowledged() {
         let status = if displaced { "503" } else { "400" };
         assert_eq!(answer.split(' ').nth(1), Some(status), "{answer}");
     }
+}
+
+const PREFIX: &str = "ci-pipeline/gl/42";
+
+/// A new image store beside the artifact store `a`.
+fn image_store(a: &Artifacts) -> crate::Store {
+    crate::Store::new(a.root().parent().unwrap().join("images")).unwrap()
+}
+
+fn prefix(ci: &CiClaims) -> String {
+    format!("{PREFIX}/{}", ci.pipeline)
+}
+
+/// Publish an image with one layer, `content`, as job `ci` does: under the job's tag, then as
+/// `current`. Return the digest of its manifest.
+fn publish(s: &crate::Store, ci: &CiClaims, name: &str, content: &[u8]) -> String {
+    publish_layers(s, ci, name, &[content])
+}
+
+/// [`publish`] with several layers.
+fn publish_layers(s: &crate::Store, ci: &CiClaims, name: &str, layers: &[&[u8]]) -> String {
+    let repository = format!("{}/images/{name}", prefix(ci));
+    let layers: Vec<serde_json::Value> = (layers.iter())
+        .map(|content| {
+            let layer = s.put_blob(content).unwrap();
+            s.record_blob(&repository, &layer[7..]).unwrap();
+            serde_json::json!({ "digest": layer, "size": content.len() })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": crate::DEFAULT_MANIFEST_TYPE,
+        "layers": layers,
+    });
+    let body = body.to_string();
+    for tag in [format!("job-{}", ci.job_id), "current".into()] {
+        let ctype = crate::DEFAULT_MANIFEST_TYPE;
+        (s.put_manifest(&repository, &tag, ctype, body.as_bytes())).unwrap();
+    }
+    format!("sha256:{}", crate::sha256_hex_raw(body.as_bytes()))
+}
+
+/// The digest that `tag` of the image `name` resolves to for job `ci`, whose pipeline must also be
+/// able to read the image's first layer.
+fn image_of(s: &crate::Store, ci: &CiClaims, name: &str, tag: &str) -> Option<String> {
+    let repository = format!("{}/images/{name}", prefix(ci));
+    let (digest, body, _) = s.get_manifest(&repository, tag).unwrap()?;
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let layer = body["layers"][0]["digest"].as_str().unwrap();
+    assert!(s.repo_has_blob(&repository, &layer[7..]), "{layer}");
+    assert!(s.repo_has_manifest(&repository, &digest[7..]));
+    Some(digest)
+}
+
+fn share_with(
+    (a, s): (&Artifacts, &crate::Store),
+    ci: &CiClaims,
+    what: &[&str],
+) -> std::result::Result<Shared, Refused> {
+    let (_, part) = source(ci.pipeline);
+    let prefix = prefix(ci);
+    let images = Images {
+        store: s,
+        prefix: &prefix,
+    };
+    (a.share(ci, Some(&part), (&paths(what), None), Some(images))).unwrap()
+}
+
+fn receive_with(
+    (a, s): (&Artifacts, &crate::Store),
+    token: &str,
+    ci: &CiClaims,
+    now: u64,
+) -> std::result::Result<(), Refused> {
+    let prefix = prefix(ci);
+    let images = Images {
+        store: s,
+        prefix: &prefix,
+    };
+    let from = (ci, ci.source.as_deref());
+    a.receive(token, from, Some(images), (now, true)).unwrap()
+}
+
+/// A pipeline that receives an image finds it under the same name and cannot change it. This
+/// pipeline receives no other share, and no other pipeline receives this share.
+#[test]
+fn an_image_is_received_under_its_name() {
+    let a = open("share-image");
+    let s = image_store(&a);
+    let (ci, _) = source(100);
+    let digest = publish(&s, &ci, "box", b"a disk");
+    publish(&s, &ci, "other", b"not shared");
+    let shared = share_with((&a, &s), &ci, &["box"]).unwrap();
+    assert!(shared.token.starts_with("vksi_"));
+    // The image is shared as it is now. An image published later under the same name is not shared.
+    let later = CiClaims {
+        job_id: ci.job_id + 1,
+        ..ci.clone()
+    };
+    publish(&s, &later, "box", b"another disk");
+
+    let to = target(300);
+    let now = vk_peer::now_secs();
+    let why = denied(receive(&a, &shared.token, &to));
+    assert!(why.contains("ci-pipeline"), "{why}");
+    let read_only = {
+        let prefix = prefix(&to);
+        let images = Images {
+            store: &s,
+            prefix: &prefix,
+        };
+        let from = (&to, Some("push"));
+        a.receive(&shared.token, from, Some(images), (now, false))
+    };
+    assert_eq!(read_only.unwrap(), Err(Refused::ReadOnly));
+    assert_eq!(image_of(&s, &to, "box", "current"), None);
+
+    receive_with((&a, &s), &shared.token, &to, now).unwrap();
+    receive_with((&a, &s), &shared.token, &to, now).unwrap();
+    let made = format!("job-{}", ci.job_id);
+    for tag in ["current", &made] {
+        assert_eq!(
+            image_of(&s, &to, "box", tag).as_ref(),
+            Some(&digest),
+            "{tag}"
+        );
+    }
+    assert_eq!(image_of(&s, &to, "other", "current"), None);
+    assert!(a.current(&space_of(&to)).unwrap().is_none(), "no files");
+    let own = format!("{}/images/box", prefix(&to));
+    assert!(
+        s.put_manifest(&own, "current", crate::DEFAULT_MANIFEST_TYPE, b"{}")
+            .is_err()
+    );
+
+    denied(receive_with((&a, &s), &shared.token, &target(301), now));
+    let second = share_with((&a, &s), &ci, &["other"]).unwrap();
+    denied(receive_with((&a, &s), &second.token, &to, now));
+    receive_with((&a, &s), &second.token, &target(301), now).unwrap();
+    // The pipeline that received the image cannot share it.
+    let again = CiClaims {
+        ref_type: Some(RefType::Branch),
+        ..to.clone()
+    };
+    let refused = share_with((&a, &s), &again, &["box"]).unwrap_err();
+    assert!(
+        matches!(&refused, Refused::Conflict(why) if why.contains("that built the image")),
+        "{refused:?}"
+    );
+}
+
+/// A pipeline receives both the images and the files of a share, or neither.
+#[test]
+fn images_and_files_are_received_together() {
+    let a = open("share-image-files");
+    let s = image_store(&a);
+    let (ci, _) = source(100);
+    put(
+        &a,
+        &ci,
+        &[("iso/a", b"iso"), ("box/x", b"x"), ("notes", b"n")],
+    );
+    let digest = publish(&s, &ci, "disk", b"a disk");
+    let shared = share_with((&a, &s), &ci, &["disk", "iso/"]).unwrap();
+    let now = vk_peer::now_secs();
+    let to = target(300);
+    receive_with((&a, &s), &shared.token, &to, now).unwrap();
+    assert_eq!(image_of(&s, &to, "disk", "current").as_ref(), Some(&digest));
+    assert_eq!(content(&a, &space_of(&to), "iso/a"), sha(b"iso"));
+
+    // If the pipeline has another file at a shared path, it receives neither, and it can publish
+    // its own image under the shared name.
+    let shared = share_with((&a, &s), &ci, &["disk", "iso/"]).unwrap();
+    let to = target(301);
+    put(&a, &to, &[("iso/a", b"mine")]);
+    let refused = receive_with((&a, &s), &shared.token, &to, now).unwrap_err();
+    assert!(matches!(refused, Refused::Conflict(_)), "{refused:?}");
+    assert_eq!(image_of(&s, &to, "disk", "current"), None);
+    let own = publish(&s, &to, "disk", b"mine");
+    assert_eq!(image_of(&s, &to, "disk", "current"), Some(own));
+
+    // If the pipeline has its own image under the shared name, it receives neither.
+    let shared = share_with((&a, &s), &ci, &["disk", "iso/"]).unwrap();
+    let to = target(302);
+    publish(&s, &to, "disk", b"mine");
+    let theirs = |to: &CiClaims| {
+        let repository = format!("{}/images/disk", prefix(to));
+        s.repo_has_blob(&repository, &crate::sha256_hex_raw(b"a disk"))
+    };
+    let refused = receive_with((&a, &s), &shared.token, &to, now).unwrap_err();
+    assert!(
+        matches!(&refused, Refused::Conflict(why) if why.contains("disk")),
+        "{refused:?}"
+    );
+    assert!(a.current(&space_of(&to)).unwrap().is_none());
+    assert!(!theirs(&to) && theirs(&target(300)), "no blob is recorded");
+
+    // If an image cannot be shared, the files named with it are not sealed either.
+    let again = CiClaims {
+        ref_type: Some(RefType::Branch),
+        ..target(300)
+    };
+    let refused = share_with((&a, &s), &again, &["disk", "iso/"]).unwrap_err();
+    assert!(matches!(refused, Refused::Conflict(_)), "{refused:?}");
+    assert!(a.exports_of(&owner_of(&again)).unwrap().is_empty());
+
+    // A name that is both an image and a directory is refused.
+    publish(&s, &ci, "box", b"a disk");
+    let both = share_with((&a, &s), &ci, &["box"]).unwrap_err();
+    assert!(
+        matches!(&both, Refused::Invalid(why) if why.contains("both")),
+        "{both:?}"
+    );
+    share_with((&a, &s), &ci, &["box/x"]).unwrap();
+    // If no image has the name, it must be the name of a file or directory.
+    let files = share_with((&a, &s), &ci, &["notes"]).unwrap();
+    assert!(files.token.starts_with("vks_"));
+    assert!(share_with((&a, &s), &ci, &["nothing"]).is_err());
+}
+
+/// If the registry dies at any point while a pipeline receives images and files, the next request
+/// finishes the work, in the same process or in a new one. No other pipeline receives the share.
+#[test]
+fn a_share_of_images_cut_short_is_received_by_the_next_request() {
+    let (ci, to, now) = (source(100).0, target(300), vk_peer::now_secs());
+    let mut cut = 0;
+    let mut halfway = 0;
+    loop {
+        cut += 1;
+        let a = open("share-image-crash");
+        let s = image_store(&a);
+        put(&a, &ci, &[("iso/a", b"iso")]);
+        let digest = publish(&s, &ci, "disk", b"a disk");
+        let shared = share_with((&a, &s), &ci, &["disk", "iso/"]).unwrap();
+        let prefix = prefix(&to);
+        let images = Images {
+            store: &s,
+            prefix: &prefix,
+        };
+        let from = (&to, Some("push"));
+        log::start();
+        log::crash_after(cut);
+        let crashed = a.receive(&shared.token, from, Some(images), (now, true));
+        log::take();
+        let Err(e) = crashed else {
+            crashed.unwrap().unwrap();
+            break;
+        };
+        assert!(format!("{e:#}").contains(log::CRASHED), "{cut}: {e:#}");
+        let a = match cut % 2 {
+            0 => reopened(a),
+            _ => a,
+        };
+        let files = a.current(&space_of(&to)).unwrap().is_some();
+        halfway += usize::from(s.received_images(&prefix, now).unwrap().is_some() && !files);
+        receive_with((&a, &s), &shared.token, &to, now).unwrap_or_else(|r| panic!("{cut}: {r:?}"));
+        assert_eq!(image_of(&s, &to, "disk", "current"), Some(digest), "{cut}");
+        assert_eq!(content(&a, &space_of(&to), "iso/a"), sha(b"iso"), "{cut}");
+        denied(receive_with((&a, &s), &shared.token, &target(301), now));
+        // Once the process knows that the records are durable, a request writes nothing.
+        receive_with((&a, &s), &shared.token, &to, now).unwrap();
+        log::start();
+        receive_with((&a, &s), &shared.token, &to, now).unwrap();
+        assert_eq!(log::take(), [], "{cut}");
+    }
+    assert!(cut > 15 && halfway > 0, "{cut} {halfway}");
+}
+
+/// Presenting the token renews the seven-day lifetime at most once a day. A renewal that fails does
+/// not fail the request. After the images expire, the registry says so.
+#[test]
+fn received_images_last_while_jobs_present_the_share() {
+    const DAY: u64 = 24 * 3600;
+    let a = open("share-image-expiry");
+    let s = image_store(&a);
+    let (ci, _) = source(100);
+    put(&a, &ci, &[("iso/a", b"iso")]);
+    publish(&s, &ci, "disk", b"a disk");
+    let shared = share_with((&a, &s), &ci, &["disk", "iso/"]).unwrap();
+    let to = target(300);
+    let now = vk_peer::now_secs();
+    receive_with((&a, &s), &shared.token, &to, now).unwrap();
+    let lasts = |now: u64| {
+        s.received_images(&prefix(&to), now)
+            .unwrap()
+            .map(|h| h.expires)
+    };
+    assert_eq!(lasts(now), Some(now + 7 * DAY));
+    // Past the share itself, which lasts three days.
+    let later = now + 6 * DAY;
+    receive_with((&a, &s), &shared.token, &to, later).unwrap();
+    assert_eq!(lasts(later), Some(later + 7 * DAY));
+    receive_with((&a, &s), &shared.token, &to, later + 60).unwrap();
+    assert_eq!(lasts(later), Some(later + 7 * DAY), "once a day");
+    // The images can still be used when the registry cannot write their new expiry.
+    let due = later + 2 * DAY;
+    let uploads = a.root().parent().unwrap().join("images/uploads");
+    std::fs::remove_dir_all(&uploads).unwrap();
+    std::fs::write(&uploads, b"not a directory").unwrap();
+    s.renew_received(&prefix(&to), due).unwrap_err();
+    receive_with((&a, &s), &shared.token, &to, due).unwrap();
+    assert_eq!(lasts(due), Some(later + 7 * DAY));
+    std::fs::remove_file(&uploads).unwrap();
+    receive_with((&a, &s), &shared.token, &to, due).unwrap();
+    assert_eq!(lasts(due), Some(due + 7 * DAY));
+    let later = due;
+    let why = denied(receive_with((&a, &s), &shared.token, &to, later + 7 * DAY));
+    assert!(why.contains("expired"), "{why}");
+}
+
+/// Without an image prefix in the job's token, the registry cannot look for the image. The
+/// refusal says so instead of only saying that the file does not exist.
+#[test]
+fn a_token_without_an_image_prefix_shares_no_image() {
+    let a = open("share-image-no-prefix");
+    let s = image_store(&a);
+    let (ci, part) = source(100);
+    put(&a, &ci, &[("notes", b"n")]);
+    publish(&s, &ci, "box", b"a disk");
+    let share = |what: &[&str]| (a.share(&ci, Some(&part), (&paths(what), None), None)).unwrap();
+    let refused = share(&["box", "notes"]).unwrap_err();
+    assert!(
+        matches!(&refused, Refused::Conflict(why)
+            if why.contains("pipeline/box does not exist") && why.contains("ci-pipeline")),
+        "{refused:?}"
+    );
+    share(&["notes"]).unwrap();
+}
+
+/// The number of blobs among `events` that were synced.
+fn blobs_synced(events: &[log::Event]) -> usize {
+    let blob = |p: &std::path::Path| p.components().any(|c| c.as_os_str() == "blobs");
+    let synced = |e: &&log::Event| matches!(e, log::Event::Synced(p) if blob(p));
+    events.iter().filter(synced).count()
+}
+
+/// The layers of an image with many blobs.
+fn many_layers() -> Vec<Vec<u8>> {
+    (0..40u8).map(|i| vec![i; 8]).collect()
+}
+
+/// Sharing syncs each blob once, even one that two images have in common.
+#[test]
+fn a_shared_blob_is_synced_once() {
+    let a = open("share-image-sync");
+    let s = image_store(&a);
+    let (ci, _) = source(100);
+    let layers = many_layers();
+    let layers: Vec<&[u8]> = layers.iter().map(Vec::as_slice).collect();
+    publish_layers(&s, &ci, "box", &layers);
+    publish_layers(&s, &ci, "disk", &layers[1..]);
+    log::start();
+    share_with((&a, &s), &ci, &["box", "disk"]).unwrap();
+    // The two manifests differ. The index of the share is a blob too.
+    assert_eq!(blobs_synced(&log::take()), layers.len() + 3);
+}
+
+/// When the registry hands over to an update while a pipeline shares or receives a large image,
+/// the operation stops at the next blob with an error that says to retry. The retry succeeds, in
+/// this process if the update fails and in the new one otherwise.
+#[test]
+fn sharing_and_receiving_images_stop_for_a_hand_over() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    let (ci, to, now) = (source(100).0, target(300), vk_peer::now_secs());
+    let layers = many_layers();
+    let layers: Vec<&[u8]> = layers.iter().map(Vec::as_slice).collect();
+    // The hand-over begins on this thread, right after an event of the operation.
+    let hand_over_after = |a: &Arc<Artifacts>, events: usize| {
+        let a = Arc::clone(a);
+        log::start();
+        log::call_after(events, move || {
+            assert!(!a.stop_writes(Duration::ZERO), "the operation is under way");
+        });
+    };
+    let mut stopped = [0, 0];
+    for resumes in [true, false] {
+        // Each blob synced makes at least one event: both loops are hit at several places.
+        for events in [1, 2, 3, 10, 20, 30, 40] {
+            let a = Arc::new(open("share-image-hand-over"));
+            let s = image_store(&a);
+            put(&a, &ci, &[("iso/a", b"iso")]);
+            let digest = publish_layers(&s, &ci, "disk", &layers);
+            let ended = |a: Arc<Artifacts>| {
+                assert!(a.stop_writes(Duration::ZERO), "the operation ended");
+                if resumes {
+                    a.resume_writes();
+                    return a;
+                }
+                Arc::new(reopened(
+                    Arc::into_inner(a).expect("the only user of the store"),
+                ))
+            };
+
+            hand_over_after(&a, events);
+            let refused = share_with((&a, &s), &ci, &["disk", "iso/"]);
+            let synced = blobs_synced(&log::take());
+            assert_eq!(refused, Err(Refused::HandingOver), "{events}");
+            assert!(synced <= events, "{events}: {synced}");
+            assert!(a.live_shares(&owner_of(&ci)).unwrap().is_empty());
+            assert!(a.exports_of(&owner_of(&ci)).unwrap().is_empty());
+            stopped[0] += 1;
+            let a = ended(a);
+            let shared = share_with((&a, &s), &ci, &["disk", "iso/"]).unwrap();
+
+            hand_over_after(&a, events);
+            let received = receive_with((&a, &s), &shared.token, &to, now);
+            let synced = blobs_synced(&log::take());
+            assert_eq!(received, Err(Refused::HandingOver), "{events}");
+            assert!(synced <= events, "{events}: {synced}");
+            assert_eq!(image_of(&s, &to, "disk", "current"), None, "{events}");
+            stopped[1] += usize::from(synced > 0);
+            let a = ended(a);
+            // The pipeline chose the share before it stopped, and still receives it.
+            receive_with((&a, &s), &shared.token, &to, now).unwrap();
+            assert_eq!(image_of(&s, &to, "disk", "current"), Some(digest));
+            assert_eq!(content(&a, &space_of(&to), "iso/a"), sha(b"iso"));
+        }
+    }
+    assert!(stopped.iter().all(|n| *n > 0), "{stopped:?}");
 }

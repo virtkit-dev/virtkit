@@ -63,6 +63,10 @@ pub const MAX_LABEL_LEN: usize = 128;
 /// Where plain files (`/files/`, `/s3/`) are stored as repositories.
 pub const FILES_REPO: &str = "files";
 
+/// Where a registry records the images that pipelines share and receive, as repositories. Only
+/// the registry writes there.
+pub const HELD_REPO: &str = "held";
+
 /// The first path component of a job's aliases on its guest registry proxy: `job/<alias>`
 /// stands for the prefix the alias names ([`crate::dispatch::Area`]). No namespace's path
 /// may start with it, so an alias never hides a real repository.
@@ -108,11 +112,14 @@ pub struct Claims {
     pub images: Option<String>,
 }
 
+/// The start of a share token when the share contains images.
+pub const IMAGES_SHARE_PREFIX: &str = "vksi_";
+
 /// The most branches a token's [`Shares`] can list.
 pub const MAX_SHARE_REFS: usize = 8;
 
-/// The branches a job may share files with, by the hub's share rules. Only the pipeline started
-/// by pushing the job's commit to the chosen branch can receive the files.
+/// The branches a job may share files and images with, by the hub's share rules. Only the
+/// pipeline started by pushing the job's commit to the chosen branch can receive the share.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shares {
@@ -462,9 +469,12 @@ pub fn under(prefix: &str, path: &str) -> bool {
 
 /// Whether `prefix` may be a grant's: a repository name's grammar, lowercase components of
 /// `[a-z0-9]+` joined by `.`, `_`, `__` or `-` runs, separated by `/`, and not under
-/// [`FILES_REPO`], which grants reach through their own prefix.
+/// [`FILES_REPO`], which grants reach through their own prefix, nor [`HELD_REPO`].
 pub fn valid_prefix(prefix: &str) -> bool {
-    prefix.len() <= MAX_PREFIX_LEN && valid_path(prefix) && !under(FILES_REPO, prefix)
+    prefix.len() <= MAX_PREFIX_LEN
+        && valid_path(prefix)
+        && !under(FILES_REPO, prefix)
+        && !under(HELD_REPO, prefix)
 }
 
 /// A [`valid_prefix`] with at most [`MAX_PREFIX_COMPONENTS`] components and none of
@@ -1022,7 +1032,7 @@ mod tests {
         };
         assert!(images("ci-pipeline/gl/42/7", Some(ci())).well_formed());
         assert!(!images("ci-pipeline/gl/42/7", None).well_formed());
-        for bad in ["", "Ci", "files/x", "a//b"] {
+        for bad in ["", "Ci", "files/x", "held/ci-pipeline/gl/42/7", "a//b"] {
             assert!(!images(bad, Some(ci())).well_formed(), "{bad:?}");
         }
     }

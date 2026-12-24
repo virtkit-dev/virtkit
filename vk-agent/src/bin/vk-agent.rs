@@ -237,13 +237,17 @@ enum Commands {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// Share files with the pipeline that a push starts, and print a share token
+    /// Share files and images with the pipeline that a push starts, and print a share token
     ///
-    /// The files are shared as they are now. Push this pipeline's commit to the protected branch
-    /// and pass the token to the push: `git push -o ci.variable=VK_SHARE_TOKEN=<token>`. The jobs
-    /// of the pipeline this push starts find the files at the same `pipeline/<path>`. They can
-    /// read and publish the files, but cannot change them. No other pipeline can receive the
-    /// files. The first `vk-agent` command of the new pipeline must run within 3 days.
+    /// The files and images are shared as they are now. To share an image that this pipeline
+    /// built or captured (`vk-agent build` or `snapshot`), give its name, `pipeline/NAME`.
+    ///
+    /// Push this pipeline's commit to the protected branch and pass the token to the push:
+    /// `git push -o ci.variable=VK_SHARE_TOKEN=<token>`. The jobs of the pipeline this push
+    /// starts find the files at the same `pipeline/<path>`, and the images under the same
+    /// `pipeline/NAME`. They can read and publish the files, but cannot change the files or the
+    /// images. No other pipeline can receive them. To receive them, a job of the new
+    /// pipeline must run `vk-agent cp`, `ls`, `rm`, `share` or `artifact` within 3 days.
     ///
     /// The hub needs a share rule that names this job as `issuer` and accepts its branch. The
     /// token is a secret: capture it into a variable, and keep it out of the job's log.
@@ -256,7 +260,7 @@ enum Commands {
         /// The protected branch to push to [default: the only branch the hub's rules allow]
         #[arg(long, value_name = "BRANCH")]
         to: Option<String>,
-        /// The files and directories to share, pipeline/<path>
+        /// The files and directories to share, pipeline/<path>, and the images, pipeline/NAME
         #[arg(required = true)]
         paths: Vec<String>,
     },
