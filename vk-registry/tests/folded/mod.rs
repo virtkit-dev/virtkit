@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
+use vk_registry::Store;
 use vk_registry::artifacts::dirs::Directory;
 use vk_registry::artifacts::files::Staging;
 use vk_registry::artifacts::objects::fold::{self, Engine, Span};
@@ -12,7 +13,6 @@ use vk_registry::artifacts::objects::{
     self, Entry, Kind, MANIFEST, ObjectRef, Provenance, Retention, Source,
 };
 use vk_registry::artifacts::{Artifacts, ArtifactsSpec};
-use vk_registry::{Store, Wait};
 
 fn sha256(bytes: &[u8]) -> String {
     use sha2::Digest;
@@ -91,7 +91,7 @@ pub fn publish_folded(image: &Path, artifacts: &Path) -> Vec<u8> {
         leaves: d.leaves.concat().chunks(1 << 20).map(&mut put).collect(),
         output: change.info().clone(),
     };
-    change.publish(vec![span], Wait::Try).unwrap().unwrap();
+    change.publish(vec![span], &|| false).unwrap().unwrap();
     drop(change);
     // Remove the file's chunk, as a gc would.
     let gone = Command::new("find")

@@ -1368,14 +1368,22 @@ returning. At startup the registry syncs the store root and every ancestor it ca
 Acknowledged writes survive power loss. A crash before the tag rename leaves unreferenced
 objects for gc to collect after the grace window.
 
-While a file's fold is made, replaced or removed, what the file is made of and all that is
-stored for it are leased. The tag itself changes under `.gc.lock`, then the store lock shared, so
-no fold changes while a gc runs; a change that meets a gc is refused, or waits, and can be tried
-again.
+While a file's fold is made or removed, a lease protects from gc the file, the fold it already has
+and every blob stored for the change. The fold's tag changes under `.gc.lock`, then the store lock
+shared, so no fold changes while a gc runs. A change that meets a gc keeps what it has prepared and
+waits until the gc ends or the caller gives up. Before the first blob is written, the caller
+reserves space under the cap for everything the change stores. A full store therefore refuses the
+change before there is anything to collect.
+
+A fold is never replaced. If a crash interrupted a replacement, the tag could still name the old
+fold, whose blobs the gc of an older release frees. If a tag cannot be read, the change fails: the
+registry does not assume that the file has no fold.
 
 A fold is tagged only once it covers the file exactly, each of its blobs is stored, of the length
 it says and synced, each recipe blob matches its span's leaves, and its own objects read back
-from the store. The tag is then renamed into place and its directory synced. That the fold
+from the store. The tag is then renamed into place and its directory synced. If that sync fails,
+the error says that the change was made but may not survive a power cut. Folding or
+unfolding the file again makes the change durable. That the fold
 rebuilds the file is for whoever publishes it to check first. Removing a fold first reads every
 chunk of the file back, checks its digest and syncs it, then removes the tag and syncs its
 directory. At any crash the file is whole as chunks or as its tagged fold.
@@ -1457,7 +1465,7 @@ socket, and sends the rebuilt bytes back through the same socket.
 |---|---|
 | has open | only its socket, `/dev/null` and a pipe for its error messages, even while a hand-over makes other descriptors of the registry inheritable |
 | address space | 4 GiB |
-| CPU time | 10 minutes |
+| CPU time | 10 minutes, then the kernel ends it with `SIGXCPU`, which nothing else sends |
 | files it may write, core dumps | none |
 | environment | empty |
 | priority | a nice value 10 above the registry's, 19 at most |
@@ -1497,15 +1505,19 @@ reader asks for a turn, so the reader neither waits nor is told to try again. Wh
 found a chunk missing and then finds no fold, it looks for the chunks again, because the file may
 have been unfolded meanwhile.
 
-Under one hold of the shared store lock, the registry finds the file, chooses between its chunks and
-its fold, and leases what the rebuild reads. The request then waits for the rebuild without a lock,
-a read slot or a thread. The answer starts only once the whole file is rebuilt and checked, so a
-failed rebuild is a 500 and never a body cut short. The lease belongs to the rebuild and not to the
-request, because the fold may be replaced or removed, and a gc may run, before the rebuild ends.
+The file is found, its form chosen and what the rebuild reads leased under one hold of the shared
+store lock. Then the request waits for the rebuild with no lock, no read slot and no thread. The
+answer starts once the whole file is rebuilt and checked, so a failed rebuild is a 500 and never
+a body cut short. The lease belongs to the rebuild, not to the request: the fold may be removed,
+and a gc may run, before the rebuild ends.
 
-Whoever folds a file must first have the file rebuilt once from the store, before the fold is
-published. This trial waits for its turn like the rebuild of a job. It fails if there is no room
-when its turn comes. Its copy is not kept.
+Whoever folds a file has it rebuilt once from the store before the fold is published. This check has
+half the time limit of a reader's rebuild, and 3 GiB of address space instead of 4, so that a reader
+has a margin on every published fold. The rebuilt copy is not kept.
+
+No reader waits for the work of folding or unfolding a file. This work takes at most one of the two
+turns, and starts only while no reader is waiting for a turn. If there is no room for the files this
+work needs, it is refused at once.
 
 All requests for a file that is being rebuilt wait for the same rebuild. If they all leave, a
 rebuild under way goes on, still charged to the request that began it. A rebuild that still waits

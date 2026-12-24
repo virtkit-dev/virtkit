@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use super::objects::Chunk;
 use super::objects::fold::{self, Fold, MAX_LEAF, MAX_RECIPE, Span};
 use crate::{Store, digest_hex};
-use worker::{Limits, Program, Until};
+use worker::{Limits, Program, Until, unfit};
 
 /// What a reader is told when a file is not rebuilt for now. `BUSY`: there is no turn or no room.
 /// `CHANGED`: the file changed in the store meanwhile, or the registry is being replaced.
@@ -78,11 +78,12 @@ pub(crate) fn rebuild(
                 )
                 .with_context(|| format!("rebuilding span {i}"))?;
                 let sha256 = crate::hex_of(&std::mem::take(&mut out.span).finalize());
-                ensure!(
-                    sha256 == output.sha256,
-                    "span {i} rebuilds to sha256 {sha256}, not {}",
-                    output.sha256
-                );
+                if sha256 != output.sha256 {
+                    return Err(unfit(format!(
+                        "span {i} rebuilds to sha256 {sha256}, not {}",
+                        output.sha256
+                    )));
+                }
             }
         }
         ensure!(
@@ -106,7 +107,7 @@ pub(crate) fn rebuild(
 }
 
 /// Read the blob `c`, which may have at most `most` bytes, and check its size and digest.
-fn sound_blob(store: &Store, c: &Chunk, most: u64) -> Result<Vec<u8>> {
+pub(super) fn sound_blob(store: &Store, c: &Chunk, most: u64) -> Result<Vec<u8>> {
     let hex = digest_hex(&c.digest).context("a blob has an invalid digest")?;
     let cap = usize::try_from(c.size.min(most))?;
     let bytes = store
@@ -195,7 +196,6 @@ mod reads;
 #[cfg(test)]
 pub(crate) mod tests {
     use std::io::Write;
-    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use vk_bitfold::{Formats, Outcome};
@@ -300,7 +300,7 @@ pub(crate) mod tests {
         let to = private_file(store)?;
         let until = Until {
             deadline: Instant::now() + Duration::from_secs(120),
-            stop: &AtomicBool::new(false),
+            stop: &|| false,
         };
         let limits = Limits::default();
         rebuild(
@@ -377,14 +377,15 @@ pub(crate) mod tests {
         };
         fold.check_against(change.info(), change.chunks()).unwrap();
         assert!(rebuilt(&a.store, &fold).unwrap() == whole);
-        change.try_rebuild(&fold.spans).unwrap();
-        assert!(change.try_rebuild(&fold.spans[1..]).is_err());
+        let until = worker::tests::patiently();
+        change.try_rebuild(&fold.spans, &until).unwrap();
+        assert!(change.try_rebuild(&fold.spans[1..], &until).is_err());
         let mut newer = fold.spans.clone();
         let Span::Folded { engine, .. } = &mut newer[1] else {
             unreachable!()
         };
         engine.version += 1;
-        let refused = change.try_rebuild(&newer).unwrap_err().to_string();
+        let refused = change.try_rebuild(&newer, &until).unwrap_err().to_string();
         assert!(refused.contains("unknown to this release"), "{refused}");
 
         // The whole file is checked too: every span may be right in a file that is not the expected
@@ -450,7 +451,7 @@ pub(crate) mod tests {
             &Limits::default(),
             &Until {
                 deadline: Instant::now() + Duration::from_secs(120),
-                stop: &AtomicBool::new(false),
+                stop: &|| false,
             },
         );
         assert!(why(ran.map(|()| Vec::new())).contains("writing the rebuilt file"));

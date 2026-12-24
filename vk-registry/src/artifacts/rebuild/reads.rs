@@ -11,9 +11,12 @@ use reqwest::header::{ETAG, IF_NONE_MATCH, RANGE, RETRY_AFTER};
 use vk_hub_proto::token::{Claims, DirGrant};
 
 use super::body::{Charge, Opened, Wanted, open};
-use super::copies::{Asker, Bounds, Copies, Refused};
+use super::copies::{Asker, Bounds, Copies, NoRoom, Refused};
 use super::tests::{gzip, span_of, words, zip};
-use super::worker::{Limits, Stopped, tests::program};
+use super::worker::{
+    Limits, OverLimit, Stopped, TooLong, Until,
+    tests::{patiently, program},
+};
 use crate::artifacts::dirs::tests::job;
 use crate::artifacts::dist::DistSpec;
 use crate::artifacts::folds::tests::{
@@ -113,7 +116,7 @@ impl Fixture {
             });
             at += part.len();
         }
-        change.publish(spans, Wait::Try).unwrap().unwrap();
+        change.publish(spans, &|| false).unwrap().unwrap();
         drop(change);
         gc(&self.a);
         assert!(chunks_of(&self.a, file).iter().any(|c| !self.has(c)));
@@ -989,16 +992,14 @@ fn a_job_that_lacks_room_is_not_passed() {
     f.until("it waits", |c| c.counts() == (2, 1, 0));
     let small = read_apart(f.open(&files[1].0, a_job(1)));
     let a = Arc::clone(&f.a);
-    let trial = std::thread::spawn(move || {
-        drop(a.copies.trial(1000, a.store.root.as_ref()).unwrap());
-    });
+    let turn = std::thread::spawn(move || drop(a.copies.turn(&patiently()).unwrap()));
     let read = rt.block_on(bytes_of(f.open(&files[2].0, anybody(1))));
     assert!(read.unwrap() == files[2].1);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(f.a.copies.counts(), (4, 2, 0));
-    assert!(!waits.is_finished() && !small.is_finished() && !trial.is_finished());
+    assert!(!waits.is_finished() && !small.is_finished() && !turn.is_finished());
     drop(first);
-    trial.join().unwrap();
+    turn.join().unwrap();
     assert!(waits.join().unwrap().unwrap() == large_bytes);
     assert!(small.join().unwrap().unwrap() == files[1].1);
 
@@ -1132,23 +1133,53 @@ fn readers_who_are_no_job_leave_jobs_what_is_free() {
     );
 }
 
-/// A trial gives its room back before its turn, so that the rebuild that gets the turn finds this
-/// room.
+/// Work that no reader waits for is given room at once, or refused. Once the work has given its
+/// room and its turn back, whoever gets the next turn can have that room.
 #[test]
-fn a_trial_leaves_its_room_first() {
+fn a_turn_leaves_its_room_first() {
     let bounds = Bounds {
         files: 1,
         ..Bounds::default()
     };
-    let f = Fixture::new("trial-room", bounds, "gated");
+    let f = Fixture::new("turn-room", bounds, "gated");
     let (file, bytes) = f.folded("one", 20_000);
-    let trial = f.a.copies.trial(1000, f.a.store.root.as_ref()).unwrap();
+    let root = || f.a.store.root.as_ref();
+    let turn = f.a.copies.turn(&patiently()).unwrap();
+    let room = turn.room(1000, root()).unwrap();
+    assert!(turn.room(1000, root()).err().unwrap().is::<NoRoom>());
     let waits = f.open(&file, a_job(1));
     assert_eq!(f.a.copies.counts(), (1, 1, 1));
-    drop(trial);
+    drop(room);
+    // The room was given back, but a job is waiting for it.
+    assert!(turn.room(1000, root()).err().unwrap().is::<NoRoom>());
+    drop(turn);
     assert_eq!(f.a.copies.counts(), (1, 0, 1));
     f.go();
     assert!(runtime().block_on(bytes_of(waits)).unwrap() == bytes);
+}
+
+/// Work that exceeds its own time limit gets a different error from work whose caller stops
+/// waiting.
+#[test]
+fn a_turn_tells_whose_time_is_up() {
+    let f = Fixture::new("turn-time", Bounds::default(), "rebuild");
+    let turn = f.a.copies.turn(&patiently()).unwrap();
+    let ended = |wall: u64, waits: u64| {
+        let wall = Duration::from_millis(wall);
+        let limits = Limits {
+            wall,
+            ..Limits::default()
+        };
+        let until = patiently().within(Duration::from_millis(waits));
+        let work = |until: &Until<'_>| -> anyhow::Result<()> {
+            loop {
+                std::thread::sleep(until.left()?.min(Duration::from_millis(5)));
+            }
+        };
+        turn.bounded(&limits, &until, work).unwrap_err()
+    };
+    assert!(ended(20, 60_000).is::<OverLimit>());
+    assert!(ended(60_000, 20).is::<TooLong>());
 }
 
 /// Once another process serves the store, a copy is dropped with its last reader. Those who wait
@@ -1175,40 +1206,68 @@ fn a_retired_process_keeps_no_copy() {
     f.until("nothing is kept", |c| c.taken().1 == 0);
 }
 
-/// The trial of a fold waits for its turn like any other rebuild. Stopping the rebuilds before a
-/// hand-over stops the trial too.
+/// Work that no reader waits for has at most one turn, which leaves the other turn to a reader. It
+/// starts only once no reader is waiting. Its wait for a turn ends when its caller says to stop, or
+/// when its time is up.
 #[test]
-fn a_trial_is_a_rebuild_like_another() {
-    let f = Fixture::new("trial", Bounds::default(), "gated");
-    let files = several(&f, 3);
-    let named = std::fs::read_to_string(tag(&f.a, &files[0].0)).unwrap();
-    let fold = f.a.store.stored_fold(digest_hex(&named).unwrap()).unwrap();
-    let spans = fold.unwrap().fold.spans;
-    let change = f.a.change_fold(&files[0].0).unwrap().unwrap();
-    let readers = [1, 2].map(|i| f.open(&files[i].0, a_job(i as u8)));
-    f.until("running", |c| c.counts().2 == 2);
+fn work_that_nobody_waits_for_lets_readers_go_first() {
+    let f = Fixture::new("turn-order", Bounds::default(), "gated");
+    let files = several(&f, 4);
+    let copies = &f.a.copies;
+    let refused = |stop: bool| {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let stop: &dyn Fn() -> bool = &|| stop;
+        copies.turn(&Until { deadline, stop }).err().unwrap()
+    };
+    let turn = copies.turn(&patiently()).unwrap();
+    assert!(refused(false).is::<TooLong>());
+    assert!(refused(true).is::<Stopped>());
+    let readers = [0, 1, 2].map(|i| f.open(&files[i].0, a_job(i as u8)));
+    assert_eq!(copies.counts(), (3, 2, 2), "a reader has the other turn");
+
+    let took: Mutex<Vec<usize>> = Mutex::default();
     std::thread::scope(|s| {
-        let trial = s.spawn(|| change.try_rebuild(&spans));
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(f.a.copies.taken().1, 2, "it waits");
+        let next = s.spawn(|| {
+            let turn = copies.turn(&patiently()).unwrap();
+            took.lock().unwrap().push(copies.counts().1);
+            drop(turn);
+        });
+        drop(turn);
+        // Readers have both turns now. The work still waits, although it asked for a turn before
+        // the third reader was given one.
+        assert_eq!(copies.counts(), (3, 1, 2));
+        assert!(!next.is_finished());
         f.go();
-        trial.join().unwrap().unwrap();
+        next.join().unwrap();
     });
+    assert_eq!(*took.lock().unwrap(), [0], "no reader waited");
     for reader in readers {
         assert!(runtime().block_on(bytes_of(reader)).is_ok());
     }
-    f.until("ended", |c| c.counts().2 == 0);
+}
 
-    std::fs::remove_file(f.dir.join("go")).unwrap();
+/// Before a hand-over, the rebuild that proves a fold is ended like any other rebuild, and no new
+/// one starts.
+#[test]
+fn a_hand_over_ends_the_rebuild_that_proves_a_fold() {
+    let f = Fixture::new("proof", Bounds::default(), "gated");
+    let (file, _) = f.folded("one", 20_000);
+    let named = std::fs::read_to_string(tag(&f.a, &file)).unwrap();
+    let fold = f.a.store.stored_fold(digest_hex(&named).unwrap()).unwrap();
+    let spans = fold.unwrap().fold.spans;
+    let change = f.a.change_fold(&file).unwrap().unwrap();
     std::thread::scope(|s| {
-        let trial = s.spawn(|| change.try_rebuild(&spans));
-        f.until("the trial runs", |c| c.counts().2 == 1);
+        let proof = s.spawn(|| change.try_rebuild(&spans, &patiently()));
+        f.until("it runs", |c| c.counts().2 == 1);
         assert!(f.a.stop_rebuilds(PATIENCE));
         assert_eq!(f.a.copies.counts().2, 0);
-        assert!(trial.join().unwrap().unwrap_err().is::<Stopped>());
+        assert!(proof.join().unwrap().unwrap_err().is::<Stopped>());
     });
-    let refused = change.try_rebuild(&spans).unwrap_err();
+    let refused = change.try_rebuild(&spans, &patiently()).unwrap_err();
     assert!(refused.is::<Stopped>());
+    f.a.resume_rebuilds();
+    f.go();
+    change.try_rebuild(&spans, &patiently()).unwrap();
 }
 
 /// A reader who is refused for now is told when to ask again. On the distribution surfaces, a

@@ -1,9 +1,10 @@
-//! Folds in the store ([`objects::fold`]): a file's second form published beside the file
-//! object, replaced, or removed once the file's own chunks are back. None changes while a gc
-//! runs.
+//! Folds in the store ([`objects::fold`]). A fold is a second form of a file, published beside the
+//! file object. It is removed only once the file's own chunks are stored again. No fold changes
+//! while a gc runs.
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -12,14 +13,21 @@ use super::files::MAX_CHUNK;
 use super::import::sums::MAX_SUMS;
 use super::objects::fold::{self, Fold, Span};
 use super::objects::{self, Chunk, FileBody, FileInfo, MAX_OBJECT, ObjectRef};
-use super::rebuild;
-use super::{Artifacts, WriteRefused, durable};
+use super::rebuild::{
+    self,
+    worker::{Limits, Until},
+};
+use super::{Artifacts, Reservation, WriteRefused, durable};
 use crate::{GC_LOCK, Hex, Lease, LockGuard, STORE_LOCK, Store, Wait, digest_hex};
+
+/// How long to wait for a lock before asking the caller whether to keep waiting.
+const LOCK_LOOK: Duration = Duration::from_millis(50);
 
 /// Why a fold was left as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FoldRefused {
-    /// A gc runs, or the store lock is held: try again later.
+    /// The caller gave up waiting for a gc to end, for the store lock, or for the file's chunks to
+    /// be checked.
     Busy,
     /// The store is at its cap.
     Full,
@@ -29,9 +37,24 @@ pub enum FoldRefused {
     Revoked,
     /// The file is small enough to be read as a checksum file, and keeps its chunks for that.
     Small,
+    /// The file has a fold already, which is never replaced.
+    Folded,
     /// The store does not hold this digest, or holds a blob of another length under it.
     Missing(String),
 }
+
+/// In the chain of an error, this says that the change was made but may not survive a power cut.
+/// Folding or unfolding the file again makes the change durable.
+#[derive(Debug)]
+pub struct NotDurable;
+
+impl std::fmt::Display for NotDurable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the change was made, but whether it would survive a power cut is not known")
+    }
+}
+
+impl std::error::Error for NotDurable {}
 
 impl From<WriteRefused> for FoldRefused {
     fn from(r: WriteRefused) -> Self {
@@ -276,6 +299,8 @@ pub struct FoldChange<'a> {
     leased: HashSet<Hex>,
     /// Its bytes.
     lease_bytes: u64,
+    /// The space [`FoldChange::reserve`] reserved for everything this change stores.
+    held: Option<Reservation<'a>>,
 }
 
 impl Artifacts {
@@ -325,6 +350,7 @@ impl Artifacts {
             lease: self.store.lease(&shared)?,
             leased: HashSet::new(),
             lease_bytes: 0,
+            held: None,
         };
         let chunks: Vec<String> = hexes(&change.chunks).map(str::to_string).collect();
         change.hold(&shared, stored.objects.iter().chain(&chunks))?;
@@ -340,7 +366,7 @@ impl Artifacts {
     }
 }
 
-impl FoldChange<'_> {
+impl<'a> FoldChange<'a> {
     /// The file's size and sha256.
     pub fn info(&self) -> &FileInfo {
         &self.info
@@ -375,6 +401,15 @@ impl FoldChange<'_> {
         Ok(())
     }
 
+    /// Reserve `bytes` under the cap for everything stored from here on, so that a full store
+    /// refuses the change before anything is stored. Without this call, space is reserved for each
+    /// blob as it is stored.
+    pub fn reserve(&mut self, bytes: u64) -> std::result::Result<(), FoldRefused> {
+        self.held = None;
+        self.held = Some(self.artifacts.reserve(bytes, true)?);
+        Ok(())
+    }
+
     /// Store the blob `raw` durably: a recipe, a leaf, or a chunk of the file put back.
     pub fn put(&mut self, raw: &[u8]) -> Result<std::result::Result<Chunk, FoldRefused>> {
         let a = self.artifacts;
@@ -384,13 +419,18 @@ impl FoldChange<'_> {
             Err(r) => return Ok(Err(r.into())),
         };
         let (path, bytes, need) = a.stored_form(&hex, raw)?;
-        let mut held = match a.reserve(need, true) {
-            Ok(r) => r,
-            Err(r) => return Ok(Err(r.into())),
+        let mut own = match &self.held {
+            Some(_) => None,
+            None => match a.reserve(need, true) {
+                Ok(r) => Some(r),
+                Err(r) => return Ok(Err(r.into())),
+            },
         };
         let shared = a.store.lock_shared()?;
         self.hold(&shared, [&hex])?;
-        if let Err(e) = a.put_blob(&hex, &path, &bytes, &mut held) {
+        let held = self.held.as_mut().or(own.as_mut());
+        let held = held.context("nothing is reserved")?;
+        if let Err(e) = a.put_blob(&hex, &path, &bytes, held) {
             return match WriteRefused::of(&e) {
                 Some(r) => Ok(Err(r.into())),
                 None => Err(e),
@@ -418,27 +458,36 @@ impl FoldChange<'_> {
         Ok((fold, built))
     }
 
-    /// Rebuild the file from `spans` as a read of the file would, from the store and within the
-    /// same limits, and check that the result is the file. This takes a while, because it also
-    /// waits for its turn among the rebuilds of this process. It holds no lock meanwhile.
-    pub fn try_rebuild(&self, spans: &[Span]) -> Result<()> {
+    /// Rebuild the file from `spans` as a read of it would, from the store but within tighter
+    /// limits ([`Limits::PROOF`]), and check that the result is the file. This waits for a turn and
+    /// takes a while, and gives up when `until` says so. It holds no lock.
+    pub fn try_rebuild(&self, spans: &[Span], until: &Until<'_>) -> Result<()> {
         let (fold, _) = self.fold_of_spans(spans.to_vec())?;
-        let (store, copies) = (&self.artifacts.store, &self.artifacts.copies);
-        let trial = copies.trial(fold.info.size, store.root.as_ref())?;
+        let store = &self.artifacts.store;
+        let turn = self.artifacts.copies.turn(until)?;
+        let _room = turn.room(fold.info.size, store.root.as_ref())?;
         let to = rebuild::private_file(store)?;
-        let (program, limits, until) = trial.how();
-        rebuild::rebuild(store, &fold, &to, program, limits, &until)
+        let limits = Limits::PROOF;
+        turn.bounded(&limits, until, |until| {
+            rebuild::rebuild(store, &fold, &to, turn.program(), &limits, until)
+        })
     }
 
-    /// Publish the fold of `spans`, in place of the one the file has, if any: its digest. The
-    /// caller must first have rebuilt the file from these same spans with
-    /// [`FoldChange::try_rebuild`]: `publish` checks the blobs' lengths and how they fit together,
-    /// not what they rebuild. The blobs are durable before the tag names the fold, and the tag is
-    /// before this returns. No gc, whichever release's, runs while the tag changes.
+    /// Publish the fold of `spans` for the file, and return the digest of the fold. The file must
+    /// have no fold yet. The caller must first have seen these very spans rebuild the file
+    /// ([`FoldChange::try_rebuild`]): `publish` checks the blobs' lengths and how they fit
+    /// together, not what they rebuild.
+    ///
+    /// The blobs are durable before the tag names the fold. The tag is durable before `publish`
+    /// returns; if the tag was changed but could not be made durable, the error says
+    /// [`NotDurable`].
+    ///
+    /// No gc, whichever release runs it, runs while the tag changes. A gc may take minutes, so
+    /// `patient` is asked now and then whether to keep waiting for the gc to end.
     pub fn publish(
         &mut self,
         spans: Vec<Span>,
-        wait: Wait,
+        patient: &dyn Fn() -> bool,
     ) -> Result<std::result::Result<String, FoldRefused>> {
         let a = self.artifacts;
         let small = MAX_SUMS;
@@ -483,21 +532,31 @@ impl FoldChange<'_> {
             }
         }
         // Before the locks: a refusal may count the store again, which takes long.
-        let mut held = match a.reserve(a.needed(&objects), true) {
-            Ok(r) => r,
-            Err(r) => return Ok(Err(r.into())),
-        };
-        let locks = match self.lock(wait)? {
+        if self.held.is_none()
+            && let Err(r) = self.reserve(a.needed(&objects))
+        {
+            return Ok(Err(r));
+        }
+        let locks = match self.lock(patient)? {
             Ok(locks) => locks,
             Err(r) => return Ok(Err(r)),
         };
         if a.revocations()?.revoked(&self.info.sha256) {
             return Ok(Err(FoldRefused::Revoked));
         }
+        let tag = a.store.tag_path(&fold::repository(&self.file)?, CURRENT);
+        #[cfg(not(test))]
+        let replaces = false;
+        #[cfg(test)]
+        let replaces = tests::REPLACE.get();
+        if !replaces && tag_at(&tag)?.is_some() {
+            return Ok(Err(FoldRefused::Folded));
+        }
         if let Some(hex) = a.store.first_missing(hexes(blobs))? {
             return Ok(Err(FoldRefused::Missing(format!("sha256:{hex}"))));
         }
-        if let Err(e) = a.put_objects(&objects, &mut held) {
+        let held = self.held.as_mut().context("nothing is reserved")?;
+        if let Err(e) = a.put_objects(&objects, held) {
             return match WriteRefused::of(&e) {
                 Some(r) => Ok(Err(r.into())),
                 None => Err(e),
@@ -510,25 +569,35 @@ impl FoldChange<'_> {
             Ok(_) => bail!("the stored fold {digest} is not the one published"),
             Err(why) => bail!("the stored fold does not read back: {why}"),
         }
-        let repository = fold::repository(&self.file)?;
-        durable::replace(
-            &durable::place(&a.store.tag_path(&repository, CURRENT))?,
-            digest.as_bytes(),
-            &a.store.uploads()?,
-        )?;
+        let dest = durable::place(&tag)?;
+        if let Err(e) = durable::replace(&dest, digest.as_bytes(), &a.store.uploads()?) {
+            let named = tag_at(&tag).is_ok_and(|t| t.as_deref() == Some(&digest));
+            return Err(if named { e.context(NotDurable) } else { e });
+        }
         drop(locks);
         Ok(Ok(digest))
     }
 
     /// Remove the file's fold, once every chunk of the file is stored again: each is read, checked
     /// against its digest and made durable before the tag goes. Returns whether there was a
-    /// fold; either way, its absence is then durable.
-    pub fn remove(&mut self, wait: Wait) -> Result<std::result::Result<bool, FoldRefused>> {
+    /// fold. Either way, the absence of a fold is then durable, or the error says [`NotDurable`].
+    /// `patient` is asked before each chunk whether to go on, then whether to keep waiting for a gc
+    /// to end, as in [`FoldChange::publish`].
+    pub fn remove(
+        &mut self,
+        patient: &dyn Fn() -> bool,
+    ) -> Result<std::result::Result<bool, FoldRefused>> {
         let a = self.artifacts;
         let mut seen = HashSet::new();
         for c in &self.chunks {
             if !seen.insert(c) {
                 continue;
+            }
+            if a.handing_over() {
+                return Ok(Err(FoldRefused::HandingOver));
+            }
+            if !patient() {
+                return Ok(Err(FoldRefused::Busy));
             }
             let hex = digest_hex(&c.digest).context("a chunk's digest")?;
             let missing = || Ok(Err(FoldRefused::Missing(c.digest.clone())));
@@ -549,7 +618,7 @@ impl FoldChange<'_> {
             };
             durable::sync_existing(&blob)?;
         }
-        let locks = match self.lock(wait)? {
+        let locks = match self.lock(patient)? {
             Ok(locks) => locks,
             Err(r) => return Ok(Err(r)),
         };
@@ -563,32 +632,51 @@ impl FoldChange<'_> {
             Err(e) => return Err(e).with_context(|| format!("opening the directory of {tag}")),
         };
         let removed = match dir.at(&name).unlink() {
-            Ok(()) => {
-                durable::log::event(durable::log::Event::Removed(dir.shown().join(&name)))?;
-                true
-            }
+            Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e).with_context(|| format!("removing {tag}")),
         };
+        if removed {
+            let gone = durable::log::Event::Removed(dir.shown().join(&name));
+            durable::log::event(gone).context(NotDurable)?;
+        }
         // Also when it was gone already: a crash may have come before that was synced.
-        durable::sync_dir(&dir)?;
+        durable::sync_dir(&dir).context(NotDurable)?;
         drop(locks);
         Ok(Ok(removed))
     }
 
     /// The locks a fold's tag changes under, the gc's first, so that no pass has planned on the
     /// fold there was. The file object is checked again under them.
-    fn lock(&self, wait: Wait) -> Result<std::result::Result<Locks<'_>, FoldRefused>> {
+    fn lock(
+        &self,
+        patient: &dyn Fn() -> bool,
+    ) -> Result<std::result::Result<Locks<'a>, FoldRefused>> {
         let a = self.artifacts;
-        let Some(gc) = a.store.lock_for(GC_LOCK, libc::LOCK_EX, wait)? else {
-            return Ok(Err(FoldRefused::Busy));
+        let wait = |name, how| -> Result<std::result::Result<LockGuard, FoldRefused>> {
+            loop {
+                if let Some(lock) = a.store.lock_for(name, how, Wait::Within(LOCK_LOOK))? {
+                    return Ok(Ok(lock));
+                }
+                if a.handing_over() {
+                    return Ok(Err(FoldRefused::HandingOver));
+                }
+                if !patient() {
+                    return Ok(Err(FoldRefused::Busy));
+                }
+            }
+        };
+        let gc = match wait(GC_LOCK, libc::LOCK_EX)? {
+            Ok(gc) => gc,
+            Err(r) => return Ok(Err(r)),
         };
         let writing = match a.writing() {
             Ok(w) => w,
             Err(r) => return Ok(Err(r.into())),
         };
-        let Some(shared) = a.store.lock_for(STORE_LOCK, libc::LOCK_SH, wait)? else {
-            return Ok(Err(FoldRefused::Busy));
+        let shared = match wait(STORE_LOCK, libc::LOCK_SH)? {
+            Ok(shared) => shared,
+            Err(r) => return Ok(Err(r)),
         };
         let hex = digest_hex(&self.file).context("a file's digest")?;
         if a.store.stored_file(hex)?.is_err() {
@@ -608,6 +696,16 @@ struct Locks<'a> {
     _shared: LockGuard,
     _writing: super::Writing<'a>,
     _gc: LockGuard,
+}
+
+/// What the tag at `tag` holds, or `None` if there is no tag there. A tag that is there but cannot
+/// be read is an error.
+fn tag_at(tag: &vk_fs::At<'_>) -> Result<Option<String>> {
+    match tag.read_to_string() {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {tag}")),
+    }
 }
 
 fn hexes_of(objects: &[objects::Object]) -> impl Iterator<Item = &str> {
@@ -635,6 +733,8 @@ pub(crate) mod tests {
     std::thread_local! {
         /// Whether files of up to [`MAX_SUMS`] may be folded, as most of these tests do.
         pub(super) static FOLD_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        /// Whether publishing a fold may replace the one the file has. No release does this yet.
+        pub(super) static REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Hooks that this thread runs once, after a read has found a chunk missing. `BEFORE_TAG`
         /// runs before the read looks for the tag of the file's fold, `BEFORE_FOLD` before it reads
         /// the fold.
@@ -678,7 +778,7 @@ pub(crate) mod tests {
     pub(crate) fn fold(a: &Artifacts, file: &str, bytes: &[u8]) -> String {
         let mut change = a.change_fold(file).unwrap().unwrap();
         let span = span_of(&mut change, bytes);
-        change.publish(vec![span], Wait::Try).unwrap().unwrap()
+        change.publish(vec![span], &|| false).unwrap().unwrap()
     }
 
     pub(crate) fn has(a: &Artifacts, digest: &str) -> bool {
@@ -780,7 +880,7 @@ pub(crate) mod tests {
         let mut change = a.change_fold(&file).unwrap().unwrap();
         log::start();
         let span = span_of(&mut change, BYTES);
-        let digest = change.publish(vec![span], Wait::Try).unwrap().unwrap();
+        let digest = change.publish(vec![span], &|| false).unwrap().unwrap();
         let events = log::take();
         assert_eq!(forms(&a, &file), (true, true));
         let at = |e: &Event| events.iter().position(|x| x == e);
@@ -799,7 +899,7 @@ pub(crate) mod tests {
         assert_eq!((Durability { events }).lost(), Vec::<PathBuf>::new());
 
         log::start();
-        assert_eq!(change.remove(Wait::Try).unwrap(), Ok(true));
+        assert_eq!(change.remove(&|| true).unwrap(), Ok(true));
         let events = log::take();
         assert_eq!(forms(&a, &file), (true, false));
         let at = |e: &Event| events.iter().position(|x| x == e);
@@ -836,16 +936,16 @@ pub(crate) mod tests {
 
         let gc = a.store.flock_at(GC_LOCK, libc::LOCK_EX).unwrap();
         assert_eq!(
-            change.publish(spans(), Wait::Try).unwrap(),
+            change.publish(spans(), &|| false).unwrap(),
             Err(FoldRefused::Busy)
         );
-        assert_eq!(change.remove(Wait::Try).unwrap(), Err(FoldRefused::Busy));
+        assert_eq!(change.remove(&|| false).unwrap(), Err(FoldRefused::Busy));
         drop(gc);
         assert!(a.stop_writes(Duration::from_secs(1)));
         let handing_over = Err(FoldRefused::HandingOver);
-        assert_eq!(change.publish(spans(), Wait::Try).unwrap(), handing_over);
+        assert_eq!(change.publish(spans(), &|| false).unwrap(), handing_over);
         assert_eq!(
-            change.remove(Wait::Try).unwrap(),
+            change.remove(&|| true).unwrap(),
             Err(FoldRefused::HandingOver)
         );
         assert_eq!(change.put(b"more").unwrap(), Err(FoldRefused::HandingOver));
@@ -853,7 +953,7 @@ pub(crate) mod tests {
 
         // Spans short of the file, for another engine, or with a blob that is missing or of
         // another length.
-        assert!(change.publish(vec![rest.clone()], Wait::Try).is_err());
+        assert!(change.publish(vec![rest.clone()], &|| false).is_err());
         let Span::Folded { output, recipe, .. } = rest.clone() else {
             unreachable!()
         };
@@ -871,18 +971,18 @@ pub(crate) mod tests {
             version: u32::MAX,
             ..Engine::current()
         };
-        assert!(change.publish(other(newer, vec![]), Wait::Try).is_err());
+        assert!(change.publish(other(newer, vec![]), &|| false).is_err());
         let leaf = Chunk {
             digest: absent.clone(),
             size: 1,
         };
-        let refused = change.publish(other(Engine::current(), vec![leaf]), Wait::Try);
+        let refused = change.publish(other(Engine::current(), vec![leaf]), &|| false);
         assert_eq!(refused.unwrap(), Err(FoldRefused::Missing(absent)));
         let short = Chunk {
             size: recipe.size - 1,
             ..recipe.clone()
         };
-        let refused = change.publish(other(Engine::current(), vec![short]), Wait::Try);
+        let refused = change.publish(other(Engine::current(), vec![short]), &|| false);
         assert_eq!(
             refused.unwrap(),
             Err(FoldRefused::Missing(recipe.digest.clone()))
@@ -892,7 +992,7 @@ pub(crate) mod tests {
             unreachable!()
         };
         let fewer = other(Engine::current(), leaves[1..].to_vec());
-        assert!(change.publish(fewer, Wait::Try).is_err());
+        assert!(change.publish(fewer, &|| false).is_err());
         let none = Span::Folded {
             recipe: change.put(RECIPE).unwrap().unwrap(),
             engine: Engine::current(),
@@ -900,22 +1000,110 @@ pub(crate) mod tests {
             output: output.clone(),
         };
         let none = vec![raw.clone(), none];
-        assert!(change.publish(none, Wait::Try).is_err());
+        assert!(change.publish(none, &|| false).is_err());
         assert_eq!(current(), old);
 
-        let new = change.publish(spans(), Wait::Try).unwrap().unwrap();
+        // Another valid fold of the file does not replace the current fold either.
+        assert_eq!(
+            change.publish(spans(), &|| false).unwrap(),
+            Err(FoldRefused::Folded)
+        );
+        assert_eq!(current(), old);
+        assert_eq!(change.remove(&|| true).unwrap(), Ok(true));
+        let new = change.publish(spans(), &|| false).unwrap().unwrap();
         assert_ne!(new, old);
         assert_eq!(current(), new);
         assert_eq!(forms(&a, &file), (true, true));
 
+        assert_eq!(change.remove(&|| true).unwrap(), Ok(true));
         a.revoke(&crate::sha256_hex_raw(BYTES), "test")
             .unwrap()
             .unwrap();
         assert_eq!(
-            change.publish(spans(), Wait::Try).unwrap(),
+            change.publish(spans(), &|| false).unwrap(),
             Err(FoldRefused::Revoked)
         );
-        assert_eq!(current(), new);
+        assert!(!tag(&a, &file).exists());
+    }
+
+    /// A tag that cannot be read is not mistaken for a missing tag, and is not overwritten.
+    #[test]
+    fn a_tag_that_cannot_be_read_is_not_replaced() {
+        let a = open("fold-unread-tag");
+        let (_, file) = store_file(&a, BYTES).unwrap();
+        let mut change = a.change_fold(&file).unwrap().unwrap();
+        let span = span_of(&mut change, BYTES);
+        let tag = tag(&a, &file);
+        std::fs::create_dir_all(tag.parent().unwrap()).unwrap();
+        std::fs::write(&tag, [0xff]).unwrap();
+        assert!(change.publish(vec![span], &|| false).is_err());
+        assert_eq!(std::fs::read(&tag).unwrap(), [0xff]);
+    }
+
+    /// While others hold the locks, a change keeps what it has prepared and waits, for as long as
+    /// its caller agrees to. A hand-over ends the wait.
+    #[test]
+    fn a_change_waits_for_the_locks() {
+        let a = open("fold-waits");
+        let (_, file) = store_file(&a, BYTES).unwrap();
+        let mut change = a.change_fold(&file).unwrap().unwrap();
+        let span = span_of(&mut change, BYTES);
+        let gc = || a.store.flock_at(GC_LOCK, libc::LOCK_EX).unwrap();
+        let taken = std::cell::Cell::new(None);
+        let asked = std::cell::Cell::new(0);
+        let enough = std::cell::Cell::new(3);
+        let patient = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == enough.get() {
+                drop(taken.take());
+            }
+            true
+        };
+        taken.set(Some(gc()));
+        let made = change.publish(vec![span.clone()], &patient).unwrap();
+        assert!(made.is_ok());
+        assert_eq!(asked.replace(0), 3);
+        taken.set(Some(gc()));
+        // `remove` asks `patient` once for each chunk before it waits for the locks.
+        let chunks: HashSet<&Chunk> = change.chunks().iter().collect();
+        enough.set(chunks.len() + 3);
+        assert_eq!(change.remove(&patient).unwrap(), Ok(true));
+        assert_eq!(asked.get(), enough.get());
+
+        let gc = gc();
+        let patient = || {
+            assert!(a.stop_writes(Duration::ZERO));
+            true
+        };
+        let refused = change.publish(vec![span], &patient).unwrap();
+        assert_eq!(refused, Err(FoldRefused::HandingOver));
+        drop(gc);
+    }
+
+    /// Space reserved for a whole change is not available to others. What the change did not use is
+    /// given back when the change is dropped. If the store has no room for the whole change, the
+    /// reservation is refused and nothing is stored.
+    #[test]
+    fn a_change_reserves_all_it_stores() {
+        let a = open("fold-reserves");
+        let (_, file) = store_file(&a, BYTES).unwrap();
+        let mut change = a.change_fold(&file).unwrap().unwrap();
+        let usage = || {
+            let u = a.usage();
+            (u.used, u.reserved)
+        };
+        let used = usage().0;
+        assert_eq!(change.reserve(a.cap), Err(FoldRefused::Full));
+        assert_eq!(usage(), (used, 0));
+        change.reserve(a.cap - used).unwrap();
+        assert!(a.reserve(1, false).is_err());
+        let span = span_of(&mut change, BYTES);
+        assert!(change.publish(vec![span], &|| false).unwrap().is_ok());
+        let (after, reserved) = usage();
+        assert!(after > used);
+        assert_eq!(after + reserved, a.cap);
+        drop(change);
+        assert_eq!(usage(), (after, 0));
     }
 
     /// A file that may be read as a checksum file is given no fold; one a byte larger is.
@@ -932,7 +1120,7 @@ pub(crate) mod tests {
                 skip: 0,
                 len: size,
             };
-            let made = change.publish(vec![raw], Wait::Try).unwrap();
+            let made = change.publish(vec![raw], &|| false).unwrap();
             assert_eq!(made.is_ok(), folds);
             assert!(folds || made == Err(FoldRefused::Small));
             assert_eq!(tag(&a, &file).exists(), folds);
@@ -956,18 +1144,18 @@ pub(crate) mod tests {
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
-            change.remove(Wait::Try).unwrap(),
+            change.remove(&|| true).unwrap(),
             Err(FoldRefused::Missing(chunk.digest.clone()))
         );
         std::fs::write(&path, b"else").unwrap();
-        assert!(change.remove(Wait::Try).is_err());
+        assert!(change.remove(&|| true).is_err());
         assert!(tag(&a, &file).exists());
         std::fs::remove_file(&path).unwrap();
         assert_eq!(change.put(&bytes).unwrap().unwrap(), chunk);
-        assert_eq!(change.remove(Wait::Try).unwrap(), Ok(true));
+        assert_eq!(change.remove(&|| true).unwrap(), Ok(true));
         assert!(!tag(&a, &file).exists());
         assert_eq!(forms(&a, &file), (true, false));
-        assert_eq!(change.remove(Wait::Try).unwrap(), Ok(false));
+        assert_eq!(change.remove(&|| true).unwrap(), Ok(false));
     }
 
     in_both_layouts! {
@@ -983,7 +1171,7 @@ pub(crate) mod tests {
             a.gc(7 * DAY, Duration::ZERO, false).unwrap()
         };
         assert_eq!(gc().blobs_dropped, 0);
-        let fold = change.publish(vec![span.clone()], Wait::Try).unwrap().unwrap();
+        let fold = change.publish(vec![span.clone()], &|| false).unwrap().unwrap();
         assert_eq!(gc().blobs_dropped, 0);
         assert!(forms(&a, &file).0 && has(&a, &fold));
         assert!(span.blobs().all(|b| has(&a, &b.digest)));
@@ -1123,7 +1311,7 @@ pub(crate) mod tests {
         for c in BYTES.chunks(4) {
             change.put(c).unwrap().unwrap();
         }
-        assert_eq!(change.remove(Wait::Try).unwrap(), Ok(true));
+        assert_eq!(change.remove(&|| true).unwrap(), Ok(true));
         drop(change);
         gc(&a);
         assert_eq!(forms(&a, &folded), (true, false));
@@ -1284,7 +1472,7 @@ pub(crate) mod tests {
             len: 199,
         };
         let rest = span_of(&mut change, &longer[199..]);
-        change.publish(vec![first, rest], Wait::Try).unwrap().unwrap();
+        change.publish(vec![first, rest], &|| false).unwrap().unwrap();
         drop(change);
         gc(&a);
         assert_eq!((forms(&a, &folded), forms(&a, &whole)), ((false, true), (false, true)));
@@ -1411,6 +1599,9 @@ pub(crate) mod tests {
         assert!(forms(&a, &whole).0);
 
         std::fs::write(&path, &bytes).unwrap();
+        let mut change = a.change_fold(&whole).unwrap().unwrap();
+        assert_eq!(change.remove(&|| true).unwrap(), Ok(true));
+        drop(change);
         fold(&a, &whole, BYTES);
         gc(&a);
         assert_eq!(forms(&a, &whole), (false, true));
@@ -1458,9 +1649,9 @@ pub(crate) mod tests {
             assert_ne!(phase, Phase::Folds, "no orphan");
             let mut change = a.change_fold(&file).unwrap().unwrap();
             let span = span_of(&mut change, BYTES);
-            assert_eq!(change.publish(vec![span], Wait::Try).unwrap(), Err(FoldRefused::Busy));
+            assert_eq!(change.publish(vec![span], &|| false).unwrap(), Err(FoldRefused::Busy));
             if forms(&a, &file).0 {
-                assert_eq!(change.remove(Wait::Try).unwrap(), Err(FoldRefused::Busy));
+                assert_eq!(change.remove(&|| false).unwrap(), Err(FoldRefused::Busy));
             }
             drop(change);
             if first.replace(false) {
@@ -1496,11 +1687,12 @@ pub(crate) mod tests {
         fold(&a, &file, BYTES);
         gc(&a);
         let old = blobs_of_fold(&a, &file);
+        REPLACE.set(true);
         let mut change = a.change_fold(&file).unwrap().unwrap();
         let mut spans = vec![span_of(&mut change, &BYTES[..16])];
         spans.push(span_of(&mut change, &BYTES[16..]));
         let two = spans.clone();
-        assert!(change.publish(spans, Wait::Try).unwrap().is_ok());
+        assert!(change.publish(spans, &|| false).unwrap().is_ok());
         assert_eq!(gc(&a).blobs_dropped, 0, "a live change's lease");
         drop(change);
         gc(&a);
@@ -2210,6 +2402,7 @@ pub(crate) mod tests {
     /// If the new fold's object is already stored, but damaged, the old fold stays.
     #[test]
     fn a_fold_that_does_not_read_back_replaces_none() {
+        REPLACE.set(true);
         let a = open("fold-read-back");
         let (_, file) = store_file(&a, BYTES).unwrap();
         let mut change = a.change_fold(&file).unwrap().unwrap();
@@ -2217,11 +2410,11 @@ pub(crate) mod tests {
             span_of(&mut change, &BYTES[..16]),
             span_of(&mut change, &BYTES[16..]),
         ];
-        let two = change.publish(spans.clone(), Wait::Try).unwrap().unwrap();
+        let two = change.publish(spans.clone(), &|| false).unwrap().unwrap();
         let one = fold(&a, &file, BYTES);
         let path = a.store.find_blob(digest_hex(&two).unwrap()).unwrap().0;
         std::fs::write(crate::path_of(path), &one).unwrap();
-        assert!(change.publish(spans, Wait::Try).is_err());
+        assert!(change.publish(spans, &|| false).is_err());
         assert_eq!(std::fs::read_to_string(tag(&a, &file)).unwrap(), one);
         assert_eq!(forms(&a, &file), (true, true));
     }
@@ -2234,11 +2427,12 @@ pub(crate) mod tests {
         let bytes = [7; 4000];
         let (_, file) = store_file(&a, &bytes).unwrap();
         fold(&a, &file, &bytes);
+        REPLACE.set(true);
         let mut change = a.change_fold(&file).unwrap().unwrap();
         assert_eq!(change.chunks().len(), 1000);
         for _ in 0..2 {
             let span = span_of(&mut change, &bytes);
-            change.publish(vec![span], Wait::Try).unwrap().unwrap();
+            change.publish(vec![span], &|| false).unwrap().unwrap();
         }
         let leases = std::fs::read_dir(a.root().join("leases")).unwrap();
         let named: String = leases
@@ -2382,6 +2576,7 @@ pub(crate) mod tests {
     /// form at least. It stays so through the gcs of no grace that follow, and through a power cut
     /// after the first of them.
     fn crash_everywhere(change: Change) {
+        REPLACE.set(change == Change::Refold);
         let base = crate::testtmp::root().join(format!("artifact-folds-crash-{change:?}"));
         // As in the crash tests of directories, a directory of its own for each run.
         let fresh = |run: &str| {
@@ -2404,7 +2599,7 @@ pub(crate) mod tests {
                 for chunk in BYTES.chunks(4) {
                     c.put(chunk)?.expect("room");
                 }
-                c.remove(Wait::Try)?.expect("removed");
+                c.remove(&|| true)?.expect("removed");
                 return Ok(());
             }
             let cut = if change == Change::Fold { 0 } else { 16 };
@@ -2415,7 +2610,7 @@ pub(crate) mod tests {
                 }
                 spans.push(try_span_of(&mut c, part)?);
             }
-            c.publish(spans, Wait::Try)?.expect("published");
+            c.publish(spans, &|| false)?.expect("published");
             Ok(())
         };
         let (_, a, file, _) = fresh("count");
@@ -2433,6 +2628,9 @@ pub(crate) mod tests {
                 log::crash_after(n);
                 if let Err(e) = run(&a, &file) {
                     assert!(format!("{e:#}").contains(log::CRASHED), "{case}: {e:#}");
+                    let named = std::fs::read_to_string(&tag).ok();
+                    let made = named.as_deref() != old;
+                    assert_eq!(e.is::<NotDurable>(), made, "{case}: {e:#}");
                 }
                 let mut events = log::take();
                 drop(a);

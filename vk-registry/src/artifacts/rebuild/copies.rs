@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::sync::watch;
 
-use super::worker::{Limits, Program, Stopped, Until};
+use super::worker::{Limits, OverLimit, Program, Stopped, TooLong, Until};
 use crate::Lease;
 use crate::artifacts::Artifacts;
 use crate::artifacts::objects::fold::{Fold, MAX_FILE};
@@ -56,8 +56,9 @@ const CLIENT_SHARE: usize = 2;
 /// get a copy of any file that has a fold.
 const _: () = assert!(MAX_FILE <= Bounds::ROOM / (PUBLIC_SHARE * CLIENT_SHARE) as u64);
 
-/// How often the registry looks for room again for a job that lacks room. Room appears when readers
-/// end, and when something else frees space on the filesystem.
+/// How often the registry looks for room again for a job that lacks room, and how often work that
+/// waits for a [`Turn`] checks again. Room appears when readers end, and when something else frees
+/// space on the filesystem.
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
 
 impl Bounds {
@@ -219,7 +220,7 @@ impl Taken {
 }
 
 /// The room of one copy, given back when it is dropped.
-struct Room {
+pub(crate) struct Room {
     used: Arc<Mutex<Used>>,
     bytes: u64,
     /// Whether this room counts in [`Used::making`], and whether it counts in [`Used::public`].
@@ -229,7 +230,9 @@ struct Room {
 }
 
 impl Room {
-    fn made(&self) {
+    /// Record that the whole file is written. The filesystem now counts the file's bytes as used,
+    /// so they no longer have to be kept free for it.
+    pub(crate) fn made(&self) {
         let mut used = lock(&self.used);
         if self.making.swap(false, Ordering::Relaxed) {
             used.making.give(self.bytes);
@@ -272,10 +275,12 @@ struct State {
     /// By the file's sha256.
     slots: HashMap<String, Slot>,
     clock: u64,
-    /// The rebuilds that wait for their turn, and the rebuilds under way, by the number of their
-    /// [`Ticket`].
+    /// The turns waited for and the rebuilds under way, by the number of their [`Ticket`]. Work
+    /// that no reader waits for is listed by the number of its [`Turn`].
     waiting: HashMap<u64, Asker>,
     running: HashMap<u64, Asker>,
+    /// Whether a [`Turn`] is under way. There is at most one at a time.
+    maintaining: bool,
     /// In the order they were asked for.
     queue: VecDeque<Job>,
     /// Whether a job in the queue lacked room when the queue was last looked at, and whether that
@@ -487,7 +492,7 @@ impl Copies {
         let (room, share) = match by.job {
             true => (None, None),
             false => {
-                let room = self.room(&mut s, size, by, root)?;
+                let room = self.room(&mut s, size, by, root, false)?;
                 let share = room.as_ref().and_then(|r| self.share(&mut s, r, by));
                 if share.is_none() {
                     return Ok(Asked::Refused(Refused::Busy));
@@ -564,20 +569,20 @@ impl Copies {
 
     /// Take room for a copy of `bytes` for `by` on the filesystem of `root`. Copies that nobody
     /// reads are evicted to make this room, the longest unused first. `None` if that does not free
-    /// enough.
+    /// enough. `waits` says whether the asker then waits for room, instead of being refused.
     fn room(
         &self,
         s: &mut State,
         bytes: u64,
         by: Asker,
         root: &vk_fs::Dir,
+        waits: bool,
     ) -> Result<Option<Arc<Room>>> {
         let free = self.space(root)?.1;
         let (evicted, enough) = self.make_way(s, bytes, by, None, free);
-        // A job that lacks room is the next to get some. Evict the idle copies for it even if that
-        // is not enough yet, so that no reader takes up these copies again first. A public reader
-        // who is refused evicts nothing.
-        if enough || by.job {
+        // An asker who waits for room is the next to have some, so idle copies are evicted now:
+        // otherwise they could be read again first. An asker who is refused evicts nothing.
+        if enough || waits {
             for sha256 in &evicted {
                 s.slots.remove(sha256);
             }
@@ -688,30 +693,38 @@ impl Copies {
         }
     }
 
-    /// Wait for a turn to rebuild a file of `bytes` whose copy is not kept, then take room for the
-    /// copy. Fails if there is no room at that time, or if the rebuilds are stopped.
-    pub(crate) fn trial(&self, bytes: u64, root: &vk_fs::Dir) -> Result<Trial<'_>> {
-        let by = Asker {
-            client: None,
-            job: true,
-        };
+    /// Wait for a turn for work that no reader waits for: folding a file, or unfolding it. The wait
+    /// ends when `until` says so. Such work has at most one of the turns, and starts only while no
+    /// reader is waiting for a turn.
+    pub(crate) fn turn(&self, until: &Until<'_>) -> Result<Turn<'_>> {
         let mut s = self.state();
-        while !s.closed && (s.blocked || !self.may_run(&s, true)) {
-            s = self.ended.wait(s).unwrap_or_else(|e| e.into_inner());
+        loop {
+            // After a stop, no work may start: all of it must be over before this process
+            // executes another program.
+            if s.closed {
+                return Err(Stopped.into());
+            }
+            let left = until.left()?;
+            s.forget_unwanted();
+            if !s.maintaining && s.waiting.is_empty() && self.may_run(&s, true) {
+                break;
+            }
+            let woken = self.ended.wait_timeout(s, left.min(LOOK_AGAIN));
+            s = woken.unwrap_or_else(|e| e.into_inner()).0;
         }
-        if s.closed {
-            return Err(Stopped.into());
-        }
-        let room =
-            (self.room(&mut s, bytes, by, root)?).context("no room to rebuild a file, for now")?;
         s.clock += 1;
         let number = s.clock;
-        s.running.insert(number, by);
-        Ok(Trial {
+        s.running.insert(number, Turn::BY);
+        s.maintaining = true;
+        Ok(Turn {
             copies: self,
             number,
-            room: Some(room),
         })
+    }
+
+    /// Whether the rebuilds are told to stop.
+    pub(crate) fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
     }
 
     /// Start the rebuilds whose turn it is.
@@ -758,7 +771,7 @@ impl Copies {
                 continue;
             }
             let (a, bytes) = (Arc::clone(&ticket.artifacts), s.queue[i].fold.info.size);
-            match self.room(&mut s, bytes, by, a.store.root.as_ref()) {
+            match self.room(&mut s, bytes, by, a.store.root.as_ref(), by.job) {
                 Ok(None) => {
                     lacking = true;
                     blocked = lock(&self.used).all.files > 0;
@@ -831,8 +844,7 @@ impl Copies {
         for job in queued {
             job.ticket.end(Err(Refused::HandingOver));
         }
-        // Wake the threads that wait for the turn of a trial. They find the rebuilds stopped, and
-        // fail.
+        // Wake those who wait for a [`Turn`]: they get none.
         self.ended.notify_all();
         let (s, _) = self
             .ended
@@ -857,32 +869,78 @@ impl Copies {
     }
 }
 
-/// The turn and the room of a trial: a rebuild whose copy is not kept and that nobody else waits
-/// for. Both are given back when this is dropped.
-pub(crate) struct Trial<'a> {
-    copies: &'a Copies,
-    number: u64,
-    room: Option<Arc<Room>>,
-}
+/// The error of work that finds no room for a file, for now.
+#[derive(Debug)]
+pub(crate) struct NoRoom;
 
-impl Trial<'_> {
-    /// What the rebuild is run with.
-    pub(crate) fn how(&self) -> (&Program, &Limits, Until<'_>) {
-        let copies = self.copies;
-        let until = Until {
-            deadline: Instant::now() + copies.limits.wall,
-            stop: &copies.stop,
-        };
-        (&copies.program, &copies.limits, until)
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no room to rebuild a file, for now")
     }
 }
 
-impl Drop for Trial<'_> {
+impl std::error::Error for NoRoom {}
+
+/// A turn of work that no reader waits for, given back when dropped.
+pub(crate) struct Turn<'a> {
+    copies: &'a Copies,
+    number: u64,
+}
+
+impl Turn<'_> {
+    const BY: Asker = Asker {
+        client: None,
+        job: true,
+    };
+
+    /// Room for a file of `bytes` on the filesystem of `root`. The room counts with the copies
+    /// until it is dropped, even if the turn is dropped before. The error is [`NoRoom`] if there is
+    /// no room, or if a job is waiting for room.
+    pub(crate) fn room(&self, bytes: u64, root: &vk_fs::Dir) -> Result<Arc<Room>> {
+        let mut s = self.copies.state();
+        if s.lacking {
+            return Err(NoRoom.into());
+        }
+        let room = self.copies.room(&mut s, bytes, Self::BY, root, false)?;
+        room.ok_or_else(|| NoRoom.into())
+    }
+
+    /// Call `work` with an [`Until`] that ends when `until` does, when the wall time of `limits` is
+    /// up, or when the rebuilds are told to stop, whichever comes first. If `work` runs out of the
+    /// wall time of `limits`, the error is [`OverLimit`].
+    pub(crate) fn bounded<T>(
+        &self,
+        limits: &Limits,
+        until: &Until<'_>,
+        work: impl FnOnce(&Until<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let stop = || (until.stop)() || self.copies.stopping();
+        let stop = Until {
+            deadline: until.deadline,
+            stop: &stop,
+        };
+        let within = stop.within(limits.wall);
+        match work(&within) {
+            Err(e) if e.is::<TooLong>() && within.deadline < until.deadline => {
+                Err(OverLimit.into())
+            }
+            done => done,
+        }
+    }
+
+    /// The program that rebuilds a span.
+    pub(crate) fn program(&self) -> &Program {
+        &self.copies.program
+    }
+}
+
+impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        // Give the room back before the turn, so that the rebuild that gets the turn next finds
-        // this room.
-        self.room = None;
-        self.copies.state().running.remove(&self.number);
+        {
+            let mut s = self.copies.state();
+            s.running.remove(&self.number);
+            s.maintaining = false;
+        }
         self.copies.ended.notify_all();
         self.copies.pump();
     }
@@ -1005,8 +1063,8 @@ pub(crate) fn refusal(file: &str, e: &anyhow::Error) -> Refused {
 struct Job {
     ticket: Ticket,
     fold: Fold,
-    /// Keeps the blobs of the fold in the store until the rebuild ends. The fold may be replaced or
-    /// removed before that, and a gc may run.
+    /// Keeps the blobs of the fold in the store until the rebuild ends. The fold may be removed
+    /// before that, and a gc may run.
     _lease: Lease,
     _charge: Arc<dyn Send + Sync>,
 }
@@ -1025,7 +1083,7 @@ impl Job {
         let a = &self.ticket.artifacts;
         let until = Until {
             deadline: Instant::now() + a.copies.limits.wall,
-            stop: &a.copies.stop,
+            stop: &|| a.copies.stopping(),
         };
         let file = super::private_file(&a.store)?;
         let (program, limits) = (&a.copies.program, &a.copies.limits);

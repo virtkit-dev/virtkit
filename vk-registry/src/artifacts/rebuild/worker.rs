@@ -14,10 +14,9 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStderr, Command, ExitCode, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -53,6 +52,7 @@ pub(crate) struct Limits {
 }
 
 impl Default for Limits {
+    /// The limits of a rebuild for a reader.
     fn default() -> Self {
         Limits {
             wall: Duration::from_secs(600),
@@ -60,6 +60,16 @@ impl Default for Limits {
             memory: 4 << 30,
         }
     }
+}
+
+impl Limits {
+    /// The limits of the rebuild that proves a fold before it is published. They are tighter than
+    /// a reader's, so that a reader has a margin on every published fold.
+    pub(crate) const PROOF: Limits = Limits {
+        wall: Duration::from_secs(300),
+        cpu: 300,
+        memory: 3 << 30,
+    };
 }
 
 /// The command a child runs.
@@ -99,21 +109,70 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
-/// When a rebuild must end, even unfinished: at `deadline`, or as soon as `stop` is set.
-pub(crate) struct Until<'a> {
-    pub(crate) deadline: Instant,
-    pub(crate) stop: &'a AtomicBool,
+/// The error of a rebuild that ran out of time.
+#[derive(Debug)]
+pub(crate) struct TooLong;
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the rebuild took too long")
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// The error of work that takes more time than its [`Limits`] allow, however long its caller would
+/// wait. Trying again fails the same way, unless the machine is less busy.
+#[derive(Debug)]
+pub(crate) struct OverLimit;
+
+impl std::fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the rebuild takes more time than its limit allows")
+    }
+}
+
+impl std::error::Error for OverLimit {}
+
+/// The error of a child that did not answer as it should.
+#[derive(Debug)]
+pub(crate) struct Failed(String);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// When a rebuild must end, even unfinished: at `deadline`, or once `stop` returns true.
+#[derive(Clone, Copy)]
+pub struct Until<'a> {
+    pub deadline: Instant,
+    /// Whether the rebuild is told to stop.
+    pub stop: &'a dyn Fn() -> bool,
 }
 
 impl Until<'_> {
     /// The time left before the deadline. Fails if the rebuild must end now.
     pub(crate) fn left(&self) -> Result<Duration> {
-        if self.stop.load(Ordering::Relaxed) {
+        if (self.stop)() {
             return Err(Stopped.into());
         }
         let left = self.deadline.saturating_duration_since(Instant::now());
-        ensure!(!left.is_zero(), "the rebuild took too long");
+        if left.is_zero() {
+            return Err(TooLong.into());
+        }
         Ok(left)
+    }
+
+    /// The same end, but no later than `wall` from now.
+    pub(crate) fn within(&self, wall: Duration) -> Self {
+        Until {
+            deadline: self.deadline.min(Instant::now() + wall),
+            ..*self
+        }
     }
 }
 
@@ -142,28 +201,104 @@ pub(crate) fn run(
     next: &mut dyn FnMut() -> Result<Option<Vec<u8>>>,
     out: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let head = [size, recipe.len() as u64].map(u64::to_le_bytes).concat();
+    let mut recipe = Some(recipe);
+    let mut got = 0u64;
+    let ended = converse(
+        program,
+        limits,
+        until,
+        head,
+        &mut || match recipe.take() {
+            Some(recipe) => Ok(Some(recipe)),
+            None => next(),
+        },
+        &mut |bytes| {
+            got += bytes.len() as u64;
+            if got > size {
+                return Err(unfit(format!("the child wrote more than {size} bytes")));
+            }
+            out(bytes)
+        },
+    )?;
+    if got == size {
+        return Ok(());
+    }
+    Err(ended.failure(until, &format!("wrote {got} bytes of {size}"))?)
+}
+
+/// The [`Failed`] error that says `why`.
+pub(crate) fn unfit(why: String) -> anyhow::Error {
+    Failed(why).into()
+}
+
+/// A child that has closed its socket.
+struct Ended {
+    worker: Worker,
+    stderr: ChildStderr,
+    said: Vec<u8>,
+    /// Whether the child may still write to its standard error.
+    listening: bool,
+}
+
+impl Ended {
+    /// The error of this child, whose answer was too short. It says what the child `did`, how the
+    /// child ended, and what the child wrote to its standard error.
+    fn failure(mut self, until: &Until<'_>, did: &str) -> Result<anyhow::Error> {
+        let patience = Instant::now() + LAST_WORDS;
+        while self.listening && Instant::now() < patience {
+            let left = until.left()?;
+            if poll_one(&self.stderr, libc::POLLIN, left)? {
+                self.listening = hear(&mut self.stderr, &mut self.said)?;
+            }
+        }
+        // The child's socket closes a moment before the child exits.
+        let status = loop {
+            if let Some(status) = self.worker.0.try_wait().context("looking at the child")? {
+                break status;
+            }
+            if Instant::now() >= patience {
+                let _ = self.worker.0.kill();
+                break self.worker.0.wait().context("waiting for the child")?;
+            }
+            std::thread::sleep(until.left()?.min(Duration::from_millis(5)));
+        };
+        if status.signal() == Some(libc::SIGXCPU) {
+            return Ok(OverLimit.into());
+        }
+        let said = String::from_utf8_lossy(&self.said);
+        Ok(unfit(format!(
+            "the child {did} ({status}): {}",
+            said.trim().escape_debug()
+        )))
+    }
+}
+
+/// Start a child. Send it `head`, then everything `next` gives. Pass what the child answers to
+/// `out`, until the child closes its socket.
+fn converse(
+    program: &Program,
+    limits: &Limits,
+    until: &Until<'_>,
+    head: Vec<u8>,
+    next: &mut dyn FnMut() -> Result<Option<Vec<u8>>>,
+    out: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<Ended> {
     let (mut worker, socket) = start(program, limits, until)?;
     let mut socket = socket;
     socket.set_nonblocking(true)?;
     let mut stderr = worker.0.stderr.take().context("the child has no stderr")?;
 
-    let head = [size, recipe.len() as u64].map(u64::to_le_bytes).concat();
     let mut sending = Some((head, 0));
-    let mut recipe = Some(recipe);
     let mut said = Vec::new();
     let mut listening = true;
-    let mut got = 0u64;
     let mut buf = vec![0u8; 256 << 10];
     loop {
         let left = until.left()?;
         if let Some((bytes, at)) = &sending
             && *at == bytes.len()
         {
-            sending = match recipe.take() {
-                Some(recipe) => Some(recipe),
-                None => next()?,
-            }
-            .map(|bytes| (bytes, 0));
+            sending = next()?.map(|bytes| (bytes, 0));
             if sending.is_none() {
                 // This fails if the child has ended. Reading from the socket will show that.
                 let _ = socket.shutdown(std::net::Shutdown::Write);
@@ -190,36 +325,21 @@ pub(crate) fn run(
             listening = hear(&mut stderr, &mut said)?;
         }
         if ready.read {
-            let n = match socket.read(&mut buf) {
+            match socket.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if waits(&e) => continue,
+                Ok(n) => out(&buf[..n])?,
+                Err(e) if waits(&e) => {}
                 Err(e) if e.kind() == ErrorKind::ConnectionReset => break,
                 Err(e) => return Err(e).context("reading from the child"),
-            };
-            got += n as u64;
-            ensure!(got <= size, "the child wrote more than {size} bytes");
-            out(&buf[..n])?;
+            }
         }
     }
-    if got == size {
-        return Ok(());
-    }
-    let patience = Instant::now() + LAST_WORDS;
-    while listening && Instant::now() < patience {
-        let left = until.left()?;
-        if poll_one(&stderr, libc::POLLIN, left)? {
-            listening = hear(&mut stderr, &mut said)?;
-        }
-    }
-    // A child that has already ended keeps its exit status.
-    let _ = worker.0.kill();
-    let status = worker.0.wait().context("waiting for the child")?;
-    let said = String::from_utf8_lossy(&said);
-    bail!(
-        "the child wrote {got} bytes of {size} ({status}): {}",
-        said.trim().escape_debug()
-    )
+    Ok(Ended {
+        worker,
+        stderr,
+        said,
+        listening,
+    })
 }
 
 /// Whether `e` only means that the same call must be tried again later.
@@ -354,14 +474,16 @@ fn confine(limits: &Limits, parent: u32) -> std::io::Result<()> {
             libc::close(fd);
         }
     }
-    limit(libc::RLIMIT_AS, limits.memory)?;
-    limit(libc::RLIMIT_CPU, limits.cpu)?;
-    limit(libc::RLIMIT_FSIZE, 0)?;
-    limit(libc::RLIMIT_CORE, 0)?;
+    limit(libc::RLIMIT_AS, limits.memory, limits.memory)?;
+    // At the first limit the kernel sends SIGXCPU, which nothing else sends. At the second it
+    // sends SIGKILL.
+    limit(libc::RLIMIT_CPU, limits.cpu, limits.cpu + 1)?;
+    limit(libc::RLIMIT_FSIZE, 0, 0)?;
+    limit(libc::RLIMIT_CORE, 0, 0)?;
     close_on_exec()
 }
 
-fn limit(which: LimitOf, most: u64) -> std::io::Result<()> {
+fn limit(which: LimitOf, soft: u64, hard: u64) -> std::io::Result<()> {
     let mut now = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -370,10 +492,10 @@ fn limit(which: LimitOf, most: u64) -> std::io::Result<()> {
     if unsafe { libc::getrlimit(which, &mut now) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let most = now.rlim_max.min(most);
+    let hard = now.rlim_max.min(hard);
     let new = libc::rlimit {
-        rlim_cur: most,
-        rlim_max: most,
+        rlim_cur: hard.min(soft),
+        rlim_max: hard,
     };
     // SAFETY: `new` is a live rlimit the call reads.
     match unsafe { libc::setrlimit(which, &new) } {
@@ -543,6 +665,8 @@ fn take(from: &mut impl Read, n: u64) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     /// The environment variable that tells [`the_child`] what to do.
@@ -589,6 +713,11 @@ pub(crate) mod tests {
                     false => 1,
                 });
             }
+            "kill" => {
+                read();
+                // SAFETY: takes no pointers, and ends this process.
+                unsafe { libc::raise(libc::SIGKILL) };
+            }
             "crash" => {
                 read();
                 eprintln!("the last words");
@@ -609,6 +738,15 @@ pub(crate) mod tests {
                 let size = u64::from_le_bytes(asked[..8].try_into().unwrap());
                 socket.write_all(&vec![b'x'; size as usize]).unwrap();
             }
+            // Ends as the kernel ends a child that has used up its CPU time.
+            "overtime" => {
+                read();
+                // SAFETY: takes no pointers, and ends this process.
+                unsafe { libc::raise(libc::SIGXCPU) };
+            }
+            "spin" => loop {
+                std::hint::spin_loop();
+            },
             "hang" => {
                 read();
                 loop {
@@ -673,11 +811,11 @@ pub(crate) mod tests {
         memory: 3 << 30,
     };
 
-    fn patiently() -> Until<'static> {
-        static STOP: AtomicBool = AtomicBool::new(false);
+    /// A deadline long after any of these children is done, even on a busy machine.
+    pub(crate) fn patiently() -> Until<'static> {
         Until {
-            deadline: Instant::now() + LIMITS.wall,
-            stop: &STOP,
+            deadline: Instant::now() + Duration::from_secs(3600),
+            stop: &|| false,
         }
     }
 
@@ -686,7 +824,7 @@ pub(crate) mod tests {
     fn run_as(mode: &str, size: u64, wall: Duration, stop: &AtomicBool) -> (Vec<u8>, Result<()>) {
         let until = Until {
             deadline: Instant::now() + wall,
-            stop,
+            stop: &|| stop.load(Ordering::Relaxed),
         };
         let mut leaves = std::iter::repeat_n(vec![7u8; 64 << 10], 16);
         let mut wrote = Vec::new();
@@ -742,7 +880,7 @@ pub(crate) mod tests {
         let report = String::from_utf8(report).unwrap();
         let expected = [
             format!("memory {0}/{0}", LIMITS.memory),
-            format!("cpu {0}/{0}", LIMITS.cpu),
+            format!("cpu {}/{}", LIMITS.cpu, LIMITS.cpu + 1),
             "file 0/0".into(),
             "core 0/0".into(),
             // Descriptor 0 is the socket. Descriptor 3 is the one that lists the directory.
@@ -775,6 +913,28 @@ pub(crate) mod tests {
         // The blob ends before the lengths of its leaves.
         let why = failed("rebuild", 10);
         assert!(why.contains("a recipe blob too short"), "{why}");
+    }
+
+    /// A child that uses more CPU time than its limit gets a different error from a child that
+    /// something else killed.
+    #[test]
+    fn a_child_past_its_cpu_time_is_told_apart() {
+        let limits = Limits { cpu: 1, ..LIMITS };
+        let ended = |mode: &str| {
+            let (none, out) = (&mut || Ok(None), &mut |_: &[u8]| Ok(()));
+            run(
+                &program(mode),
+                &limits,
+                &patiently(),
+                1,
+                Vec::new(),
+                none,
+                out,
+            )
+            .unwrap_err()
+        };
+        assert!(ended("spin").is::<OverLimit>());
+        assert!(ended("kill").is::<Failed>());
     }
 
     /// A child that runs past its time is killed and reaped, whether it read everything it was sent
@@ -832,18 +992,19 @@ pub(crate) mod tests {
         }
         let (thread, asked) = mpsc::channel();
         *SPAWNER.lock().unwrap() = Some(thread);
-        let why = |deadline, stop: &AtomicBool| {
+        let why = |deadline, stop: bool| {
+            let stop = &|| stop;
             let started = start(&program("deaf"), &LIMITS, &Until { deadline, stop });
             started.err().unwrap()
         };
         let later = Instant::now() + LIMITS.wall;
-        assert!(why(later, &AtomicBool::new(true)).is::<Stopped>());
-        let late = why(Instant::now(), &AtomicBool::new(false));
+        assert!(why(later, true).is::<Stopped>());
+        let late = why(Instant::now(), false);
         assert!(format!("{late:#}").contains("took too long"));
         assert!(asked.try_recv().is_err(), "a child was asked for");
         // A rebuild also stops waiting for a child to start once its time is up.
         let soon = Instant::now() + Duration::from_millis(200);
-        let late = why(soon, &AtomicBool::new(false));
+        let late = why(soon, false);
         assert!(format!("{late:#}").contains("took too long"));
         assert!(asked.try_recv().is_ok());
     }
