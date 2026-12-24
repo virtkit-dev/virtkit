@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **The registry keeps running when the kernel kills one of its child processes for lack of
+  memory.** The systemd units from `vk-registry install-service` now set `OOMPolicy=continue`.
+  To update a unit installed earlier, run `install-service` again, or add `OOMPolicy=continue`
+  to the `[Service]` section of the unit.
+
 ## [0.142.1] - 2026-12-23
 
 ### Changed

@@ -1215,6 +1215,12 @@ directories and the 512 blob shards it keeps open. It stops keeping shards open 
 quarter of the limit, and syncs a shard's entry again at each use instead. The unit `install-service` writes sets
 `LimitNOFILE=1048576`; a server started by hand gets the shell's limits.
 
+The user unit and the system unit from `install-service` both set `OOMPolicy=continue`. With this
+setting, the registry keeps running when memory runs out and the kernel kills a process that
+[rebuilds a file](#rebuilding-a-folded-file). By default, systemd would stop the whole service.
+Units installed by 0.142.1 or earlier do not have this setting: run `install-service` again, or add
+`OOMPolicy=continue` to the `[Service]` section of the unit.
+
 ## Pipeline artifacts
 
 The files a pipeline's jobs share and publish live in a content store of their own, beside
