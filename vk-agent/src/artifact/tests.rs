@@ -296,6 +296,19 @@ async fn cp_copies_several_sources_each_way() {
         let e = job.cp(&sources, &out, &[]).await.unwrap_err();
         assert!(format!("{e:#}").contains("have the same name"), "{e:#}");
     }
+    // `cp` reports the registry's reason, including when it first checks whether two sources
+    // with the same name are directories.
+    for sources in [
+        &["release:iso/other/a/x"][..],
+        &["release:iso/other/a/x", "release:iso/other/b/x"],
+    ] {
+        let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        let e = job.cp(&sources, &out, &[]).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("no grant covers this path"),
+            "{sources:?}: {e:#}"
+        );
+    }
     assert!(!dir.join("out").exists());
 
     let sources = stored(&["notes", "amd64/logs", "arm64/logs", "amd64/report.xml"]);
@@ -1451,7 +1464,12 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
         b"all passed"
     );
     // Nothing of the parent's outside the path, to read or to write.
-    assert!(first.ls(&t("delegated:iso")).await.is_err());
+    // The initial `HEAD` has no body, but the error still includes the registry's reason.
+    let outside = first.ls(&t("delegated:iso")).await.unwrap_err();
+    assert!(
+        format!("{outside:#}").contains("no grant covers"),
+        "{outside:#}"
+    );
     assert!(
         first
             .get(&t("delegated:iso/product.iso"), &back)

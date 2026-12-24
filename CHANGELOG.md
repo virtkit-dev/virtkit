@@ -45,6 +45,8 @@ All notable changes to virtkit will be documented in this file.
   sites such as fedorapeople.org returned HTML instead of the file.
 - **`ADD <url>` hides credentials.** Build progress and errors omit the URL's
   user, password and query string.
+- **`vk-agent ls` and `cp` say why the registry refuses a path**, instead of only
+  `403 Forbidden`.
 - **A build fails if it cannot read `.dockerignore`**, for example because it is not
   UTF-8. It used to copy the files it excludes. A byte order mark is accepted.
 - **`vk exec` preserves trailing output** even if the client is slow or a

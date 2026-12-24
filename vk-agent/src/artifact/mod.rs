@@ -1820,7 +1820,7 @@ impl Artifacts {
         match a.status {
             StatusCode::NOT_FOUND => return Ok(None),
             StatusCode::OK => {}
-            _ => return Err(refused(&t.to_string(), &a)),
+            _ => return Err(refused(&t.to_string(), &self.explained(t, a).await)),
         }
         same_record(t, pinned, record(&a.headers).as_deref())?;
         if is_listing(&a.headers) {
@@ -1836,6 +1836,31 @@ impl Artifacts {
             size: header("content-length").and_then(|v| v.parse().ok()),
             sha256: header("x-vk-sha256"),
         }))
+    }
+
+    /// The answer to a `HEAD` has no body: send a `GET` to read why the registry refused `t`.
+    /// Return `a` unless the `GET` fails with the same client error.
+    async fn explained(&self, t: &Target, a: Answer) -> Answer {
+        if !a.status.is_client_error() {
+            return a;
+        }
+        let status = a.status;
+        let again = self
+            .client
+            .fetch(
+                Method::GET,
+                &t.route(),
+                None,
+                None,
+                Bytes::new(),
+                Retry::Refused,
+                |got, _| got == status,
+            )
+            .await;
+        match again {
+            Ok(b) if b.status == status => b,
+            _ => a,
+        }
     }
 
     /// What a `GET` of `t` finds, read in the record `pinned` names: a directory's entries,
