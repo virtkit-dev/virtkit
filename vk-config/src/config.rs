@@ -686,7 +686,8 @@ pub struct Executor {
     pub windows_cache_idle_secs: Option<std::num::NonZeroU64>,
     /// Approved sha256 digests for install media (Windows and Linux ISOs, drivers) outside a
     /// placed job's build context, whether from the host's media cache, the registry's file store
-    /// or a URL in the Dockerfile.
+    /// or a URL in the Dockerfile. Files of the job's own pipeline (`iso:pipeline/<path>`) need no
+    /// approval.
     /// Applies on nodes caching placed jobs' builds by scope. The store holds whatever anyone
     /// put there, accessed under the node's credential, while the job's Dockerfile names the
     /// digest. Empty: none. Each is 64 hex digits, read lowercased.

@@ -89,10 +89,10 @@ pub struct JobCtx {
     /// ([`JOB_START`]): the token its guest's registry proxy injects under
     /// `[registry] guest_credential = "job"`.
     pub job_registry: Option<vk_hub_proto::dispatch::JobRegistry>,
-    /// The share token in `VK_SHARE_TOKEN`, if the share contains images and a push to a protected
-    /// branch started the job's pipeline. No other pipeline can receive the share, even if it was
-    /// given the variable, as a child pipeline or the pipeline of a tag can be.
-    pub images_share: Option<String>,
+    /// The share token in `VK_SHARE_TOKEN`, if a push to a protected branch started the job's
+    /// pipeline. No other pipeline can receive the share, but a child pipeline or the pipeline of a
+    /// tag can have the variable too.
+    pub share: Option<String>,
     /// The hub's egress layer for a placed job, from the same start: what the rules that select
     /// it allow, enforced below the node's cap, and what its dry-run rules would. For any other
     /// job, the hub's Fallback its node applied, as its prepare took it
@@ -185,7 +185,9 @@ impl JobCtx {
     /// their names ([`crate::pipeline::receive`]). Call this before looking for an image of the
     /// pipeline.
     pub fn receive_images(&self) -> Result<Vec<String>> {
-        match &self.images_share {
+        let images = (self.share.as_ref())
+            .filter(|t| t.starts_with(vk_hub_proto::token::IMAGES_SHARE_PREFIX));
+        match images {
             Some(token) => crate::pipeline::receive(&self.cfg, self.job_registry.as_ref(), token),
             None => Ok(Vec::new()),
         }
@@ -286,8 +288,7 @@ impl JobCtx {
             }
             None => (None, None),
         };
-        let images_share = job_var("VK_SHARE_TOKEN")
-            .filter(|t| t.starts_with(vk_hub_proto::token::IMAGES_SHARE_PREFIX))
+        let share = job_var("VK_SHARE_TOKEN")
             .filter(|_| job_var("CI_PIPELINE_SOURCE").as_deref() == Some("push"))
             .filter(|_| job_var("CI_COMMIT_REF_PROTECTED").as_deref() == Some("true"))
             // A tag pushed together with the branch starts a pipeline with the same variables.
@@ -352,7 +353,7 @@ impl JobCtx {
             job_url,
             hub_placed,
             job_registry,
-            images_share,
+            share,
             hub_egress,
             egress_record,
         })
@@ -418,7 +419,8 @@ impl JobCtx {
     }
 
     /// Resolve this job's Windows media registry ([`media_registry`]); `approved` restricts
-    /// media outside the build context to `[executor] windows_media`'s digests.
+    /// media outside the build context to `[executor] windows_media`'s digests. This does not
+    /// apply to the files of the job's pipeline: the node reads them with the job's token instead.
     pub fn media_registry(
         &self,
         approved: bool,
@@ -1325,10 +1327,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The node presents the token of a share only if the share contains images and a push to a
-    /// protected branch started the pipeline. In any other pipeline, the node ignores the variable.
+    /// The node presents the token of a share only if a push to a protected branch started the
+    /// pipeline. In any other pipeline, the node ignores the variable.
     #[test]
-    fn a_share_of_images_is_received_in_the_pushed_pipeline() {
+    fn a_share_is_received_in_the_pushed_pipeline() {
         let share_at = |token: &str, source: &str, protected: &str, tag: Option<&str>| {
             let env = |name: &str| {
                 let value = match name {
@@ -1341,12 +1343,12 @@ mod tests {
                 Some(value.to_string())
             };
             let ctx = JobCtx::with_response(Config::default(), "7".into(), None, &env);
-            ctx.unwrap().images_share
+            ctx.unwrap().share
         };
         let share =
             |token: &str, source: &str, protected: &str| share_at(token, source, protected, None);
         assert_eq!(share("vksi_x", "push", "true").as_deref(), Some("vksi_x"));
-        assert_eq!(share("vks_x", "push", "true"), None, "only files");
+        assert_eq!(share("vks_x", "push", "true").as_deref(), Some("vks_x"));
         assert_eq!(
             share_at("vksi_x", "push", "true", Some("v1")),
             None,
@@ -1649,7 +1651,7 @@ mod tests {
             job_url: None,
             hub_placed: false,
             job_registry: None,
-            images_share: None,
+            share: None,
             hub_egress: None,
             egress_record: None,
         }

@@ -65,7 +65,9 @@ use vk_host::{
     blockrt, cachelock, consolelog, detach, exec, hostpolicy, prio, quiet, scratch, shell, spawn,
     statefile, task, term, termclean, vmmctl, wsl,
 };
-use vk_image::{cachedest, files, image, oci, registry, regproxy, sharedcache, source};
+use vk_image::{
+    cachedest, files, image, oci, pipeline, registry, regproxy, sharedcache, source, space,
+};
 use vk_switch::{egress_report, switch};
 #[cfg(test)]
 use vk_testchild as testchild;

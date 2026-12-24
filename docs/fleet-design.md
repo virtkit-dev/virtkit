@@ -543,9 +543,9 @@ digest from the registry nodes' `[build] cache_registry` names, `files/sha256:<h
 repository path; a scoped placed job without a remote cache registry fetches them from the
 root of the node's `[registry]` with the job's media token
 ([build caches](build-cache-design.md)). Media outside a placed job's build context require
-approval in `executor.windows_media`. Operators can upload a file from the hub's host,
-approve it and record its metadata without a registry credential. See the implemented
-[install media](fleet-prototype.md#install-media).
+approval in `executor.windows_media`, except the files of the job's own pipeline. Operators can
+upload a file from the hub's host, approve it and record its metadata without a registry
+credential. See the implemented [install media](fleet-prototype.md#install-media).
 
 - **Streamed through, never kept.** The bytes go on to the registry as they reach the hub,
   hashed on the way; the hub holds no copy. Its disk is not sized for media, and a copy would

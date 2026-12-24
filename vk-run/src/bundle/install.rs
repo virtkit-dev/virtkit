@@ -132,10 +132,11 @@ fn count_reinstall(cache: &Path, first: &str) -> Result<()> {
 /// Mark the media `source` pins as in use in `rg`, so the registry's retention keeps them for
 /// as long as builds use what was installed from them. Best effort: only the asking matters,
 /// not the answer, and an unreachable registry costs each build the client's timeout per
-/// medium, not the build. With `approved`, only those digests are asked for.
+/// medium, not the build. With `approved`, only those digests are asked for. Pipeline files are
+/// never asked for: they are not in the registry's file store.
 fn keep_media(rg: &crate::config::Registry, source: &dyn Installer, approved: Option<&[String]>) {
     for pinned in source.pins() {
-        if approved.is_none_or(|a| a.contains(&pinned.sha256)) {
+        if pinned.pipeline.is_none() && approved.is_none_or(|a| a.contains(&pinned.sha256)) {
             crate::files::exists(rg, &pinned.sha256);
         }
     }
@@ -550,11 +551,13 @@ mod tests {
         let source = Source {
             iso: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("absent.iso"),
                 sha256: "11".repeat(32),
             },
             drivers: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("absent-drivers.iso"),
                 sha256: "22".repeat(32),
             },
@@ -638,11 +641,13 @@ mod tests {
         let source = Source {
             iso: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("absent.iso"),
                 sha256: "11".repeat(32),
             },
             drivers: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("absent-drivers.iso"),
                 sha256: "22".repeat(32),
             },
@@ -686,6 +691,7 @@ mod tests {
         let tmp = crate::testtmp::Scratch::dir("winiso-broken-install");
         let absent = |n: &str| Pinned {
             url: None,
+            pipeline: None,
             path: tmp.join(n),
             sha256: "11".repeat(32),
         };

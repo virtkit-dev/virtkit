@@ -889,6 +889,71 @@ EOF
   SC_DETAIL="captured in $p1 ($ref), refused in $p2"
 }
 
+# A job uploads an ISO to its pipeline's files, and a later job installs its service from it, with
+# `FROM iso:pipeline/iso/box.iso`. The first job downloads the ISO from the URL in E2E_CAPTURE_DIR's
+# Dockerfile, then appends a line to it, so that its digest is not one the node approves. In a
+# second pipeline, which does not have the file, the job fails.
+sc_pipeline_iso() {
+  local p1 p2 j files url sha256
+  files=$(mktemp -d "$RUN/iso.XXXXXX")
+  mkdir "$files/ci"
+  cp -R "$E2E_CAPTURE_DIR" "$files/box"
+  read -r url sha256 < <(sed -nE 's/^FROM iso:(https?:[^@ ]+)@sha256:([0-9a-f]{64}).*/\1 \2/p' \
+    "$files/box/Dockerfile") || {
+    bad "E2E_CAPTURE_DIR's Dockerfile must name its ISO by URL: FROM iso:https://…@sha256:…"
+    return 1
+  }
+  sed -i -E 's|^FROM iso:[^ ]+|FROM iso:pipeline/iso/box.iso|' "$files/box/Dockerfile"
+  cat >"$files/ci/box.compose.yaml" <<EOF
+services:
+  job: { image: "$JOB_IMAGE" }
+  box:
+    build: ../box
+    x-virtkit: { cpus: 2, mem: 4G }
+EOF
+  p1=$({
+    ci_header
+    cat <<EOF
+stages: [build, test]
+medium:
+  stage: build
+  # The ISO is stored in the project directory, which can use 80% of the job's memory.
+  variables:
+    MICROVM_MEM: 3G
+  script:
+    - wget -q -O box.iso "$url"
+    - echo "$sha256  box.iso" | sha256sum -c -
+    - echo "vk-e2e" >> box.iso
+    - vk-agent cp box.iso pipeline/iso/
+install:
+  stage: test
+  variables:
+    MICROVM_IMAGE: compose:ci/box.compose.yaml#job
+  script:
+    - vk-agent exec --service box -- sh -c "echo installed-marker-\$CI_PIPELINE_ID"
+EOF
+  } | PUSH_FILES=$files push_scenario pipeline_iso) || return 1
+  wait_pipeline "$p1" success 5400 || return 1
+  j=$(job "$p1" install)
+  grep -qE "${LINE}installed-marker-$p1\$" "$RUN/jobs/$j.log" ||
+    bad "job $j's trace lacks a line 'installed-marker-$p1'"
+
+  p2=$({
+    ci_header
+    cat <<EOF
+other:
+  variables:
+    MICROVM_IMAGE: compose:ci/box.compose.yaml#job
+  script: [echo never-marker]
+EOF
+  } | PUSH_FILES=$files push_scenario pipeline_iso -second) || return 1
+  wait_pipeline "$p2" failed || return 1
+  j=$(job "$p2" other)
+  trace_has "$j" "pipeline/iso/box.iso: no such file in this pipeline"
+  trace_lacks "$j" never-marker
+  SC_DETAIL="installed from the ISO of $p1, refused in $p2"
+}
+
 # A job's builds are cached per project, protection and scope: a second pipeline of a branch
 # boots the layer the first built (`vk-agent build`), and a branch the ci-build namespace
 # isolates builds its own, though the Dockerfile is the same. The RUN step writes a random

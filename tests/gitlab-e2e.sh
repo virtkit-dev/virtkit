@@ -20,8 +20,8 @@
 #   --vk-hub PATH        the vk-hub under test (default: beside --vk)
 #   --vk-registry PATH   vk-registry for the node's [registry] (default: beside --vk-hub);
 #                        without one the cache, registry, pipeline_build, pipeline_capture,
-#                        build_cache, pipeline_artifacts, child_pipeline_artifacts and
-#                        share scenarios are skipped
+#                        pipeline_iso, build_cache, pipeline_artifacts, child_pipeline_artifacts
+#                        and share scenarios are skipped
 #   --vk-gitlab PATH     the vk-gitlab under test (default: beside --vk-hub)
 #   --vk-boot PATH       the vk that boots GitLab (default: vk on PATH, else --vk)
 #   --scenario NAME      run only these (repeatable, or comma-separated); default: all
@@ -35,9 +35,10 @@
 # instance; GL_MEM (6G) and GL_CPUS (4) size its VM; GL_BOOT_TIMEOUT (1500 s). E2E_TOKENS=0
 # runs the fleet without hub registry tokens: the registry not enrolled, the node's own
 # credential for caches, and the `registry`, `pipeline_build`, `pipeline_capture`,
-# `build_cache`, `pipeline_artifacts`, `child_pipeline_artifacts` and `share`
-# scenarios skipped. `pipeline_capture` also needs E2E_CAPTURE_DIR, a directory whose Dockerfile
-# installs a Linux system with `FROM iso:` (as examples/iso does), and 5 GiB more of free RAM.
+# `pipeline_iso`, `build_cache`, `pipeline_artifacts`, `child_pipeline_artifacts` and `share`
+# scenarios skipped. `pipeline_capture` and `pipeline_iso` also need E2E_CAPTURE_DIR, a directory
+# whose Dockerfile installs a Linux system with `FROM iso:` (as examples/iso does), and 5 GiB more
+# of free RAM each. For `pipeline_iso`, this Dockerfile must name the ISO by its URL.
 #
 # Needs: KVM, curl, jq, git, openssl, ss, ip, shuf, network to Docker Hub; about 9 GiB of free RAM
 # (GitLab 6 GiB, job VMs 1 GiB each) and 15 GiB of disk for the GitLab image and its state.
@@ -57,8 +58,8 @@ REPO=$(cd "$E2E/../.." && pwd)
 . "$E2E/scenarios.sh"
 
 ALL_SCENARIOS=(basic scripts variables exit_codes artifacts cache registry pipeline_build
-  pipeline_capture build_cache pipeline_artifacts child_pipeline_artifacts share services timeout
-  cancel restart)
+  pipeline_capture pipeline_iso build_cache pipeline_artifacts child_pipeline_artifacts share
+  services timeout cancel restart)
 
 usage() {
   sed -n '/^# Usage:/,/^# Needs:/p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -231,11 +232,11 @@ pids=()
 for s in "${SCENARIOS[@]}"; do
   case $s in
     restart) ;;
-    registry | pipeline_build | pipeline_capture | build_cache | pipeline_artifacts | \
-      child_pipeline_artifacts | share)
+    registry | pipeline_build | pipeline_capture | pipeline_iso | build_cache | \
+      pipeline_artifacts | child_pipeline_artifacts | share)
       if [ -z "$VK_REGISTRY" ] || [ "$E2E_TOKENS" = 0 ]; then
         echo "SKIP|needs a vk-registry taking hub tokens" >"$RUN/results/$s"
-      elif [ "$s" = pipeline_capture ] && [ -z "${E2E_CAPTURE_DIR:-}" ]; then
+      elif [[ $s == pipeline_capture || $s == pipeline_iso ]] && [ -z "${E2E_CAPTURE_DIR:-}" ]; then
         echo "SKIP|needs E2E_CAPTURE_DIR, a directory whose Dockerfile installs a system" \
           >"$RUN/results/$s"
       else

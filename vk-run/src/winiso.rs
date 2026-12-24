@@ -665,8 +665,9 @@ enum Medium {
 }
 
 /// The install medium of `source`, cached in `from.dir` or built in a helper VM. Building the
-/// medium verifies the ISOs and fetches missing ones from `from.registry` or their URLs.
-/// With `approved`, check context files and external digests even on a cache hit.
+/// medium verifies the ISOs and fetches missing ones from the job's pipeline, `from.registry` or
+/// their URLs. With `from.approved`, check context files and external digests even on a cache hit.
+/// The files of the job's pipeline need no approval.
 fn media(
     source: &Source,
     from: MediaSource<'_>,
@@ -674,13 +675,14 @@ fn media(
 ) -> Result<Medium> {
     let cache = from.dir;
     // With approved media, check context files against their pinned digests and external
-    // media against the approval list before trusting the cache, whoever built it.
+    // media, except the job's pipeline files, against the approval list before trusting the
+    // cache, whoever built it.
     if from.approved.is_some() {
         for pinned in source.pins() {
             if pinned.is_here() {
                 pinned.verify(cache)?;
             } else {
-                pinned.check_approved(from.approved)?;
+                pinned.check_approved(from)?;
             }
         }
     }
@@ -1923,11 +1925,13 @@ mod tests {
         let source = Source {
             iso: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("context/ws.iso"),
                 sha256: iso.clone(),
             },
             drivers: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("context/virtio.iso"),
                 sha256: drivers.clone(),
             },
@@ -2000,11 +2004,13 @@ mod tests {
         let source = Source {
             iso: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("context/ws.iso"),
                 sha256: iso,
             },
             drivers: Pinned {
                 url: None,
+                pipeline: None,
                 path: dir.join("context/virtio.iso"),
                 sha256: drivers,
             },

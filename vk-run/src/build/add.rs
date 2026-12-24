@@ -32,6 +32,8 @@ use vk_fs::Dir;
 use super::parser::{Copy, StageEgress, is_url};
 use super::{BuildNet, hex};
 use crate::cachelock::Exclusive;
+use crate::pipeline::PIPELINE_REF;
+use crate::space::Space;
 use crate::switch::{Cap, Egress};
 
 /// Staging names take precedence over stages, named contexts and images. The prefix must
@@ -659,8 +661,9 @@ fn download(
     Ok(digest)
 }
 
-/// Each media cache entry stages downloads and their [`LOCK`] files in directories named
-/// by the URL's SHA-256. A slow download leaves other URLs free to proceed.
+/// Each media cache entry stages downloads and their [`LOCK`] files in one directory per
+/// source, named by the SHA-256 of its URL or, for a pipeline file, of
+/// `pipeline:<the file's SHA-256>`. A slow download leaves the other sources free to proceed.
 const DOWNLOADS: &str = ".download";
 
 /// Keep the lock file and its directory for the life of the entry so all waiters lock
@@ -670,16 +673,71 @@ const LOCK: &str = "lock";
 /// Interval between attempts to acquire a busy download lock.
 const LOCK_POLL: Duration = Duration::from_millis(200);
 
-/// The point before each attempt to lock a URL's directory.
+/// The point before each attempt to lock a source's directory.
 #[cfg(test)]
 pub(crate) const LOCKING: &str = "vk-run.download-locking";
 
-/// The right to download a pinned medium from its URL into its cache entry. Hold it until the
-/// digest is recorded so waiting builds can reuse the file without hashing it again.
+/// Where a [`PinnedDownload`] gets its medium.
+enum Origin {
+    Url {
+        url: String,
+        layers: Vec<Egress>,
+        loopback: bool,
+    },
+    /// The file `path` of the job's pipeline. The job's access to its pipeline is not subject
+    /// to the build network policy.
+    Pipeline { space: Space, path: String },
+}
+
+impl Origin {
+    /// The origin as messages show it: the URL without credentials, or `pipeline/<path>`.
+    fn shown(&self) -> String {
+        match self {
+            Origin::Url { url, .. } => shown_url(url),
+            Origin::Pipeline { path, .. } => format!("{PIPELINE_REF}{path}"),
+        }
+    }
+}
+
+impl Fetch {
+    /// Prepare to download from `origin` into `entry`. Downloads with the same `key` share a
+    /// staging directory. Where locks work, wait for the lock on this directory, then clear it.
+    fn stage(&self, origin: Origin, key: &str, entry: &Path) -> Result<PinnedDownload> {
+        // Stage in the entry and publish only verified bytes. Hold the directory open and
+        // reject symlinks so a path change cannot redirect the download.
+        let entry = Dir::open_nofollow(entry).with_context(|| entry.display().to_string())?;
+        #[cfg(test)]
+        let entry = entry.with_hooks(self.hooks.0.clone());
+        let downloads = entry
+            .dir_or_create(DOWNLOADS.as_ref(), 0o777)
+            .with_context(|| format!("creating {}", entry.at(DOWNLOADS)))?
+            .into_dir();
+        let own = hex(&Sha256::digest(key.as_bytes()));
+        let staging = downloads
+            .dir_or_create(own.as_ref(), 0o777)
+            .with_context(|| format!("creating {}", downloads.at(&own)))?
+            .into_dir();
+        let staging = Arc::new(staging);
+        let lock = lock_waiting(&staging, &origin.shown())?;
+        if lock.is_some() {
+            clear(&staging)?;
+        }
+        // Leftovers from other sources only cost space.
+        let _ = clear_others(&downloads, &own);
+        Ok(PinnedDownload {
+            origin,
+            entry,
+            staging,
+            _lock: lock,
+        })
+    }
+}
+
+/// The right to download a pinned medium into its cache entry, from its URL or from the job's
+/// pipeline. Hold it until the digest is recorded so waiting builds can reuse the file without
+/// hashing it again.
 pub struct PinnedDownload {
-    url: String,
-    layers: Vec<Egress>,
-    loopback: bool,
+    origin: Origin,
     entry: Dir,
     staging: Arc<Dir>,
     /// `None` where the filesystem has no locks. Builds then download side by side.
@@ -695,35 +753,27 @@ impl PinnedDownload {
         let Some(layers) = fetch.layers(None)? else {
             bail!("{shown}: this build has no network (--build-net none)");
         };
-        // Stage in the entry and publish only verified bytes. Hold the directory open and
-        // reject symlinks so a path change cannot redirect the download.
-        let entry = Dir::open_nofollow(entry).with_context(|| entry.display().to_string())?;
-        #[cfg(test)]
-        let entry = entry.with_hooks(fetch.hooks.0.clone());
-        let downloads = entry
-            .dir_or_create(DOWNLOADS.as_ref(), 0o777)
-            .with_context(|| format!("creating {}", entry.at(DOWNLOADS)))?
-            .into_dir();
-        let own = hex(&Sha256::digest(url.as_bytes()));
-        let staging = downloads
-            .dir_or_create(own.as_ref(), 0o777)
-            .with_context(|| format!("creating {}", downloads.at(&own)))?
-            .into_dir();
-        let staging = Arc::new(staging);
-        let lock = lock_waiting(&staging, &shown)?;
-        if lock.is_some() {
-            clear(&staging)?;
-        }
-        // Leftovers from other URLs only cost space.
-        let _ = clear_others(&downloads, &own);
-        Ok(PinnedDownload {
+        let origin = Origin::Url {
             url: url.to_string(),
             layers,
             loopback: fetch.loopback,
-            entry,
-            staging,
-            _lock: lock,
-        })
+        };
+        fetch.stage(origin, url, entry)
+    }
+
+    /// [`Self::begin`] for the pipeline file `path` in `space`, whose SHA-256 is `sha256`. Jobs of
+    /// different pipelines wait for each other too when their files have the same digest.
+    pub fn begin_pipeline(
+        fetch: &Fetch,
+        (space, path): (&Space, &str),
+        sha256: &str,
+        entry: &Path,
+    ) -> Result<Self> {
+        let origin = Origin::Pipeline {
+            space: space.clone(),
+            path: path.to_string(),
+        };
+        fetch.stage(origin, &format!("pipeline:{sha256}"), entry)
     }
 
     /// Download the medium and publish it as `name` only if its SHA-256 matches `sha256`.
@@ -738,10 +788,24 @@ impl PinnedDownload {
         name: &std::ffi::OsStr,
         limit: u64,
     ) -> Result<Option<std::fs::File>> {
-        let shown = shown_url(&self.url);
         let open = PathBuf::from(format!("/proc/self/fd/{}", self.staging.as_raw_fd()));
-        let download = get(&self.url, &self.layers, self.loopback, &open, Some(limit));
-        let (got, _) = crate::blockrt::block_on(download).with_context(|| shown.clone())?;
+        let shown = self.origin.shown();
+        let got = match &self.origin {
+            Origin::Url {
+                url,
+                layers,
+                loopback,
+            } => {
+                let download = get(url, layers, *loopback, &open, Some(limit));
+                let (got, _) = crate::blockrt::block_on(download).with_context(|| shown.clone())?;
+                got
+            }
+            Origin::Pipeline { space, path } => {
+                // The error names the file.
+                let kept = space.fetch(path, sha256, limit, || Keeper::new(&open))?;
+                kept.finish().with_context(|| shown.clone())?
+            }
+        };
         let staged = self.staging.at(&got);
         if got != sha256 {
             // Best effort. A later download can clear it under lock.
@@ -754,8 +818,8 @@ impl PinnedDownload {
             .and_then(|file| staged.rename_noreplace(&dest).map(|()| file));
         match published {
             Ok(file) => Ok(Some(file)),
-            // Another URL may have won the race. Without locks, a build using the same
-            // URL may also have moved the staged file.
+            // A download from another source may have won the race. Without locks, a build using
+            // the same source may also have moved the staged file.
             Err(e)
                 if matches!(
                     e.kind(),
@@ -771,7 +835,8 @@ impl PinnedDownload {
     }
 }
 
-/// Wait for the lock on `dir` for URL `shown`. Return `None` if locking is unavailable.
+/// Wait for the lock on `dir`, the staging directory of the source `shown`. Return `None` if
+/// locking is unavailable.
 fn lock_waiting(dir: &Arc<Dir>, shown: &str) -> Result<Option<Exclusive>> {
     let mut waiting = false;
     loop {
@@ -1758,6 +1823,127 @@ pub(crate) mod tests {
         assert!(!run_pinned(&download, b"a", &dest, 1).unwrap());
         assert_eq!(std::fs::read(&dest).unwrap(), b"another build's");
         assert_eq!(staged(&dir), 0);
+    }
+
+    /// The files of a job's pipeline, in a registry on local port `port`.
+    pub(crate) fn space(port: u16) -> Space {
+        let _ = vk_tls::install_default();
+        let repo = format!("[registry]\nrepo = \"127.0.0.1:{port}\"\ninsecure = true");
+        let job = vk_hub_proto::dispatch::JobRegistry {
+            registry_id: "a".into(),
+            token: "vkt_job.x".into(),
+            expires_at: u64::MAX,
+            grants: Vec::new(),
+            cache_repo: None,
+            pipeline_prefix: None,
+            areas: vec![],
+            build_prefix: None,
+            media: None,
+            dirs: Vec::new(),
+            space: Some("space/gl/42/1".into()),
+            artifacts: None,
+        };
+        Space::of(&toml::from_str(&repo).unwrap(), Some(&job), None).unwrap()
+    }
+
+    /// The registry's answer for a pipeline file that contains `body`. The answer announces the
+    /// length only if `sized`.
+    pub(crate) fn pipeline_file(body: &[u8], sized: bool) -> Vec<u8> {
+        let length = match sized {
+            true => format!("Content-Length: {}\r\n", body.len()),
+            false => String::new(),
+        };
+        let mut r = format!(
+            "HTTP/1.1 200 OK\r\n{length}X-Vk-Sha256: {}\r\nConnection: close\r\n\r\n",
+            hex(&Sha256::digest(body))
+        )
+        .into_bytes();
+        r.extend_from_slice(body);
+        r
+    }
+
+    #[test]
+    fn a_pipeline_file_waits_for_a_download_of_the_same_bytes() {
+        let dir = crate::testtmp::root().join("pinned-pipeline-wait");
+        std::fs::create_dir_all(&dir).unwrap();
+        let space = space(serve(vec![pipeline_file(b"a", true)]));
+        let sha256 = hex(&Sha256::digest(b"a"));
+        let (fetch, hooks) = Fetch::from_loopback();
+        let begin = |path| PinnedDownload::begin_pipeline(&fetch, (&space, path), &sha256, &dir);
+        let held = begin("iso/a.iso").unwrap();
+        leave_partials(&staging(&dir, &format!("pipeline:{sha256}")));
+        let (tried, tries) = std::sync::mpsc::channel();
+        hooks.on(LOCKING, move || {
+            let _ = tried.send(());
+            Ok(())
+        });
+        let download = std::thread::scope(|s| {
+            // The same bytes under another path, as another pipeline could have them.
+            let waiting = s.spawn(|| begin("other.iso").unwrap());
+            // A second attempt proves the first found the lock held.
+            for _ in 0..2 {
+                tries.recv_timeout(Duration::from_secs(60)).unwrap();
+            }
+            assert_eq!(staged(&dir), 1000);
+            drop(held);
+            waiting.join().unwrap()
+        });
+        assert_eq!(staged(&dir), 0);
+        assert!(run_pinned(&download, b"a", &dir.join("a.iso"), 1).unwrap());
+        assert_eq!(staged(&dir), 0);
+    }
+
+    #[test]
+    fn a_pipeline_file_never_replaces_the_file_published_meanwhile() {
+        let dir = crate::testtmp::root().join("pinned-pipeline-meanwhile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.iso");
+        let space = space(serve(vec![pipeline_file(b"a", true)]));
+        let sha256 = hex(&Sha256::digest(b"a"));
+        let download =
+            PinnedDownload::begin_pipeline(&Fetch::offline(), (&space, "a.iso"), &sha256, &dir)
+                .unwrap();
+        std::fs::write(&dest, "another build's").unwrap();
+        assert!(!run_pinned(&download, b"a", &dest, 1).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"another build's");
+        assert_eq!(staged(&dir), 0);
+    }
+
+    #[test]
+    fn a_pipeline_file_is_kept_only_with_its_digest_and_below_the_size_limit() {
+        let dir = crate::testtmp::root().join("pinned-pipeline-limit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.iso");
+        // One answer announces its size, the other ends with the connection.
+        for sized in [true, false] {
+            let answer = pipeline_file(b"abc", sized);
+            // The registry gives the digest of `abc`, then sends other bytes.
+            let mut wrong = answer.clone();
+            wrong.truncate(answer.len() - 1);
+            wrong.push(b'X');
+            let space = space(serve(vec![answer.clone(), wrong, answer]));
+            let sha256 = hex(&Sha256::digest(b"abc"));
+            let run = |limit| {
+                let file = (&space, "iso/a.iso");
+                let download =
+                    PinnedDownload::begin_pipeline(&Fetch::offline(), file, &sha256, &dir);
+                run_pinned(&download.unwrap(), b"abc", &dest, limit)
+            };
+            let err = format!("{:#}", run(2).unwrap_err());
+            assert!(
+                err.starts_with("pipeline/iso/a.iso: the file is larger than 2B"),
+                "{err}"
+            );
+            let err = format!("{:#}", run(3).unwrap_err());
+            assert!(
+                err.starts_with("pipeline/iso/a.iso: its sha256 is"),
+                "{err}"
+            );
+            assert!(!dest.exists());
+            assert_eq!(staged(&dir), 0);
+            assert!(run(3).unwrap());
+            std::fs::remove_file(&dest).unwrap();
+        }
     }
 
     #[test]

@@ -23,6 +23,10 @@ All notable changes to virtkit will be documented in this file.
 - **`vk-agent snapshot SERVICE --offline --as pipeline/NAME` captures a `FROM iso:` service in a
   CI job.** Later jobs of the pipeline run it with `image: pipeline/NAME` in their compose file.
   The service is powered off; the job goes on.
+- **A CI service can install from an ISO that an earlier job uploaded** with `vk-agent cp`: write
+  `FROM iso:pipeline/PATH` in its Dockerfile. `FROM winiso:`, `--drivers=` and
+  `--serial-rng-drivers=` also accept `pipeline/PATH`. Give no digest: vk reads it from the
+  registry. These files need no approval in `[executor] windows_media`.
 - **`vk-agent share` can share images.** For example,
   `vk-agent share --to main pipeline/appliance pipeline/iso/` shares the image `appliance` and the
   files below `pipeline/iso/`. Jobs of the pipeline that receives the image run it with

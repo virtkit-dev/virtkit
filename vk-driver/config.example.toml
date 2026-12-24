@@ -296,7 +296,8 @@
 #                        # sweep could reclaim the install under a layer being published
 # windows_media = []     # approved sha256 digests for install media (Windows and Linux ISOs,
 #                        # drivers) outside a placed job's build context, whether found in the
-#                        # media cache or fetched from the registry or a URL; applies on nodes
+#                        # media cache or fetched from the registry or a URL; files of the job's
+#                        # own pipeline (iso:pipeline/<path>) need no approval; applies on nodes
 #                        # caching placed jobs' builds by scope; none by default
 # checkout_overlay = true  # build on a guest tmpfs overlay over the read-only host tree,
 #                        # so writes run at guest speed and the guest cannot touch the host

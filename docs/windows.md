@@ -251,7 +251,8 @@ build shares its layers as Linux build steps do (`bundle::cache`):
   regardless of use.
 
   On nodes [caching by scope](build-cache-design.md), hub-placed jobs need approval for
-  all media outside the build context, including cached copies and URL downloads. The job
+  all media outside the build context, including cached copies and URL downloads, but not for
+  [files of their own pipeline](gitlab-ci.md#services-installed-from-pipeline-files). The job
   names the digest and the file store accepts arbitrary uploads, so `[executor] windows_media`
   (also a [hub setting](fleet-design.md#hub-settings)) must list each approved sha256.
   The node uses its remote `[build] cache_registry` or the root file store of `[registry]`

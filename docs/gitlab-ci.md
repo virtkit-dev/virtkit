@@ -335,6 +335,36 @@ services:
 - Only compose services boot a capture, not a job's own image nor GitLab's `services:`.
 - The node offers it with `vk-agent build`: `[executor] guest_build` above.
 
+### Services installed from pipeline files
+
+A compose service can install from an ISO that an earlier job of the pipeline made. That job
+uploads the ISO:
+
+```sh
+vk-agent cp product.iso pipeline/iso/
+```
+
+The service's Dockerfile names the ISO by the same `pipeline/` path, without a digest:
+
+```dockerfile
+FROM iso:pipeline/iso/product.iso --kernel=/install.amd/vmlinuz --initrd=/install.amd/initrd.gz
+```
+
+- `FROM winiso:`, `--drivers=` and `--serial-rng-drivers=` also accept `pipeline/<path>`. The path
+  can name a file [shared by another pipeline](#pipeline-files): if the pipeline has no file at this
+  path yet, the node receives the share in `VK_SHARE_TOKEN`.
+- Give no digest: with `@sha256:<digest>`, `pipeline/<path>` names a file of the build context.
+- When the job is prepared, the node reads the digest of each file with the job's token. All the
+  services of the job use this digest. If another job replaces a file before the node downloads it,
+  the job fails: retry it to use the new file.
+- The install is cached by the digests of its media. The node downloads a file only if it must run
+  the installer.
+- Pipeline files need no approval in `[executor] windows_media`.
+- The node downloads files of at most 32 GiB. It keeps them in the media cache it shares between
+  jobs, until no build has used them for `[executor] windows_cache_idle_secs` (7 days by default).
+- Only the compose services of jobs placed by a hub can use pipeline files. The hub needs an
+  [artifact registry](registry-hub.md#tokens).
+
 ### Build caches of placed jobs
 
 A node announces `job_build_cache` unless its guests' registry proxy lends its own credential.
@@ -353,13 +383,15 @@ never in `[build] cache_registry`:
 Local build-tier entries and Windows caches (`<cache>/windows/scopes/<scope>`) are isolated
 by prefix. Jobs sharing a prefix share these caches, which are swept when idle. With the
 build cache off, they belong to the job alone and are removed when it ends. With or without
-that cache, `FROM winiso:` and `FROM iso:` builds can use media outside the build context,
-including URL downloads, only if `[executor] windows_media` lists their sha256 in the node's
-config or as a [hub setting](fleet-design.md#hub-settings) (`vk-hub settings set executor.windows_media
-<sha256>,<sha256>`) where the config leaves it unset; `vk-hub media add` uploads a medium to
-the registry and approves it there ([install media](fleet-prototype.md#install-media)). Media
-come through a remote `[build] cache_registry` when configured, else from the root file store
-of `[registry]` with a media token the hub mints for the job. It grants read on the `sha256`
+that cache, `FROM winiso:` and `FROM iso:` builds can use the job's
+[pipeline files](#services-installed-from-pipeline-files) without approval. They can use other
+media outside the build context, including URL downloads, only if `[executor] windows_media`
+lists their sha256 in the node's config or as a [hub setting](fleet-design.md#hub-settings)
+(`vk-hub settings set executor.windows_media <sha256>,<sha256>`) where the config leaves it
+unset; `vk-hub media add` uploads a medium to the registry and approves it there
+([install media](fleet-prototype.md#install-media)). Media other than pipeline files come
+through a remote `[build] cache_registry` when configured, else from the root file store of
+`[registry]` with a media token the hub mints for the job. It grants read on the `sha256`
 prefix, including `files/sha256`, and is never lent to the guest. Only nodes announcing
 `job_media` receive it; this requires approved media, `[registry]`, and no remote build cache
 registry. If the registry cannot supply the medium, the build tries the stage's URL under
@@ -624,7 +656,9 @@ vk-agent rm -r pipeline/qa/
 
   - each `vk-agent cp`, `ls`, `rm`, `share` or `artifact` command sends it;
   - if the share contains images, the node also sends it before it runs an image named
-    `pipeline/NAME`, for a job or a service, and before `vk-agent build` and `snapshot`.
+    `pipeline/NAME`, for a job or a service, and before `vk-agent build` and `snapshot`;
+  - if a compose service installs from a file `pipeline/<path>` that the pipeline does not have, the
+    node sends it when it prepares the job.
 
   This must happen within 3 days of `share`. After that, any job of the pipeline can use the files
   and images, retried jobs included.
@@ -645,7 +679,8 @@ vk-agent rm -r pipeline/qa/
   If the pipeline did not receive the images within 3 days, its jobs that build or capture an
   image, or run an image named `pipeline/NAME`, fail with `the share is unknown or expired`. Start
   a new pipeline of the branch by hand: it does not receive the share, and can build and run its
-  own images.
+  own images. In the same way, a job fails if one of its compose services installs from a shared
+  file that the pipeline did not receive within 3 days.
 
   The pipeline cannot change or remove the files it received, but it can write other files
   beside them. To publish to a directory granted with `trust = ["promoted"]`, name the received
@@ -663,7 +698,8 @@ vk-agent rm -r pipeline/qa/
   - the pipeline already has another file at a shared path. Remove it with
     `env -u VK_SHARE_TOKEN vk-agent rm pipeline/<path>`, then run the failed command again. If the
     share contains images, jobs that build or capture an image, or run an image named
-    `pipeline/NAME`, also fail until the file is removed. Then retry these jobs;
+    `pipeline/NAME`, also fail until the file is removed. So do jobs whose compose service
+    installs from a shared file that the pipeline does not have. Then retry these jobs;
   - another pipeline was given the variable, such as a child pipeline, or the pipeline of a tag
     pushed together with the branch.
 
@@ -2129,6 +2165,7 @@ ad-tests:
 - On a node [caching by scope](#build-caches-of-placed-jobs), a hub-placed job may use an ISO
   from outside the build context only if `[executor] windows_media` lists its sha256. This
   covers Linux ISOs, cached copies and URL downloads.
+  [Pipeline files](#services-installed-from-pipeline-files) need no such approval.
 - The supervisor boots it on the job's LAN under its service name and runs its provisioning
   with the compose `environment`. Prepare waits for that, up to 30 minutes, before the script
   starts, and fails the job as soon as the supervisor is gone.

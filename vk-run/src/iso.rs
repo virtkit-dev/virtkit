@@ -1213,6 +1213,7 @@ mod tests {
             registry: Err(crate::bundle::media::NO_REGISTRY),
             approved: None,
             downloads: &crate::build::add::Fetch::offline(),
+            pipeline: None,
         };
         let err = source
             .install(&scratch, 1 << 30, 1, "1G", media, &refs)

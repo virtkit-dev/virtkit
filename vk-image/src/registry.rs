@@ -4054,6 +4054,25 @@ async fn detect_transparent_zstd(rg: &Registry, image: &OciReference) -> bool {
     .unwrap_or(false)
 }
 
+/// Why a registry refused a request: the first error in the body of its answer.
+#[derive(serde::Deserialize)]
+pub(crate) struct Refusal {
+    #[serde(default)]
+    pub code: String,
+    pub message: String,
+}
+
+impl Refusal {
+    /// `None` if the body gives no reason.
+    pub async fn of(resp: reqwest::Response) -> Option<Refusal> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            errors: Vec<Refusal>,
+        }
+        resp.json::<Body>().await.ok()?.errors.into_iter().next()
+    }
+}
+
 /// Receive the share whose token is `token` for the pipeline of the job whose credential is in
 /// `rg`, and return the names of the received images. Repeating it is safe. If the registry refuses
 /// the share, the error gives its reason. Two answers are not errors, and give no name:
@@ -4065,16 +4084,6 @@ pub fn receive_share(rg: &Registry, token: &str) -> Result<Vec<String>> {
     #[derive(serde::Deserialize)]
     struct Received {
         images: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Refusal {
-        errors: Vec<Reason>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Reason {
-        #[serde(default)]
-        code: String,
-        message: String,
     }
     let mut value =
         reqwest::header::HeaderValue::from_str(token).context("the share token is malformed")?;
@@ -4100,8 +4109,7 @@ pub fn receive_share(rg: &Registry, token: &str) -> Result<Vec<String>> {
             );
             return Ok(Vec::new());
         }
-        let why = (resp.json::<Refusal>().await.ok()).and_then(|r| r.errors.into_iter().next());
-        match why {
+        match Refusal::of(resp).await {
             Some(why) if why.code == EXPIRED => Ok(Vec::new()),
             Some(why) => bail!("the registry refused the share ({status}): {}", why.message),
             None => bail!("the registry refused the share: {status}"),

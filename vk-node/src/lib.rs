@@ -30,7 +30,7 @@ use vk_guest::qga;
 use vk_host::{activity, cachelock, exec, hostpolicy, jobevents, prio, spawn};
 #[cfg(test)]
 use vk_image::oci;
-use vk_image::{image, pipeline, registry, regproxy};
+use vk_image::{image, pipeline, registry, regproxy, space};
 use vk_peer::release_key;
 #[cfg(test)]
 use vk_run::testutil;

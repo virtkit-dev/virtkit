@@ -1369,6 +1369,41 @@ fn pinned(ctx: &JobCtx, r: &PipelineRef) -> Result<crate::pipeline::Found> {
     Ok(found)
 }
 
+/// The pipeline files that `build` installs from, and their digests; `None` if it names none. The
+/// digest first read for a file is kept in the job directory and holds for all the job's services,
+/// even if another job replaces the file.
+fn pipeline_media(
+    ctx: &JobCtx,
+    build: &WindowsBuild,
+) -> Result<Option<crate::bundle::media::PipelineMedia>> {
+    let dockerfile = || build.dockerfile.display().to_string();
+    let text = std::fs::read_to_string(&build.dockerfile).with_context(dockerfile)?;
+    let paths = crate::bundle::build::pipeline_files(&text, build.target.as_deref())
+        .with_context(dockerfile)?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let space = crate::space::Space::of(&ctx.cfg, ctx.job_registry.as_ref(), ctx.share.as_deref())?;
+    let record = ctx.job_dir.join("pipeline-media");
+    let reading = || format!("reading {}", record.display());
+    let mut pins: std::collections::BTreeMap<String, String> = match std::fs::read(&record) {
+        Ok(bytes) => serde_json::from_slice(&bytes).with_context(reading)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e).with_context(reading),
+    };
+    let known = pins.len();
+    for path in paths {
+        if let std::collections::btree_map::Entry::Vacant(unread) = pins.entry(path) {
+            let sha256 = space.sha256(unread.key())?;
+            unread.insert(sha256);
+        }
+    }
+    if pins.len() != known {
+        vk_fs::write_atomic(&record, &serde_json::to_vec(&pins)?, 0o600)?;
+    }
+    Ok(Some(crate::bundle::media::PipelineMedia { space, pins }))
+}
+
 /// Resolve the `image` of a service as the job's own is
 /// ([`crate::pipeline::resolve_ref`]), a pipeline image as [`pinned`].
 fn resolve_service_image(ctx: &JobCtx, image: &str) -> Result<crate::image::ResolvedImage> {
@@ -1522,7 +1557,7 @@ fn build_windows_unit(
     // else with the hub's media token for scoped jobs. Layers use the job's build cache.
     let job_cache = job_cache_dest(ctx);
     // A placed job on a node caching by scope takes only approved media from outside its
-    // build context.
+    // build context, except the files of its own pipeline.
     let approved = job_cache.local != crate::jobctx::LocalScope::Unscoped;
     let media_registry = ctx.media_registry(approved)?;
     let registry = match &job_cache.dest {
@@ -1545,6 +1580,8 @@ fn build_windows_unit(
         registry,
         media_registry,
         approved_media: approved.then(|| cfg.executor.windows_media.clone()),
+        pipeline: pipeline_media(ctx, build)
+            .with_context(|| format!("service {}: finding its install media", unit.name))?,
         scope: job_cache.local.key().map(str::to_string),
         chunk_dirs: dirs.clone(),
         pull_layers: true,
@@ -6092,7 +6129,7 @@ mod tests {
         let _ = vk_tls::install_default();
         let dir = crate::testtmp::Scratch::dir("vk-share-first");
         let mut ctx = pipeline_job(&dir, "20");
-        ctx.images_share = Some("vksi_x".into());
+        ctx.share = Some("vksi_x".into());
         type Lookup = fn(&JobCtx, &str) -> Result<()>;
         let lookups: [(&str, Lookup); 3] = [
             ("job", |ctx, image| ctx.resolve_image(image).map(drop)),
@@ -6123,7 +6160,92 @@ mod tests {
         let rg = crate::config::Registry::for_share;
         ctx.cfg.registry = Some(rg(url, true, None, String::new(), None, None, None));
         assert!(ctx.resolve_image("virtkit/box").is_err());
+        // The node does not receive a share without images when it looks for an image.
+        ctx.share = Some("vks_x".into());
+        assert!(ctx.resolve_image("pipeline/box").is_err());
         assert!(!asked.lock().unwrap().iter().any(|r| r.starts_with("POST")));
+    }
+
+    /// The digest that the node first reads for a pipeline file holds for all the services of the
+    /// job, even if the file is replaced. A later job reads the new digest.
+    #[test]
+    fn a_service_keeps_the_pipeline_file_its_job_first_read() {
+        use std::collections::BTreeMap;
+        use std::io::{BufRead, Write};
+        use std::sync::{Arc, Mutex};
+
+        let _ = vk_tls::install_default();
+        // A registry that gives the digest of each file in `files`. It serves until the process
+        // exits.
+        let files = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = listener.local_addr().unwrap().to_string();
+        let served = files.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                let mut lines = std::io::BufReader::new(&stream).lines();
+                let request = lines.next().unwrap().unwrap();
+                while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                let path = request.split(' ').nth(1).unwrap();
+                let name = path.strip_prefix("/artifacts/dir/space/").unwrap();
+                let status = match served.lock().unwrap().get(name) {
+                    Some(sha256) => format!("200 OK\r\nX-Vk-Sha256: {sha256}"),
+                    None => "404 Not Found".to_string(),
+                };
+                let answer =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                (&stream).write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let digest = |c: &str| c.repeat(64);
+        let set = |path: &str, sha256: &str| {
+            files.lock().unwrap().insert(path.into(), digest(sha256));
+        };
+
+        let dir = crate::testtmp::Scratch::dir("vk-media-pin");
+        let [job, later] = ["20", "21"].map(|id| {
+            let mut ctx = pipeline_job(&dir, id);
+            let rg = crate::config::Registry::for_share;
+            ctx.cfg.registry = Some(rg(url.clone(), true, None, String::new(), None, None, None));
+            ctx.job_registry.as_mut().unwrap().space = Some("space/gl/42/7".into());
+            ctx
+        });
+        let build = |name: &str, text: &str| {
+            let dockerfile = dir.join(name);
+            std::fs::write(&dockerfile, text).unwrap();
+            WindowsBuild {
+                linux: false,
+                dockerfile,
+                context: dir.to_path_buf(),
+                target: None,
+            }
+        };
+        let pins = |ctx: &JobCtx, build: &WindowsBuild| {
+            let media = pipeline_media(ctx, build).unwrap().unwrap();
+            Vec::from_iter(media.pins)
+        };
+        let box_ = build("box", "FROM iso:pipeline/iso/a.iso\n");
+        let missing = format!("{:#}", pipeline_media(&job, &box_).err().unwrap());
+        assert_eq!(missing, "pipeline/iso/a.iso: no such file in this pipeline");
+        set("iso/a.iso", "a");
+        assert_eq!(pins(&job, &box_), [("iso/a.iso".into(), digest("a"))]);
+        set("iso/a.iso", "b");
+        set("drivers.iso", "d");
+        let dc = build(
+            "dc",
+            "FROM winiso:pipeline/iso/a.iso --drivers=pipeline/drivers.iso\n",
+        );
+        let kept = [
+            ("drivers.iso".into(), digest("d")),
+            ("iso/a.iso".into(), digest("a")),
+        ];
+        assert_eq!(pins(&job, &dc), kept);
+        assert_eq!(pins(&job, &box_), kept);
+        assert_eq!(pins(&later, &box_), [("iso/a.iso".into(), digest("b"))]);
+        // Without a pipeline file, the node asks the registry nothing.
+        let local = build("local", "FROM iso:a.iso@sha256:0\n");
+        assert!(pipeline_media(&later, &local).unwrap().is_none());
     }
 
     /// What a service's image first names holds for the job, whatever is published under the
@@ -6169,7 +6291,7 @@ mod tests {
     /// job is prepared, as for one built from an ISO.
     #[test]
     fn a_captured_service_is_refused_where_it_cannot_boot_as_asked() {
-        let dir = crate::testtmp::Scratch::dir("vk-capture-refused");
+        let dir = crate::testtmp::Scratch::dir("vk-capture-service-refused");
         let mut ctx = pipeline_job(&dir, "11");
         publish(&ctx, "box", 1, true);
         let refused = |ctx: &JobCtx, settings: &str| {

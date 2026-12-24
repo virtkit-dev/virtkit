@@ -7037,6 +7037,7 @@ async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
             .ok_or_else(|| bundle::media::NO_REGISTRY.to_string()),
         registry,
         approved_media: None,
+        pipeline: None,
         scope: None,
         chunk_dirs: Default::default(),
         pull_layers: true,

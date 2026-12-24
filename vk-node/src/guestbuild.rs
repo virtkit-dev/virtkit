@@ -1368,7 +1368,7 @@ mod tests {
             let env = [("CUSTOM_ENV_CI_JOB_ID".to_string(), "11".to_string())];
             let mut ctx = JobCtx::for_env(cfg, &env).unwrap();
             ctx.job_registry = Some(job("ci-pipeline/gl/42/7"));
-            ctx.images_share = Some("vksi_x".into());
+            ctx.share = Some("vksi_x".into());
             std::fs::create_dir_all(&ctx.job_dir).unwrap();
             let claimed = claim(&ctx, name).map(drop);
             assert!(asked.lock().unwrap()[0].starts_with("POST /artifacts/shares/receive "));

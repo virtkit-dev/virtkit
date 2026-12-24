@@ -1536,7 +1536,8 @@ Check the `vk-network.service` journal for failures. If the unit is missing, che
   service names to DNS. Add the names you need to `/etc/hosts` during provisioning.
 
 In CI, use compose `build:` with a `FROM iso:` Dockerfile. A bundle `image:` is refused. See
-[installed systems in CI](docs/gitlab-ci.md#installed-systems-windows-linux-from-an-iso).
+[installed systems in CI](docs/gitlab-ci.md#installed-systems-windows-linux-from-an-iso). The ISO
+can come [from an earlier job](docs/gitlab-ci.md#services-installed-from-pipeline-files).
 
 ## Operational behavior
 

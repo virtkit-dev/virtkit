@@ -14,13 +14,73 @@ use crate::winiso::SCHEME;
 /// The directory of the digest stamps ([`Pinned::verify`]) in the cache of media.
 const VERIFIED: &str = "verified";
 
-/// A file pinned by digest as `<path or URL>@sha256:<hex>`.
+/// The name under which the media cache keeps a file whose own name starts with `.`.
+const NEUTRAL_NAME: &str = "medium.iso";
+
+/// How a Dockerfile names a file of the job's pipeline: `iso:pipeline/<path>`, without a digest.
+const PIPELINE_REF: &str = crate::pipeline::PIPELINE_REF;
+
+/// What [`pin_pipeline`] puts in place of [`PIPELINE_REF`]. A Dockerfile cannot use it: only the
+/// node says which digest a pipeline file has.
+const PIPELINE_SCHEME: &str = "pipeline://";
+
+/// The path in the job's pipeline of the file `spec` names; `None` for any other medium.
+pub fn pipeline_path(spec: &str) -> Option<&str> {
+    spec.strip_prefix(PIPELINE_REF)
+        .filter(|path| !path.contains("@sha256:"))
+}
+
+/// The files of a CI job's pipeline that a build may install from.
+#[derive(Clone)]
+pub struct PipelineMedia {
+    pub space: crate::space::Space,
+    /// The sha256 of each file the build installs from, by path, as the node read it with the
+    /// job's token ([`crate::bundle::build::pipeline_files`]).
+    pub pins: std::collections::BTreeMap<String, String>,
+}
+
+/// If `spec` names a file of the job's pipeline, pin it to its digest in `pins`. `pins` is `None`
+/// if the build is not a CI job's, or if its Dockerfile names no pipeline file.
+pub(crate) fn pin_pipeline(
+    spec: &mut String,
+    pins: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<()> {
+    if spec.starts_with(PIPELINE_SCHEME) {
+        bail!(
+            "{spec}: to install from a file of the job's pipeline, write {PIPELINE_REF}<path>, \
+             without a digest"
+        );
+    }
+    let Some(path) = pipeline_path(spec) else {
+        return Ok(());
+    };
+    let Some(pins) = pins else {
+        bail!(
+            "{spec} is a file of a CI job's pipeline: only a compose service that such a job \
+             builds can install from it. To install from a file of the build context, add its \
+             digest: {spec}@sha256:<hex digest>"
+        );
+    };
+    let sha256 = pins.get(path).with_context(|| {
+        format!(
+            "{spec}: the node has no digest for this file, because the Dockerfile changed while \
+             the job was prepared: retry the job"
+        )
+    })?;
+    *spec = format!("{PIPELINE_SCHEME}{path}@sha256:{sha256}");
+    Ok(())
+}
+
+/// A file pinned by digest as `<path or URL>@sha256:<hex>`, or a pipeline file whose digest the
+/// node read ([`pin_pipeline`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pinned {
-    /// Local path, or just the file name for a URL.
+    /// Local path, or just the file name for a URL or a pipeline file.
     pub path: PathBuf,
     /// HTTP(S) fallback when the cache and registry cannot supply the file.
     pub url: Option<String>,
+    /// The path in the job's pipeline, for a file given as `pipeline/<path>`.
+    pub pipeline: Option<String>,
     pub sha256: String,
 }
 
@@ -35,6 +95,17 @@ impl Pinned {
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("{shown}: the sha256 digest must be 64 hex digits");
         }
+        if let Some(path) = path.strip_prefix(PIPELINE_SCHEME) {
+            let name = Path::new(path)
+                .file_name()
+                .with_context(|| format!("{shown}: this path names no file"))?;
+            return Ok(Pinned {
+                path: name.into(),
+                url: None,
+                pipeline: Some(path.to_string()),
+                sha256,
+            });
+        }
         let url = parser::is_url(path).then(|| path.to_string());
         let path = match &url {
             Some(url) => match add::url_file_name(url).as_str() {
@@ -44,19 +115,26 @@ impl Pinned {
             None if path.contains("://") => bail!("{shown}: only http and https are fetched"),
             None => context.join(path),
         };
-        Ok(Pinned { path, url, sha256 })
+        Ok(Pinned {
+            path,
+            url,
+            pipeline: None,
+            sha256,
+        })
     }
 
     /// Whether the Dockerfile names an existing local file.
     pub(crate) fn is_here(&self) -> bool {
-        self.url.is_none() && self.path.exists()
+        self.url.is_none() && self.pipeline.is_none() && self.path.exists()
     }
 
-    /// The resolved local path or the URL without credentials ([`add::shown_url`]).
+    /// The resolved local path, the URL without credentials ([`add::shown_url`]) or
+    /// `pipeline/<path>`.
     fn shown(&self) -> String {
-        match &self.url {
-            Some(url) => add::shown_url(url),
-            None => self.path.display().to_string(),
+        match (&self.pipeline, &self.url) {
+            (Some(path), _) => format!("{PIPELINE_REF}{path}"),
+            (None, Some(url)) => add::shown_url(url),
+            (None, None) => self.path.display().to_string(),
         }
     }
 
@@ -133,28 +211,65 @@ impl Pinned {
         Ok(())
     }
 
-    /// Prefer the Dockerfile's local file, then the cache `from.dir`. On a miss, fetch once by
-    /// digest from `from.registry` ([`crate::files`]), falling back to the URL if
-    /// `from.downloads` permits. Without a URL, report why a required registry is unavailable.
-    /// Preserve its file name: the install script uses it. With `from.approved`, only those
-    /// digests are taken from outside the build context ([`Pinned::check_approved`]).
+    /// Prefer the Dockerfile's local file, then the cache `from.dir`. On a miss, fetch a pipeline
+    /// file from the job's pipeline. Fetch any other medium once by digest from `from.registry`
+    /// ([`crate::files`]), falling back to the URL if `from.downloads` permits. Without a URL,
+    /// report why a required registry is unavailable.
+    /// Keep the medium's file name, which the install script uses, unless it starts with `.`.
+    /// With `from.approved`, take from outside the build context only the media with an approved
+    /// digest and the pipeline files whose digest the node read ([`Pinned::check_approved`]).
     pub(crate) fn local_or_fetched(&self, from: MediaSource<'_>) -> Result<Pinned> {
         if self.is_here() {
             return Ok(self.clone());
         }
-        self.check_approved(from.approved)?;
+        self.check_approved(from)?;
         let cache = from.dir;
         let name = self
             .path
             .file_name()
             .with_context(|| format!("{}: no file name", self.path.display()))?;
+        // Every job that needs the same digest shares the entry, and keeps its downloads in
+        // progress there under names that start with `.`.
+        let name = match name.as_encoded_bytes().starts_with(b".") {
+            true => NEUTRAL_NAME.as_ref(),
+            false => name,
+        };
         let dir = cache.join("iso").join(&self.sha256);
         let local = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join(name),
             sha256: self.sha256.clone(),
         };
         if local.in_cache(cache, &dir, name)? {
+            return Ok(local);
+        }
+        let download = |download: add::PinnedDownload| -> Result<()> {
+            // Another build may have cached it since, under this name or another.
+            if !local.in_cache(cache, &dir, name)? {
+                eprintln!("virtkit: downloading {}", self.shown());
+                if let Some(file) = download.run(&self.sha256, name)? {
+                    // The download already verified the digest.
+                    local.remember(cache, &file.metadata()?)?;
+                }
+            }
+            Ok(())
+        };
+        if let Some(path) = &self.pipeline {
+            let files = from.pipeline.with_context(|| {
+                format!(
+                    "{}: this build has no access to a CI job's pipeline",
+                    self.shown()
+                )
+            })?;
+            std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+            let file = (&files.space, path.as_str());
+            download(add::PinnedDownload::begin_pipeline(
+                from.downloads,
+                file,
+                &self.sha256,
+                &dir,
+            )?)?;
             return Ok(local);
         }
         let rg = match (from.registry, &self.url) {
@@ -181,15 +296,7 @@ impl Pinned {
                 if let Err(e) = missing {
                     eprintln!("virtkit: warning: {e:#}");
                 }
-                let download = add::PinnedDownload::begin(from.downloads, url, &dir)?;
-                // Another build may have cached it since, under this name or another.
-                if !local.in_cache(cache, &dir, name)? {
-                    eprintln!("virtkit: downloading {}", self.shown());
-                    if let Some(file) = download.run(&self.sha256, name)? {
-                        // The download already verified the digest.
-                        local.remember(cache, &file.metadata()?)?;
-                    }
-                }
+                download(add::PinnedDownload::begin(from.downloads, url, &dir)?)?;
                 return Ok(local);
             }
             (Err(e), None) => return Err(e),
@@ -217,6 +324,7 @@ impl Pinned {
         };
         let other = Pinned {
             url: None,
+            pipeline: None,
             path,
             sha256: self.sha256.clone(),
         };
@@ -235,10 +343,17 @@ impl Pinned {
         Ok(true)
     }
 
-    /// Refuse the medium when `approved` is given and lacks its digest: the registry's file
+    /// Refuse the medium when `from.approved` is given and lacks its digest: the registry's file
     /// store holds whatever anyone put there, and a placed job's Dockerfile names the digest.
-    pub(crate) fn check_approved(&self, approved: Option<&[String]>) -> Result<()> {
-        if approved.is_some_and(|a| !a.contains(&self.sha256)) {
+    /// A pipeline file needs no approval, as the job could put it in its build context. This
+    /// exemption holds only for the digest that the node read for this path with the job's token.
+    pub(crate) fn check_approved(&self, from: MediaSource<'_>) -> Result<()> {
+        if let (Some(path), Some(files)) = (&self.pipeline, from.pipeline)
+            && files.pins.get(path) == Some(&self.sha256)
+        {
+            return Ok(());
+        }
+        if from.approved.is_some_and(|a| !a.contains(&self.sha256)) {
             bail!(
                 "{}: not in the build context, and its digest {} is not one this node takes \
                  for a job: list it in [executor] windows_media",
@@ -271,6 +386,7 @@ impl Pinned {
 }
 
 /// Show `[<scheme>:]<path or URL>[@sha256:<hex>]` without URL credentials ([`add::shown_url`]).
+/// Show a file pinned by [`pin_pipeline`] as the Dockerfile names it: `pipeline/<path>`.
 pub(crate) fn shown_spec(spec: &str) -> String {
     let scheme = [SCHEME, crate::iso::SCHEME]
         .into_iter()
@@ -278,6 +394,9 @@ pub(crate) fn shown_spec(spec: &str) -> String {
         .unwrap_or_default();
     let medium = &spec[scheme.len()..];
     let (path, pin) = medium.split_at(medium.rfind("@sha256:").unwrap_or(medium.len()));
+    if let Some(path) = path.strip_prefix(PIPELINE_SCHEME) {
+        return format!("{scheme}{PIPELINE_REF}{path}");
+    }
     if !path.contains("://") {
         return spec.to_string();
     }
@@ -308,7 +427,8 @@ fn sha256_of(file: &mut std::fs::File, path: &Path) -> Result<String> {
 /// Where a build's install media come from: their cache `dir`, its entries keyed by the
 /// pinned digests, and the `registry` missing ones are fetched from by digest, or why there is
 /// none. If both sources fail, try the Dockerfile's URL. With `approved`, all media outside
-/// the build context must match an approved digest, including cached copies.
+/// the build context must match an approved digest, including cached copies; only the files of the
+/// job's `pipeline` need no approval.
 #[derive(Clone, Copy)]
 pub struct MediaSource<'a> {
     pub dir: &'a Path,
@@ -316,6 +436,8 @@ pub struct MediaSource<'a> {
     pub approved: Option<&'a [String]>,
     /// Network policy for media downloads.
     pub downloads: &'a add::Fetch,
+    /// The pipeline files that the build installs from; `None` if it uses none.
+    pub pipeline: Option<&'a PipelineMedia>,
 }
 
 /// Why a build outside a placed job has no registry to fetch media from.
@@ -380,6 +502,7 @@ pub(crate) mod testutil {
             registry,
             approved,
             downloads: &OFFLINE,
+            pipeline: None,
         }
     }
 
@@ -471,6 +594,11 @@ mod tests {
         ] {
             assert_eq!(shown_spec(&format!("{given}{pin}")), format!("{want}{pin}"));
             assert_eq!(shown_spec(given), want);
+        }
+        // A pipeline file as the Dockerfile names it.
+        for path in ["iso/a.iso", "a:b/x?y#z.iso"] {
+            let pinned = format!("iso:{PIPELINE_SCHEME}{path}{pin}");
+            assert_eq!(shown_spec(&pinned), format!("iso:pipeline/{path}"));
         }
         for spec in [
             "https://u:pw@h/a.iso?sig=pw".to_string(),
@@ -613,6 +741,7 @@ mod tests {
         let cache = dir.join("cache");
         let missing = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/ws2025.iso"),
             sha256: sha256.clone(),
         };
@@ -650,6 +779,7 @@ mod tests {
         // Nor for the same bytes pinned under another name.
         let renamed = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/renamed.iso"),
             sha256: sha256.clone(),
         }
@@ -665,6 +795,7 @@ mod tests {
         // Other bytes than those of its digest are not taken for them, whatever their directory.
         let wrong = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/wrong.iso"),
             sha256: "ef".repeat(32),
         };
@@ -681,6 +812,7 @@ mod tests {
         assert_eq!(
             Pinned {
                 url: None,
+                pipeline: None,
                 path: src.clone(),
                 sha256: sha256.clone()
             }
@@ -692,6 +824,7 @@ mod tests {
 
         let absent = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/other.iso"),
             sha256: "ab".repeat(32),
         };
@@ -725,6 +858,7 @@ mod tests {
         assert_eq!(
             Pinned {
                 url: None,
+                pipeline: None,
                 path: src.clone(),
                 sha256: sha256.clone()
             }
@@ -791,6 +925,7 @@ mod tests {
         let approved = [sha256.clone()];
         let missing = Pinned {
             url: None,
+            pipeline: None,
             path: dir.join("context/ws2025.iso"),
             sha256: sha256.clone(),
         };
@@ -842,5 +977,152 @@ mod tests {
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files `pins` (path, digest) of a job's pipeline, in a registry that gives `answers`, one
+    /// to each request.
+    fn pipeline_media(answers: Vec<Vec<u8>>, pins: &[(&str, &str)]) -> PipelineMedia {
+        PipelineMedia {
+            space: add::tests::space(add::tests::serve(answers)),
+            pins: (pins.iter().map(|(p, d)| (p.to_string(), d.to_string()))).collect(),
+        }
+    }
+
+    /// The file `path` of the job's pipeline, pinned as [`pin_pipeline`] does.
+    fn pipeline_pinned(path: &str, sha256: &str) -> Pinned {
+        let spec = format!("{PIPELINE_SCHEME}{path}@sha256:{sha256}");
+        Pinned::parse(&spec, Path::new("/ctx")).unwrap()
+    }
+
+    /// A pipeline file is taken without approval only with the digest that the node read for it.
+    /// The same digest needs approval however else a Dockerfile names it.
+    #[test]
+    fn a_pipeline_file_needs_no_approval_with_the_digest_the_node_read() {
+        let dir = crate::testtmp::root().join("winiso-pipeline-approval");
+        let sha256 = hex(&Sha256::digest(b"medium"));
+        let files = pipeline_media(
+            vec![add::tests::pipeline_file(b"medium", true)],
+            &[("iso/a.iso", &sha256)],
+        );
+        let get = |pinned: &Pinned, pipeline| {
+            let from = media_from(&dir, Err(NO_REGISTRY), Some(&[]));
+            pinned.local_or_fetched(MediaSource { pipeline, ..from })
+        };
+        let refused = |pinned: &Pinned, pipeline| {
+            let err = format!("{:#}", get(pinned, pipeline).unwrap_err());
+            assert!(err.contains("[executor] windows_media"), "{err}");
+            err
+        };
+        let pinned = pipeline_pinned("iso/a.iso", &sha256);
+        let others = [
+            // Another path, or another digest, than the node read.
+            pipeline_pinned("iso/b.iso", &sha256),
+            pipeline_pinned("iso/a.iso", DIGEST),
+            Pinned::parse(&format!("pipeline/iso/a.iso@sha256:{sha256}"), &dir).unwrap(),
+            Pinned::parse(
+                &format!("https://example.org/a.iso@sha256:{sha256}"),
+                &dir.join("ctx"),
+            )
+            .unwrap(),
+        ];
+        // Before the file is in the media cache, and once it is there.
+        for cached in [false, true] {
+            assert!(refused(&pinned, None).starts_with("pipeline/iso/a.iso: "));
+            for other in &others {
+                refused(other, Some(&files));
+            }
+            if !cached {
+                let local = get(&pinned, Some(&files)).unwrap();
+                assert_eq!(local.path, dir.join("iso").join(&sha256).join("a.iso"));
+                assert!(local.pipeline.is_none());
+                assert_eq!(std::fs::read(&local.path).unwrap(), b"medium");
+                let meta = local.metadata().unwrap();
+                assert!(local.is_verified(&dir, &meta).unwrap(), "not remembered");
+            }
+        }
+        // The registry answers only once: this copy comes from the cache.
+        get(&pinned, Some(&files)).unwrap();
+    }
+
+    /// Two jobs whose pipelines hold the same bytes download them once.
+    #[test]
+    fn a_pipeline_file_cached_during_the_wait_is_not_downloaded() {
+        let dir = crate::testtmp::root().join("winiso-pipeline-wait");
+        let sha256 = hex(&Sha256::digest(b"medium"));
+        let entry = dir.join("iso").join(&sha256);
+        // This registry answers nothing.
+        let files = pipeline_media(Vec::new(), &[("a.iso", &sha256)]);
+        let (fetch, hooks) = add::Fetch::from_loopback();
+        let other = entry.join("b.iso");
+        hooks.once(add::LOCKING, move || std::fs::write(&other, "medium"));
+        let local = pipeline_pinned("a.iso", &sha256)
+            .local_or_fetched(MediaSource {
+                downloads: &fetch,
+                pipeline: Some(&files),
+                ..media_from(&dir, Err(NO_REGISTRY), Some(&[]))
+            })
+            .unwrap();
+        assert_eq!(local.path, entry.join("a.iso"));
+        assert_eq!(std::fs::read(&local.path).unwrap(), b"medium");
+    }
+
+    /// All the jobs of the host share a digest's cache entry. A job that names its medium
+    /// `.download`, like the entry's staging directory, must not stop the others from using it.
+    #[test]
+    fn a_name_starting_with_a_dot_does_not_break_the_cache_entry() {
+        let root = crate::testtmp::root().join("winiso-dotfile");
+        std::fs::create_dir_all(&root).unwrap();
+        let rg = local_registry(&root);
+        let src = root.join("src.iso");
+        std::fs::write(&src, b"medium").unwrap();
+        let (sha256, _) =
+            crate::files::put(&rg, &src, None, crate::files::PutRetention::Idle).unwrap();
+        let of = |name: &str| {
+            Pinned::parse(&format!("{name}@sha256:{sha256}"), &root.join("ctx")).unwrap()
+        };
+        let loopback = add::Fetch::from_loopback().0;
+        let port = add::tests::serve(vec![add::tests::ok(b"medium")]);
+        let files = pipeline_media(
+            vec![add::tests::pipeline_file(b"medium", true)],
+            &[(".download", &sha256)],
+        );
+        for (case, pinned, registry, linked) in [
+            (
+                "pipeline",
+                pipeline_pinned(".download", &sha256),
+                Err(NO_REGISTRY),
+                false,
+            ),
+            ("registry", of(".download"), Ok(&rg), false),
+            ("link", of(".download"), Err(NO_REGISTRY), true),
+            (
+                "url",
+                of(&format!("http://127.0.0.1:{port}/.download")),
+                Err(NO_REGISTRY),
+                false,
+            ),
+        ] {
+            let cache = root.join(case);
+            let entry = cache.join("iso").join(&sha256);
+            if linked {
+                std::fs::create_dir_all(&entry).unwrap();
+                std::fs::write(entry.join("first.iso"), b"medium").unwrap();
+            }
+            let local = pinned
+                .local_or_fetched(MediaSource {
+                    downloads: &loopback,
+                    pipeline: Some(&files),
+                    ..media_from(&cache, registry, None)
+                })
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_eq!(local.path, entry.join(NEUTRAL_NAME), "{case}");
+            assert_eq!(std::fs::read(&local.path).unwrap(), b"medium", "{case}");
+            assert!(!entry.join(".download").is_file(), "{case}");
+            // Another job finds the bytes there, without a registry or a network.
+            let other = of("https://example.org/a.iso")
+                .local_or_fetched(media_from(&cache, Err(NO_REGISTRY), None))
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_eq!(other.path, entry.join("a.iso"), "{case}");
+        }
     }
 }

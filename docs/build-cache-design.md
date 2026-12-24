@@ -162,9 +162,11 @@ A guest can bypass build-cache scoping with the node's credential:
   since its guest's proxy lends it. A node setting,
   `[executor] windows_media`, which the hub may also set, lists the approved digests; for a
   hub-placed job on a node caching by scope, only approved digests may come from the media
-  cache, the registry or a stage's URL. The stage must supply any other file in its build
-  context. Other builds need no approval. Media are independent of project content, so all
-  scopes share `<cache>/windows/winiso/{iso,media,verified}`, with ISOs keyed by digest.
+  cache, the registry's file store or a stage's URL. A file of the job's pipeline
+  (`iso:pipeline/<path>`) needs no approval: the node reads its digest and its bytes with the job's
+  token, so the job could have put it in its build context. The stage must supply any other file in
+  its build context. Other builds need no approval. Media are independent of project content, so
+  all scopes share `<cache>/windows/winiso/{iso,media,verified}`, with ISOs keyed by digest.
 - **Layers**: the job's cache setting, as for Linux — scoped at `<prefix>/build-cache:win-<key>`
   or off — and on the node its local scope's Windows cache ([the local tier](#the-local-tier)).
 
@@ -365,7 +367,7 @@ from the operator, so:
   install some root's chain stands on (today `make_base` discards the install after a failed
   settle, checking only live references); a retry builds a new generation. The build-once
   lock and the reinstall count move to the shared install key, out of the scope's cache.
-- Anything else (media from a job's build context) stays in its scope, as now.
+- Anything else (media from a job's build context or its pipeline) stays in its scope, as now.
 - Settled bases and layers stay per scope, overlays on the install: a scope costs its deltas.
 - The product key is part of the key; a scope reaches a shared install only with the same
   key, which it supplied itself.
