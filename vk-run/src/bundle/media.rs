@@ -55,7 +55,7 @@ impl Pinned {
             .metadata()
             .with_context(|| format!("{}", self.path.display()))?;
         if !self.is_verified(cache, &meta)? {
-            eprintln!("virtkit: winiso: checking {}", self.path.display());
+            eprintln!("virtkit: checking {}", self.path.display());
             let got = sha256_of(&mut file, &self.path)?;
             if got != self.sha256 {
                 bail!(
@@ -163,7 +163,7 @@ impl Pinned {
             Err(why) => bail!("{}: no such file, and {why}", self.path.display()),
         };
         eprintln!(
-            "virtkit: winiso: fetching {} from the build cache ({}:{})",
+            "virtkit: fetching {} from the build cache ({}:{})",
             self.path.display(),
             crate::files::BY_DIGEST,
             self.sha256

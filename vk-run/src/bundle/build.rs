@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::build::parser::{self, Instruction};
 use crate::build::{hex, interp};
 use crate::bundle::cache::Lookup;
+use crate::bundle::install::Installer;
 use crate::qga::Client;
 use vk_ro_img::ChunkDirs;
 
@@ -576,8 +577,8 @@ struct Build<'a> {
     media: crate::bundle::media::MediaSource<'a>,
     /// The stages built so far, by index.
     built: HashMap<usize, Layer>,
-    /// The installs (medium and disk size) `--reinstall` has made again in this build.
-    reinstalled: Vec<(crate::winiso::Source, u64)>,
+    /// Original install keys seen by `--reinstall` in this build.
+    reinstalled: Vec<String>,
     /// The cache entries this build uses, referenced against [`crate::bundle::cache::gc`].
     refs: &'a Refs,
 }
@@ -613,9 +614,10 @@ fn build_stage(b: &mut Build, stages: &[Stage], index: usize, target: bool) -> R
             None => DEFAULT_DISK,
         };
         // Once per install: a second stage on the same one builds on the new install.
-        let reinstall = opts.reinstall && !b.reinstalled.contains(&(source.clone(), disk));
+        let key = source.install_key(disk, &mem);
+        let reinstall = opts.reinstall && !b.reinstalled.contains(&key);
         if reinstall {
-            b.reinstalled.push((source.clone(), disk));
+            b.reinstalled.push(key);
         }
         let base = crate::bundle::install::base(
             &source,

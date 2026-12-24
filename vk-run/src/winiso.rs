@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::build::hex;
 use crate::bundle::build::flag;
 use crate::bundle::cache::{BUILT_DISK, Scratch, has, write_new};
-use crate::bundle::install::{disk_written, humantime};
+use crate::bundle::install::{Installer, disk_written, humantime};
 use crate::bundle::media::{MediaSource, Pinned};
 use crate::qga::Client;
 use crate::vmm::Disk;
@@ -586,6 +586,55 @@ fn is_product_key(key: &str) -> bool {
             .all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+impl Installer for Source {
+    fn label(&self) -> &'static str {
+        "winiso"
+    }
+
+    fn pins(&self) -> Vec<&Pinned> {
+        Source::pins(self).collect()
+    }
+
+    fn install_key(&self, disk_size: u64, _mem: &str) -> String {
+        install_key(&self.media_key(), disk_size)
+    }
+
+    fn base_key(&self, install: &str) -> String {
+        hex(&Sha256::digest(
+            ["winiso-settled-v1", install, SETTLE_PS1]
+                .join("\0")
+                .as_bytes(),
+        ))
+    }
+
+    fn install(
+        &self,
+        scratch: &Scratch,
+        disk_size: u64,
+        cpus: u32,
+        mem: &str,
+        media: MediaSource<'_>,
+        refs: &crate::bundle::cache::Refs,
+    ) -> Result<()> {
+        let media = self::media(self, media, refs)?;
+        install(scratch, &media, disk_size, cpus, mem)
+    }
+
+    fn settle(&self, scratch: &Scratch, disk: &Path, cpus: u32, mem: &str) -> Result<String> {
+        settle(scratch, disk, cpus, mem, self)
+    }
+
+    fn record(&self, password: &str) -> serde_json::Value {
+        serde_json::json!({
+            "password": password,
+            "edition": self.edition,
+            "iso": self.iso.sha256,
+            "drivers": self.drivers.sha256,
+            "serial_rng_drivers": self.serial_rng_drivers.as_ref().map(|p| &p.sha256),
+        })
+    }
+}
+
 /// The virtio-win directory of the Windows `edition` names, if vk knows it.
 fn edition_dir(edition: &str) -> Option<&'static str> {
     let edition = edition.to_ascii_lowercase();
@@ -604,7 +653,7 @@ pub(crate) fn install_key(media_key: &str, disk_size: u64) -> String {
 
 /// What Setup runs from.
 #[derive(Debug)]
-pub(crate) enum Medium {
+enum Medium {
     /// A disk holding the ISO's files ([`MEDIA_SH`]).
     Disk(PathBuf),
     /// BIOS boots the open, verified ISO with the answer CD ([`ANSWER_CD_SH`]) in drive two.
@@ -617,7 +666,7 @@ pub(crate) enum Medium {
 /// The install medium of `source`, cached in `from.dir` or built in a helper VM. Building the
 /// medium reads and verifies the ISOs, fetching missing ones from `from.registry`; with
 /// approved media, a cached medium's ISOs are checked first too.
-pub(crate) fn media(
+fn media(
     source: &Source,
     from: MediaSource<'_>,
     refs: &crate::bundle::cache::Refs,
@@ -779,13 +828,7 @@ fn volume(host: &Path, guest: &str) -> Result<String> {
 }
 
 /// Install Windows from `media` onto a fresh [`BUILT_DISK`] of `disk_size` bytes in `scratch`.
-pub(crate) fn install(
-    scratch: &Scratch,
-    media: &Medium,
-    disk_size: u64,
-    cpus: u32,
-    mem: &str,
-) -> Result<()> {
+fn install(scratch: &Scratch, media: &Medium, disk_size: u64, cpus: u32, mem: &str) -> Result<()> {
     let work = scratch.make_dir("install")?;
     let disk = scratch.path().join(BUILT_DISK);
     crate::qcow2::Qcow2Writer::create(&disk, disk_size, 0o644)?.finish()?;
@@ -925,13 +968,7 @@ fn says(console: &[u8], marker: &str) -> bool {
 
 /// Boot the installed `disk` until Windows has done its first-boot servicing, give the
 /// Administrator a random password, turn autologon off and power off. Returns the password.
-pub(crate) fn settle(
-    scratch: &Scratch,
-    disk: &Path,
-    cpus: u32,
-    mem: &str,
-    source: &Source,
-) -> Result<String> {
+fn settle(scratch: &Scratch, disk: &Path, cpus: u32, mem: &str, source: &Source) -> Result<String> {
     let bios = source.bios();
     let work = scratch.make_dir("settle")?;
     let password = random_password()?;
@@ -1001,7 +1038,7 @@ pub(crate) fn settle(
 /// The settle step: refuse an install whose first logon did not finish (exit 2), wait for the
 /// servicing Windows does on its first boots (3010 asks for a restart), then the password and
 /// autologon.
-pub(crate) const SETTLE_PS1: &str = r#"$ErrorActionPreference = 'Stop'
+const SETTLE_PS1: &str = r#"$ErrorActionPreference = 'Stop'
 if (-not (Test-Path C:\vk\install-done.txt)) { 'the first logon did not finish (no C:\vk\install-done.txt)'; exit 2 }
 $deadline = (Get-Date).AddMinutes(30)
 while ((Get-Process TiWorker -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) { Start-Sleep 5 }
@@ -1604,7 +1641,7 @@ mod tests {
             assert_eq!(source(edition, key).media_key(), media, "{edition:?}");
         }
         assert_eq!(
-            keys("x", 0).1,
+            keys(&source(None, None), "x", 0).1,
             "24e9d68614379b79f15d25c68d4c3ee4ec27be0dd34c9c57a652c3ca680ade8c"
         );
     }

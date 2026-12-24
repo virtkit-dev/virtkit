@@ -1,20 +1,20 @@
-//! Windows layers in the build cache registry, so the hosts sharing one build an install and
-//! each `RUN`/`COPY` once between them, as Linux build steps are shared.
+//! Layers of installed guests in the build cache registry, so the hosts sharing one build an
+//! install and each `RUN`/`COPY` once between them, as the steps of image builds are shared.
 //!
-//! A layer is pushed as the build cache pushes a Linux step: chunked by content (FastCDC),
+//! A layer is pushed as the build cache pushes an image's step: chunked by content (FastCDC),
 //! each chunk stored once registry-wide, under `build-cache:win-<key>`. A layer whose parent
 //! came from or went to the registry is pushed as a diff: the parent's chunks are reused, and
 //! only the ranges the step wrote are chunked again. A host missing a layer pulls it lazily: a
-//! `.vk_ro_img` view over the chunks, fetched now and decompressed as Windows reads them, which
+//! `.vk_ro_img` view over the chunks, fetched now and decompressed as the guest reads them, which
 //! the next step's overlay builds on. A pulled layer stands alone; it needs none of the layers
 //! under it, here or anywhere.
 //!
-//! Each entry's config records its install's Administrator password and Windows' licensing,
-//! when read. Concurrent installs of the same key get different passwords, so each layer
-//! records its own.
+//! Each entry's config records the password vk gave its install, if any, and Windows'
+//! licensing, when read. Concurrent installs of the same key get different passwords, so each
+//! layer records its own.
 //!
 //! While a host makes a layer it holds the registry's build lock on its key, so the others
-//! wait for its push instead of installing Windows again, for up to [`LOCK_WAIT`].
+//! wait for its push instead of installing again, for up to [`LOCK_WAIT`].
 
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -254,7 +254,7 @@ pub fn remote(rg: &Registry, key: &str) -> Result<Option<(String, serde_json::Va
 
 /// Pull layer `key` — the manifest `digest` names when given, else what its tag names now —
 /// into the unpublished layer `tmp`, the chunks into the chunk store `chunks` holds, one for
-/// every Windows layer of its cache. Returns what the layer was pushed with and the directory
+/// every layer of its cache. Returns what the layer was pushed with and the directory
 /// its view reads, or `None` when the registry does not have it. [`HeldChunks::publish`] ends
 /// the pull.
 pub fn pull(
@@ -264,7 +264,7 @@ pub fn pull(
     digest: Option<&str>,
     tmp: &Scratch,
 ) -> Result<Option<(serde_json::Value, Arc<Dir>)>> {
-    let label = format!("Windows layer {}", &key[..12]);
+    let label = format!("bundle layer {}", &key[..12]);
     let reference = digest.map_or_else(|| tag(key), str::to_string);
     // The view outlives this process, so it takes no lease: over a local store, what keeps
     // its chunks is the layer's `win-` tag, which `vk gc` never drops, but which a store gc
@@ -1047,6 +1047,13 @@ impl Scratch {
                 Ok(false)
             }
             Err(e) => Err(e).with_context(publishing),
+        }
+    }
+
+    /// Try to remove the empty scratch directory, preserving any logs.
+    pub fn remove_if_empty(&self) {
+        if self.dir.entries().is_ok_and(|mut e| e.next().is_none()) {
+            self.remove();
         }
     }
 
@@ -2097,7 +2104,7 @@ mod tests {
     }
 
     /// [`layers_round_trip_through_a_local_store`] through a fleet's registry server.
-    /// Pulled chunks land in the cache shared by all Windows layers.
+    /// Pulled chunks land in the cache shared by all layers.
     #[test]
     fn layers_round_trip_through_a_registry_server() {
         if !have("qemu-io") {
