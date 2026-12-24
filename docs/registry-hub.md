@@ -854,7 +854,7 @@ though within them it can claim protection.
   (below) and announces `artifact_shares`, and for the registry to announce `shares` in its
   current session. Other jobs run meanwhile. On nodes with two tokens, the artifact registry's
   token carries `share` with the directory grants. The jobs of the receiving pipeline do not
-  wait: on a node older than 0.143, they do not find the files.
+  wait: on a node older than 0.143, they do not find the files or the images.
 
   Releases 0.136 to 0.142 had `handoff` rules instead of share rules. To upgrade from one of
   these releases:

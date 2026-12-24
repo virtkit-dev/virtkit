@@ -1,5 +1,6 @@
 //! A hub-placed job's pipeline scope: the images the pipeline's jobs made, built ones and
-//! captured services alike, named `pipeline/<name>[:job-<id>][@sha256:…]`. They live in the
+//! captured services alike, and those another pipeline shared with it ([`receive`]), named
+//! `pipeline/<name>[:job-<id>][@sha256:…]`. They live in the
 //! pipeline namespace the hub named in the job's start ([`JobRegistry::pipeline_prefix`]) under
 //! `<prefix>/images/<name>`; [`refuse_direct`] refuses references written straight into it.
 //! See `docs/pipeline-images-design.md` and `docs/disk-images-design.md`.
@@ -162,12 +163,32 @@ fn images(
             vk_hub_proto::token::MAX_PREFIX_COMPONENTS
         );
     }
+    scoped(cfg, &format!("{prefix}/{dir}"), token)
+}
+
+/// The node's `[registry]` at `path`, with `token` in place of its credential when given.
+fn scoped(
+    cfg: &Config,
+    path: &str,
+    token: Option<crate::config::JobToken>,
+) -> Result<crate::config::Registry> {
     let rg = cfg
         .registry
         .as_ref()
         .with_context(|| format!("{PIPELINE_REF} images need a [registry] on this node"))?;
-    crate::registry::at_path(rg, &format!("{prefix}/{dir}"), token)
+    crate::registry::at_path(rg, path, token)
         .with_context(|| format!("{PIPELINE_REF} images need a remote [registry] on this node"))
+}
+
+/// Receive, for the job's pipeline, the share whose token is `token`, and return the names of the
+/// received images. Call this before looking for an image of the pipeline. Repeating it is safe.
+/// If the pipeline received the share but the images or the files have expired since, return no
+/// name: the pipeline's other images can still be used.
+pub fn receive(cfg: &Config, job: Option<&JobRegistry>, token: &str) -> Result<Vec<String>> {
+    let access = job.map(|j| crate::config::JobToken::of(j).required());
+    let registry = scoped(cfg, prefix(job)?, access)?;
+    crate::registry::receive_share(&registry, token)
+        .context("receiving the images that VK_SHARE_TOKEN shares with this pipeline")
 }
 
 /// Resolve a job's or one of its services' image: `pipeline/…` in the job's pipeline
@@ -1203,5 +1224,146 @@ mod tests {
         assert!(format!("{err:#}").contains("expired"), "{err:#}");
         let err = publish_build(&c, None, "7", "runner", &dir).unwrap_err();
         assert!(format!("{err:#}").contains("pipeline namespace"), "{err:#}");
+    }
+
+    /// A pipeline finds a shared image once it has received the share. Another pipeline is refused,
+    /// with the registry's reason. Once the image has expired, the pipeline that received it can
+    /// publish and find its own images, even one with the same name.
+    #[test]
+    fn shared_images_are_received_before_they_are_looked_for() {
+        use vk_hub_proto::job::RefType;
+        use vk_hub_proto::token::{CiClaims, Claims, Grant, Shares};
+        use vk_registry::artifacts::{Artifacts, ArtifactsSpec, shares::Images};
+
+        // The artifact store holds hundreds of directories open, and the registry served here runs
+        // until the process exits. In the process of the other tests, this could use up the file
+        // descriptors.
+        const NAME: &str = "pipeline::tests::shared_images_are_received_before_they_are_looked_for";
+        if vk_testchild::rerun_alone(NAME) {
+            return;
+        }
+        let _ = vk_tls::install_default();
+        let dir = vk_testtmp::root().join("pipeline-share");
+        let store = std::sync::Arc::new(vk_registry::Store::new(dir.join("store")).unwrap());
+        let spec = ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 1 << 30,
+            ..ArtifactsSpec::default()
+        };
+        let artifacts = std::sync::Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap());
+        store.bind_artifacts(artifacts.clone()).unwrap();
+        let state = std::sync::Arc::new(vk_registry::ServerState {
+            store: store.clone(),
+            upstreams: vec![],
+            locks: vk_registry::lock::LockManager::new(),
+            auth: vk_registry::Authenticator::Shared(vk_registry::auth::Auth::None),
+            tls: None,
+            s3: false,
+            tokens: Default::default(),
+            handover: Default::default(),
+        });
+        let signer = vk_peer::token::Signer::generate(&dir.join("key")).unwrap();
+        let aud = "9c2f4e1a7b3d5e60f1a2b3c4d5e6f708";
+        state.tokens.open(aud, vec![signer.public().clone()], &[]);
+        let url = crate::registry::testutil::spawn_registry(state);
+        let cfg = cfg(&format!("[registry]\nrepo = \"{url}\"\ninsecure = true"));
+
+        let prefix = |pipeline: u64| format!("ci-pipeline/gl/42/{pipeline}");
+        let ci = |pipeline: u64, git_ref: &str, source: Option<&str>| CiClaims {
+            gitlab: "0".repeat(32),
+            project_id: 42,
+            ref_type: Some(RefType::Branch),
+            git_ref: git_ref.into(),
+            sha: Some("ab".repeat(20)),
+            protected: true,
+            pipeline,
+            source: source.map(str::to_string),
+            job_id: pipeline * 10,
+            job_name: "test".into(),
+            ..CiClaims::default()
+        };
+        let target = |pipeline: u64| {
+            let now = vk_peer::now_secs();
+            let claims = Claims {
+                kid: String::new(),
+                aud: aud.into(),
+                sub: "job:j".into(),
+                jti: vk_peer::token::new_jti().unwrap(),
+                pipeline: None,
+                iat: now - 1,
+                exp: now + 600,
+                grants: vec![Grant {
+                    prefix: prefix(pipeline),
+                    read: true,
+                    write: true,
+                    lock: false,
+                }],
+                ci: Some(ci(pipeline, "main", Some("push"))),
+                dirs: Vec::new(),
+                share: None,
+                images: Some(prefix(pipeline)),
+            };
+            JobRegistry {
+                token: signer.sign(claims).unwrap(),
+                ..job(Some(&prefix(pipeline)))
+            }
+        };
+
+        let body = br#"{"schemaVersion":2,"layers":[]}"#;
+        let kind = "application/vnd.oci.image.manifest.v1+json";
+        let made = (store.put_manifest(&format!("{}/images/box", prefix(1)), CURRENT, kind, body))
+            .unwrap();
+        let from = Images {
+            store: &store,
+            prefix: &prefix(1),
+        };
+        let to = Shares {
+            to: vec!["main".into()],
+        };
+        let paths = ["box".to_string()];
+        let shared = artifacts
+            .share(
+                &ci(1, "integration/main/fix", None),
+                Some(&to),
+                (&paths, None),
+                Some(from),
+            )
+            .unwrap()
+            .unwrap();
+
+        let first = target(2);
+        let found = |job: &JobRegistry| {
+            let rg = pull_registry(&cfg, Some(job), IMAGES, "box").unwrap();
+            crate::registry::tag_digest_of(&rg, "box", CURRENT).unwrap()
+        };
+        assert_eq!(found(&first), None);
+        for _ in 0..2 {
+            let names = receive(&cfg, Some(&first), &shared.token).unwrap();
+            assert_eq!(names, ["box"]);
+        }
+        assert_eq!(found(&first), Some(made.clone()));
+        let why = receive(&cfg, Some(&target(3)), &shared.token).unwrap_err();
+        assert!(format!("{why:#}").contains("another pipeline"), "{why:#}");
+        let own = || publish_build(&cfg, Some(&first), "20", "box", &bundle(&dir, 1));
+        let refused = own().unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("cannot change it"),
+            "{refused:#}"
+        );
+
+        // Remove the record of the received images, as gc does once it has expired.
+        let record = format!("store/repos/held/{}/tags/received", prefix(2));
+        std::fs::remove_file(dir.join(record)).unwrap();
+        let none: [&str; 0] = [];
+        assert_eq!(
+            receive(&cfg, Some(&first), &shared.token).unwrap(),
+            none,
+            "expired"
+        );
+        assert_eq!(found(&first), None);
+        let published = own().unwrap().digest;
+        assert_eq!(found(&first), published);
+        assert_eq!(receive(&cfg, Some(&first), &shared.token).unwrap(), none);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

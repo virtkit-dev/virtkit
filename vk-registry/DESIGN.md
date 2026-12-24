@@ -1687,19 +1687,21 @@ job may share with. The job's token lists them in `share.to`.
   source is `push`. The relay gets the source from GitLab's API, so pipeline variables cannot
   change it.
 
-  Receiving takes up to four durable steps, one request at a time for each pipeline. The
-  pipeline records which share it chose. The share records which pipeline receives it. If the
-  share contains images, the registry adds them to the pipeline's images. If the share contains
-  files, one batch then adds the paths to the space and records where they came from. If a
-  request is interrupted, the next one that presents the token finishes the work. A pipeline receives a single share,
-  and a share goes to a single pipeline. If the pipeline chose another share before, the
-  refused share can still go to another pipeline.
+  Receiving takes up to five durable steps, one request at a time for each pipeline. The pipeline
+  records which share it chose. The share records which pipeline receives it. If the share
+  contains images, the registry adds them to the pipeline's images. If the share contains files,
+  one batch then adds the paths to the space and records where they came from. For a share that
+  contains images, the registry then records in `receipts/` that the pipeline received the share.
+  If a request is interrupted, the next one that presents the token finishes the work. A pipeline
+  receives a single share, and a share goes to a single pipeline. If the pipeline chose another
+  share before, the refused share can still go to another pipeline.
 
   Once the pipeline has received the share, its jobs can present the token until the space
   expires, even after the share itself has expired. Once both have expired, a request that
-  presents the token is 403. A read-only registry accepts the token of a share already
-  received, and answers 503 for one still to be received. Any other pipeline that presents the
-  token gets 403, including a child pipeline that inherits the variable.
+  presents the token is 403. For a share that contains images, see [below](#shared-images). A
+  read-only registry accepts the token of a share already received, and answers 503 for one still
+  to be received. Any other pipeline that presents the token gets 403, including a child pipeline
+  that inherits the variable.
 
   If the space already holds other content at a shared path, receiving the share is 409 until
   a job removes that content. The removal must not present the token: it would get the same 409.
@@ -1745,13 +1747,25 @@ only for the registry that holds both the images and the files.
 
   `POST /artifacts/shares/receive`, with the share token in `x-vk-share`, receives a share and does
   nothing else. The response lists the images that the pipeline received:
-  200 `{"images": ["<name>"]}`.
+  200 `{"images": ["<name>"]}`. In a pipeline started by a push to a protected branch, a node sends
+  this request before it looks for an image of the pipeline, and before a job builds or captures an
+  image. The prefix `vksi_` tells the node that the share contains images.
 - **Received images.** In the receiving pipeline, `<prefix>/images/<name>` has two tags: `current`,
   and the `job-<id>` of the job that built the image. A request that writes or deletes a manifest or
   a tag of this repository is 403, whoever sends it. The images last 7 days. When a request
   presents the share token, the registry keeps the images for 7 days from that moment. It does so
   at most once a day. If the registry cannot write the new expiry, it logs the error and still
-  handles the request. Once the images have expired, a request that presents the token is 403.
+  handles the request.
+- **Expired shares.** Once the received images or files have expired, a request that presents the
+  token is 403, with the code `SHARE_EXPIRED` for the pipeline that received the share. The node
+  then goes on, and the pipeline can still build and run its own images. If only the files have
+  expired, the pipeline can still use the received images until they expire, but the registry no
+  longer extends their lifetime.
+
+  For a pipeline that never received the share, the code is `DENIED`, and the node fails the job, or
+  the `vk-agent build` or `snapshot` command that needed the share. To tell the two cases apart, the
+  registry records in `receipts/` that the pipeline received the share. It keeps this record for a
+  year. After that, the code is `DENIED` for every pipeline.
 - **Storage.** The registry records shared and received images under `held/<prefix>`, as OCI
   indexes that contain their expiry. The tag `share-<key>` lists the images of one share and
   expires with this share. The tag `received` lists the images that the pipeline received. gc keeps
@@ -1766,13 +1780,14 @@ only for the registry that holds both the images and the files.
   for its pipeline, and this pipeline can receive no other share.
 
 After a rollback to a registry release without shared images, the received images are gone, and
-jobs can publish other images under their names.
+jobs can publish other images under their names. That registry answers 404 to
+`/artifacts/shares/receive`. The node then prints a warning and goes on without the shared images.
 
 The registry keeps shares under `shares/` in the artifact store, in one file for each pipeline
 that shares, with the hash of each token instead of the token. It keeps the share chosen by
 each receiving pipeline in the same way, under `receipts/`. It replaces these files whole,
-under one of 256 locks that the files share. gc removes expired shares. If a share holds a
-field that this release does not know, the field may be a restriction added by a later
+under one of 256 locks that the files share. gc removes expired shares and receipts. If a share
+holds a field that this release does not know, the field may be a restriction added by a later
 release: no pipeline can receive the share, and the registry keeps it unchanged until it
 expires.
 

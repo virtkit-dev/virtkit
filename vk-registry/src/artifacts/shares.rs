@@ -40,6 +40,10 @@ pub const HEADER: &str = "x-vk-share";
 /// received images: `{"images": ["<name>"]}`.
 pub const RECEIVE_PATH: &str = "/artifacts/shares/receive";
 
+/// The error code of [`Refused::Expired`]. A node that gets it still builds and runs the pipeline's
+/// own images. On any other refusal, the job, the build or the capture fails.
+pub const EXPIRED: &str = "SHARE_EXPIRED";
+
 /// Maximum number of live shares per pipeline.
 pub const MAX_PER_PIPELINE: usize = 16;
 
@@ -52,8 +56,9 @@ const KIND: Kind = Kind {
     longest: MAX_EXPORT_TTL,
 };
 
-/// Shares that contain images. The prefix shows, without a request to the registry, that the share
-/// contains images.
+/// Shares that contain images. The prefix tells a node, without a request to the registry, that the
+/// share contains images. The node then receives the share before it looks for an image of the
+/// pipeline.
 const IMAGES_KIND: Kind = Kind {
     prefix: vk_hub_proto::token::IMAGES_SHARE_PREFIX,
     ..KIND
@@ -64,8 +69,12 @@ const IMAGES_KIND: Kind = Kind {
 const RECEIPTS: Kind = Kind {
     dir: "receipts",
     prefix: "",
-    longest: MAX_EXPORT_TTL,
+    longest: RECEIPT_TTL,
 };
+
+/// How long the registry remembers that a pipeline received a share of images, in seconds. The
+/// images, the files and the share itself expire long before.
+const RECEIPT_TTL: u64 = 365 * 24 * 3600;
 
 /// Where the images of a job's pipeline are: the image store, and the prefix from the job's token
 /// ([`vk_hub_proto::token::Claims::images`]).
@@ -90,8 +99,12 @@ struct Receipt {
     /// The pipeline that shared.
     source_pipeline: u64,
     created: u64,
-    /// When the share expires.
+    /// When the share expires. If `received` is set, [`RECEIPT_TTL`] after `created`.
     expires: u64,
+    /// Whether the pipeline received everything in the share. This is recorded only for a share
+    /// that contains images ([`Artifacts::note_received`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    received: bool,
 }
 
 /// Locks that make a pipeline share or receive one share at a time. Several pipelines may use the
@@ -116,8 +129,8 @@ impl Turns {
 
 /// Records of received shares that this process knows to be durable. The record of a space is
 /// identified by its repository and digest. The index of received images is identified by its
-/// repository and the key of the share. The set is cleared when it reaches [`DURABLE_MAX`], which
-/// only costs extra syncs.
+/// repository and the key of the share. A receipt is identified by its file and the key of the
+/// share. The set is cleared when it reaches [`DURABLE_MAX`], which only costs extra syncs.
 #[derive(Default)]
 pub(super) struct Durable(Mutex<HashSet<(String, String)>>);
 
@@ -193,7 +206,7 @@ enum Holds {
     Incomplete,
     /// Another share.
     Another,
-    /// The files of a share that also contains images. The images have expired since.
+    /// The whole share, but its images or its files have expired since.
     Expired,
 }
 
@@ -204,6 +217,8 @@ pub enum Refused {
     Invalid(String),
     /// The job may not share, or its pipeline may not receive the share.
     Denied(String),
+    /// The pipeline received the share, but the images or the files have expired since.
+    Expired(String),
     /// The pipeline that shares does not have the paths or the images, or the pipeline that
     /// receives already has its own file or image under one of these names.
     Conflict(String),
@@ -499,11 +514,14 @@ impl Artifacts {
     /// pipeline may receive it. `images` says where the pipeline's images are. If the pipeline
     /// already received the share, there is nothing to do.
     ///
-    /// This takes up to four durable steps, one request of the pipeline at a time:
+    /// This takes up to five durable steps, one request of the pipeline at a time:
     /// 1. The pipeline's receipt names the share, so the pipeline can receive no other share.
     /// 2. The share names the pipeline, so no other pipeline can receive the share.
     /// 3. The images are recorded as the pipeline's, all at once.
     /// 4. The paths are added to the space, with the record of where they came from.
+    /// 5. For a share that contains images, the pipeline's receipt records that the pipeline
+    ///    received the whole share. If this write fails, the request still succeeds, and the next
+    ///    one tries again.
     ///
     /// If a request is interrupted, or stops because the registry hands over to an update, the
     /// next one that presents the token finishes the work. A share refused at step 1 can still go
@@ -534,7 +552,7 @@ impl Artifacts {
         }
         let own = owner_of(ci);
         let space = space_of(&own);
-        let state = || self.held_of(&space, images, (&key, of_images), now);
+        let state = || self.held_of(&own, images, (&key, of_images), now);
         match state()? {
             Holds::All => {
                 if let Some(i) = images.filter(|_| of_images && writes)
@@ -547,6 +565,9 @@ impl Artifacts {
                          {} (project {}) is not extended: {e:#}",
                         ci.pipeline, ci.project_id
                     );
+                }
+                if of_images && writes {
+                    self.note_received(&own, (&owner, &key), now);
                 }
                 return Ok(Ok(()));
             }
@@ -561,7 +582,11 @@ impl Artifacts {
             Holds::All => return Ok(Ok(())),
             Holds::Another => return another(),
             Holds::Expired => {
-                return denied("the shared images that this pipeline received have expired");
+                return Ok(Err(Refused::Expired(
+                    "this pipeline received the share, but the shared images or files have expired \
+                     since"
+                        .into(),
+                )));
             }
             Holds::Incomplete => {}
         }
@@ -656,6 +681,9 @@ impl Artifacts {
                  {shared:?} from pipeline {} (ref {:?})",
                 ci.job_id, ci.pipeline, ci.project_id, ci.git_ref, owner.pipeline, row.git_ref
             );
+            if of_images {
+                self.note_received(&own, (&owner, &key), now);
+            }
         };
         let Some(export) = export else {
             received();
@@ -667,7 +695,7 @@ impl Artifacts {
                 tree: export.tree.digest.clone(),
                 sealer: Box::new(export.sealer.clone()),
                 promotion: Promotion {
-                    ticket: key,
+                    ticket: key.clone(),
                     source_pipeline: owner.pipeline,
                     redeeming_pipeline: ci.pipeline,
                 },
@@ -716,11 +744,11 @@ impl Artifacts {
         })
     }
 
-    /// What the pipeline of `space` and `images` received, compared with the share `key`.
+    /// What pipeline `own`, whose images are in `images`, received, compared with the share `key`.
     /// `of_images` says whether this share contains images.
     fn held_of(
         &self,
-        space: &Directory,
+        own: &DirOwner,
         images: Option<Images<'_>>,
         (key, of_images): (&str, bool),
         now: u64,
@@ -732,7 +760,8 @@ impl Artifacts {
         if (held.as_ref()).is_some_and(|(_, h)| h.key != key) {
             return Ok(Holds::Another);
         }
-        let files = match self.current(space)? {
+        let space = space_of(own);
+        let files = match self.current(&space)? {
             Some((digest, record)) => {
                 (record.received).map(|r| (digest, r.promotion.ticket == key))
             }
@@ -754,7 +783,52 @@ impl Artifacts {
                 self.settle_images(i, key)?;
                 Ok(Holds::All)
             }
+            (None, _) if of_images && self.noted(own, key, now)? => Ok(Holds::Expired),
             (None, _) => Ok(Holds::Incomplete),
+        }
+    }
+
+    /// Whether the receipt of pipeline `own` says that it received everything in the share `key`.
+    fn noted(&self, own: &DirOwner, key: &str, now: u64) -> Result<bool> {
+        let rows = self.read_handles(&RECEIPTS, own)?;
+        Ok(rows.iter().any(|r| {
+            handles::key_of(r) == key
+                && handles::expires_of(r) > now
+                && r["received"].as_bool() == Some(true)
+        }))
+    }
+
+    /// Record in the receipt of pipeline `own` that it received everything in the share `key` of
+    /// pipeline `source`. Once the files have expired, or the images of a share without files, only
+    /// this receipt shows that the pipeline received the share. A process does this once for each
+    /// receipt. If it fails, the pipeline can still use what it received, and the next request that
+    /// presents the token tries again.
+    fn note_received(&self, own: &DirOwner, (source, key): (&DirOwner, &str), now: u64) {
+        let file = self.handles_file(&RECEIPTS, own).display().to_string();
+        let note = |a: &Self, _: &str| {
+            let _lock = a.lock_handles(&RECEIPTS, own)?;
+            if a.noted(own, key, now)? {
+                // The write that recorded it may have failed before its sync.
+                return a.settle_handles(&RECEIPTS, own, true);
+            }
+            let receipt = Receipt {
+                key: key.to_string(),
+                source_pipeline: source.pipeline,
+                created: now,
+                expires: now.saturating_add(RECEIPT_TTL),
+                received: true,
+            };
+            a.write_handles(&RECEIPTS, own, &[serde_json::to_value(receipt)?])
+        };
+        let Ok(_writing) = self.writing() else {
+            return;
+        };
+        if let Err(e) = self.settle_receipt((file, key.to_string()), note) {
+            eprintln!(
+                "vk-registry: artifacts: cannot record that pipeline {} (project {}) received a \
+                 share: {e:#}",
+                own.pipeline, own.project_id
+            );
         }
     }
 
@@ -808,6 +882,7 @@ impl Artifacts {
             source_pipeline: source.pipeline,
             created: now,
             expires,
+            received: false,
         };
         self.write_handles(&RECEIPTS, own, &[serde_json::to_value(receipt)?])?;
         Ok(true)

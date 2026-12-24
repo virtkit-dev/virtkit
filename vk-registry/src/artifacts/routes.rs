@@ -245,13 +245,19 @@ pub(crate) async fn route(
         .await?;
         if let Err(r) = received {
             // Every request that presents the token is refused, even one that uses none of the
-            // shared files, such as the removal of a file at a shared path.
-            let hint = |why: String| {
-                format!("{why}. To run this command without the shared files, unset VK_SHARE_TOKEN")
+            // shared files, such as the removal of a file at a shared path: the message says how to
+            // run the command without the token. A request that only receives the share comes from
+            // a node, not from a `vk-agent` command, so its message leaves this out.
+            let hint = |why: String| match path == shares::RECEIVE_PATH {
+                true => why,
+                false => format!(
+                    "{why}. To run this command without the shared files, unset VK_SHARE_TOKEN"
+                ),
             };
             return Ok(share_refused(match r {
                 shares::Refused::Invalid(why) => shares::Refused::Invalid(hint(why)),
                 shares::Refused::Denied(why) => shares::Refused::Denied(hint(why)),
+                shares::Refused::Expired(why) => shares::Refused::Expired(hint(why)),
                 shares::Refused::Conflict(why) => shares::Refused::Conflict(hint(why)),
                 r => r,
             }));
@@ -1020,6 +1026,9 @@ fn share_refused(r: shares::Refused) -> Response<Body> {
             error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &why)
         }
         shares::Refused::Denied(why) => denied(&why),
+        shares::Refused::Expired(why) => {
+            error_response(StatusCode::FORBIDDEN, shares::EXPIRED, &why)
+        }
         shares::Refused::Conflict(why) => conflict("CONFLICT", &why),
         shares::Refused::TooMany => conflict(
             "TOO_MANY",

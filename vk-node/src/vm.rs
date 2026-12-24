@@ -683,8 +683,7 @@ fn resolve_media(ctx: &JobCtx) -> Result<BootPlan> {
         let fleet = load_compose_fleet(ctx, spec)?;
         return compose_unit_media(ctx, &fleet.units[fleet.primary]);
     }
-    let job = ctx.job_registry.as_ref();
-    match crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image_ref)? {
+    match ctx.resolve_image(image_ref)? {
         ResolvedImage::Disk {
             rootfs,
             config,
@@ -1362,6 +1361,7 @@ fn pinned(ctx: &JobCtx, r: &PipelineRef) -> Result<crate::pipeline::Found> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", pin.display())),
     };
+    ctx.receive_images()?;
     let found = crate::pipeline::find(&ctx.cfg, ctx.job_registry.as_ref(), r, digest.as_deref())?;
     if digest.is_none() {
         vk_fs::write_atomic(&pin, found.digest.as_bytes(), 0o600)?;
@@ -1665,12 +1665,11 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
             })
         }
         crate::compose::Source::Image(image) => {
-            let job = ctx.job_registry.as_ref();
             let crate::image::ResolvedImage::Disk {
                 rootfs,
                 config,
                 guard,
-            } = crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)?;
+            } = ctx.resolve_image(image)?;
             let config = Some(crate::compose::merged_config(
                 &config.unwrap_or_default(),
                 unit,
@@ -2934,12 +2933,10 @@ fn plan_services(
         }
         // A kernel image is pulled under the job's registry rules, as the service's own
         // `image:` is, and held for the job's life like it.
-        let job = ctx.job_registry.as_ref();
-        let (kernel_image, kernel_guard) = crate::units::kernel_image(&unit.kernel, |image| {
-            crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)
-        })
-        .with_context(|| format!("service {}", unit.name))?
-        .unzip();
+        let (kernel_image, kernel_guard) =
+            crate::units::kernel_image(&unit.kernel, |image| ctx.resolve_image(image))
+                .with_context(|| format!("service {}", unit.name))?
+                .unzip();
         guards.extend(kernel_guard.flatten());
         let prov = match service_media(&unit.source) {
             ServiceMedia::Bundle => return Err(windows_service_refused(&unit)),
@@ -6080,6 +6077,48 @@ mod tests {
             Some(Installed::Capture(captured)) => captured.digest,
             _ => panic!("not a capture"),
         }
+    }
+
+    /// Every lookup of an image of the pipeline first receives the share: for the job's own image,
+    /// for a service, built or captured, and for a name in the old form. For any other image, the
+    /// node does not receive the share.
+    #[test]
+    fn a_share_is_received_before_each_lookup_of_a_pipeline_image() {
+        let _ = vk_tls::install_default();
+        let dir = crate::testtmp::Scratch::dir("vk-share-first");
+        let mut ctx = pipeline_job(&dir, "20");
+        ctx.images_share = Some("vksi_x".into());
+        type Lookup = fn(&JobCtx, &str) -> Result<()>;
+        let lookups: [(&str, Lookup); 3] = [
+            ("job", |ctx, image| ctx.resolve_image(image).map(drop)),
+            ("service", |ctx, image| {
+                resolve_service_image(ctx, image).map(drop)
+            }),
+            ("capture", |ctx, image| {
+                installed(ctx, &image_service(image, "")).map(drop)
+            }),
+        ];
+        for (what, look) in lookups {
+            for image in ["pipeline/box", "pipeline/build/box"] {
+                let answer = r#"{"images":["box"]}"#;
+                let (url, asked) = crate::registry::testutil::serve_receipt(200, answer);
+                let rg = crate::config::Registry::for_share;
+                ctx.cfg.registry = Some(rg(url, true, None, String::new(), None, None, None));
+                let e = format!("{:#}", look(&ctx, image).unwrap_err());
+                assert!(e.contains("is not in this pipeline"), "{what} {image}: {e}");
+                let asked = asked.lock().unwrap();
+                let receipts: Vec<usize> = (0..asked.len())
+                    .filter(|i| asked[*i].starts_with("POST /artifacts/shares/receive "))
+                    .collect();
+                assert_eq!(receipts, [0], "{what} {image}: {asked:?}");
+                assert!(asked.len() > 1, "{what} {image}: {asked:?}");
+            }
+        }
+        let (url, asked) = crate::registry::testutil::serve_receipt(200, "");
+        let rg = crate::config::Registry::for_share;
+        ctx.cfg.registry = Some(rg(url, true, None, String::new(), None, None, None));
+        assert!(ctx.resolve_image("virtkit/box").is_err());
+        assert!(!asked.lock().unwrap().iter().any(|r| r.starts_with("POST")));
     }
 
     /// What a service's image first names holds for the job, whatever is published under the

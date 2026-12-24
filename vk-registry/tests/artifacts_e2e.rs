@@ -3967,6 +3967,20 @@ async fn a_pushed_pipeline_receives_an_image_under_its_name() {
     assert_eq!(replace.status(), 403);
     let why = replace.text().await.unwrap();
     assert!(why.contains("cannot change it"), "{why}");
+
+    // Remove the record of the received images, as gc does once it has expired: the answer has the
+    // code `SHARE_EXPIRED`. Only a `vk-agent` command is told to unset the variable.
+    let record = format!("repos/held/{}/tags/received", prefix(300));
+    std::fs::remove_file(dir.join("store").join(record)).unwrap();
+    let list = format!("{url}/artifacts/dir/space/");
+    for (request, hinted) in [(http.post(&receive), false), (http.get(&list), true)] {
+        let expired = presenting(request, true).send().await.unwrap();
+        assert_eq!(expired.status(), 403);
+        let body: serde_json::Value = expired.json().await.unwrap();
+        assert_eq!(body["errors"][0]["code"], "SHARE_EXPIRED", "{body}");
+        let why = body["errors"][0]["message"].as_str().unwrap();
+        assert_eq!(why.contains("unset VK_SHARE_TOKEN"), hinted, "{why}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

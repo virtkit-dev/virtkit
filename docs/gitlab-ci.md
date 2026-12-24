@@ -501,7 +501,7 @@ vk-agent rm -r pipeline/qa/
   `vk-agent` has no `delegate`. The same holds for `seal`, `publish` and `url`: no job
   waits for a node or a registry that has them. `share` (below) needs a node and an artifact
   registry on 0.143 or later. A job that a share rule names as `issuer` waits for them. The jobs
-  that receive the files do not wait: on an earlier node, they do not find the files.
+  that receive the files and images do not wait: on an earlier node, they do not find them.
 - **Exports.** A space changes as jobs write it. `seal` snapshots a directory of it, and
   later jobs take exactly that:
 
@@ -599,6 +599,12 @@ vk-agent rm -r pipeline/qa/
   token=$(vk-agent share --to main pipeline/appliance pipeline/iso/)
   ```
 
+  ```yaml
+  # a job of the pipeline of main
+  test-appliance:
+    image: pipeline/appliance
+  ```
+
   To share images:
 
   - images and files must be in the same registry;
@@ -606,16 +612,38 @@ vk-agent rm -r pipeline/qa/
     `{pipeline_id}`, as it does by default;
   - the new pipeline must not publish its own image under the same name.
 
-  The new pipeline cannot replace a received image. A received image lasts 7 days. When a
-  `vk-agent` command sends the token, the registry keeps the image for 7 days from that moment.
-  It does so at most once a day.
+  The new pipeline cannot replace a received image: `vk-agent build` and `snapshot` refuse its
+  name.
 
   Only one pipeline can receive the files: the one started by the push of the tested commit to
   the protected branch. Pipelines started manually, by the API, by a schedule or by a trigger
-  job cannot. The pipeline receives all the shared files and images at its first `vk-agent`
-  command that sends the token (`cp`, `ls`, `rm`, `share` or `artifact`). This command must run
-  within 3 days of `share`. After that, any job of the pipeline can use the files and images,
-  retried jobs included.
+  job cannot. The pipeline receives all the shared files and images together, when one of its
+  jobs first sends the token:
+
+  - each `vk-agent cp`, `ls`, `rm`, `share` or `artifact` command sends it;
+  - if the share contains images, the node also sends it before it runs an image named
+    `pipeline/NAME`, for a job or a service, and before `vk-agent build` and `snapshot`.
+
+  This must happen within 3 days of `share`. After that, any job of the pipeline can use the files
+  and images, retried jobs included.
+
+  A received image lasts 7 days. When a job sends the token, the registry keeps the image for 7
+  days from that moment. It does so at most once a day. If the share also contains files, the
+  registry no longer extends the lifetime of the images once the pipeline's files have expired, 7
+  days after their last change.
+
+  Once the received images have expired:
+
+  - a job that names one of them fails with the error `image pipeline/NAME is not in this
+    pipeline: it expired or was never published`. To use the image again, share it again from a
+    new integration pipeline;
+  - the pipeline can still build and run its own images. It can give one of them the name of the
+    expired image.
+
+  If the pipeline did not receive the images within 3 days, its jobs that build or capture an
+  image, or run an image named `pipeline/NAME`, fail with `the share is unknown or expired`. Start
+  a new pipeline of the branch by hand: it does not receive the share, and can build and run its
+  own images.
 
   The pipeline cannot change or remove the files it received, but it can write other files
   beside them. To publish to a directory granted with `trust = ["promoted"]`, name the received
@@ -631,8 +659,11 @@ vk-agent rm -r pipeline/qa/
     after their last change, or when the received images expire. A deployment job started by hand
     can run that late;
   - the pipeline already has another file at a shared path. Remove it with
-    `env -u VK_SHARE_TOKEN vk-agent rm pipeline/<path>`, then run the failed command again;
-  - another pipeline, such as a child pipeline, was given the variable.
+    `env -u VK_SHARE_TOKEN vk-agent rm pipeline/<path>`, then run the failed command again. If the
+    share contains images, jobs that build or capture an image, or run an image named
+    `pipeline/NAME`, also fail until the file is removed. Then retry these jobs;
+  - another pipeline was given the variable, such as a child pipeline, or the pipeline of a tag
+    pushed together with the branch.
 
   Keep the token secret: store it in a variable, as above, and keep it out of job logs. The user
   who pushes needs at least the role that the project sets in GitLab as *Minimum role to use

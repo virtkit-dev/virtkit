@@ -4054,6 +4054,61 @@ async fn detect_transparent_zstd(rg: &Registry, image: &OciReference) -> bool {
     .unwrap_or(false)
 }
 
+/// Receive the share whose token is `token` for the pipeline of the job whose credential is in
+/// `rg`, and return the names of the received images. Repeating it is safe. If the registry refuses
+/// the share, the error gives its reason. Two answers are not errors, and give no name:
+/// - the pipeline received the share, but the images or the files have expired since;
+/// - the registry answers 404: it is older than 0.143, for example after a rollback, or it has no
+///   artifact store. The pipeline's own images can still be used.
+pub fn receive_share(rg: &Registry, token: &str) -> Result<Vec<String>> {
+    use vk_registry::artifacts::shares::{EXPIRED, HEADER, RECEIVE_PATH};
+    #[derive(serde::Deserialize)]
+    struct Received {
+        images: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        errors: Vec<Reason>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reason {
+        #[serde(default)]
+        code: String,
+        message: String,
+    }
+    let mut value =
+        reqwest::header::HeaderValue::from_str(token).context("the share token is malformed")?;
+    value.set_sensitive(true);
+    let base = lock_base(rg).context("images can be shared only through a remote [registry]")?;
+    let (http, auth) = (http_client(rg)?, cred(rg)?);
+    block_on(async {
+        let resp = with_transfer_retry("receiving the images shared with the pipeline", || {
+            let req = (auth.apply(http.post(format!("{base}{RECEIVE_PATH}"))))
+                .header(HEADER, value.clone());
+            async move { req.send().await.and_then(turned_away) }
+        })
+        .await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp.json::<Received>().await?.images);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            eprintln!(
+                "virtkit: warning: VK_SHARE_TOKEN is set, but the registry {base} cannot receive \
+                 shares: jobs cannot use the shared images. The registry needs vk-registry 0.143 \
+                 or later, with an artifact store"
+            );
+            return Ok(Vec::new());
+        }
+        let why = (resp.json::<Refusal>().await.ok()).and_then(|r| r.errors.into_iter().next());
+        match why {
+            Some(why) if why.code == EXPIRED => Ok(Vec::new()),
+            Some(why) => bail!("the registry refused the share ({status}): {}", why.message),
+            None => bail!("the registry refused the share: {status}"),
+        }
+    })
+}
+
 /// Direct registry requests use rustls and the registry's optional PEM CA. The
 /// transparent-zstd blob push needs this client to set `Content-Encoding` per request.
 pub fn http_client(rg: &Registry) -> Result<reqwest::Client> {
@@ -5700,6 +5755,35 @@ pub mod testutil {
     pub fn serve_manifest_status(
         status: u16,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        serve_answers(move |request| match request.contains("/manifests/") {
+            true => (status, String::new()),
+            false => (200, String::new()),
+        })
+    }
+
+    /// A registry that has no image, and answers a request to receive a share with the HTTP
+    /// `status` and `body`. Returns its `host:port` and the request lines it got.
+    pub fn serve_receipt(
+        status: u16,
+        body: &str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let body = body.to_string();
+        let receive = format!("POST {} ", vk_registry::artifacts::shares::RECEIVE_PATH);
+        serve_answers(move |request| match request {
+            r if r.starts_with(&receive) => (status, body.clone()),
+            r if r.contains("/manifests/") => {
+                let unknown = r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":""}]}"#;
+                (404, unknown.to_string())
+            }
+            _ => (200, String::new()),
+        })
+    }
+
+    /// A registry that answers each request line with the HTTP status and the body that `answer`
+    /// gives. Returns its `host:port` and the request lines it got.
+    fn serve_answers(
+        answer: impl Fn(&str) -> (u16, String) + Send + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, Write};
         let _ = vk_tls::install_default();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5714,16 +5798,13 @@ pub mod testutil {
                     continue;
                 };
                 while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
-                let status = if request.contains("/manifests/") {
-                    status
-                } else {
-                    200
-                };
+                let (status, body) = answer(&request);
                 log.lock().unwrap().push(request);
                 // The client may be gone.
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
             }
         });

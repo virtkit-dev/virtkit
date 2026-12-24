@@ -8,8 +8,8 @@
 //! under `held/`: [`valid_prefix`] refuses this prefix in tokens and namespaces, and
 //! [`Store::refuse_held`] refuses the writes of any client.
 //!
-//! The [`RECEIVED`] index is the only record that a pipeline received images: it alone resolves
-//! their tags ([`Store::received_image`]), and [`Store::refuse_held`] also refuses writes to the
+//! Only the [`RECEIVED`] index resolves the tags of the images that a pipeline received
+//! ([`Store::received_image`]), and [`Store::refuse_held`] also refuses writes to the
 //! repositories of these images.
 //!
 //! Sharing or receiving a large image syncs thousands of files. These loops stop when the

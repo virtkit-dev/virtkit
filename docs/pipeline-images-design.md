@@ -102,7 +102,8 @@ A build runs in four steps.
    `current`, the publication of disk images §3. A job publishes a name once: when
    `job-<job id>` already exists under it, the build is refused before the context is read,
    so a returned reference never changes and its digest keeps its root. A job without a
-   pipeline prefix is refused the same way.
+   pipeline prefix is refused the same way, and so is the name of an image that the pipeline
+   received from a [share](../vk-registry/DESIGN.md#shared-images).
 4. **Reply and cleanup.** The reference, as `pipeline/<name>:job-<job id>@sha256:…`.
    The context directory is removed when the build ends, whether it succeeds, fails or the
    guest disconnects, and with the job dir in any case.
@@ -122,9 +123,14 @@ by tag: `job-<id>` when given, else `current`. A digest given alongside must equ
 tag's, or the job fails. The prefix comes from the job's start as the node received it,
 never from the guest or the job's variables. Any reference written directly into the
 pipeline namespace's path on the host of a section whose credential the pull sends, by tag
-or by digest, is refused, so a job reaches another pipeline's images only by naming them,
-and cannot name them. The comparison is by host name: another name for the registry's host
-is not refused, and pulls anonymously or through the relay under its origin's name. The
+or by digest, is refused, so a job cannot name another pipeline's images. The exception is a
+[share](../vk-registry/DESIGN.md#shared-images): an integration pipeline can share images with the
+pipeline that its push to a protected branch starts. The registry adds them to the images of the
+receiving pipeline, where they resolve as `pipeline/<name>`. If a push to a protected branch started
+the pipeline and `VK_SHARE_TOKEN` holds the token of a share that contains images, the node asks the
+registry to receive the share before it resolves any `pipeline/` reference. The comparison is by
+host name: another name for the registry's host is not refused, and pulls anonymously or through
+the relay under its origin's name. The
 node refuses everything under its `[registry] pipeline_root` (default `ci-pipeline`), which the operator sets to the root of
 the namespace's path, for every job, and under the first component of a job's prefix.
 A capture is told from a built image by what was recorded with it: only the services of a
@@ -148,8 +154,11 @@ fleet's jobs (below).
 
 The job's token also lets its guest push to `images/` directly through the proxy, tags
 included, bypassing `vk-agent build`. That stays within the pipeline, whose jobs already
-share its namespace with write (registry hub 4c): a pipeline's images are as trusted as its
-jobs, and no more.
+share its namespace with write (registry hub 4c): the images a pipeline makes are as trusted as
+its jobs, and no more. The images it received from a share are as trusted as the jobs of the
+pipeline that shared them, and these jobs may have run on an unprotected branch. The hub's share
+rules decide which job can share, and with which protected branch. The jobs of the receiving
+pipeline cannot change a received image.
 
 A `pipeline/` pull uses the job's token, as its publication does, so the node's
 credential need not read the pipeline namespace; once the token has expired, the pull
@@ -170,6 +179,11 @@ without a window, its own or a covering one, takes the store-wide window. A regi
 and the hub may only lengthen a window the config sets on the prefix itself: below that
 minimum, the operator sets it in the registry's config, `[[gc.prefix]] path = "ci-pipeline",
 retention_days = 2`, matching the namespace's path.
+
+Images received from a share do not follow this window. They last 7 days from receipt. When a job
+of the pipeline presents the share token, the registry keeps them for 7 days from that moment. It
+does so at most once a day. Once they have expired, the pipeline can publish its own images under
+their names.
 
 A consumer resolving a reference keeps its tag alive (see above). One starting after expiry
 fails with a message naming the image and, from the reference's `job-<id>`, the producer job

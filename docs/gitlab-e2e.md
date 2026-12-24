@@ -53,12 +53,14 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   the handle passed to a child pipeline, whose job writes `delegated:` there and is refused
   the rest of the space and a forged handle; a later job of the parent reads it, and again
   what the child of the bridge retried wrote there with the same handle),
-  `share` (an integration branch builds an ISO. Its `push-commits` job shares the ISO and
-  passes the token to the protected branch with `git push -o ci.variable=VK_SHARE_TOKEN=…`. The
-  pipeline this push starts finds the ISO at the same path and publishes it to a directory that
-  accepts only promoted content. That pipeline cannot change the ISO, nor publish a copy of it
-  to that directory. The build job cannot share files, and `push-commits` cannot share them with
-  another branch. A pipeline started by the API on the same branch does not receive the ISO.
+  `share` (an integration branch builds an ISO and an image. Its `push-commits` job shares both
+  and passes the token to the protected branch with `git push -o ci.variable=VK_SHARE_TOKEN=…`.
+  The pipeline this push starts finds the ISO at the same path and publishes it to a directory
+  that accepts only promoted content. That pipeline cannot change the ISO, nor publish a copy of it
+  to that directory. It runs a job in the image as `pipeline/runner`, and cannot build another
+  image with this name. The build job cannot share files, and `push-commits` cannot share them with
+  another branch. A pipeline started by the API on the same branch receives neither the ISO nor
+  the image.
   The scenario masks the
   temporary project access token used for the push and revokes it afterwards. Where
   GitLab supports the setting, the project requires at least the Maintainer role to

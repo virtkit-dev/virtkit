@@ -89,6 +89,10 @@ pub struct JobCtx {
     /// ([`JOB_START`]): the token its guest's registry proxy injects under
     /// `[registry] guest_credential = "job"`.
     pub job_registry: Option<vk_hub_proto::dispatch::JobRegistry>,
+    /// The share token in `VK_SHARE_TOKEN`, if the share contains images and a push to a protected
+    /// branch started the job's pipeline. No other pipeline can receive the share, even if it was
+    /// given the variable, as a child pipeline or the pipeline of a tag can be.
+    pub images_share: Option<String>,
     /// The hub's egress layer for a placed job, from the same start: what the rules that select
     /// it allow, enforced below the node's cap, and what its dry-run rules would. For any other
     /// job, the hub's Fallback its node applied, as its prepare took it
@@ -166,6 +170,27 @@ pub fn images_dir(cfg: &Config) -> PathBuf {
 }
 
 impl JobCtx {
+    /// Resolve `image`, the job's own or one of its services', as
+    /// [`crate::pipeline::resolve_ref`] does. For an image of the pipeline, first receive the
+    /// images shared with the pipeline.
+    pub fn resolve_image(&self, image: &str) -> Result<crate::image::ResolvedImage> {
+        if image.starts_with(crate::pipeline::PIPELINE_REF) {
+            self.receive_images()?;
+        }
+        let job = self.job_registry.as_ref();
+        crate::pipeline::resolve_ref(&self.cfg, self.cfg.state_dir(), job, image)
+    }
+
+    /// Receive the images that `VK_SHARE_TOKEN` shares with the job's pipeline, if any, and return
+    /// their names ([`crate::pipeline::receive`]). Call this before looking for an image of the
+    /// pipeline.
+    pub fn receive_images(&self) -> Result<Vec<String>> {
+        match &self.images_share {
+            Some(token) => crate::pipeline::receive(&self.cfg, self.job_registry.as_ref(), token),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn new(cfg: Config) -> Result<JobCtx> {
         Self::from_lookup(cfg, &process_env)
     }
@@ -261,6 +286,12 @@ impl JobCtx {
             }
             None => (None, None),
         };
+        let images_share = job_var("VK_SHARE_TOKEN")
+            .filter(|t| t.starts_with(vk_hub_proto::token::IMAGES_SHARE_PREFIX))
+            .filter(|_| job_var("CI_PIPELINE_SOURCE").as_deref() == Some("push"))
+            .filter(|_| job_var("CI_COMMIT_REF_PROTECTED").as_deref() == Some("true"))
+            // A tag pushed together with the branch starts a pipeline with the same variables.
+            .filter(|_| job_var("CI_COMMIT_TAG").is_none_or(|tag| tag.is_empty()));
         let cfg = with_job_token(cfg, job_registry.as_ref());
         let egress_record = env(JOB_EGRESS)
             .filter(|_| hub_placed)
@@ -321,6 +352,7 @@ impl JobCtx {
             job_url,
             hub_placed,
             job_registry,
+            images_share,
             hub_egress,
             egress_record,
         })
@@ -1293,6 +1325,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The node presents the token of a share only if the share contains images and a push to a
+    /// protected branch started the pipeline. In any other pipeline, the node ignores the variable.
+    #[test]
+    fn a_share_of_images_is_received_in_the_pushed_pipeline() {
+        let share_at = |token: &str, source: &str, protected: &str, tag: Option<&str>| {
+            let env = |name: &str| {
+                let value = match name {
+                    "CUSTOM_ENV_VK_SHARE_TOKEN" => token,
+                    "CUSTOM_ENV_CI_PIPELINE_SOURCE" => source,
+                    "CUSTOM_ENV_CI_COMMIT_REF_PROTECTED" => protected,
+                    "CUSTOM_ENV_CI_COMMIT_TAG" => tag?,
+                    _ => return None,
+                };
+                Some(value.to_string())
+            };
+            let ctx = JobCtx::with_response(Config::default(), "7".into(), None, &env);
+            ctx.unwrap().images_share
+        };
+        let share =
+            |token: &str, source: &str, protected: &str| share_at(token, source, protected, None);
+        assert_eq!(share("vksi_x", "push", "true").as_deref(), Some("vksi_x"));
+        assert_eq!(share("vks_x", "push", "true"), None, "only files");
+        assert_eq!(
+            share_at("vksi_x", "push", "true", Some("v1")),
+            None,
+            "a tag"
+        );
+        for (source, protected) in [
+            ("parent_pipeline", "true"),
+            ("api", "true"),
+            ("push", "false"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                share("vksi_x", source, protected),
+                None,
+                "{source} {protected}"
+            );
+        }
+    }
+
     /// The slug is a path component, so the edges matter: a leading or trailing run of
     /// non-alphanumerics must not survive as dots or dashes around the name, and a very long
     /// path is cut where GitLab cuts it.
@@ -1576,6 +1649,7 @@ mod tests {
             job_url: None,
             hub_placed: false,
             job_registry: None,
+            images_share: None,
             hub_egress: None,
             egress_record: None,
         }

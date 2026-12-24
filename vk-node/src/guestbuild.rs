@@ -237,11 +237,21 @@ pub fn admit(dir: &Path, config: Option<&Path>) -> Result<JobCtx, Denied> {
 }
 
 /// Take the job's publication lock, for a build or a capture, then check that `name` is free to
-/// publish.
+/// publish. The registry refuses to replace an image that the pipeline received from a share, but
+/// only once the build or the capture is done: refuse the name of such an image here, before the
+/// build or the capture starts.
 pub fn claim(ctx: &JobCtx, name: &str) -> Result<std::fs::File, Denied> {
     // Before the check: whoever holds the lock may be publishing the name.
     let job = vk_fs::open_dir_nofollow(&ctx.job_dir).map_err(Denied::Failed)?;
     let lock = lock(job.as_fd(), LOCK_WAIT)?;
+    let received = ctx.receive_images().map_err(Denied::Failed)?;
+    if received.iter().any(|n| n == name) {
+        return Err(Denied::Refused(anyhow::anyhow!(
+            "another pipeline shared {}{name} with this pipeline. This pipeline can use the image \
+             but cannot change it. Choose another name",
+            crate::pipeline::PIPELINE_REF
+        )));
+    }
     match crate::pipeline::check_publishable(&ctx.cfg, ctx.job_registry.as_ref(), &ctx.job_id, name)
     {
         Ok(Ok(())) => Ok(lock),
@@ -1327,6 +1337,61 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name that the pipeline received from a share is refused before anything is built. Every
+    /// other name is free, even once the received images have expired, or with a registry that
+    /// cannot receive shares. If the registry refuses the share, the build fails with its reason.
+    #[test]
+    fn a_received_name_is_refused_before_the_build() {
+        let _ = vk_tls::install_default();
+        let dir = tmpdir("received");
+        let refusal =
+            |code: &str| format!(r#"{{"errors":[{{"code":"{code}","message":"said why"}}]}}"#);
+        let claimed = |status: u16, body: &str, name: &str| {
+            let (url, asked) = crate::registry::testutil::serve_receipt(status, body);
+            let registry = crate::config::Registry::for_share(
+                url,
+                true,
+                None,
+                String::new(),
+                None,
+                None,
+                None,
+            );
+            let cfg = Config {
+                state_dir: Some(dir.join("state")),
+                registry: Some(registry),
+                ..Default::default()
+            };
+            let env = [("CUSTOM_ENV_CI_JOB_ID".to_string(), "11".to_string())];
+            let mut ctx = JobCtx::for_env(cfg, &env).unwrap();
+            ctx.job_registry = Some(job("ci-pipeline/gl/42/7"));
+            ctx.images_share = Some("vksi_x".into());
+            std::fs::create_dir_all(&ctx.job_dir).unwrap();
+            let claimed = claim(&ctx, name).map(drop);
+            assert!(asked.lock().unwrap()[0].starts_with("POST /artifacts/shares/receive "));
+            claimed
+        };
+        let received = r#"{"images":["disk","runner"]}"#;
+        match claimed(200, received, "runner") {
+            Err(Denied::Refused(e)) => {
+                let e = format!("{e:#}");
+                assert!(
+                    e.contains("shared pipeline/runner with this pipeline"),
+                    "{e}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        claimed(200, received, "other").unwrap();
+        claimed(403, &refusal("SHARE_EXPIRED"), "runner").unwrap();
+        claimed(404, &refusal("NOT_FOUND"), "runner").unwrap();
+        match claimed(403, &refusal("DENIED"), "other") {
+            Err(Denied::Failed(e)) => assert!(format!("{e:#}").contains("said why"), "{e:#}"),
+            other => panic!("{other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

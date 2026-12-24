@@ -121,6 +121,10 @@ fn denied<T: std::fmt::Debug>(r: std::result::Result<T, Refused>) -> String {
     }
 }
 
+fn expired<T: std::fmt::Debug>(r: std::result::Result<T, Refused>) {
+    assert!(matches!(r, Err(Refused::Expired(_))), "{r:?}");
+}
+
 /// Only the job that the hub's rule names as issuer shares files, only with a branch the rule
 /// allows, and only files that exist in the space of its own pipeline.
 #[test]
@@ -1117,10 +1121,18 @@ fn a_share_of_images_cut_short_is_received_by_the_next_request() {
         log::crash_after(cut);
         let crashed = a.receive(&shared.token, from, Some(images), (now, true));
         log::take();
+        let (_, key) = handles::parse(&IMAGES_KIND, &shared.token).unwrap();
+        let noted = |a: &Artifacts| a.noted(&owner_of(&to), &key, now).unwrap();
         let Err(e) = crashed else {
+            // Everything is received. Only the write that notes it in the receipt failed: the
+            // request succeeds, and the next one notes it.
             crashed.unwrap().unwrap();
+            assert!(!noted(&a));
+            receive_with((&a, &s), &shared.token, &to, now).unwrap();
+            assert!(noted(&a));
             break;
         };
+        assert!(!noted(&a), "{cut}");
         assert!(format!("{e:#}").contains(log::CRASHED), "{cut}: {e:#}");
         let a = match cut % 2 {
             0 => reopened(a),
@@ -1142,7 +1154,7 @@ fn a_share_of_images_cut_short_is_received_by_the_next_request() {
 }
 
 /// Presenting the token renews the seven-day lifetime at most once a day. A renewal that fails does
-/// not fail the request. After the images expire, the registry says so.
+/// not fail the request. After the images expire, the registry says so, even if the files are left.
 #[test]
 fn received_images_last_while_jobs_present_the_share() {
     const DAY: u64 = 24 * 3600;
@@ -1178,9 +1190,57 @@ fn received_images_last_while_jobs_present_the_share() {
     std::fs::remove_file(&uploads).unwrap();
     receive_with((&a, &s), &shared.token, &to, due).unwrap();
     assert_eq!(lasts(due), Some(due + 7 * DAY));
-    let later = due;
-    let why = denied(receive_with((&a, &s), &shared.token, &to, later + 7 * DAY));
-    assert!(why.contains("expired"), "{why}");
+    // The files are still there.
+    expired(receive_with((&a, &s), &shared.token, &to, due + 7 * DAY));
+}
+
+/// Once the images or the files have expired, a pipeline that received them and presents the token
+/// gets a different refusal from any other pipeline, even after a restart and a gc.
+#[test]
+fn a_share_received_then_expired_is_told_from_one_never_received() {
+    const DAY: u64 = 24 * 3600;
+    let a = open("share-image-received-expired");
+    let s = image_store(&a);
+    let (ci, _) = source(100);
+    put(&a, &ci, &[("iso/a", b"iso")]);
+    publish(&s, &ci, "disk", b"a disk");
+    let now = vk_peer::now_secs();
+    let alone = share_with((&a, &s), &ci, &["disk"]).unwrap().token;
+    let both = share_with((&a, &s), &ci, &["disk", "iso/"]).unwrap().token;
+    let refused = share_with((&a, &s), &ci, &["disk", "iso/"]).unwrap().token;
+    let unused = share_with((&a, &s), &ci, &["disk"]).unwrap().token;
+    receive_with((&a, &s), &alone, &target(300), now).unwrap();
+    receive_with((&a, &s), &both, &target(301), now).unwrap();
+    // This pipeline chose the share, but could not receive it.
+    put(&a, &target(302), &[("iso/a", b"mine")]);
+    receive_with((&a, &s), &refused, &target(302), now).unwrap_err();
+
+    // A job of pipeline 301 renews the images, then the files expire: only the images are left.
+    let later = now + 6 * DAY;
+    receive_with((&a, &s), &both, &target(301), later).unwrap();
+    expire(&a, &space_of(&target(301)));
+    let late = now + 8 * DAY;
+    a.sweep_shares(late).unwrap();
+    let a = reopened(a);
+    let images = s.received_images(&prefix(&target(301)), late).unwrap();
+    assert!(images.is_some(), "the images are still there");
+    expired(receive_with((&a, &s), &both, &target(301), late));
+    expired(receive_with((&a, &s), &alone, &target(300), late));
+    // The pipeline can then publish its own image under the name.
+    assert!(
+        s.received_images(&prefix(&target(300)), late)
+            .unwrap()
+            .is_none()
+    );
+
+    for (token, pipeline) in [(&alone, 303), (&both, 300), (&refused, 302), (&unused, 303)] {
+        let why = denied(receive_with((&a, &s), token, &target(pipeline), late));
+        assert!(why.contains("unknown or expired"), "{pipeline}: {why}");
+    }
+    // The registry forgets the receipts after a year.
+    let forgotten = later + RECEIPT_TTL;
+    assert_eq!(a.sweep_shares(forgotten).unwrap(), 2);
+    denied(receive_with((&a, &s), &alone, &target(300), forgotten));
 }
 
 /// Without an image prefix in the job's token, the registry cannot look for the image. The

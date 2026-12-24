@@ -246,8 +246,11 @@ enum Commands {
     /// `git push -o ci.variable=VK_SHARE_TOKEN=<token>`. The jobs of the pipeline this push
     /// starts find the files at the same `pipeline/<path>`, and the images under the same
     /// `pipeline/NAME`. They can read and publish the files, but cannot change the files or the
-    /// images. No other pipeline can receive them. To receive them, a job of the new
-    /// pipeline must run `vk-agent cp`, `ls`, `rm`, `share` or `artifact` within 3 days.
+    /// images. No other pipeline can receive them. The new pipeline receives them when one of its
+    /// jobs runs `vk-agent cp`, `ls`, `rm`, `share` or `artifact`. If the share contains images,
+    /// the pipeline also receives them when a job or a service runs an image named
+    /// `pipeline/NAME`, or when a job runs `vk-agent build` or `snapshot`. This must happen within
+    /// 3 days of `vk-agent share`.
     ///
     /// The hub needs a share rule that names this job as `issuer` and accepts its branch. The
     /// token is a secret: capture it into a variable, and keep it out of the job's log.
