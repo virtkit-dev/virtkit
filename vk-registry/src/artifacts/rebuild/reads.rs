@@ -1145,17 +1145,74 @@ fn a_turn_leaves_its_room_first() {
     let (file, bytes) = f.folded("one", 20_000);
     let root = || f.a.store.root.as_ref();
     let turn = f.a.copies.turn(&patiently()).unwrap();
-    let room = turn.room(1000, root()).unwrap();
-    assert!(turn.room(1000, root()).err().unwrap().is::<NoRoom>());
+    let room = turn.room(1000, root(), false).unwrap();
+    assert!(turn.room(1000, root(), false).err().unwrap().is::<NoRoom>());
     let waits = f.open(&file, a_job(1));
     assert_eq!(f.a.copies.counts(), (1, 1, 1));
     drop(room);
     // The room was given back, but a job is waiting for it.
-    assert!(turn.room(1000, root()).err().unwrap().is::<NoRoom>());
+    assert!(turn.room(1000, root(), false).err().unwrap().is::<NoRoom>());
     drop(turn);
     assert_eq!(f.a.copies.counts(), (1, 0, 1));
     f.go();
     assert!(runtime().block_on(bytes_of(waits)).unwrap() == bytes);
+}
+
+/// Background work evicts no copy that was asked for recently.
+#[test]
+fn background_work_leaves_the_copies_in_use() {
+    for (spared, evicts) in [(3600, false), (0, true)] {
+        let bounds = Bounds {
+            files: 1,
+            spared: Duration::from_secs(spared),
+            ..Bounds::default()
+        };
+        let f = Fixture::new("turn-spares", bounds, "rebuild");
+        let (file, bytes) = f.folded("one", 20_000);
+        let read = || {
+            runtime()
+                .block_on(bytes_of(f.open(&file, a_job(1))))
+                .unwrap()
+        };
+        assert!(read() == bytes);
+        let turn = f.a.copies.turn(&patiently()).unwrap();
+        let room = |background| turn.room(1000, f.a.store.root.as_ref(), background);
+        assert_eq!(room(true).is_ok(), evicts);
+        assert_eq!(f.a.copies.taken().1, !evicts as usize);
+        // Work that somebody asked for may evict the copy.
+        assert!(room(false).is_ok());
+        assert_eq!(f.a.copies.taken().1, 0);
+    }
+}
+
+/// Background work leaves enough free disk space for the files rebuilt for readers. With just that
+/// space, readers that are no job get all the copies they may hold, and the disk still has the room
+/// kept for jobs and the headroom.
+#[test]
+fn background_work_leaves_the_disk_room_for_copies() {
+    let mut f = Fixture::new("spare-disk", Bounds::default(), "rebuild");
+    let files = ["one", "two"].map(|top| f.folded(top, 20_000));
+    let most = files.iter().map(|(_, bytes)| bytes.len() as u64).max();
+    let bounds = Bounds {
+        bytes: 4 * most.unwrap(),
+        headroom: 700,
+        ..Bounds::default()
+    };
+    f.bound(bounds, "rebuild");
+    let copies = &f.a.copies;
+    let root = f.a.store.root.as_ref();
+    let least = bounds.bytes + bounds.headroom;
+    *copies.beside.lock().unwrap() = Some(least + 9);
+    assert!(copies.leave_free(9, root).unwrap() && !copies.leave_free(10, root).unwrap());
+    *copies.beside.lock().unwrap() = Some(least);
+    let mut held = Vec::new();
+    for (n, (file, bytes)) in (1..).zip(&files) {
+        let reader = || f.open(file, anybody(n));
+        assert!(runtime().block_on(bytes_of(reader())).unwrap() == *bytes);
+        held.push(reader().unwrap());
+        // Background work need not leave free again the disk space that the copies already take.
+        assert!(copies.leave_free(0, root).unwrap() && !copies.leave_free(1, root).unwrap());
+    }
 }
 
 /// Work that exceeds its own time limit gets a different error from work whose caller stops

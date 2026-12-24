@@ -31,6 +31,8 @@ pub(crate) struct Bounds {
     pub(crate) files: usize,
     /// Bytes that must stay free on the filesystem beside the copies.
     pub(crate) headroom: u64,
+    /// Background work evicts no copy asked for within this time.
+    pub(crate) spared: Duration,
     /// Rebuilds at once.
     pub(crate) running: usize,
     /// Rebuilds at once for public readers.
@@ -72,6 +74,7 @@ impl Default for Bounds {
             bytes: if cfg!(test) { 64 << 20 } else { Bounds::ROOM },
             files: 64,
             headroom: if cfg!(test) { 0 } else { 1 << 30 },
+            spared: Duration::from_secs(3600),
             running: 2,
             running_public: 1,
             waiting_public: 4,
@@ -265,8 +268,10 @@ enum Slot {
     },
     Kept {
         copy: Arc<Copy>,
-        /// When it was last asked for, as [`State::clock`] counts.
+        /// When the copy was last asked for: `used` is the count of [`State::clock`] then, and
+        /// `at` is the time.
         used: u64,
+        at: Instant,
     },
 }
 
@@ -346,7 +351,7 @@ pub(crate) struct Copies {
     /// The bytes that the filesystem would have free without the copies, if a test sets this.
     /// Otherwise the filesystem is asked.
     #[cfg(test)]
-    pub(super) beside: Mutex<Option<u64>>,
+    pub(crate) beside: Mutex<Option<u64>>,
 }
 
 impl Default for Copies {
@@ -422,8 +427,8 @@ impl Copies {
         // The clone holds the copy or its room from here on, so `share` below does not evict the
         // copy.
         let (found, room) = match s.slots.get_mut(sha256)? {
-            Slot::Kept { copy, used } => {
-                *used = now;
+            Slot::Kept { copy, used, at } => {
+                (*used, *at) = (now, Instant::now());
                 (Ok(Arc::clone(copy)), Some(Arc::clone(&copy.room)))
             }
             Slot::Making { made, room, .. } => (Err(made.clone()), room.clone()),
@@ -498,7 +503,7 @@ impl Copies {
         let (room, share) = match by.job {
             true => (None, None),
             false => {
-                let room = self.room(&mut s, size, by, root, false)?;
+                let room = self.room(&mut s, size, by, root, false, Duration::ZERO)?;
                 let share = room.as_ref().and_then(|r| self.share(&mut s, r, by));
                 if share.is_none() {
                     return Ok(Asked::Refused(Refused::Busy));
@@ -573,9 +578,23 @@ impl Copies {
             || whole < bytes.saturating_add(self.bounds.headroom))
     }
 
-    /// Take room for a copy of `bytes` for `by` on the filesystem of `root`. Copies that nobody
-    /// reads are evicted to make this room, the longest unused first. `None` if that does not free
-    /// enough. `waits` says whether the asker then waits for room, instead of being refused.
+    /// Whether the filesystem of `root` has room for `bytes` in addition to all that the copies may
+    /// still take and to [`Bounds::headroom`], which a copy leaves free. Whoever reads a folded
+    /// file then finds room on the disk for its copy.
+    pub(crate) fn leave_free(&self, bytes: u64, root: &vk_fs::Dir) -> Result<bool> {
+        let free = self.space(root)?.1;
+        let used = lock(&self.used);
+        let copies = self.bounds.bytes.saturating_sub(used.all.bytes);
+        let kept = (used.making.bytes)
+            .saturating_add(copies)
+            .saturating_add(self.bounds.headroom);
+        Ok(free >= kept.saturating_add(bytes))
+    }
+
+    /// Room for a copy of `bytes` for `by` on the filesystem of `root`. Copies that nobody reads
+    /// are evicted to make that room, the longest unused first, but no copy asked for within
+    /// `spared`. `None` if evicting them is not enough. `waits` tells whether `by` then waits for
+    /// the room.
     fn room(
         &self,
         s: &mut State,
@@ -583,9 +602,10 @@ impl Copies {
         by: Asker,
         root: &vk_fs::Dir,
         waits: bool,
+        spared: Duration,
     ) -> Result<Option<Arc<Room>>> {
         let free = self.space(root)?.1;
-        let (evicted, enough) = self.make_way(s, bytes, by, None, free);
+        let (evicted, enough) = self.make_way(s, bytes, by, None, free, spared);
         // An asker who waits for room is the next to have some, so idle copies are evicted now:
         // otherwise they could be read again first. An asker who is refused evicts nothing.
         if enough || waits {
@@ -612,7 +632,7 @@ impl Copies {
     /// their part of the room, even when they read copies made for jobs. The rest of the room is
     /// left to jobs.
     fn share(&self, s: &mut State, room: &Arc<Room>, by: Asker) -> Option<Share> {
-        let (evicted, enough) = self.make_way(s, room.bytes, by, Some(room), 0);
+        let (evicted, enough) = self.make_way(s, room.bytes, by, Some(room), 0, Duration::ZERO);
         if !enough {
             return None;
         }
@@ -626,13 +646,12 @@ impl Copies {
         Some(Share::new(&mut used, by.client, room))
     }
 
-    /// Choose the copies to evict so that `by` can hold a copy of `bytes`. With `room`, this is the
-    /// existing copy that `room` belongs to. Without `room`, it is a new copy, on a filesystem with
-    /// `free` bytes left. Returns the sha256 of the files whose copies to evict, the longest unused
-    /// first, and whether evicting them is enough.
-    ///
-    /// A copy that is being read is never chosen: it would keep its room after it is evicted.
-    /// Readers take a copy only while the state is locked, so a copy that is idle here stays idle.
+    /// The copies to evict for `by` to hold a copy of `bytes`, and whether evicting them is enough.
+    /// The copy to hold is the one that `room` belongs to or, if `room` is `None`, a new copy on a
+    /// filesystem with `free` bytes left. The copies to evict are named by their file's sha256, the
+    /// longest unused first. A copy that is being read is not evicted: it would still take its room
+    /// until its last reader ends. A copy asked for within `spared` is not evicted either. Readers
+    /// take their copy with the state locked, so a copy found idle here stays idle.
     fn make_way(
         &self,
         s: &State,
@@ -640,6 +659,7 @@ impl Copies {
         by: Asker,
         room: Option<&Arc<Room>>,
         mut free: u64,
+        spared: Duration,
     ) -> (Vec<String>, bool) {
         let used = lock(&self.used);
         let bounds = &self.bounds;
@@ -650,7 +670,9 @@ impl Copies {
         }
         let mut idle: Vec<_> = (s.slots.iter())
             .filter_map(|(sha256, slot)| match slot {
-                Slot::Kept { copy, used } if Arc::strong_count(copy) == 1 => {
+                Slot::Kept { copy, used, at }
+                    if Arc::strong_count(copy) == 1 && at.elapsed() >= spared =>
+                {
                     Some((*used, sha256, &copy.room))
                 }
                 _ => None,
@@ -781,7 +803,8 @@ impl Copies {
                 continue;
             }
             let (a, bytes) = (Arc::clone(&ticket.artifacts), s.queue[i].fold.info.size);
-            match self.room(&mut s, bytes, by, a.store.root.as_ref(), by.job) {
+            let root = a.store.root.as_ref();
+            match self.room(&mut s, bytes, by, root, by.job, Duration::ZERO) {
                 Ok(None) => {
                     lacking = true;
                     blocked = lock(&self.used).all.files > 0;
@@ -905,13 +928,23 @@ impl Turn<'_> {
 
     /// Room for a file of `bytes` on the filesystem of `root`. The room counts with the copies
     /// until it is dropped, even if the turn is dropped before. The error is [`NoRoom`] if there is
-    /// no room, or if a job is waiting for room.
-    pub(crate) fn room(&self, bytes: u64, root: &vk_fs::Dir) -> Result<Arc<Room>> {
+    /// no room, or if a job is waiting for room. Work in the `background` evicts no copy asked for
+    /// within [`Bounds::spared`], because readers may still want that copy.
+    pub(crate) fn room(
+        &self,
+        bytes: u64,
+        root: &vk_fs::Dir,
+        background: bool,
+    ) -> Result<Arc<Room>> {
         let mut s = self.copies.state();
         if s.lacking {
             return Err(NoRoom.into());
         }
-        let room = self.copies.room(&mut s, bytes, Self::BY, root, false)?;
+        let spared = match background {
+            true => self.copies.bounds.spared,
+            false => Duration::ZERO,
+        };
+        let room = (self.copies).room(&mut s, bytes, Self::BY, root, false, spared)?;
         room.ok_or_else(|| NoRoom.into())
     }
 
@@ -1040,6 +1073,7 @@ impl Ticket {
                 let kept = Slot::Kept {
                     copy: Arc::clone(copy),
                     used: s.clock,
+                    at: Instant::now(),
                 };
                 s.slots.insert(self.sha256.clone(), kept);
             }

@@ -17,7 +17,7 @@ use super::rebuild::{
     self,
     worker::{Limits, Until},
 };
-use super::{Artifacts, Reservation, WriteRefused, durable};
+use super::{Artifacts, NoSpare, Reservation, WriteRefused, durable};
 use crate::{GC_LOCK, Hex, Lease, LockGuard, STORE_LOCK, Store, Wait, digest_hex};
 
 /// How long to wait for a lock before asking the caller whether to keep waiting.
@@ -31,6 +31,8 @@ pub enum FoldRefused {
     Busy,
     /// The store is at its cap.
     Full,
+    /// The change is background work, and would take room that is kept for others.
+    NoSpare(NoSpare),
     /// The registry is handing over: retry.
     HandingOver,
     /// The file is revoked.
@@ -301,6 +303,9 @@ pub struct FoldChange<'a> {
     lease_bytes: u64,
     /// The space [`FoldChange::reserve`] reserved for everything this change stores.
     held: Option<Reservation<'a>>,
+    /// Whether the change is background work, which nobody waits for. Such a change leaves others
+    /// more room.
+    pub(super) background: bool,
 }
 
 impl Artifacts {
@@ -351,6 +356,7 @@ impl Artifacts {
             leased: HashSet::new(),
             lease_bytes: 0,
             held: None,
+            background: false,
         };
         let chunks: Vec<String> = hexes(&change.chunks).map(str::to_string).collect();
         change.hold(&shared, stored.objects.iter().chain(&chunks))?;
@@ -404,10 +410,14 @@ impl<'a> FoldChange<'a> {
     /// Reserve `bytes` under the cap for everything stored from here on, so that a full store
     /// refuses the change before anything is stored. Without this call, space is reserved for each
     /// blob as it is stored.
-    pub fn reserve(&mut self, bytes: u64) -> std::result::Result<(), FoldRefused> {
+    pub fn reserve(&mut self, bytes: u64) -> Result<std::result::Result<(), FoldRefused>> {
         self.held = None;
-        self.held = Some(self.artifacts.reserve(bytes, true)?);
-        Ok(())
+        let a = self.artifacts;
+        let held = match self.background {
+            true => a.reserve_spare(bytes)?.map_err(FoldRefused::NoSpare),
+            false => a.reserve(bytes, true).map_err(FoldRefused::from),
+        };
+        Ok(held.map(|held| self.held = Some(held)))
     }
 
     /// Store the blob `raw` durably: a recipe, a leaf, or a chunk of the file put back.
@@ -465,7 +475,7 @@ impl<'a> FoldChange<'a> {
         let (fold, _) = self.fold_of_spans(spans.to_vec())?;
         let store = &self.artifacts.store;
         let turn = self.artifacts.copies.turn(until)?;
-        let _room = turn.room(fold.info.size, store.root.as_ref())?;
+        let _room = turn.room(fold.info.size, store.root.as_ref(), self.background)?;
         let to = rebuild::private_file(store)?;
         let limits = Limits::PROOF;
         turn.bounded(&limits, until, |until| {
@@ -530,7 +540,7 @@ impl<'a> FoldChange<'a> {
         }
         // Before the locks: a refusal may count the store again, which takes long.
         if self.held.is_none()
-            && let Err(r) = self.reserve(a.needed(&objects))
+            && let Err(r) = self.reserve(a.needed(&objects))?
         {
             return Ok(Err(r));
         }
@@ -1100,9 +1110,9 @@ pub(crate) mod tests {
             (u.used, u.reserved)
         };
         let used = usage().0;
-        assert_eq!(change.reserve(a.cap), Err(FoldRefused::Full));
+        assert_eq!(change.reserve(a.cap).unwrap(), Err(FoldRefused::Full));
         assert_eq!(usage(), (used, 0));
-        change.reserve(a.cap - used).unwrap();
+        change.reserve(a.cap - used).unwrap().unwrap();
         assert!(a.reserve(1, false).is_err());
         let span = span_of(&mut change, BYTES);
         assert!(change.publish(vec![span], &|| false).unwrap().is_ok());

@@ -100,6 +100,40 @@ struct Usage {
     /// When the last count was, and the gc stamp it saw.
     counted: Instant,
     stamp: Option<String>,
+    /// The bytes that background work added since the gc that wrote `stamp`: see
+    /// [`Artifacts::reserve_spare`].
+    background: u64,
+}
+
+/// The cap divided by this number is the room that background work leaves to others. It is also the
+/// most that background work adds between two gcs.
+const SPARED_SHARE: u64 = 10;
+
+/// Why background work gets no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSpare {
+    /// This work alone would add more than background work may add between two gcs.
+    TooMuch,
+    /// Background work has already added some bytes since the last gc. With this work, it would
+    /// add more than it may between two gcs.
+    SinceGc,
+    /// Too little of the cap would be left.
+    Cap,
+    /// Too little free space would be left on the filesystem.
+    Disk,
+}
+
+impl std::fmt::Display for NoSpare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NoSpare::TooMuch => "the fold alone takes more than a tenth of the store's cap",
+            NoSpare::SinceGc => {
+                "background folds may add only a tenth of the store's cap between gcs: run a gc"
+            }
+            NoSpare::Cap => "less than a tenth of the store's cap would be left: run a gc",
+            NoSpare::Disk => "too little free disk space would be left",
+        })
+    }
 }
 
 /// Writes under way, and whether more are taken.
@@ -192,6 +226,8 @@ pub(crate) struct Reservation<'a> {
     bytes: u64,
     /// Whether what it writes may pass the cap: see [`Artifacts::past_cap`].
     past_cap: bool,
+    /// Whether what it writes counts in [`Usage::background`].
+    background: bool,
 }
 
 impl Reservation<'_> {
@@ -203,6 +239,9 @@ impl Reservation<'_> {
         u.reserved -= held;
         self.bytes -= held;
         u.used = u.used.saturating_add(allocated);
+        if self.background {
+            u.background = u.background.saturating_add(allocated);
+        }
         if !self.past_cap
             && allocated > held
             && u.used.saturating_add(u.reserved) > self.artifacts.cap
@@ -360,6 +399,7 @@ impl Artifacts {
                 reserved: 0,
                 counted: Instant::now(),
                 stamp: None,
+                background: 0,
             }),
             writes: Mutex::default(),
             drained: Condvar::new(),
@@ -403,6 +443,7 @@ impl Artifacts {
                 reserved: 0,
                 counted: Instant::now(),
                 stamp: None,
+                background: 0,
             }),
             writes: Mutex::default(),
             drained: Condvar::new(),
@@ -612,6 +653,7 @@ impl Artifacts {
                         artifacts: self,
                         bytes,
                         past_cap: false,
+                        background: false,
                     });
                 }
                 let stale = u.stamp != gc_stamp(&self.store) || u.counted.elapsed() > RECOUNT_AFTER;
@@ -634,6 +676,48 @@ impl Artifacts {
             artifacts: self,
             bytes: 0,
             past_cap: true,
+            background: false,
+        }
+    }
+
+    /// [`Artifacts::reserve`] for background work, which leaves a margin of the cap and of the disk
+    /// to others. What background work adds between two gcs is limited, because what it replaces is
+    /// freed only by the next gc. Before a refusal, the store is counted again only if a gc ran
+    /// since the last count: nothing but a gc gives room back.
+    pub(crate) fn reserve_spare(
+        &self,
+        bytes: u64,
+    ) -> Result<std::result::Result<Reservation<'_>, NoSpare>> {
+        let share = self.cap / SPARED_SHARE;
+        if bytes > share {
+            return Ok(Err(NoSpare::TooMuch));
+        }
+        let mut counted = false;
+        loop {
+            let refused = {
+                let mut u = self.usage();
+                let reserved = u.reserved.saturating_add(bytes);
+                if u.background.saturating_add(bytes) > share {
+                    NoSpare::SinceGc
+                } else if !fits(&u, self.cap - share, bytes) {
+                    NoSpare::Cap
+                } else if !self.copies.leave_free(reserved, self.store.root.as_ref())? {
+                    return Ok(Err(NoSpare::Disk));
+                } else {
+                    u.reserved = reserved;
+                    return Ok(Ok(Reservation {
+                        artifacts: self,
+                        bytes,
+                        past_cap: false,
+                        background: true,
+                    }));
+                }
+            };
+            if counted || self.usage().stamp == gc_stamp(&self.store) {
+                return Ok(Err(refused));
+            }
+            self.recount()?;
+            counted = true;
         }
     }
 
@@ -761,6 +845,9 @@ impl Artifacts {
         let mut u = self.usage();
         u.used = used;
         u.counted = Instant::now();
+        if u.stamp != stamp {
+            u.background = 0;
+        }
         u.stamp = stamp;
         Ok(())
     }
@@ -1512,6 +1599,92 @@ mod tests {
         assert!(a.reserve(big, false).is_err(), "not counted under the lock");
         assert!(a.reserve(big, true).is_ok());
         assert_eq!(a.used(), 0);
+    }
+
+    /// Background work leaves a tenth of the cap to others, adds at most a tenth of the cap between
+    /// two gcs, and leaves room on the disk for the copies. When background work is refused, the
+    /// store is counted again only if a gc ran.
+    #[test]
+    fn background_work_leaves_a_margin() {
+        let dir = tmp("reserve-spare");
+        Store::new(dir.join("image")).unwrap();
+        let root = dir.join("artifacts");
+        let spec = ArtifactsSpec {
+            root: root.clone(),
+            cap: 100 * BLOCK,
+            ..Default::default()
+        };
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        let spare = |blocks: u64| a.reserve_spare(blocks * BLOCK).unwrap();
+        let why = |blocks: u64| spare(blocks).err();
+        assert_eq!(why(11), Some(NoSpare::TooMuch));
+        assert_eq!(why(10), None);
+        assert_eq!(a.usage().reserved, 0);
+
+        // The margin is exact to the block, and the room held by an upload under way counts.
+        let upload = a.reserve(81 * BLOCK, true).unwrap();
+        assert_eq!((why(9), why(10)), (None, Some(NoSpare::Cap)));
+        drop(upload);
+
+        // Only the 4 blocks stored count as added, not the 2 others that were held.
+        spare(6).unwrap().charge(4 * BLOCK).unwrap();
+        a.reserve(BLOCK, true).unwrap().charge(BLOCK).unwrap();
+        assert_eq!((why(6), why(7)), (None, Some(NoSpare::SinceGc)));
+        // The store holds none of these blocks: a new count would have found 0.
+        assert_eq!(a.used(), 5 * BLOCK);
+        assert!(!a.recount_if_stale());
+        // A new count without a gc does not let background work add more.
+        a.recount().unwrap();
+        assert_eq!((a.used(), why(7)), (0, Some(NoSpare::SinceGc)));
+        let policy = (Duration::ZERO, Duration::ZERO, false);
+        gc_to(&mut Vec::new(), "vk-registry", &root, policy).unwrap();
+        assert_eq!(why(10), None);
+
+        // The disk must also keep room for all that the copies may take.
+        let copies = rebuild::copies::Bounds::default().bytes;
+        let free = |blocks: u64| {
+            *a.copies.beside.lock().unwrap() = Some(copies + blocks * BLOCK);
+        };
+        free(9);
+        assert_eq!((why(9), why(10)), (None, Some(NoSpare::Disk)));
+        let _upload = a.reserve(BLOCK, true).unwrap();
+        assert_eq!((why(8), why(9)), (None, Some(NoSpare::Disk)));
+    }
+
+    /// Uploads and background work that race for the last room under the cap never exceed the cap
+    /// together.
+    #[test]
+    fn background_work_races_with_uploads() {
+        let dir = tmp("reserve-race");
+        Store::new(dir.join("image")).unwrap();
+        let spec = ArtifactsSpec {
+            root: dir.join("artifacts"),
+            cap: 100 * BLOCK,
+            ..Default::default()
+        };
+        let a = Artifacts::open(&spec, &dir.join("image")).unwrap();
+        // Nine uploads of 11 blocks take all but one block of the cap.
+        let start = std::sync::Barrier::new(17);
+        let held = |held| {
+            assert!(a.usage().reserved <= 100 * BLOCK);
+            std::thread::yield_now();
+            drop(held);
+        };
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    start.wait();
+                    for _ in 0..2000 {
+                        held(a.reserve(11 * BLOCK, false).ok());
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..2000 {
+                held(a.reserve_spare(3 * BLOCK).unwrap().ok());
+            }
+        });
+        assert_eq!(a.usage().reserved, 0);
     }
 
     /// A hand-over refuses new writes, waits for those under way, and gives up past its wait.
