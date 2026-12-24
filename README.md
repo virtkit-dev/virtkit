@@ -337,6 +337,10 @@ parallel. `vk run -f Dockerfile` builds and runs the image. To warm the instruct
 cache, run `vk build` without `--out`, `--disk` or `--tag`. A later `vk build` or
 `vk run -f` can reuse the cached steps for the same Dockerfile.
 
+A build hides the group and other write bits of the files and directories in its context,
+because these bits depend on the umask of the checkout. `COPY` gives mode 0644 to a file whose
+mode is 0664. To choose another mode, use `COPY --chmod`.
+
 A stage can declare resources without making the Dockerfile incompatible with Docker:
 
 ```dockerfile

@@ -1833,6 +1833,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             dax,
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            hidden_mode: 0,
             cache: crate::vmm::ShareCache::Auto,
         });
     }
@@ -1859,6 +1860,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             dax,
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            hidden_mode: 0,
             cache: crate::vmm::ShareCache::Auto,
         });
         cmdline.push_str(tools_cmdline(ctx));
@@ -1965,6 +1967,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             dax,
             uid_map,
             gid_map,
+            hidden_mode: 0,
             cache,
         });
         // Keep the tar outside the checkout, on a private read-only share removed with the job.
@@ -1976,6 +1979,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
                 dax,
                 uid_map: Vec::new(),
                 gid_map: Vec::new(),
+                hidden_mode: 0,
                 cache: crate::vmm::ShareCache::Immutable,
             });
         }
@@ -2001,6 +2005,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
             dax: None,
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            hidden_mode: 0,
             cache: crate::vmm::ShareCache::Auto,
         });
         crate::run::push_knob(

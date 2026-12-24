@@ -177,7 +177,8 @@ every request but the creating ones, which the soft map would translate, or let 
 tree. `IdMapFs` clears these bits, so it also wraps a share that has hidden bits but no map. A
 share with hidden bits and no map can still offer `FUSE_ALLOW_IDMAP`, because `IdMapFs`
 translates no ids there. Symlinks and virtual entries keep their modes. A single-file share
-ignores `set_hidden_mode`. The 1.19 tree has no such setting. Covered by
+ignores `set_hidden_mode`. The 1.19 tree has no such setting. virtkit uses `set_hidden_mode`
+to hide the group and other write bits of the files in a build context. Covered by
 `idmap::tests::{hidden_mode_bits,a_share_without_maps_hides_mode_bits}` and
 `a_share_is_wrapped_for_a_map_or_hidden_bits`.
 

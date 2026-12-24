@@ -561,14 +561,16 @@ fn keep(cache: &Path, fill: impl FnOnce(&mut Keeper) -> Result<()>) -> Result<St
     k.finish()
 }
 
-/// Return the file's digest and mode. Offline checks only hash the file. On a cache miss,
-/// hash again while copying so a concurrent edit cannot mislabel the cached bytes.
+/// Return the file's digest and its mode, without the bits that a build context hides. Offline
+/// checks only hash the file. On a cache miss, hash again while copying so a concurrent edit
+/// cannot mislabel the cached bytes.
 fn store(fetch: &Fetch, path: &Path) -> Result<(String, u32)> {
     use std::os::unix::fs::MetadataExt;
     let mode = std::fs::metadata(path)
         .with_context(|| format!("reading {}", path.display()))?
         .mode()
-        & 0o7777;
+        & 0o7777
+        & !crate::run::CONTEXT_HIDDEN_MODE;
     let digest = sha256_of(path)?;
     if !fetch.keeps {
         return Ok((digest, mode));
@@ -1519,6 +1521,34 @@ pub(crate) mod tests {
             .unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plain file that `ADD` stages beside an archive loses group and other write, both in the
+    /// key and in the staged file.
+    #[test]
+    fn a_file_staged_beside_an_archive_hides_group_and_other_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let context = tmp("staged-mode");
+        std::fs::write(context.join("a.tar"), tar_of(&[("x", "1")])).unwrap();
+        std::fs::write(context.join("plain.tar"), "plain").unwrap();
+        let keyed = |mode| {
+            std::fs::set_permissions(context.join("plain.tar"), PermissionsExt::from_mode(mode))
+                .unwrap();
+            let mut c = parse_add("ADD *.tar /d/");
+            let key = key(&local(), None, &context, &mut c, |_| unreachable!()).unwrap();
+            (key, c.add.unwrap().staged.unwrap())
+        };
+        // Compute the key with mode 0666 first. Modes 0666 and 0644 give the same staging name,
+        // and the first `key` call for a name decides the modes of the staged files.
+        let open = keyed(0o666);
+        assert_eq!(open, keyed(0o644));
+        assert_ne!(open, keyed(0o755), "the executable bit");
+        let file = materialize(&open.1).unwrap().join("0/1/plain.tar");
+        assert_eq!(
+            std::fs::metadata(file).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+        let _ = std::fs::remove_dir_all(&context);
     }
 
     #[test]
