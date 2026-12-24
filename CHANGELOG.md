@@ -74,6 +74,10 @@ All notable changes to virtkit will be documented in this file.
   the context given with `--context` was such a symlink. With `--build-context` or
   `additional_contexts`, `COPY --from=NAME . /` used the cached layer even after a file had
   changed.
+- **`ADD` gives mode 0755 to the directories that an archive does not list.** An archive can
+  contain the file `a/b` without listing the directory `a/`. The mode of such a directory
+  depended on the umask of vk, so two hosts could build different images. Layers that are
+  already in the build cache keep the modes they were built with.
 - **`ADD <url>` hides credentials.** Build progress and errors omit the URL's
   user, password and query string.
 - **`vk-agent ls` and `cp` say why the registry refuses a path**, instead of only

@@ -278,7 +278,7 @@ pub fn key(
     let name = format!(
         "{STAGED_PREFIX}{}",
         hex(&Sha256::digest(
-            format!("layout 1\n{}\n{staged}", cache.display()).as_bytes()
+            format!("layout 2\n{}\n{staged}", cache.display()).as_bytes()
         ))
     );
     let recipe = Recipe {
@@ -1049,8 +1049,9 @@ fn decoder(path: &Path, codec: Codec) -> Result<Box<dyn Read>> {
     })
 }
 
-/// Extract within `dir` and preserve entry modes. Build contexts cannot carry device
-/// nodes or FIFOs, so reject archives containing either.
+/// Extract within `dir` and preserve entry modes. Directories that the archive does not list get
+/// mode 0755. Build contexts cannot carry device nodes or FIFOs, so reject archives containing
+/// either.
 fn unpack(path: &Path, dir: &Path) -> Result<()> {
     let codec = archive_codec(path)?.context("not an archive any more")?;
     let mut check = tar::Archive::new(decoder(path, codec)?);
@@ -1072,7 +1073,61 @@ fn unpack(path: &Path, dir: &Path) -> Result<()> {
     archive.set_overwrite(true);
     archive.set_unpack_xattrs(false);
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    archive.unpack(dir).context("unpacking it")
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("resolving {}", dir.display()))?;
+    // Unpack the directories last and children first, as `Archive::unpack` does. Otherwise, the
+    // mode of a directory could prevent vk from writing its contents.
+    let mut dirs = Vec::new();
+    for entry in archive.entries().context("reading the archive")? {
+        let mut entry = entry.context("reading the archive")?;
+        if makes_dir(&entry) {
+            dirs.push(entry);
+        } else {
+            entry.unpack_in(&dir).context("unpacking it")?;
+        }
+    }
+    dirs.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for entry in &mut dirs {
+        entry.unpack_in(&dir).context("unpacking it")?;
+    }
+    // The archive may not list all its directories. The modes of the unlisted ones depend on
+    // vk's umask, which the cache key does not cover. Set every directory to 0755, then unpack
+    // the listed ones again to restore their modes. All the unlisted directories exist at this
+    // point, because the loop above creates the missing parents of the listed ones.
+    set_dir_modes(&dir)?;
+    for entry in &mut dirs {
+        entry.unpack_in(&dir).context("unpacking it")?;
+    }
+    Ok(())
+}
+
+/// Whether `unpack_in` creates a directory for `entry`. The `tar` crate does not know type `D`,
+/// which GNU incremental archives give to directories, and some old archives have no directory
+/// type. In both cases, `unpack_in` relies on the trailing slash of the entry's name.
+fn makes_dir<R: Read>(entry: &tar::Entry<R>) -> bool {
+    let header = entry.header();
+    let kind = header.entry_type();
+    kind.is_dir()
+        || (header.as_ustar().is_none()
+            && !kind.is_symlink()
+            && !kind.is_hard_link()
+            && entry.path_bytes().ends_with(b"/"))
+}
+
+/// Set the mode of `dir` and of every directory under it to 0755. Symlinks are not followed.
+fn set_dir_modes(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, PermissionsExt::from_mode(0o755))
+        .with_context(|| format!("setting the mode of {}", dir.display()))?;
+    let reading = || format!("reading {}", dir.display());
+    for entry in std::fs::read_dir(dir).with_context(reading)? {
+        let entry = entry.with_context(reading)?;
+        if entry.file_type().with_context(reading)?.is_dir() {
+            set_dir_modes(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Materialize the context on first use. Downloads go in `<i>/<name>`, matched files in
@@ -1401,6 +1456,68 @@ pub(crate) mod tests {
         .unwrap();
         let err = format!("{:#}", unpack(&path, &out).unwrap_err());
         assert!(err.contains("device node"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unpacked directories get the same modes under every umask. A directory that the archive
+    /// lists gets its mode from the archive. Any other directory gets 0755.
+    #[test]
+    fn unpacked_directories_do_not_depend_on_the_umask() {
+        // The umask applies to the whole process, so run this test in a process of its own.
+        if vk_testchild::rerun_alone(
+            "build::add::tests::unpacked_directories_do_not_depend_on_the_umask",
+        ) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("dir-modes");
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, kind, mode) in [
+            ("listed/", tar::EntryType::Directory, 0o775),
+            ("listed/unlisted/f", tar::EntryType::Regular, 0o664),
+            ("unlisted/closed/", tar::EntryType::Directory, 0o500),
+            ("unlisted/closed/f", tar::EntryType::Regular, 0o664),
+            // A directory in an archive made by `tar --listed-incremental`.
+            ("dumpdir/", tar::EntryType::new(b'D'), 0o700),
+            ("dumpdir/f", tar::EntryType::Regular, 0o664),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_mode(mode);
+            h.set_entry_type(kind);
+            h.set_cksum();
+            b.append_data(&mut h, path, &b""[..]).unwrap();
+        }
+        let path = dir.join("a.tar");
+        std::fs::write(&path, b.into_inner().unwrap()).unwrap();
+        for umask in [0o002, 0o022, 0o077] {
+            // SAFETY: umask only replaces this process's file mode creation mask.
+            unsafe { libc::umask(umask) };
+            let out = dir.join(format!("{umask:o}"));
+            unpack(&path, &out).unwrap();
+            for (name, want) in [
+                ("listed", 0o775),
+                ("listed/unlisted", 0o755),
+                ("listed/unlisted/f", 0o664),
+                ("unlisted", 0o755),
+                ("unlisted/closed", 0o500),
+                ("unlisted/closed/f", 0o664),
+                ("dumpdir", 0o700),
+                ("dumpdir/f", 0o664),
+            ] {
+                let mode = std::fs::metadata(out.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o7777, want, "{name}, umask {umask:03o}");
+            }
+            // A user other than root cannot delete the contents of a read-only directory.
+            std::fs::set_permissions(
+                out.join("unlisted/closed"),
+                PermissionsExt::from_mode(0o755),
+            )
+            .unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
