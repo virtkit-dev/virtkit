@@ -55,6 +55,7 @@ fn claims(aud: &str, ttl: u64, pipeline: Option<&str>) -> Claims {
     let now = vk_peer::now_secs();
     Claims {
         share: None,
+        images: None,
         kid: String::new(),
         aud: aud.into(),
         sub: "job:j1".into(),

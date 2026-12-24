@@ -101,6 +101,11 @@ pub struct Claims {
     /// [`crate::registry::Inventory::shares`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<Shares>,
+    /// The image prefix of the job's pipeline in the target registry. No other pipeline has the
+    /// same prefix, and the job can read and write there. It requires `ci`, and a registry that
+    /// advertises [`crate::registry::Inventory::shares_images`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<String>,
 }
 
 /// The most branches a token's [`Shares`] can list.
@@ -518,6 +523,7 @@ impl Claims {
     /// Whether the claims are well formed: IDs, bounded labels, bounded lists of valid
     /// prefixes and directory grants, directory grants only beside job claims naming a commit,
     /// share claims only beside job claims naming a commit of a confirmed branch,
+    /// an images prefix only beside job claims,
     /// and an `exp` after `iat` by at most [`MAX_TTL_SECS`]. Says nothing of the signature,
     /// the time or the encoded size ([`Claims::fits`]).
     pub fn well_formed(&self) -> bool {
@@ -542,6 +548,7 @@ impl Claims {
                         c.sha.is_some() && c.ref_type == Some(crate::job::RefType::Branch)
                     })
             })
+            && (self.images.as_ref()).is_none_or(|prefix| self.ci.is_some() && valid_prefix(prefix))
     }
 
     /// Whether a token for the claims stays within [`MAX_TOKEN_LEN`], counting the claims as
@@ -787,6 +794,7 @@ mod tests {
     fn claims() -> Claims {
         Claims {
             share: None,
+            images: None,
             kid: "00112233445566778899aabbccddeeff".into(),
             aud: "9c2f4e1a7b3d5e60f1a2b3c4d5e6f708".into(),
             sub: "job:j1".into(),
@@ -1003,6 +1011,20 @@ mod tests {
         assert!(!c.well_formed());
         c.ci = None;
         assert!(!c.well_formed());
+    }
+
+    #[test]
+    fn an_images_prefix_needs_the_job_s_claims() {
+        let images = |prefix: &str, ci| Claims {
+            images: Some(prefix.into()),
+            ci,
+            ..claims()
+        };
+        assert!(images("ci-pipeline/gl/42/7", Some(ci())).well_formed());
+        assert!(!images("ci-pipeline/gl/42/7", None).well_formed());
+        for bad in ["", "Ci", "files/x", "a//b"] {
+            assert!(!images(bad, Some(ci())).well_formed(), "{bad:?}");
+        }
     }
 
     #[test]

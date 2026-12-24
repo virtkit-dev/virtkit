@@ -702,7 +702,13 @@ though within them it can claim protection.
     `ci` with a commit;
   - `share`, optional, lists in `to` the branches the job may share its pipeline's files with.
     It requires `ci` with a commit on a relay-confirmed branch, and a registry advertising
-    `shares`.
+    `shares`;
+  - `images`, optional, gives the `ci-pipeline` image prefix of the job's pipeline. The hub
+    adds it only when the namespace's path contains `{gitlab}`, `{project_id}` and
+    `{pipeline_id}`, so that no other pipeline has the same prefix, and when the job can read
+    and write there. It requires `ci`. The hub adds it only to the token for a registry that
+    stores both the images and the pipeline's files, and only if this registry advertises
+    `shares_images`.
 
   `ci` and `dirs` require a registry advertising `job_claims`.
 - **Directory grants.** The hub config's `[[subject]]` tables grant directories of

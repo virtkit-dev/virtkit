@@ -75,6 +75,7 @@ fn token(signer: &Signer, prefixes: &[&str]) -> String {
     signer
         .sign(Claims {
             share: None,
+            images: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: "hub:media".into(),
@@ -108,6 +109,7 @@ fn grants(signer: &Signer, read: &[&str], write: &[&str]) -> String {
     signer
         .sign(Claims {
             share: None,
+            images: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: "hub:media".into(),

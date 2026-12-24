@@ -417,6 +417,14 @@ impl NamespaceRow {
         self.path.split('/').any(|c| c == "{scope}")
     }
 
+    /// Whether the path contains the instance, the project and the pipeline ID, so that each
+    /// pipeline gets a prefix no other pipeline has.
+    fn names_pipeline(&self) -> bool {
+        ["{gitlab}", "{project_id}", "{pipeline_id}"]
+            .iter()
+            .all(|p| self.path.split('/').any(|c| c == *p))
+    }
+
     /// Whether the path starts at [`ALIAS_ROOT`], which [`NamespaceRow::check`] refuses for a
     /// namespace stored now; one stored before still may.
     fn under_alias_root(&self) -> bool {
@@ -705,6 +713,9 @@ pub struct Resolved {
     pub cache_repo: Option<String>,
     /// [`CI_PIPELINE`]'s path for the job, when it selects the job.
     pub pipeline_prefix: Option<String>,
+    /// [`Resolved::pipeline_prefix`], when no other pipeline has the same prefix
+    /// ([`NamespaceRow::names_pipeline`]) and the job can read and write there.
+    pub pipeline_images: Option<String>,
     /// The aliases of the namespaces selecting the job, with the prefix each stands for.
     pub areas: Vec<Area>,
     /// [`CI_BUILD`]'s path for the job, when it selects the job.
@@ -733,7 +744,11 @@ pub fn resolve(ns: &[NamespaceRow], c: &JobClaims) -> Resolved {
         }
         match n.name.as_str() {
             CI_CACHE => out.cache_repo = Some(prefix.clone()),
-            CI_PIPELINE => out.pipeline_prefix = Some(prefix.clone()),
+            CI_PIPELINE => {
+                out.pipeline_images =
+                    (grant.read && grant.write && n.names_pipeline()).then(|| prefix.clone());
+                out.pipeline_prefix = Some(prefix.clone());
+            }
             // Legacy namespaces keep their grants but supply a build prefix only if they pass
             // the checks, so no job's builds land where another project's may.
             CI_BUILD if n.check_ci_build().is_ok() => out.build_prefix = Some(prefix.clone()),
@@ -1403,6 +1418,7 @@ mod tests {
         let r = resolve(&defaults(0), &claims(false, 7));
         assert_eq!(r.cache_repo.as_deref(), Some("ci-cache/gl/42/unprotected"));
         assert_eq!(r.pipeline_prefix.as_deref(), Some("ci-pipeline/gl/42/7"));
+        assert_eq!(r.pipeline_images, r.pipeline_prefix);
         assert_eq!(
             r.build_prefix.as_deref(),
             Some("ci-build/gl/42/unprotected/all")
@@ -1413,9 +1429,46 @@ mod tests {
         assert_eq!(r.grants[2].rights(), "rwl");
         let no_pipeline = resolve(&defaults(0), &claims(true, 0));
         assert_eq!(no_pipeline.pipeline_prefix, None);
+        assert_eq!(no_pipeline.pipeline_images, None);
         assert_eq!(no_pipeline.grants.len(), 2);
         for d in defaults(0) {
             d.check().unwrap();
+        }
+    }
+
+    /// The images prefix must belong to one pipeline. If several pipelines had the same prefix, the
+    /// images that one of them receives would appear in all of them.
+    #[test]
+    fn pipeline_images_needs_a_path_per_pipeline_and_read_and_write() {
+        let full = "ci-pipeline/{gitlab}/{project_id}/{pipeline_id}";
+        for (path, grants, prefix, images) in [
+            (full, ["rw:*"], "ci-pipeline/gl/42/7", true),
+            (full, ["r:*"], "ci-pipeline/gl/42/7", false),
+            (full, ["w:*"], "ci-pipeline/gl/42/7", false),
+            (full, ["l:*"], "ci-pipeline/gl/42/7", false),
+            (
+                "ci-pipeline/{project_id}/{pipeline_id}",
+                ["rw:*"],
+                "ci-pipeline/42/7",
+                false,
+            ),
+            (
+                "ci-pipeline/{gitlab}/{pipeline_id}",
+                ["rw:*"],
+                "ci-pipeline/gl/7",
+                false,
+            ),
+            (
+                "ci-pipeline/{gitlab}/{project_id}",
+                ["rw:*"],
+                "ci-pipeline/gl/42",
+                false,
+            ),
+        ] {
+            let r = resolve(&[ns(CI_PIPELINE, path, &grants, None)], &claims(false, 7));
+            assert_eq!(r.pipeline_prefix.as_deref(), Some(prefix), "{path}");
+            let expected = images.then_some(prefix);
+            assert_eq!(r.pipeline_images.as_deref(), expected, "{path} {grants:?}");
         }
     }
 

@@ -206,6 +206,12 @@ pub struct Inventory {
     /// [`Claims::share`]: crate::token::Claims::share
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shares: bool,
+    /// Whether the registry shares a pipeline's images with another pipeline, and accepts tokens
+    /// with an image prefix ([`Claims::images`]). An older registry refuses such a token.
+    ///
+    /// [`Claims::images`]: crate::token::Claims::images
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shares_images: bool,
     /// Whether it takes files streamed to [`FILES_PATH`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files_put: bool,
@@ -1086,6 +1092,7 @@ mod tests {
                 revokes_subjects: false,
                 job_claims: false,
                 pipeline_sources: false,
+                shares_images: false,
                 artifacts: false,
                 delegations: false,
                 shares: false,

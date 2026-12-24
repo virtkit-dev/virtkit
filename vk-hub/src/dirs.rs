@@ -1324,6 +1324,7 @@ mod tests {
         assert!(granted.len() <= MAX_DIR_GRANTS);
         let claims = vk_hub_proto::token::Claims {
             share: None,
+            images: None,
             kid: "0".repeat(32),
             aud: "1".repeat(32),
             sub: "job:j".into(),

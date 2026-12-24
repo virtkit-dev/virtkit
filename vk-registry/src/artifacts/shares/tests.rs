@@ -815,6 +815,7 @@ async fn a_share_received_in_a_store_displaced_is_not_acknowledged() {
         let now = vk_peer::now_secs();
         let token = (signer.sign(vk_hub_proto::token::Claims {
             share: None,
+            images: None,
             kid: String::new(),
             aud,
             sub: "job:j1".into(),
