@@ -74,7 +74,7 @@ fn token(signer: &Signer, prefixes: &[&str]) -> String {
     let now = vk_peer::now_secs();
     signer
         .sign(Claims {
-            handoff: None,
+            share: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: "hub:media".into(),
@@ -107,7 +107,7 @@ fn grants(signer: &Signer, read: &[&str], write: &[&str]) -> String {
     };
     signer
         .sign(Claims {
-            handoff: None,
+            share: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: "hub:media".into(),

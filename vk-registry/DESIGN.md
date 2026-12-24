@@ -1661,14 +1661,14 @@ An integration pipeline builds and tests a commit, then pushes it to a protected
 With a share, the pipeline that this push starts receives files of the integration pipeline,
 at the same paths of its own space.
 
-The hub's [handoff rules](../docs/registry-hub.md) in `[[subject]]` decide which branches a
-job may share with. The job's token lists them in `handoff.issue`.
+The hub's [share rules](../docs/registry-hub.md) in `[[subject]]` decide which branches a
+job may share with. The job's token lists them in `share.to`.
 
 - **Sharing.** `POST /artifacts/shares` `{"paths": ["<path>"], "target": "<branch>"}` takes 1 to
   64 distinct paths of the job's pipeline's space (400 otherwise). The job must run on a
-  confirmed branch at a known commit, and `handoff.issue` must list the target (403
-  otherwise). `target` may be left out if `handoff.issue` lists one branch. A path that does
-  not exist, is a link or goes through a link is 409. A directory may contain links that stay
+  confirmed branch at a known commit, and `share.to` must list the target (403
+  otherwise). `target` may be left out if `share.to` lists one branch. A path that does not
+  exist, is a link or goes through a link is 409. A directory may contain links that stay
   within it.
 
   The registry seals these paths alone in an [export](#exports) that lasts 3 days, so later

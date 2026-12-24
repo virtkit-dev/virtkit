@@ -10,15 +10,14 @@
 //! and is expanded once, from the template, its value taken literally. An expansion naming a
 //! root or top directory the registry cannot store ([`DirGrant::publishable`]) grants nothing.
 //!
-//! A subject of protected branches may also state a handoff rule ([`HandoffRule`]): which
-//! refs hand those branches what they built, through which job, and which of the branches'
-//! jobs publish it ([`handoff`]).
+//! A subject of protected branches may also have a share rule ([`ShareRule`]). The rule says
+//! which job of which source branches may share files with these protected branches ([`shares`]).
 
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::job::{CiJob, RefType, valid_pipeline_source};
 use vk_hub_proto::token::{
-    DirGrant, Handoff, HandoffFrom, MAX_DIR_GRANTS, MAX_DIR_LEN, MAX_HANDOFF_REFS, RESERVED_ROOTS,
-    Trust, Via, valid_root_name,
+    DirGrant, MAX_DIR_GRANTS, MAX_DIR_LEN, MAX_SHARE_REFS, RESERVED_ROOTS, Shares, Trust, Via,
+    valid_root_name,
 };
 
 use crate::subject::{check_glob, glob_match};
@@ -55,11 +54,11 @@ pub struct DirSubject {
     pub products: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant: Vec<DirRule>,
-    /// The handoffs the subject's branches take.
+    /// Which job may share files with the subject's protected branches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<HandoffRule>,
-    /// Ordered alternatives to `grant` and `handoff`. If no route matches, this subject
-    /// grants no directories or redemption rights.
+    pub share: Option<ShareRule>,
+    /// Ordered alternatives to `grant` and `share`. If no route matches, this subject
+    /// grants no directories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route: Vec<DirRoute>,
 }
@@ -81,9 +80,9 @@ pub struct DirRoute {
     pub source: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant: Vec<DirRule>,
-    /// The handoffs the route's protected branches take.
+    /// Which job may share files with the route's protected branches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<HandoffRule>,
+    pub share: Option<ShareRule>,
 }
 
 /// The most routes a [`DirSubject`] holds.
@@ -173,71 +172,52 @@ impl DirRoute {
     }
 }
 
-/// Grants and handoff rule from a subject or its first matching route.
+/// Grants from a subject or its first matching route.
 #[derive(Clone, Copy, Debug)]
 pub struct Applied<'a> {
     /// The route's index, when the subject has routes.
     pub route: Option<usize>,
     pub grant: &'a [DirRule],
-    pub handoff: Option<&'a HandoffRule>,
-    /// The ref globs a handoff rule's targets come from.
-    refs: &'a [String],
 }
 
-/// A [`DirSubject`]'s handoff rule: the subject's branches, protected, take what a pipeline
-/// of another ref built, once that ref's commit is pushed to them.
+/// A [`DirSubject`]'s share rule: which job may share files with the subject's protected
+/// branches. The files go to the pipeline started by pushing the job's commit to such a branch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HandoffRule {
+pub struct ShareRule {
     /// Source ref glob, e.g. `integration/{target}/*`. No `*` may precede `{target}`.
-    /// Without it, a ticket may target any other branch named literally in `refs`.
+    /// Without `{target}`, the job may share with every other branch named literally in `refs`.
     pub from: String,
-    /// A glob of the name of the job that issues tickets, in a pipeline of such a ref.
+    /// A glob of the name of the job that may share files. The job's ref must match `from`.
     pub issuer: String,
-    /// Job name globs: the jobs of the subject's branches that redeem a ticket.
-    pub publishers: Vec<String>,
 }
-
-/// The most `publishers` a [`HandoffRule`] names.
-pub const MAX_PUBLISHERS: usize = 64;
 
 const TARGET: &str = "{target}";
 
-impl HandoffRule {
+impl ShareRule {
     fn check(&self) -> Result<(), String> {
         let from = &self.from;
         let literal = from.replacen(TARGET, "t", 1);
         if literal.contains(['{', '}']) {
             return Err(format!(
-                "handoff from {from:?}: at most one placeholder, {TARGET}"
+                "share: `from` = {from:?} can contain only the placeholder {TARGET}, once"
             ));
         }
-        check_glob(&literal).map_err(|e| format!("handoff from: {e}"))?;
+        check_glob(&literal).map_err(|e| format!("share: `from`: {e}"))?;
         if from
             .split_once(TARGET)
             .is_some_and(|(before, _)| before.contains('*'))
         {
-            return Err(format!("handoff from {from:?}: no '*' before {TARGET}"));
-        }
-        check_job_glob(&self.issuer).map_err(|e| format!("handoff issuer: {e}"))?;
-        if self.publishers.is_empty() || self.publishers.len() > MAX_PUBLISHERS {
             return Err(format!(
-                "handoff publishers: between 1 and {MAX_PUBLISHERS} job name globs"
+                "share: `from` = {from:?} has a '*' before {TARGET}: put {TARGET} before the first \
+                 '*'"
             ));
         }
-        for glob in &self.publishers {
-            check_job_glob(glob).map_err(|e| format!("handoff publishers: {e}"))?;
-        }
+        check_job_glob(&self.issuer).map_err(|e| format!("share: `issuer`: {e}"))?;
         Ok(())
     }
 
-    /// Whether a ticket may hand to `branch`, one `refs` selects: any, where `from` says
-    /// which with `{target}`; else one `refs` names without a `*`, as [`Self::targets`] lists.
-    fn hands_to(&self, refs: &[String], branch: &str) -> bool {
-        self.from.contains(TARGET) || refs.iter().any(|r| r == branch)
-    }
-
-    /// The branches among those `refs` globs name that the ref `source` hands to.
+    /// The branches matching `refs` that a job on the ref `source` may share with.
     fn targets(&self, refs: &[String], source: &str) -> Vec<String> {
         let named = |target: &str| {
             !target.is_empty()
@@ -362,20 +342,19 @@ impl DirSubject {
         if !self.route.is_empty() {
             return self.check_routes();
         }
-        if self.grant.is_empty() && self.handoff.is_none() {
+        if self.grant.is_empty() && self.share.is_none() {
             return Err(
-                "a subject grants at least one dir, states a handoff rule or has routes"
-                    .to_string(),
+                "a subject needs at least one `grant`, a `share` rule or a `route`".to_string(),
             );
         }
-        if let Some(rule) = &self.handoff {
+        if let Some(rule) = &self.share {
             if self.ref_type != Some(RefType::Branch)
                 || self.protected != Some(true)
                 || self.refs.is_empty()
             {
                 return Err(
-                    "a handoff rule is for protected branches the subject names: ref_type = \
-                     \"branch\", protected = true and refs"
+                    "a subject with a share rule needs ref_type = \"branch\", protected = true \
+                     and refs"
                         .to_string(),
                 );
             }
@@ -391,10 +370,10 @@ impl DirSubject {
     }
 
     fn check_routes(&self) -> Result<(), String> {
-        if !self.grant.is_empty() || self.handoff.is_some() {
+        if !self.grant.is_empty() || self.share.is_some() {
             return Err(
-                "a subject with routes grants and hands off only through them: move its \
-                 grant and handoff into a route"
+                "a subject with routes cannot have a `grant` or `share` outside its routes: \
+                 move them into a route"
                     .to_string(),
             );
         }
@@ -435,7 +414,7 @@ impl DirSubject {
                 self.check_rule(rule, ref_type)
                     .map_err(|e| format!("route {n}: {e}"))?;
             }
-            if let Some(rule) = &route.handoff {
+            if let Some(rule) = &route.share {
                 let refs = if route.refs.is_empty() {
                     &self.refs
                 } else {
@@ -443,8 +422,14 @@ impl DirSubject {
                 };
                 if ref_type != Some(RefType::Branch) || refs.is_empty() {
                     return Err(format!(
-                        "route {n}: a handoff rule is for the branches the route names: \
-                         ref_type = \"branch\" and refs"
+                        "route {n}: a share rule needs ref_type = \"branch\" and refs, in the \
+                         route or in its subject"
+                    ));
+                }
+                if route.protected.or(self.protected) == Some(false) {
+                    return Err(format!(
+                        "route {n}: a route with a share rule cannot have protected = false: only \
+                         the pipeline of a protected branch can receive shared files"
                     ));
                 }
                 rule.check().map_err(|e| format!("route {n}: {e}"))?;
@@ -568,7 +553,7 @@ impl DirSubject {
             },
         ];
         self.selectors().describe(&mut who);
-        let what = |grant: &[DirRule], handoff: Option<&HandoffRule>| {
+        let what = |grant: &[DirRule], share: Option<&ShareRule>| {
             let mut what: Vec<String> = (grant.iter())
                 .map(|r| {
                     dir_text(&DirGrant {
@@ -579,12 +564,10 @@ impl DirSubject {
                     })
                 })
                 .collect();
-            if let Some(h) = handoff {
+            if let Some(rule) = share {
                 what.push(format!(
-                    "handoff from {} by {} to {}",
-                    h.from,
-                    h.issuer,
-                    h.publishers.join(" | ")
+                    "files shared by job {} of branch {}",
+                    rule.issuer, rule.from
                 ));
             }
             if what.is_empty() {
@@ -597,7 +580,7 @@ impl DirSubject {
             format!(
                 "{}: {}",
                 who.join(", "),
-                what(&self.grant, self.handoff.as_ref())
+                what(&self.grant, self.share.as_ref())
             )
         } else {
             let routes: Vec<String> = (self.route.iter().enumerate())
@@ -612,7 +595,7 @@ impl DirSubject {
                     format!(
                         "route {} ({when}): {}",
                         i + 1,
-                        what(&r.grant, r.handoff.as_ref())
+                        what(&r.grant, r.share.as_ref())
                     )
                 })
                 .collect();
@@ -641,7 +624,7 @@ impl DirSubject {
             && (job.pipeline_source.is_some() || !self.selects_source())
     }
 
-    /// Use the subject's grants and handoff rule or those of the first matching route.
+    /// Use the subject's grants or those of the first matching route.
     /// Return `None` if the subject doesn't match or none of its routes match.
     pub fn applied(&self, job: &DirJob) -> Option<Applied<'_>> {
         if !self.matches(job) {
@@ -651,32 +634,23 @@ impl DirSubject {
             return Some(Applied {
                 route: None,
                 grant: &self.grant,
-                handoff: self.handoff.as_ref(),
-                refs: &self.refs,
             });
         }
         let i = self.route.iter().position(|r| r.selectors().matches(job))?;
-        let r = &self.route[i];
         Some(Applied {
             route: Some(i),
-            grant: &r.grant,
-            handoff: r.handoff.as_ref(),
-            refs: if r.refs.is_empty() {
-                &self.refs
-            } else {
-                &r.refs
-            },
+            grant: &self.route[i].grant,
         })
     }
 
-    /// Each handoff rule with the ref globs its targets come from.
-    fn handoff_rules(&self) -> Vec<(&HandoffRule, &[String])> {
-        let mut rules: Vec<(&HandoffRule, &[String])> = Vec::new();
-        if let Some(rule) = &self.handoff {
+    /// Each share rule, with the ref globs that select its target branches.
+    fn share_rules(&self) -> Vec<(&ShareRule, &[String])> {
+        let mut rules: Vec<(&ShareRule, &[String])> = Vec::new();
+        if let Some(rule) = &self.share {
             rules.push((rule, &self.refs));
         }
         for r in &self.route {
-            if let Some(rule) = &r.handoff {
+            if let Some(rule) = &r.share {
                 let refs = if r.refs.is_empty() {
                     &self.refs
                 } else {
@@ -730,69 +704,47 @@ pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
     out
 }
 
-/// Resolve `job`'s handoff permissions. An issuer in the subject's project may issue
-/// tickets for matching targets even on an unprotected source branch. Only a pipeline
-/// on the target branch at the pushed commit can redeem them.
-/// A publisher must match the subject and a rule for its branch. Each rule pairs
-/// the source ref with its issuer.
-/// `Err` covers invalid entries and more than [`MAX_HANDOFF_REFS`] targets or rules.
-pub fn handoff(subjects: &[DirSubject], job: &DirJob) -> Result<Option<Handoff>, String> {
+/// Collect the branches `job` can share with under the share rules for its project.
+/// The source ref may be unprotected. Only the target branch's pipeline at the
+/// pushed commit can receive the files. Return `Err` for names the token cannot
+/// encode or more than [`MAX_SHARE_REFS`] branches.
+pub fn shares(subjects: &[DirSubject], job: &DirJob) -> Result<Option<Shares>, String> {
     if job.ref_type != Some(RefType::Branch) || job.git_ref.is_empty() || job.git_ref.contains('*')
     {
         return Ok(None);
     }
-    let mut out = Handoff::default();
-    for subject in subjects {
-        // Check all rules regardless of the issuer's route. A ticket is valid only for
-        // the target branch's pipeline at the pushed commit.
-        if subject.of_project(job) {
-            for (rule, refs) in subject.handoff_rules() {
-                if !glob_match(&rule.issuer, &job.job_name) {
-                    continue;
-                }
-                for target in rule.targets(refs, &job.git_ref) {
-                    if !out.issue.contains(&target) {
-                        out.issue.push(target);
-                    }
+    let mut out = Shares::default();
+    // Check every share rule regardless of the issuer's own route.
+    for subject in subjects.iter().filter(|s| s.of_project(job)) {
+        for (rule, refs) in subject.share_rules() {
+            if !glob_match(&rule.issuer, &job.job_name) {
+                continue;
+            }
+            for target in rule.targets(refs, &job.git_ref) {
+                // A route only narrows its subject: the branch must match the subject's refs too.
+                let within = subject.refs.is_empty()
+                    || (subject.refs.iter()).any(|g| glob_match(g, &target));
+                if within && !out.to.contains(&target) {
+                    out.to.push(target);
                 }
             }
         }
-        // Redemption requires the selected rule and a protected target branch.
-        let Some(applied) = subject.applied(job) else {
-            continue;
-        };
-        let Some(rule) = applied.handoff else {
-            continue;
-        };
-        if job.protected
-            && rule.hands_to(applied.refs, &job.git_ref)
-            && rule.publishers.iter().any(|g| glob_match(g, &job.job_name))
-        {
-            let from = HandoffFrom {
-                from: rule.from.replace(TARGET, &job.git_ref),
-                issuer: rule.issuer.clone(),
-            };
-            if !out.redeem.contains(&from) {
-                out.redeem.push(from);
-            }
-        }
     }
-    if out.issue.is_empty() && out.redeem.is_empty() {
-        return Ok(None);
-    }
-    for (n, what) in [
-        (out.issue.len(), "issue tickets for that many branches"),
-        (out.redeem.len(), "redeem tickets under that many rules"),
-    ] {
-        if n > MAX_HANDOFF_REFS {
+    match out.to.len() {
+        0 => return Ok(None),
+        n if n > MAX_SHARE_REFS => {
             return Err(format!(
-                "the hub's handoff rules have it {what}: {n}, where a token carries \
-                 {MAX_HANDOFF_REFS}"
+                "the hub's share rules let it share with {n} branches, but a token can list at \
+                 most {MAX_SHARE_REFS}"
             ));
         }
+        _ => {}
     }
     if !out.well_formed() {
-        return Err("the hub's handoff rules name it a ref or a job no token carries".to_string());
+        return Err(format!(
+            "the hub's share rules let it share with a branch whose name is longer than \
+             {MAX_DIR_LEN} bytes or contains a control character"
+        ));
     }
     Ok(Some(out))
 }
@@ -945,8 +897,9 @@ mod tests {
         assert_eq!(granted[4].via, Some(Via::Delegation));
     }
 
-    /// WALLIX's layout: integration branches hand off, schedules go to `scheduled/`, named
-    /// branches to their own directory, the rest to `others/`.
+    /// A layout with one route per kind of pipeline: integration branches publish nothing,
+    /// schedules publish to `scheduled/`, named branches to their own directory, and other
+    /// branches to `others/`.
     fn routed() -> Vec<DirSubject> {
         subjects(&format!(
             r#"
@@ -967,7 +920,7 @@ mod tests {
             [[subject.route]]
             refs = ["master", "wab-*"]
             grant = [{{ dir = "{{product}}:ci-iso/{{branch}}/" }}]
-            handoff = {{ from = "integration/{{target}}/*", issuer = "push-commits", publishers = ["build-*"] }}
+            share = {{ from = "integration/{{target}}/*", issuer = "push-commits" }}
 
             [[subject.route]]
             grant = [{{ dir = "{{product}}:ci-iso/others/" }},
@@ -1035,27 +988,38 @@ mod tests {
         );
     }
 
+    /// A route's share rule reaches only branches that both the route's and the subject's refs
+    /// match.
     #[test]
-    fn a_route_s_handoff_is_issued_from_any_route_and_redeemed_on_its_own() {
+    fn a_route_s_share_rule_stays_within_its_subject() {
+        let s = subjects(&format!(
+            r#"
+            [[subject]]
+            gitlab = "{GL}"
+            project = "group/project"
+            ref_type = "branch"
+            protected = true
+            refs = ["release-*"]
+            [[subject.route]]
+            refs = ["main", "release-1"]
+            share = {{ from = "topic", issuer = "push-commits" }}
+            "#
+        ));
+        let issued = shares(&s, &job("topic", false, "push-commits")).unwrap();
+        assert_eq!(issued.unwrap().to, ["release-1"]);
+    }
+
+    #[test]
+    fn a_route_s_share_rule_names_issuers_on_any_route() {
         let s = routed();
-        let handoff_of = |git_ref: &str, protected: bool, name: &str, source: &str| {
-            handoff(&s, &sourced(git_ref, protected, name, Some(source))).unwrap()
+        let shares_of = |git_ref: &str, protected: bool, name: &str| {
+            shares(&s, &sourced(git_ref, protected, name, Some("push"))).unwrap()
         };
-        // The issuer's own route grants nothing, yet it issues for its target.
-        let issued = handoff_of("integration/master/topic", false, "push-commits", "push");
-        assert_eq!(issued.unwrap().issue, ["master"]);
-        assert!(handoff_of("integration/master/topic", false, "build-iso", "push").is_none());
-        // The target's protected pushed pipeline redeems.
-        let redeem = handoff_of("master", true, "build-iso", "push")
-            .unwrap()
-            .redeem;
-        assert_eq!(redeem.len(), 1);
-        assert_eq!(redeem[0].from, "integration/master/*");
-        assert_eq!(redeem[0].issuer, "push-commits");
-        // Not on an unprotected branch, not by another job, not from a schedule's route.
-        assert!(handoff_of("wab-1", false, "build-iso", "push").is_none());
-        assert!(handoff_of("master", true, "test", "push").is_none());
-        assert!(handoff_of("master", true, "build-iso", "schedule").is_none());
+        // The issuer's own route grants nothing, yet it shares with its target.
+        let issued = shares_of("integration/master/topic", false, "push-commits");
+        assert_eq!(issued.unwrap().to, ["master"]);
+        assert!(shares_of("integration/master/topic", false, "build-iso").is_none());
+        assert!(shares_of("master", true, "build-iso").is_none());
     }
 
     #[test]
@@ -1075,7 +1039,7 @@ mod tests {
         for (bad, why) in [
             (
                 "grant = [{ dir = \"alpha:x/\" }]\n[[subject.route]]\nrefs = [\"a\"]\n",
-                "move its grant",
+                "move them into a route",
             ),
             (
                 "[[subject.route]]\ngrant = []\n[[subject.route]]\nrefs = [\"a\"]\n",
@@ -1090,9 +1054,8 @@ mod tests {
                 "contradicts",
             ),
             (
-                "[[subject.route]]\nhandoff = { from = \"i/{target}/*\", issuer = \"p\", \
-                 publishers = [\"b\"] }\n",
-                "handoff rule",
+                "[[subject.route]]\nshare = { from = \"i/{target}/*\", issuer = \"p\" }\n",
+                "share rule",
             ),
             ("[[subject.route]]\nnope = 1\n", "unknown field"),
         ] {
@@ -1360,7 +1323,7 @@ mod tests {
         assert_eq!(granted.len(), 4 * 10 + 5 + 4 * 5 + 2);
         assert!(granted.len() <= MAX_DIR_GRANTS);
         let claims = vk_hub_proto::token::Claims {
-            handoff: None,
+            share: None,
             kid: "0".repeat(32),
             aud: "1".repeat(32),
             sub: "job:j".into(),
@@ -1489,7 +1452,7 @@ mod tests {
         );
     }
 
-    fn handoff_config() -> Vec<DirSubject> {
+    fn share_config() -> Vec<DirSubject> {
         subjects(&format!(
             r#"
             [[subject]]
@@ -1498,24 +1461,23 @@ mod tests {
             ref_type = "branch"
             protected = true
             refs = ["main", "release-*", "team/*"]
-            handoff = {{ from = "integration/{{target}}/*", issuer = "push-commits", publishers = ["build-iso", "sbom: *"] }}
+            share = {{ from = "integration/{{target}}/*", issuer = "push-commits" }}
             grant = [{{ dir = "alpha:ci-iso/{{branch}}/", trust = ["promoted"] }}]
             "#
         ))
     }
 
-    /// The issuer job of an integration ref issues for the branch its ref names, a publisher
-    /// of that branch redeems what such refs hand over, and no other job does either.
+    /// The issuer job of an integration ref shares with the branch its ref names, and no other
+    /// job does.
     #[test]
-    fn a_handoff_rule_names_who_issues_and_who_redeems() {
-        let s = handoff_config();
+    fn a_share_rule_names_who_shares_with_which_branch() {
+        let s = share_config();
         let of = |git_ref: &str, protected, name: &str| {
-            handoff(&s, &job(git_ref, protected, name)).unwrap()
+            shares(&s, &job(git_ref, protected, name)).unwrap()
         };
         let issue = |targets: &[&str]| {
-            Some(Handoff {
-                issue: targets.iter().map(|t| t.to_string()).collect(),
-                redeem: Vec::new(),
+            Some(Shares {
+                to: targets.iter().map(|t| t.to_string()).collect(),
             })
         };
         assert_eq!(
@@ -1541,32 +1503,11 @@ mod tests {
         ] {
             assert_eq!(of(git_ref, false, name), None, "{git_ref} {name}");
         }
-        let redeem = |from: &str| {
-            Some(Handoff {
-                issue: Vec::new(),
-                redeem: vec![HandoffFrom {
-                    from: from.to_string(),
-                    issuer: "push-commits".into(),
-                }],
-            })
-        };
-        assert_eq!(of("main", true, "build-iso"), redeem("integration/main/*"));
-        assert_eq!(
-            of("release-2", true, "sbom: [alpha]"),
-            redeem("integration/release-2/*")
-        );
-        for (git_ref, protected, name) in [
-            ("main", false, "build-iso"),
-            ("main", true, "deploy"),
-            ("other", true, "build-iso"),
-        ] {
-            assert_eq!(of(git_ref, protected, name), None, "{git_ref} {name}");
-        }
         // Not without the relay's word that the ref is a branch, nor in another project.
         for other in [
             DirJob {
                 ref_type: None,
-                ..job("main", true, "build-iso")
+                ..job("integration/main/fix", false, "push-commits")
             },
             DirJob {
                 project_path: "group/other".into(),
@@ -1574,15 +1515,15 @@ mod tests {
             },
             DirJob {
                 gitlab: "f".repeat(32),
-                ..job("main", true, "build-iso")
+                ..job("integration/main/fix", false, "push-commits")
             },
         ] {
-            assert_eq!(handoff(&s, &other), Ok(None), "{other:?}");
+            assert_eq!(shares(&s, &other), Ok(None), "{other:?}");
         }
     }
 
     #[test]
-    fn a_handoff_rule_without_a_target_hands_to_the_branches_named() {
+    fn a_share_rule_without_a_target_is_for_the_branches_named() {
         let s = subjects(&format!(
             r#"
             [[subject]]
@@ -1591,69 +1532,23 @@ mod tests {
             ref_type = "branch"
             protected = true
             refs = ["main", "release-*", "stable"]
-            handoff = {{ from = "staging/**", issuer = "push", publishers = ["publish"] }}
+            share = {{ from = "staging/**", issuer = "push" }}
             "#
         ));
         assert!(resolve(&s, &job("main", true, "publish")).is_empty());
         let of = |git_ref: &str, protected, name: &str| {
-            handoff(&s, &job(git_ref, protected, name)).unwrap()
+            shares(&s, &job(git_ref, protected, name)).unwrap()
         };
+        // `refs` names `main` and `stable` in full. No branch is taken from the glob `release-*`.
         assert_eq!(
-            of("staging/a/b", false, "push").unwrap().issue,
+            of("staging/a/b", false, "push").unwrap().to,
             ["main", "stable"]
         );
-        assert_eq!(
-            of("stable", true, "publish").unwrap().redeem,
-            [HandoffFrom {
-                from: "staging/**".into(),
-                issuer: "push".into()
-            }]
-        );
-        // A branch the rule names only by a glob is handed nothing, so it redeems nothing.
-        assert_eq!(of("release-2", true, "publish"), None);
     }
 
-    /// Two rules of the same branches keep their issuers and publishers apart, and a job
-    /// more rules name than a token carries is told so.
+    /// If the rules let a job share with more branches than a token can list, the error says so.
     #[test]
-    fn overlapping_handoff_rules_stay_paired_and_bounded() {
-        let rule = |issuer: &str, publisher: &str, refs: &str| {
-            format!(
-                r#"
-                [[subject]]
-                gitlab = "{GL}"
-                project = 42
-                ref_type = "branch"
-                protected = true
-                refs = [{refs}]
-                handoff = {{ from = "integration/{{target}}/*", issuer = "{issuer}", publishers = ["{publisher}"] }}
-                "#
-            )
-        };
-        let two = [
-            rule("push-iso", "publish-iso", "\"main\""),
-            rule("push-doc", "publish-doc", "\"main\""),
-        ];
-        let s = subjects(&two.concat());
-        let redeemed = |name: &str| {
-            handoff(&s, &job("main", true, name))
-                .unwrap()
-                .unwrap()
-                .redeem
-        };
-        let from = |issuer: &str| HandoffFrom {
-            from: "integration/main/*".into(),
-            issuer: issuer.into(),
-        };
-        assert_eq!(redeemed("publish-iso"), [from("push-iso")]);
-        assert_eq!(redeemed("publish-doc"), [from("push-doc")]);
-        let iso = Handoff {
-            issue: Vec::new(),
-            redeem: redeemed("publish-iso"),
-        };
-        assert!(iso.redeems("integration/main/fix", "push-iso"));
-        assert!(!iso.redeems("integration/main/fix", "push-doc"));
-        // Exceeding either limit returns an error instead of a partial claim.
+    fn the_branches_a_job_shares_with_are_bounded() {
         let names = |n: usize| -> String {
             let names: Vec<String> = (0..n).map(|i| format!("\"b{i}\"")).collect();
             names.join(", ")
@@ -1667,26 +1562,20 @@ mod tests {
                 ref_type = "branch"
                 protected = true
                 refs = [{}]
-                handoff = {{ from = "staging/*", issuer = "push", publishers = ["publish"] }}
+                share = {{ from = "staging/*", issuer = "push" }}
                 "#,
                 names(n)
             ))
         };
-        let issued = |n| handoff(&wide(n), &job("staging/x", false, "push"));
-        assert_eq!(issued(MAX_HANDOFF_REFS).unwrap().unwrap().issue.len(), 8);
-        let why = issued(MAX_HANDOFF_REFS + 1).unwrap_err();
+        let issued = |n| shares(&wide(n), &job("staging/x", false, "push"));
+        assert_eq!(issued(MAX_SHARE_REFS).unwrap().unwrap().to.len(), 8);
+        let why = issued(MAX_SHARE_REFS + 1).unwrap_err();
         assert!(why.contains("branches") && why.contains("9"), "{why}");
-        let rules: Vec<String> = (0..=MAX_HANDOFF_REFS)
-            .map(|i| rule(&format!("push-{i}"), "publish", "\"main\""))
-            .collect();
-        let why = handoff(&subjects(&rules.concat()), &job("main", true, "publish")).unwrap_err();
-        assert!(why.contains("rules") && why.contains("9"), "{why}");
     }
 
     #[test]
-    fn a_handoff_rule_is_for_named_protected_branches() {
-        let rule =
-            r#"handoff = { from = "integration/{target}/*", issuer = "push", publishers = ["p"] }"#;
+    fn a_share_rule_is_for_named_protected_branches() {
+        let rule = r#"share = { from = "integration/{target}/*", issuer = "push" }"#;
         let check = |head: &str, rule: &str| {
             #[derive(Deserialize)]
             struct File {
@@ -1707,17 +1596,28 @@ mod tests {
             assert!(check(bad, rule).is_err(), "{bad}");
         }
         for bad in [
-            r#"handoff = { from = "*/{target}/*", issuer = "push", publishers = ["p"] }"#,
-            r#"handoff = { from = "a/{target}/{target}", issuer = "push", publishers = ["p"] }"#,
-            r#"handoff = { from = "a/{branch}", issuer = "push", publishers = ["p"] }"#,
-            r#"handoff = { from = "", issuer = "push", publishers = ["p"] }"#,
-            r#"handoff = { from = "a/*", issuer = "", publishers = ["p"] }"#,
-            r#"handoff = { from = "a/*", issuer = "push", publishers = [] }"#,
-            r#"handoff = { from = "a/*", issuer = "push" }"#,
-            r#"handoff = { from = "a/*", issuer = "push", publishers = ["p"], more = 1 }"#,
+            r#"share = { from = "*/{target}/*", issuer = "push" }"#,
+            r#"share = { from = "a/{target}/{target}", issuer = "push" }"#,
+            r#"share = { from = "a/{branch}", issuer = "push" }"#,
+            r#"share = { from = "", issuer = "push" }"#,
+            r#"share = { from = "a/*", issuer = "" }"#,
+            r#"share = { from = "a/*" }"#,
+            r#"share = { from = "a/*", issuer = "push", more = 1 }"#,
         ] {
             assert!(check(head, bad).is_err(), "{bad}");
         }
         assert!(check(head, "").is_err(), "neither a grant nor a rule");
+        // A route's share rule is refused with `protected = false`, on the route or on the subject.
+        let route = |subject: &str, route: &str| {
+            let head = format!("ref_type = \"branch\"\n{subject}\n[[subject.route]]");
+            check(&head, &format!("refs = [\"main\"]\n{route}\n{rule}"))
+        };
+        for (subject, own) in [("", ""), ("", "protected = true"), ("protected = true", "")] {
+            route(subject, own).unwrap();
+        }
+        for (subject, own) in [("", "protected = false"), ("protected = false", "")] {
+            let why = route(subject, own).unwrap_err();
+            assert!(why.contains("protected"), "{why}");
+        }
     }
 }

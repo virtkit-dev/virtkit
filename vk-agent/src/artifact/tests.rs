@@ -100,7 +100,7 @@ fn token_with(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut CiClaims)
 fn token_of(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut Claims)) -> String {
     let now = vk_peer::now_secs();
     let mut claims = Claims {
-        handoff: None,
+        share: None,
         kid: String::new(),
         aud: AUD.into(),
         sub: format!("job:{pipeline}"),
@@ -1601,7 +1601,7 @@ fn a_publication_s_changes_are_spelled_on_the_command_line() {
 /// with the pipeline that its push starts, which publishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
-    use vk_hub_proto::token::{Handoff, Trust};
+    use vk_hub_proto::token::{Shares, Trust};
     let dir = scratch("artifact-exports");
     let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
     let t = |s: &str| Target::parse(s).unwrap();
@@ -1759,13 +1759,13 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
         .unwrap();
 
     // An integration pipeline shares what it built with the pipeline its push starts.
-    let integration = |name: &str, part: Option<Handoff>| {
+    let integration = |name: &str, part: Option<Shares>| {
         let token = token_of(&signer, 500, |claims| {
             let ci = claims.ci.as_mut().unwrap();
             ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
             ci.git_ref = "integration/main/fix".into();
             ci.job_name = name.into();
-            claims.handoff = part;
+            claims.share = part;
         });
         Artifacts::with_token(&url, &token).unwrap()
     };
@@ -1777,9 +1777,8 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
     let what = [t("pipeline/out/")];
     let refused = build.share(&what, None).await.unwrap_err();
     assert!(format!("{refused:#}").contains("issuer"), "{refused:#}");
-    let issues = Handoff {
-        issue: vec!["main".into()],
-        redeem: Vec::new(),
+    let issues = Shares {
+        to: vec!["main".into()],
     };
     let issuer = integration("push-commits", Some(issues));
     let elsewhere = issuer.share(&what, Some("release")).await;
@@ -1892,16 +1891,15 @@ fn lossy(upstream: &str, lose: usize) -> (String, Arc<std::sync::atomic::AtomicU
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_creation_whose_answer_is_lost_is_not_sent_again() {
     use std::sync::atomic::Ordering;
-    use vk_hub_proto::token::Handoff;
+    use vk_hub_proto::token::Shares;
     let dir = scratch("artifact-lost-answers");
     let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
     let token = token_of(&signer, 100, |claims| {
         let ci = claims.ci.as_mut().unwrap();
         ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
         ci.git_ref = "integration/main/fix".into();
-        claims.handoff = Some(Handoff {
-            issue: vec!["main".into()],
-            redeem: Vec::new(),
+        claims.share = Some(Shares {
+            to: vec!["main".into()],
         });
     });
     let job = Artifacts::with_token(&url, &token).unwrap();

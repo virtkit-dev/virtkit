@@ -245,7 +245,7 @@ enum Commands {
     /// read and publish the files, but cannot change them. No other pipeline can receive the
     /// files. The first `vk-agent` command of the new pipeline must run within 3 days.
     ///
-    /// The hub needs a handoff rule that names this job as `issuer` and accepts its branch. The
+    /// The hub needs a share rule that names this job as `issuer` and accepts its branch. The
     /// token is a secret: capture it into a variable, and keep it out of the job's log.
     ///
     /// In the new pipeline, `vk-agent` sends VK_SHARE_TOKEN with each command on the pipeline's

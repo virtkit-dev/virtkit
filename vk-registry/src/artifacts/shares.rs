@@ -2,12 +2,12 @@
 //! the pipeline that this push starts. The new pipeline finds the files at the same paths in its
 //! space.
 //!
-//! A job named by the hub's rule ([`Handoff::issue`]) shares paths with a target branch. The
-//! registry seals the paths in an export and gives the job a token ([`super::handles`]). The
-//! push passes the token as a pipeline variable, and each job of the new pipeline presents it.
-//! The first request that presents it gives the share to the pipeline and adds the paths to the
-//! pipeline's space. The space records where they came from ([`Received`]), and no job can
-//! change them.
+//! A job that a share rule of the hub names as `issuer` shares paths with a target branch listed
+//! in its hub token ([`Shares`]). The registry seals the paths in an export and gives the job a
+//! share token ([`super::handles`]). The push passes the share token as a pipeline variable, and
+//! each job of the new pipeline presents it. The first request that presents it gives the share
+//! to the pipeline and adds the paths to the pipeline's space. The space records where they came
+//! from ([`Received`]), and no job can change them.
 //!
 //! A pipeline receives one share, and a share goes to one pipeline. The registry records the
 //! pipeline's choice first, then the share's recipient, before it adds any path. What is
@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::job::RefType;
-use vk_hub_proto::token::{CiClaims, Handoff, real_commit};
+use vk_hub_proto::token::{CiClaims, Shares, real_commit};
 
 use super::batch::{Op, Refused as BatchRefused, Writer};
 use super::dirs::{Directory, names};
@@ -224,19 +224,19 @@ fn chosen(paths: &[String]) -> Option<Vec<Vec<String>>> {
 
 impl Artifacts {
     /// Share `paths` of the space of job `ci`'s pipeline, as they are now, with `target`: a
-    /// branch listed in `handoff`, from the job's token. `target` may be `None` if `handoff`
-    /// lists one branch. The share lasts [`exports::EXPORT_TTL`].
+    /// branch listed in `share`, from the job's token. `target` may be `None` if `share` lists
+    /// one branch. The share lasts [`exports::EXPORT_TTL`].
     pub fn share(
         &self,
         ci: &CiClaims,
-        handoff: Option<&Handoff>,
+        share: Option<&Shares>,
         (paths, target): (&[String], Option<&str>),
     ) -> Result<std::result::Result<Shared, Refused>> {
         let invalid = |why: String| Ok(Err(Refused::Invalid(why)));
-        let targets = handoff.map(|h| h.issue.as_slice()).unwrap_or_default();
+        let targets = share.map(|h| h.to.as_slice()).unwrap_or_default();
         if targets.is_empty() {
             return denied(
-                "this job may not share files: the hub has no handoff rule whose `issuer` \
+                "this job may not share files: the hub has no share rule whose `issuer` \
                  matches the job's name and whose `from` matches its branch",
             );
         }
@@ -244,7 +244,7 @@ impl Artifacts {
             (Some(target), _) if targets.iter().any(|t| t == target) => target,
             (Some(target), _) => {
                 return denied(format!(
-                    "the hub's handoff rules let this job share with {targets:?}, not with \
+                    "the hub's share rules let this job share with {targets:?}, not with \
                      {target:?}"
                 ));
             }

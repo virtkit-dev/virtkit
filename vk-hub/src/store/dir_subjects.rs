@@ -81,9 +81,37 @@ pub(super) fn rows_in<T: ReadableTable<&'static str, &'static [u8]>>(
 ) -> Result<Vec<SubjectRow>> {
     let mut out = Vec::new();
     for entry in table.iter()? {
-        out.push(decode::<SubjectRow>(entry?.1.value())?);
+        let entry = entry?;
+        out.push(row_of(entry.1.value())?);
     }
     Ok(out)
+}
+
+/// Decode a stored subject. Hubs before 0.143 stored `handoff` rules, which `share` rules
+/// replace. Ignore a `handoff` rule and keep the subject's grants. Any other unknown field is an
+/// error.
+fn row_of(bytes: &[u8]) -> Result<SubjectRow> {
+    let refused = match decode::<SubjectRow>(bytes) {
+        Ok(row) => return Ok(row),
+        Err(e) => e,
+    };
+    let Ok(mut row) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Err(refused);
+    };
+    let mut dropped = false;
+    if let Some(subject) = row.get_mut("subject").and_then(|s| s.as_object_mut()) {
+        dropped |= subject.remove("handoff").is_some();
+        for route in (subject.get_mut("route").and_then(|r| r.as_array_mut()))
+            .into_iter()
+            .flatten()
+        {
+            dropped |= (route.as_object_mut()).is_some_and(|r| r.remove("handoff").is_some());
+        }
+    }
+    match dropped {
+        true => serde_json::from_value(row).context("reading a stored subject"),
+        false => Err(refused),
+    }
 }
 
 /// The stored subjects and their generation, from the read `txn`.
@@ -125,10 +153,7 @@ impl Db {
             if expect.is_some_and(|g| g != now_at) {
                 return Err(SubjectsChanged.into());
             }
-            let before = table
-                .get(name)?
-                .map(|g| decode::<SubjectRow>(g.value()))
-                .transpose()?;
+            let before = table.get(name)?.map(|g| row_of(g.value())).transpose()?;
             let generation = now_at.saturating_add(1);
             match before {
                 Some(b) if b.subject == *subject => (b, false),
@@ -323,6 +348,39 @@ mod tests {
         assert!(big.check().is_ok());
         let refused = db.put_dir_subject("big", &big, None, "uid 1", 4);
         assert!(refused.unwrap_err().to_string().contains("past the 16384"));
+    }
+
+    /// A subject stored with the `handoff` rule of an earlier release keeps its grants. Any other
+    /// field this release does not know is an error.
+    #[test]
+    fn a_stored_handoff_rule_is_left_out() {
+        let db = Db::open_memory().unwrap();
+        let kept = subject("product:a/");
+        db.put_dir_subject("a", &kept, None, "uid 1", 1).unwrap();
+        let store = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let (_, rows) = db.stored_dir_subjects().unwrap();
+            let mut row = serde_json::to_value(&rows[0]).unwrap();
+            edit(&mut row["subject"]);
+            let txn = db.db.begin_write().unwrap();
+            let bytes = serde_json::to_vec(&row).unwrap();
+            (txn.open_table(DIR_SUBJECTS).unwrap())
+                .insert("a", bytes.as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        };
+        store(&|s| {
+            s["handoff"] = serde_json::json!({"from": "x/*", "issuer": "j", "publishers": ["p"]});
+        });
+        assert_eq!(db.mint_snapshot().unwrap().subjects[0].subject, kept);
+        let (_, changed) = db.put_dir_subject("a", &kept, None, "uid 1", 2).unwrap();
+        assert!(!changed);
+        store(&|s| {
+            s["route"] = serde_json::json!([{"handoff": {"from": "x/*"}, "refs": ["main"]}]);
+        });
+        let (_, rows) = db.stored_dir_subjects().unwrap();
+        assert_eq!(rows[0].subject.route[0].refs, ["main"]);
+        store(&|s| s["later"] = serde_json::json!(1));
+        assert!(db.stored_dir_subjects().is_err());
     }
 
     #[test]

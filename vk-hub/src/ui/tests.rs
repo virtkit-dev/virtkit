@@ -12152,7 +12152,7 @@ async fn an_operator_adds_changes_and_removes_directory_subjects() {
 
 /// Both roles can read configured subjects and test jobs against both sets of subjects.
 #[tokio::test(flavor = "multi_thread")]
-async fn directory_subjects_explain_grants_overlaps_and_handoffs() {
+async fn directory_subjects_explain_grants_overlaps_and_shares() {
     use crate::dir_subjects::parse;
     let db = Db::open_memory().unwrap();
     let gl = db
@@ -12162,8 +12162,7 @@ async fn directory_subjects_explain_grants_overlaps_and_handoffs() {
     let release = parse(&format!(
         "gitlab = \"{gl}\"\nproject = 42\nref_type = \"branch\"\nprotected = true\n\
          refs = [\"main\"]\ngrant = [{{ dir = \"reports:qa/{{branch}}/\" }}]\n\
-         handoff = {{ from = \"integration/{{target}}/*\", issuer = \"<push>\", \
-         publishers = [\"build iso\"] }}\n"
+         share = {{ from = \"integration/{{target}}/*\", issuer = \"<push>\" }}\n"
     ))
     .unwrap();
     let other = parse(&format!(
@@ -12212,7 +12211,6 @@ async fn directory_subjects_explain_grants_overlaps_and_handoffs() {
             "daily</a></h3>",
             "<h2>Overlaps</h2>",
             "reports:qa/main/</code> · hub.toml #1, daily",
-            "Redeems tickets from <code>integration/main/*</code> issued by &lt;push&gt;",
         ] {
             assert!(body.contains(want), "{want}: {body}");
         }
@@ -12222,14 +12220,17 @@ async fn directory_subjects_explain_grants_overlaps_and_handoffs() {
             token.contains("reports:daily/ trusting promoted"),
             "{token}"
         );
-        assert!(token.contains("Redeems tickets"), "{token}");
+        assert!(!token.contains("Can share files with"), "{token}");
     }
     let (viewer, _) = sign_in(addr, &hub, Role::Viewer).await;
     let issue =
         format!("{test}&project_id=42&ref=integration%2Fmain%2Fx&ref_type=branch&job=%3Cpush%3E");
     let body = get(addr, &issue, Some(&viewer)).await.body;
     assert!(
-        body.contains("Issues tickets for <code>main</code>"),
+        body.contains(
+            "<p>Can share files with the pipelines of these branches</p>\
+             <ul><li><code>main</code></li></ul>"
+        ),
         "{body}"
     );
     assert!(!body.contains("<push>"), "{body}");
@@ -12288,7 +12289,7 @@ async fn directory_subjects_show_routes_and_test_pipeline_sources() {
         [[subject.route]]
         refs = ["main"]
         protected = true
-        handoff = {{ from = "integration/{{target}}/*", issuer = "<push>", publishers = ["build"] }}
+        share = {{ from = "integration/{{target}}/*", issuer = "<push>" }}
 
         [[subject.route]]
         grant = [{{ dir = "reports:other/" }}]
@@ -12310,7 +12311,7 @@ async fn directory_subjects_show_routes_and_test_pipeline_sources() {
         "<td>2</td><td>source schedule</td>",
         "<code>reports:nightly/ trusting promoted</code>",
         "<td>3</td><td>protected, refs main</td>",
-        "Handoff from <code>integration/{target}/*</code> by &lt;push&gt; to build",
+        "Files shared by job <code>&lt;push&gt;</code> of branch <code>integration/{target}/*</code>",
         "<td>4</td><td>otherwise</td>",
         "<code>reports:other/</code>",
     ] {

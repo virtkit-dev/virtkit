@@ -140,7 +140,7 @@ mod tests {
 
     fn claims() -> Claims {
         Claims {
-            handoff: None,
+            share: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: "job:j1".into(),
@@ -187,6 +187,32 @@ mod tests {
         };
         assert_eq!(
             verify(&token, &[forged], AUD, 1500),
+            Err(Refused::BadSignature)
+        );
+    }
+
+    /// A token with the `handoff` claim of an earlier hub verifies, and its signature still
+    /// covers this claim.
+    #[test]
+    fn a_token_with_a_handoff_claim_verifies() {
+        let dir = scratch("handoff-claim");
+        let a = signer(&dir, "a");
+        let keys = [a.public().clone()];
+        let with = Claims {
+            kid: a.public().kid.clone(),
+            ..claims()
+        };
+        let part = |issue: &str| {
+            let mut json = serde_json::to_value(&with).unwrap();
+            json["handoff"] = serde_json::json!({ "issue": [issue] });
+            token::to_base64url(&serde_json::to_vec(&json).unwrap())
+        };
+        let signature = a.key.sign(&token::signed_message(&part("main")));
+        let signed = token::assemble(&part("main"), signature.as_ref());
+        assert_eq!(verify(&signed, &keys, AUD, 1500), Ok(with.clone()));
+        let changed = token::assemble(&part("other"), signature.as_ref());
+        assert_eq!(
+            verify(&changed, &keys, AUD, 1500),
             Err(Refused::BadSignature)
         );
     }

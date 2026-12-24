@@ -500,8 +500,8 @@ vk-agent rm -r pipeline/qa/
   job using them with no such grant runs anywhere, and fails on an older node whose
   `vk-agent` has no `delegate`. The same holds for `seal`, `publish` and `url`: no job
   waits for a node or a registry that has them. `share` (below) needs a node and an artifact
-  registry on 0.143 or later. The hub does not check this: a job named by a handoff rule can
-  start on an earlier node, where `share` fails.
+  registry on 0.143 or later. A job that a share rule names as `issuer` waits for them. The jobs
+  that receive the files do not wait: on an earlier node, they do not find the files.
 - **Exports.** A space changes as jobs write it. `seal` snapshots a directory of it, and
   later jobs take exactly that:
 
@@ -571,7 +571,7 @@ vk-agent rm -r pipeline/qa/
 - **Sharing with the pushed pipeline.** An integration branch builds and tests a commit, then
   pushes it to a protected branch. The protected branch's pipeline can then publish the tested
   build instead of building it again. The hub needs a
-  [handoff rule](registry-hub.md#tokens) for the protected branch. The job this rule names as
+  [share rule](registry-hub.md#tokens) for the protected branch. The job this rule names as
   `issuer` shares the files and passes the token to `git push`:
 
   ```sh

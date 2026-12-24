@@ -527,7 +527,8 @@ pub enum Source {
 }
 
 /// The share that promoted an export ([`super::shares`]): the sha256 of the share token, the
-/// pipeline that shared and the pipeline that received.
+/// pipeline that shared and the pipeline that received. Do not rename the fields: existing stores
+/// contain these names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Promotion {

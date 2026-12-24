@@ -1593,7 +1593,7 @@ impl Link {
             pipeline_sources: true,
             artifacts: self.state.store.artifacts().is_some(),
             delegations: self.state.store.artifacts().is_some(),
-            handoffs: self.state.store.artifacts().is_some(),
+            shares: self.state.store.artifacts().is_some(),
             files_put: true,
             s3: self.ctx.s3,
             flat: true,

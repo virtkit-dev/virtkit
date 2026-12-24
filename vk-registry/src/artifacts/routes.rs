@@ -266,7 +266,7 @@ pub(crate) async fn route(
                  delegation",
             ));
         }
-        let claimed = token.and_then(|c| c.handoff.clone());
+        let claimed = token.and_then(|c| c.share.clone());
         return share(artifacts, ci, claimed, req).await;
     }
     if path == DELEGATIONS_PATH || path == UNDELEGATE_PATH {
@@ -1022,7 +1022,7 @@ fn share_refused(r: shares::Refused) -> Response<Body> {
 async fn share(
     artifacts: Arc<Artifacts>,
     ci: CiClaims,
-    claimed: Option<vk_hub_proto::token::Handoff>,
+    claimed: Option<vk_hub_proto::token::Shares>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
     let body = match receive(req, MAX_DELEGATION_BODY).await {

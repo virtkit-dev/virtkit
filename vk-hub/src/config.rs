@@ -76,7 +76,8 @@
 //! # in job tokens by enrollment ID (`vk-hub gitlabs list`) and project path glob or ID.
 //! # Filter by ref_type, protected, or name globs in refs and jobs. GitLab controls
 //! # who can push to a branch. Use source to filter pipelines (push, schedule, ...).
-//! # Use ordered [[subject.route]] tables in place of grant and handoff. First match wins.
+//! # Use ordered [[subject.route]] tables in place of grant and share. The first matching
+//! # route supplies the grants. The share rules of all routes apply.
 //! [[subject]]
 //! gitlab = "<enrollment ID>"
 //! project = "group/project"

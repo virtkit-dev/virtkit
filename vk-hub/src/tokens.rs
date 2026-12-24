@@ -19,8 +19,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use vk_hub_proto::dispatch::{ArtifactRegistry, JobRegistry, MediaToken};
 use vk_hub_proto::job::JobSpec;
 use vk_hub_proto::token::{
-    CiClaims, Claims, DirGrant, Grant, Handoff, MAX_DIR_GRANTS, MAX_LABEL_LEN, MAX_TTL_SECS,
-    SKEW_SECS, TokenKey,
+    CiClaims, Claims, DirGrant, Grant, MAX_DIR_GRANTS, MAX_LABEL_LEN, MAX_TTL_SECS, SKEW_SECS,
+    Shares, TokenKey,
 };
 use vk_peer::token::Signer;
 
@@ -292,8 +292,8 @@ pub async fn sweep(hub: Arc<Hub>) {
 pub struct Minted {
     /// The access to send in the job's start.
     pub access: JobRegistry,
-    /// The job's part in handoffs, as the token reaching the artifact registry says it.
-    pub handoff: Option<Handoff>,
+    /// The job's right to share, as the token reaching the artifact registry says it.
+    pub share: Option<Shares>,
     /// Its audit event, indexed under the registry.
     pub audit: (Option<String>, String),
     /// What the job's record shows of it.
@@ -337,17 +337,17 @@ enum ArtifactRoute<'a> {
 }
 
 /// What a job needs of the node it runs on and of the artifact registry, beyond a route to
-/// it, for its directory grants and its part in handoffs to be of use
+/// it, for its directory grants and its right to share to be of use
 /// ([`MintCtx::takes_dirs`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirNeeds<'a> {
     /// Some grant is held for delegations ([`vk_hub_proto::token::Via::Delegation`]).
     pub delegations: bool,
-    /// A handoff rule names the job ([`MintCtx::job_handoff`]).
-    pub handoffs: bool,
-    /// The grants and the part in handoffs, and the job they are for, by its instance's name
+    /// A share rule names the job ([`MintCtx::job_shares`]).
+    pub shares: bool,
+    /// The grants and the right to share, and the job they are for, by its instance's name
     /// and its spec: what a node that takes one token only must get in that one.
-    job: Option<(&'a str, &'a JobSpec, &'a [DirGrant], Option<&'a Handoff>)>,
+    job: Option<(&'a str, &'a JobSpec, &'a [DirGrant], Option<&'a Shares>)>,
 }
 
 impl<'a> DirNeeds<'a> {
@@ -355,29 +355,29 @@ impl<'a> DirNeeds<'a> {
     pub fn of_any(self) -> DirNeeds<'static> {
         DirNeeds {
             delegations: self.delegations,
-            handoffs: self.handoffs,
+            shares: self.shares,
             job: None,
         }
     }
 
-    /// What `dirs` and `handoff` need, granted to the job of instance `gitlab` whose spec is
+    /// What `dirs` and `share` need, granted to the job of instance `gitlab` whose spec is
     /// `spec`.
     pub fn of(
         gitlab: &'a str,
         spec: &'a JobSpec,
         dirs: &'a [DirGrant],
-        handoff: Option<&'a Handoff>,
+        share: Option<&'a Shares>,
     ) -> DirNeeds<'a> {
         DirNeeds {
             delegations: dirs.iter().any(|d| d.via.is_some()),
-            handoffs: handoff.is_some(),
-            job: Some((gitlab, spec, dirs, handoff)),
+            shares: share.is_some(),
+            job: Some((gitlab, spec, dirs, share)),
         }
     }
 
     /// Whether the job is granted anything a node must take.
     pub fn any(&self) -> bool {
-        self.handoffs || self.job.is_some_and(|(_, _, dirs, _)| !dirs.is_empty())
+        self.shares || self.job.is_some_and(|(_, _, dirs, _)| !dirs.is_empty())
     }
 }
 
@@ -508,41 +508,42 @@ impl MintCtx {
         Ok(dirs)
     }
 
-    /// Resolve handoff permissions for `spec` on the relay's `gitlab` instance.
+    /// Resolve share permissions for `spec` on the relay's `gitlab` instance.
     /// Unknown instances get none. `Err` means the job's identity or permissions
     /// cannot be represented in a token.
-    pub fn job_handoff(&self, gitlab: &str, spec: &JobSpec) -> Result<Option<Handoff>, String> {
+    pub fn job_shares(&self, gitlab: &str, spec: &JobSpec) -> Result<Option<Shares>, String> {
         let JobSpec::GitlabCi(ci) = spec;
         let Some(id) = self.instance_ids.get(gitlab) else {
             return Ok(None);
         };
-        let handoff = crate::dirs::handoff(&self.subjects, &crate::dirs::DirJob::of(id, ci))?;
-        if handoff.is_some() && !ci_claims(id, ci, false).is_some_and(|c| c.sha.is_some()) {
+        let share = crate::dirs::shares(&self.subjects, &crate::dirs::DirJob::of(id, ci))?;
+        if share.is_some() && !ci_claims(id, ci, false).is_some_and(|c| c.sha.is_some()) {
             return Err(
-                "the hub's handoff rules name it, but its pipeline, job, ref or commit does \
-                 not identify it in a token"
+                "the hub's share rules let it share files, but its token cannot identify it: \
+                 its pipeline, job, ref or commit is missing or invalid"
                     .to_string(),
             );
         }
-        Ok(handoff)
+        Ok(share)
     }
 
     /// Node `row` must reach the artifact registry ([`MintCtx::artifact_route`]).
     /// Delegated grants require registry support and guest commands to create and
     /// present delegations (`Inventory::artifact_delegations`). Older registries
     /// ignore these grants.
-    /// Handoffs require guest commands to issue and present tickets
-    /// (`Inventory::artifact_handoffs`). Older registries reject the entire token.
+    /// A right to share requires a node whose guests have `vk-agent share`
+    /// (`Inventory::artifact_shares`) and a registry that shares files. Older registries reject
+    /// the entire token.
     /// If the artifact claims and the node's other grants exceed one token, the
     /// node must accept a second token (`Inventory::artifact_registry`).
     pub fn takes_dirs(&self, row: &NodeRow, needs: DirNeeds<'_>) -> bool {
-        let handoffs = || {
+        let shares = || {
             let registry = self.artifact_registry().is_some_and(|(_, reg, _)| {
                 reg.inventory_session == reg.session
-                    && reg.inventory.as_ref().is_some_and(|i| i.handoffs)
+                    && reg.inventory.as_ref().is_some_and(|i| i.shares)
             });
             let node = row.inventory_session == row.session
-                && (row.inventory.as_ref()).is_some_and(|i| i.artifact_handoffs);
+                && (row.inventory.as_ref()).is_some_and(|i| i.artifact_shares);
             registry && node
         };
         let delegations = || {
@@ -569,17 +570,17 @@ impl MintCtx {
         };
         self.artifact_route(row).is_some_and(fit)
             && (!needs.delegations || delegations())
-            && (!needs.handoffs || handoffs())
+            && (!needs.shares || shares())
     }
 
     /// Whether one token for registry `own` holds a job's grants there with its directory
-    /// grants `dirs` and its part in handoffs `handoff`: the claims [`mint_for_job`] would
+    /// grants `dirs` and its right to share `share`: the claims [`mint_for_job`] would
     /// sign, for their size. Also where those fit no token of their own, which fails the job
     /// on any node.
     fn one_token_holds(
         &self,
         (id, reg, namespaces): &Tokened,
-        (gitlab, spec, dirs, handoff): (&str, &JobSpec, &[DirGrant], Option<&Handoff>),
+        (gitlab, spec, dirs, share): (&str, &JobSpec, &[DirGrant], Option<&Shares>),
     ) -> bool {
         let JobSpec::GitlabCi(ci) = spec;
         let Some(key) = signing_key(&self.keys, reg) else {
@@ -588,7 +589,7 @@ impl MintCtx {
         let claims = JobClaims::of(gitlab, ci);
         let now = crate::now_secs();
         let with = Claims {
-            handoff: handoff.cloned(),
+            share: share.cloned(),
             kid: key.public.kid.clone(),
             aud: id.clone(),
             // As long as a job's ID and a token's.
@@ -643,7 +644,7 @@ pub(crate) fn crosses_in_clear(url: &str) -> bool {
 /// approved; else what the job's record shows of why there is none, nothing on a hub where no
 /// registry takes tokens or is bound to an address, whose jobs are not meant to get any.
 /// The token carries `dirs`, the job's directory grants ([`MintCtx::job_dirs`]), and
-/// `handoff`, its part in handoffs ([`MintCtx::job_handoff`]), when the node takes them
+/// `share`, its right to share ([`MintCtx::job_shares`]), when the node takes them
 /// ([`MintCtx::takes_dirs`]). What cannot be minted is logged; the caller decides whether the
 /// job goes without.
 pub fn for_job(
@@ -651,7 +652,7 @@ pub fn for_job(
     ctx: &MintCtx,
     node: (&str, &NodeRow),
     job: &str,
-    (spec, dirs, handoff): (&JobSpec, &[DirGrant], Option<&Handoff>),
+    (spec, dirs, share): (&JobSpec, &[DirGrant], Option<&Shares>),
     key: Option<&str>,
 ) -> Result<Minted, Box<NotMinted>> {
     if ctx.registries.is_empty() && ctx.untokened.is_empty() {
@@ -688,7 +689,7 @@ pub fn for_job(
         return Err(none(NoAccess::NoAppliedKey, Some(registry), None));
     };
     let route = ctx.artifact_route(node.1);
-    let taken = ctx.takes_dirs(node.1, DirNeeds::of(gitlab, spec, dirs, handoff));
+    let taken = ctx.takes_dirs(node.1, DirNeeds::of(gitlab, spec, dirs, share));
     let target = MintTarget {
         registry,
         namespaces,
@@ -706,7 +707,7 @@ pub fn for_job(
         sources: row.takes_pipeline_sources(),
         dirs: if taken { dirs } else { &[] },
         space: route.is_some(),
-        handoff: handoff.filter(|_| taken),
+        share: share.filter(|_| taken),
         artifacts: match route {
             Some(ArtifactRoute::Other(registry)) => Some(registry),
             _ => None,
@@ -719,7 +720,7 @@ pub fn for_job(
         },
     };
     match mint_for_job(hub, ctx, &target, (node.0, job), spec) {
-        Ok((access, audit, (jti, artifacts_jti), handoff)) => {
+        Ok((access, audit, (jti, artifacts_jti), share)) => {
             let shown = RegistryAccess::Issued {
                 registry: access.registry_id.clone(),
                 grants: access.grants.clone(),
@@ -731,7 +732,7 @@ pub fn for_job(
             };
             Ok(Minted {
                 access,
-                handoff,
+                share,
                 audit,
                 shown,
             })
@@ -751,12 +752,12 @@ pub fn for_job(
 pub struct NotMinted {
     /// What the job's record shows of it; nothing on a hub whose jobs are not meant to get any.
     pub shown: Option<RegistryAccess>,
-    /// Why the job's directory grants and its part in handoffs cannot fit a token, even one
+    /// Why the job's directory grants and its right to share cannot fit a token, even one
     /// holding nothing else: placing it again changes nothing.
     pub too_large: Option<String>,
 }
 
-/// Directory grants, with the job's part in handoffs, that take a token holding nothing else
+/// Directory grants, with the job's right to share, that take a token holding nothing else
 /// past [`vk_hub_proto::token::MAX_TOKEN_LEN`].
 #[derive(Debug)]
 struct TooLarge(String);
@@ -794,9 +795,9 @@ struct MintTarget<'a> {
     /// the artifact registry ([`MintCtx::takes_dirs`]) and forwards artifact requests
     /// (`Inventory::artifact_space`).
     space: bool,
-    /// What the job may do with handoff tickets ([`MintCtx::job_handoff`]), when its node
-    /// takes it: it goes with the directory grants, in the token the artifact registry gets.
-    handoff: Option<&'a Handoff>,
+    /// The branches the job may share with ([`MintCtx::job_shares`]), when its node takes a right
+    /// to share. They go with the directory grants, in the token the artifact registry gets.
+    share: Option<&'a Shares>,
     /// The artifact registry, when it is not `registry`: the directory grants and the space
     /// then go in a token of its own ([`JobRegistry::artifacts`]).
     artifacts: Option<&'a Tokened>,
@@ -810,8 +811,8 @@ struct MintTarget<'a> {
 type Jtis = (String, Option<String>);
 
 /// What [`mint_for_job`] gives: the job's access, its audit line, its tokens' `jti`s, and the
-/// part in handoffs the token reaching the artifact registry carries.
-type MintedJob = (JobRegistry, (Option<String>, String), Jtis, Option<Handoff>);
+/// right to share the token reaching the artifact registry carries.
+type MintedJob = (JobRegistry, (Option<String>, String), Jtis, Option<Shares>);
 
 fn mint_for_job(
     hub: &Hub,
@@ -832,7 +833,7 @@ fn mint_for_job(
         sources,
         dirs,
         space,
-        handoff,
+        share,
         artifacts,
         split,
     } = *target;
@@ -850,7 +851,7 @@ fn mint_for_job(
         .min(hub.token_keys.max_token.as_secs())
         .max(1);
     let claims = Claims {
-        handoff: None,
+        share: None,
         kid: signer.public().kid.clone(),
         aud: registry.clone(),
         sub: format!("job:{job}"),
@@ -862,15 +863,15 @@ fn mint_for_job(
         ci: instance.and_then(|id| ci_claims(id, ci, sources)),
         dirs: Vec::new(),
     };
-    // Directory grants and a part in handoffs that fit no token, even one of their own: the
+    // Directory grants and a right to share that fit no token, even one of their own: the
     // same on every node.
     let too_large = |with: &Claims| {
-        let handoffs = match with.handoff {
-            Some(_) => " and its part in handoffs",
+        let shares = match with.share {
+            Some(_) => " and the branches it may share files with",
             None => "",
         };
         TooLarge(format!(
-            "its {} directory grants{handoffs} take a token for registry {} past {} bytes: \
+            "its {} directory grants{shares} take a token for registry {} past {} bytes: \
              shorten or split the hub's [[subject]] tables that name it",
             with.dirs.len(),
             with.aud,
@@ -879,7 +880,7 @@ fn mint_for_job(
     };
     // What the artifact registry is told of the job: where its node takes it and the token
     // names the job's commit.
-    let granted = !dirs.is_empty() || handoff.is_some();
+    let granted = !dirs.is_empty() || share.is_some();
     // Use one token when the registries coincide and all grants fit. Otherwise
     // split off the artifact claims so the job gets the same permissions on any node.
     let together = artifacts.is_none() && instance.is_some() && claims.ci.is_some();
@@ -889,7 +890,7 @@ fn mint_for_job(
                 && granted
                 && !(Claims {
                     dirs: dirs.to_vec(),
-                    handoff: handoff.cloned(),
+                    share: share.cloned(),
                     ..claims.clone()
                 })
                 .fits() =>
@@ -899,8 +900,8 @@ fn mint_for_job(
         _ => artifacts,
     };
     // The artifact registry's own token, when the node's token does not carry the directory
-    // grants: the job's identity under that registry's key, its directory grants, its part in
-    // handoffs, and no other grant.
+    // grants: the job's identity under that registry's key, its directory grants, its right
+    // to share, and no other grant.
     let separate = match artifacts {
         Some((id, row, _)) => {
             let key = signing_key(&ctx.keys, row)
@@ -920,7 +921,7 @@ fn mint_for_job(
                         } else {
                             Vec::new()
                         },
-                        handoff: handoff.filter(|_| ci.sha.is_some()).cloned(),
+                        share: share.filter(|_| ci.sha.is_some()).cloned(),
                         ci: Some(ci),
                         ..claims.clone()
                     };
@@ -940,7 +941,7 @@ fn mint_for_job(
         Some(_) if artifacts.is_none() && granted && claims.ci.is_some() => {
             let with = Claims {
                 dirs: dirs.to_vec(),
-                handoff: handoff.cloned(),
+                share: share.cloned(),
                 ..claims
             };
             let alone = Claims {
@@ -955,8 +956,9 @@ fn mint_for_job(
             // registry's namespaces changed since. Another node gets them.
             if !with.fits() {
                 bail!(
-                    "its {} directory grants and its part in handoffs fit no token with its {} \
-                     other grants, and the node takes no second token",
+                    "its {} directory grants and the branches it may share files with do not fit \
+                     in one token with its {} other grants, and the node does not take a second \
+                     token",
                     with.dirs.len(),
                     with.grants.len()
                 );
@@ -982,7 +984,7 @@ fn mint_for_job(
                 grants: vec![grant],
                 ci: None,
                 dirs: Vec::new(),
-                handoff: None,
+                share: None,
                 ..claims.clone()
             })
         })
@@ -1035,7 +1037,7 @@ fn mint_for_job(
         },
         (None, None) => claims.clone(),
     };
-    let carried = reaching.handoff.clone();
+    let carried = reaching.share.clone();
     let access = JobRegistry {
         registry_id: registry.clone(),
         expires_at: claims.exp,
@@ -1210,7 +1212,7 @@ pub fn for_node(
     };
     let now = crate::now_secs();
     let claims = Claims {
-        handoff: None,
+        share: None,
         kid: signer.public().kid.clone(),
         aud: registry.clone(),
         sub: vk_hub_proto::token::node_subject(id),
@@ -1402,7 +1404,7 @@ pub(crate) fn mint_for(
     let signer = hub.token_keys.signer(key)?;
     let now = crate::now_secs();
     let claims = Claims {
-        handoff: None,
+        share: None,
         kid: signer.public().kid.clone(),
         aud: id.to_string(),
         sub: sub.to_string(),

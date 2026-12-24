@@ -46,6 +46,15 @@ All notable changes to virtkit will be documented in this file.
   artifact registry and the nodes before using `share`. You can then delete the unused
   `handoffs/` directory below the artifact store's `root`. If you go back to an earlier
   registry release, jobs can change the files their pipeline received.
+- **A `share` rule replaces the `handoff` rule in the hub's `[[subject]]` tables.** For example,
+  `share = { from = "integration/{target}/*", issuer = "push-commits" }` lets the job
+  `push-commits` of the branch `integration/main/fix` share files with the pipeline of `main`.
+  There is no `publishers` list: every job of the receiving pipeline can read the files.
+  **Before upgrading the artifact registry or the nodes, remove every `handoff` rule** from
+  `hub.toml` and from the stored subjects. Otherwise, once the registry or the nodes are
+  upgraded, the earlier hub does not start the jobs named by these rules: they stay queued. The
+  new hub does not start if `hub.toml` has a `handoff` rule. Add the `share` rules after
+  upgrading the hub: an earlier hub does not start if `hub.toml` has a `share` rule.
 - **A publication root can be named `handoff`.** This name is no longer reserved.
 
 ### Fixed
