@@ -55,6 +55,7 @@ pub struct Fs {
     read_only: bool,
     uid_map: Vec<String>,
     gid_map: Vec<String>,
+    hidden_mode: u32,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
@@ -107,6 +108,7 @@ impl Fs {
             read_only,
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            hidden_mode: 0,
             virtual_entries,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
@@ -126,6 +128,14 @@ impl Fs {
     pub fn set_id_maps(&mut self, uid_map: Vec<String>, gid_map: Vec<String>) {
         self.uid_map = uid_map;
         self.gid_map = gid_map;
+    }
+
+    /// Hide the permission bits set in `bits`: the modes the guest reads from the host tree
+    /// do not contain them. Symlinks and virtual entries keep their modes. A single-file
+    /// share ignores this setting and the id maps. Takes effect at activation. Local patch,
+    /// see VENDOR.md.
+    pub fn set_hidden_mode(&mut self, bits: u32) {
+        self.hidden_mode = bits;
     }
 
     /// The passthrough options of a share backed by a host path (`None` for a null share),
@@ -248,6 +258,7 @@ impl VirtioDevice for Fs {
             self.read_only,
             self.uid_map.clone(),
             self.gid_map.clone(),
+            self.hidden_mode,
             virtual_entries,
             self.worker_stopfd.try_clone().unwrap(),
             self.exit_code.clone(),

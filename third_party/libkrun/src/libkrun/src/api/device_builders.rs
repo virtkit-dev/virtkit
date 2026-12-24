@@ -717,6 +717,19 @@ impl<'a> FsDevice<'a> {
         self.inner.lock().unwrap().set_id_maps(uid_map, gid_map);
     }
 
+    /// Hide the permission bits set in `bits`: the modes the guest reads from the host tree
+    /// do not contain them. The guest kernel checks access against these modes, so hiding a
+    /// bit also removes the access that the bit grants. Symlinks and [`FsOverlay`] entries
+    /// keep their modes. A single-file share ignores this setting. Zero, the default, hides
+    /// nothing.
+    ///
+    /// When the guest runs chmod, the share stores exactly the mode the guest sent. For
+    /// example, `chmod u+x` starts from the mode the guest read, so it also clears the hidden
+    /// bits on the host.
+    pub fn set_hidden_mode(&mut self, bits: u32) {
+        self.inner.lock().unwrap().set_hidden_mode(bits);
+    }
+
     /// How long the guest may cache data, entries, attributes and failed lookups.
     /// `negative_timeout` zero (the default) caches no miss; it applies on Linux hosts only
     /// and is ignored elsewhere.

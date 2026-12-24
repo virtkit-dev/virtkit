@@ -18,6 +18,10 @@
 //! guest->host; ownership in returned attributes maps host->guest. Being a
 //! boundary translation it does not rewrite ids stored *inside* file data or
 //! POSIX-ACL xattr values (same as unprivileged cosmetic mapping in general).
+//!
+//! [`IdMapFs`] also clears the hidden permission bits (`Fs::set_hidden_mode`) in the
+//! modes it returns. It does not change POSIX-ACL xattr values, so the ACL of a file can
+//! still show a permission that the mode of the file hides.
 
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
@@ -226,21 +230,38 @@ impl IdTable {
     }
 }
 
+/// `mode` without the `hidden` permission bits. A symlink keeps its mode, which Linux ignores.
+fn visible_mode(mode: u32, hidden: u32) -> u32 {
+    if mode & 0o170_000 == 0o120_000 {
+        mode
+    } else {
+        mode & !(hidden & 0o7777)
+    }
+}
+
 type Inode = u64;
 type Handle = u64;
 
 /// UID/GID-translating wrapper around a `FileSystem` (virtiofsd's soft idmap,
 /// reimplemented over the libkrun fs engine). Forwards every operation the
 /// passthrough implements, mapping credentials and ownership at the boundary.
+/// `IdMapFs` also clears the hidden permission bits in the modes it returns.
 pub struct IdMapFs<F> {
     inner: F,
     uid: IdTable,
     gid: IdTable,
+    hidden_mode: u32,
 }
 
 impl<F: FileSystem<Inode = Inode, Handle = Handle>> IdMapFs<F> {
-    pub fn new(inner: F, uid: IdTable, gid: IdTable) -> IdMapFs<F> {
-        IdMapFs { inner, uid, gid }
+    /// `hidden_mode` holds the permission bits to leave out of the modes the guest reads.
+    pub fn new(inner: F, uid: IdTable, gid: IdTable, hidden_mode: u32) -> IdMapFs<F> {
+        IdMapFs {
+            inner,
+            uid,
+            gid,
+            hidden_mode,
+        }
     }
 
     /// Map request credentials guest->host (EPERM on a forbidden id).
@@ -268,10 +289,11 @@ impl<F: FileSystem<Inode = Inode, Handle = Handle>> IdMapFs<F> {
         })
     }
 
-    /// Map ownership in an outgoing stat host->guest.
+    /// Map ownership in an outgoing stat host->guest, and clear the hidden mode bits.
     fn stat_out(&self, mut st: bindings::stat64) -> bindings::stat64 {
         st.st_uid = self.uid.host_to_guest(st.st_uid);
         st.st_gid = self.gid.host_to_guest(st.st_gid);
+        st.st_mode = visible_mode(st.st_mode as _, self.hidden_mode) as _;
         st
     }
 
@@ -785,6 +807,48 @@ mod tests {
                 .map(|s| s.parse().unwrap())
                 .collect::<Vec<IdMap>>(),
         )
+    }
+
+    #[test]
+    fn hidden_mode_bits() {
+        assert_eq!(visible_mode(0o100_664, 0o022), 0o100_644);
+        assert_eq!(visible_mode(0o042_775, 0o022), 0o042_755);
+        assert_eq!(visible_mode(0o120_777, 0o022), 0o120_777, "a symlink");
+        assert_eq!(visible_mode(0o100_664, 0), 0o100_664);
+        assert_eq!(visible_mode(0o100_664, !0), 0o100_000, "the type stays");
+    }
+
+    /// Every inode is a 0664 file.
+    struct GroupWritable;
+
+    impl FileSystem for GroupWritable {
+        type Inode = Inode;
+        type Handle = Handle;
+
+        fn getattr(
+            &self,
+            _: Context,
+            _: Inode,
+            _: Option<Handle>,
+        ) -> io::Result<(bindings::stat64, Duration)> {
+            let mut st: bindings::stat64 = unsafe { std::mem::zeroed() };
+            st.st_mode = 0o100_664;
+            Ok((st, Duration::ZERO))
+        }
+    }
+
+    #[test]
+    fn a_share_without_maps_hides_mode_bits() {
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        for (hidden, mode) in [(0o022, 0o100_644), (0, 0o100_664)] {
+            let fs = IdMapFs::new(GroupWritable, table(&[]), table(&[]), hidden);
+            let (st, _) = fs.getattr(ctx, 1, None).unwrap();
+            assert_eq!(st.st_mode, mode, "hidden: {hidden:o}");
+        }
     }
 
     #[test]
