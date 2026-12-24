@@ -224,12 +224,14 @@ enum Commands {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// Share files of this pipeline with the one a push starts, and print the token
+    /// Share files and images with the pipeline a push starts, and print the token
     ///
     /// The paths are shared as they are now, for 3 days. Pass the token to the push of this
     /// pipeline's commit (`git push -o ci.variable=VK_SHARE_TOKEN=<token>`): the jobs of the
     /// pipeline it starts on the protected branch then find the same files under `pipeline/`,
     /// where they read and publish them but do not change them. No other pipeline receives them.
+    /// `pipeline/NAME` naming an image (`vk-agent build`, `snapshot`) shares it: those jobs run it
+    /// by the same name.
     ///
     /// Only the job a share rule of the hub names shares, on a ref the rule is for. The token is a
     /// secret: capture it into a variable, and keep it out of the job's log.
@@ -238,7 +240,7 @@ enum Commands {
         /// The branch the push moves [default: the one the hub's rules name for this job]
         #[arg(long, value_name = "BRANCH")]
         to: Option<String>,
-        /// The files and directories to share, pipeline/<path>
+        /// The files, directories and images to share, pipeline/<path>
         #[arg(required = true)]
         paths: Vec<String>,
     },

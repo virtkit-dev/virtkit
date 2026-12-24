@@ -24,6 +24,12 @@ All notable changes to virtkit will be documented in this file.
 - **`vk-agent snapshot SERVICE --offline --as pipeline/NAME` captures a `FROM iso:` service of a CI job**
   for later jobs of its pipeline, which run it with `image: pipeline/NAME` in their compose
   file. The service is powered off; the job goes on.
+- **`vk-agent share` can include images.** Run
+  `vk-agent share --to main pipeline/bastion pipeline/iso/` so jobs in the pushed pipeline
+  can boot `image: pipeline/bastion` without rebuilding it.
+  The image is read-only. Use one registry for images and files and keep
+  `{gitlab}`, `{project_id}` and `{pipeline_id}` in the hub's `ci-pipeline` namespace.
+  The registry now reserves repositories under `held/`.
 
 ### Changed
 

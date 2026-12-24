@@ -413,12 +413,13 @@ pipeline_of_ref() {
   return 1
 }
 
-# The integration branch builds an ISO. Only push-commits can share it, and only with the
-# configured target. It passes the share's token as a push variable using a temporary project
-# access token, masked in the project and revoked after the scenario.
+# The integration branch builds an ISO and an image. Only push-commits can share them, and only
+# with the configured target. It passes the share's token as a push variable using a temporary
+# project access token, masked in the project and revoked after the scenario.
 # The push starts the protected branch's pipeline, which finds the ISO among its own files and
 # publishes it to a directory that accepts only promoted content. It can neither change it nor
-# publish a copy there, even sealed. An API pipeline on the same branch does not receive it.
+# publish a copy there, even sealed. It runs the image under its name, and cannot build another
+# one there. An API pipeline on the same branch receives neither.
 sc_share() {
   local token id rc=0
   token=$(api POST "/projects/$GL_PROJECT_ID/access_tokens" -d "name=vk-e2e-share-$RUN_ID" \
@@ -461,6 +462,9 @@ build:
     - seq 1 400000 > product.iso
     - sha256sum product.iso | cut -d' ' -f1 > product.iso.sha256sum
     - vk-agent cp product.iso product.iso.sha256sum pipeline/out/
+    - mkdir ctx && echo "shared-image-of-$CI_PIPELINE_ID" > ctx/marker.txt
+    - printf 'FROM %s\nCOPY marker.txt /shared-marker.txt\n' "$E2E_JOB_IMAGE" > runner.Dockerfile
+    - vk-agent build -f runner.Dockerfile --as pipeline/runner ctx
     - 'rc=0; why=$(vk-agent share pipeline/out/ 2>&1 > /dev/null) || rc=$?; echo "not-issuer-rc=$rc"'
     - 'case $why in *issuer*) echo "not-issuer-why=issuer" ;; esac'
 push-commits:
@@ -473,7 +477,7 @@ push-commits:
     - auth=$(printf 'push:%s' "$E2E_PUSH_TOKEN" | base64 -w0)
     - 'rc=0; why=$(vk-agent share --to "$E2E_TARGET-other" pipeline/out/ 2>&1 > /dev/null) || rc=$?; echo "other-target-rc=$rc"'
     - 'case $why in *"not with"*) echo "other-target-why=target" ;; esac'
-    - token=$(vk-agent share --to "$E2E_TARGET" pipeline/out/product.iso pipeline/out/product.iso.sha256sum)
+    - token=$(vk-agent share --to "$E2E_TARGET" pipeline/out/product.iso pipeline/out/product.iso.sha256sum pipeline/runner)
     - 'git -c safe.directory="$CI_PROJECT_DIR" -c http.extraHeader="Authorization: Basic $auth" push -q -o ci.variable="VK_SHARE_TOKEN=$token" "$remote" "HEAD:refs/heads/$E2E_TARGET"'
 publish:
   stage: publish
@@ -494,8 +498,19 @@ publish:
     - mine=$(vk-agent artifact seal pipeline/mine/)
     - 'rc=0; why=$(vk-agent artifact publish "product:ci-iso/$E2E_TARGET/" add "rebuilt-$name" "export:$mine/got.iso" 2>&1 > /dev/null) || rc=$?; echo "$why"; echo "own-export-rc=$rc"'
     - 'case $why in *"trusts this export"*) echo "own-export-why=trust" ;; esac'
+run-shared:
+  stage: publish
+  rules:
+    - if: $CI_COMMIT_BRANCH == $E2E_TARGET && $VK_SHARE_TOKEN
+  variables:
+    MICROVM_IMAGE: pipeline/runner
+  script:
+    - cat /shared-marker.txt
+    - mkdir ctx && printf 'FROM %s\n' "$E2E_JOB_IMAGE" > runner.Dockerfile
+    - 'rc=0; why=$(vk-agent build -f runner.Dockerfile --as pipeline/runner ctx 2>&1) || rc=$?; echo "rebuild-rc=$rc"'
+    - 'case $why in *"never changes it"*) echo "rebuild-why=received" ;; esac'
 EOF
-    printf 'variables:\n  E2E_TARGET: %s\n' "$target"
+    printf 'variables:\n  E2E_TARGET: %s\n  E2E_JOB_IMAGE: %s\n' "$target" "$JOB_IMAGE"
   } >"$dir/.gitlab-ci.yml"
   # Remove protection so the force-push can replace the previous run's branch.
   api DELETE "/projects/$GL_PROJECT_ID/protected_branches/$target" >/dev/null 2>&1 || true
@@ -530,7 +545,7 @@ EOF
   grep -qE "${LINE}other-target-rc=[1-9][0-9]*\$" "$RUN/jobs/$j.log" &&
     grep -qE "${LINE}other-target-why=target\$" "$RUN/jobs/$j.log" ||
     bad "job $j was not refused a share with a branch the rule does not name"
-  trace_lacks "$j" vks_ vkc_ vkt_ "$token" "$(printf 'push:%s' "$token" | base64 -w0)"
+  trace_lacks "$j" vks_ vksi_ vkc_ vkt_ "$token" "$(printf 'push:%s' "$token" | base64 -w0)"
   t=$(pipeline_of_ref "$sha" "$target") || {
     bad "the push to $target started no pipeline ($sha)"
     return 1
@@ -550,12 +565,18 @@ EOF
   grep -qE "${LINE}own-export-rc=[1-9][0-9]*\$" "$RUN/jobs/$j.log" &&
     grep -qE "${LINE}own-export-why=trust\$" "$RUN/jobs/$j.log" ||
     bad "job $j was not refused its own pipeline's export where only promoted content goes"
-  trace_lacks "$j" vks_ vkc_ vkt_
+  trace_lacks "$j" vks_ vksi_ vkc_ vkt_
+  j=$(job "$t" run-shared)
+  grep -qE "${LINE}shared-image-of-$p\$" "$RUN/jobs/$j.log" ||
+    bad "job $j did not run the image pipeline $p built"
+  grep -qE "${LINE}rebuild-rc=[1-9][0-9]*\$" "$RUN/jobs/$j.log" &&
+    grep -qE "${LINE}rebuild-why=received\$" "$RUN/jobs/$j.log" ||
+    bad "job $j was not refused an image of its own under a name its pipeline received"
   # The same token in a pipeline the API starts, at the same commit.
   share=$(api GET "/projects/$GL_PROJECT_ID/pipelines/$t/variables" |
     jq -r '[.[] | select(.key == "VK_SHARE_TOKEN")][0].value // empty')
   case $share in
-    vks_*) ;;
+    vksi_*) ;;
     *)
       bad "pipeline $t carries no token in VK_SHARE_TOKEN"
       return 1
@@ -571,8 +592,10 @@ EOF
   wait_pipeline "$p2" failed || return 1
   j2=$(job "$p2" publish)
   trace_has "$j2" "this share is for the pipeline a push to"
-  trace_lacks "$j2" vks_ vkc_ vkt_
-  SC_DETAIL="pipeline $p shared its build with $target: pipeline $t published it, pipeline $p2 was refused"
+  trace_lacks "$j2" vks_ vksi_ vkc_ vkt_
+  j2=$(job "$p2" run-shared)
+  trace_has "$j2" "image pipeline/runner is not in this pipeline"
+  SC_DETAIL="pipeline $p shared its build with $target: pipeline $t published it and ran its image, pipeline $p2 was refused"
 }
 
 # The bridge passes a delegation handle to the child pipeline through dotenv.

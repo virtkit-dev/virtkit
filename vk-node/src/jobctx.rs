@@ -89,6 +89,9 @@ pub struct JobCtx {
     /// ([`JOB_START`]): the token its guest's registry proxy injects under
     /// `[registry] guest_credential = "job"`.
     pub job_registry: Option<vk_hub_proto::dispatch::JobRegistry>,
+    /// `VK_SHARE_TOKEN`, when it stands for images another pipeline shared with the job's: a push
+    /// to a protected branch set it. A child pipeline inheriting it has nothing to receive.
+    pub images_share: Option<String>,
     /// The hub's egress layer for a placed job, from the same start: what the rules that select
     /// it allow, enforced below the node's cap, and what its dry-run rules would. For any other
     /// job, the hub's Fallback its node applied, as its prepare took it
@@ -166,6 +169,25 @@ pub fn images_dir(cfg: &Config) -> PathBuf {
 }
 
 impl JobCtx {
+    /// Resolve `image`, the job's own or one of its services', as
+    /// [`crate::pipeline::resolve_ref`] does.
+    pub fn resolve_image(&self, image: &str) -> Result<crate::image::ResolvedImage> {
+        if image.starts_with(crate::pipeline::PIPELINE_REF) {
+            self.receive_images()?;
+        }
+        let job = self.job_registry.as_ref();
+        crate::pipeline::resolve_ref(&self.cfg, self.cfg.state_dir(), job, image)
+    }
+
+    /// Receive shared images for the whole pipeline before image lookup.
+    /// Return their names.
+    pub fn receive_images(&self) -> Result<Vec<String>> {
+        match &self.images_share {
+            Some(token) => crate::pipeline::receive(&self.cfg, self.job_registry.as_ref(), token),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn new(cfg: Config) -> Result<JobCtx> {
         Self::from_lookup(cfg, &process_env)
     }
@@ -261,6 +283,10 @@ impl JobCtx {
             }
             None => (None, None),
         };
+        let images_share = job_var("VK_SHARE_TOKEN")
+            .filter(|t| t.starts_with(vk_hub_proto::token::IMAGES_SHARE_PREFIX))
+            .filter(|_| job_var("CI_PIPELINE_SOURCE").as_deref() == Some("push"))
+            .filter(|_| job_var("CI_COMMIT_REF_PROTECTED").as_deref() == Some("true"));
         let cfg = with_job_token(cfg, job_registry.as_ref());
         let egress_record = env(JOB_EGRESS)
             .filter(|_| hub_placed)
@@ -321,6 +347,7 @@ impl JobCtx {
             job_url,
             hub_placed,
             job_registry,
+            images_share,
             hub_egress,
             egress_record,
         })
@@ -1293,6 +1320,39 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Only the token of a share of images is the node's to present, in the pipeline a push to a
+    /// protected branch started: one inherited by another says nothing of its images.
+    #[test]
+    fn a_share_of_images_is_received_in_the_pushed_pipeline() {
+        let share = |token: &str, source: &str, protected: &str| {
+            let env = |name: &str| {
+                let value = match name {
+                    "CUSTOM_ENV_VK_SHARE_TOKEN" => token,
+                    "CUSTOM_ENV_CI_PIPELINE_SOURCE" => source,
+                    "CUSTOM_ENV_CI_COMMIT_REF_PROTECTED" => protected,
+                    _ => return None,
+                };
+                Some(value.to_string())
+            };
+            let ctx = JobCtx::with_response(Config::default(), "7".into(), None, &env);
+            ctx.unwrap().images_share
+        };
+        assert_eq!(share("vksi_x", "push", "true").as_deref(), Some("vksi_x"));
+        assert_eq!(share("vks_x", "push", "true"), None, "of files alone");
+        for (source, protected) in [
+            ("parent_pipeline", "true"),
+            ("api", "true"),
+            ("push", "false"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                share("vksi_x", source, protected),
+                None,
+                "{source} {protected}"
+            );
+        }
+    }
+
     /// The slug is a path component, so the edges matter: a leading or trailing run of
     /// non-alphanumerics must not survive as dots or dashes around the name, and a very long
     /// path is cut where GitLab cuts it.
@@ -1576,6 +1636,7 @@ mod tests {
             job_url: None,
             hub_placed: false,
             job_registry: None,
+            images_share: None,
             hub_egress: None,
             egress_record: None,
         }

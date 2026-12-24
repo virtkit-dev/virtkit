@@ -239,6 +239,13 @@ pub fn claim(ctx: &JobCtx, name: &str) -> Result<std::fs::File, Denied> {
     // Before the check: whoever holds the lock may be publishing the name.
     let job = vk_fs::open_dir_nofollow(&ctx.job_dir).map_err(Denied::Failed)?;
     let lock = lock(job.as_fd(), LOCK_WAIT)?;
+    let received = ctx.receive_images().map_err(Denied::Failed)?;
+    if received.iter().any(|n| n == name) {
+        return Err(Denied::Refused(anyhow::anyhow!(
+            "another pipeline shared {}{name} with this one, which uses it and never changes it",
+            crate::pipeline::PIPELINE_REF
+        )));
+    }
     match crate::pipeline::check_publishable(&ctx.cfg, ctx.job_registry.as_ref(), &ctx.job_id, name)
     {
         Ok(Ok(())) => Ok(lock),

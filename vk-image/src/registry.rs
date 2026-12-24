@@ -4049,6 +4049,47 @@ async fn detect_transparent_zstd(rg: &Registry, image: &OciReference) -> bool {
     .unwrap_or(false)
 }
 
+/// Receive `token` for the job authenticated by `rg`. Return the received image names
+/// or the registry's reason for refusing the share. Repeated receipt is safe.
+pub fn receive_share(rg: &Registry, token: &str) -> Result<Vec<String>> {
+    use vk_registry::artifacts::shares::{HEADER, RECEIVE_PATH};
+    #[derive(serde::Deserialize)]
+    struct Received {
+        images: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        errors: Vec<Reason>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reason {
+        message: String,
+    }
+    let mut value = reqwest::header::HeaderValue::from_str(token).context("not a share's token")?;
+    value.set_sensitive(true);
+    let base = lock_base(rg).context("a share is received from a remote [registry]")?;
+    let (http, auth) = (http_client(rg)?, cred(rg)?);
+    block_on(async {
+        let resp = with_transfer_retry("receiving the pipeline's share", || {
+            let req = (auth.apply(http.post(format!("{base}{RECEIVE_PATH}"))))
+                .header(HEADER, value.clone());
+            async move { req.send().await.and_then(turned_away) }
+        })
+        .await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp.json::<Received>().await?.images);
+        }
+        let why = (resp.json::<Refusal>().await.ok())
+            .and_then(|r| r.errors.into_iter().next())
+            .map(|r| r.message);
+        match why {
+            Some(why) => bail!("the registry refused the share ({status}): {why}"),
+            None => bail!("the registry refused the share: {status}"),
+        }
+    })
+}
+
 /// Direct registry requests use rustls and the registry's optional PEM CA. The
 /// transparent-zstd blob push needs this client to set `Content-Encoding` per request.
 pub fn http_client(rg: &Registry) -> Result<reqwest::Client> {

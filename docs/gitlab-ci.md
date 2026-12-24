@@ -568,6 +568,19 @@ vk-agent rm -r pipeline/qa/
   writable files. Omit `--to` if the rules allow only one branch. Sharing a directory
   includes its contents. The registry rejects a symlink as a share path. Name its target.
 
+  Share a built or captured image by name, alone or with files. Jobs in the new pipeline
+  can use it in `image:` or in a compose file.
+
+  ```sh
+  token=$(vk-agent share --to main pipeline/bastion pipeline/iso/)
+  ```
+
+  Both pipelines' nodes must use the same registry for images and files. Keep `{gitlab}`,
+  `{project_id}` and `{pipeline_id}` in the hub's `ci-pipeline` namespace. The receiving
+  pipeline cannot publish another image under the same name. Images last 7 days from
+  receipt. Using the share renews that lifetime at most once a day. If the share includes
+  files, the token also stops working when those files expire.
+
   Only the pipeline started by a push to the protected branch at the tested commit
   can receive the share.
   This excludes manual, API and scheduled pipelines and any child pipeline the

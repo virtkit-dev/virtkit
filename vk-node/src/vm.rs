@@ -687,8 +687,7 @@ fn resolve_media(ctx: &JobCtx) -> Result<BootPlan> {
         let fleet = load_compose_fleet(ctx, spec)?;
         return compose_unit_media(ctx, &fleet.units[fleet.primary]);
     }
-    let job = ctx.job_registry.as_ref();
-    match crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image_ref)? {
+    match ctx.resolve_image(image_ref)? {
         ResolvedImage::Disk {
             rootfs,
             config,
@@ -1355,6 +1354,7 @@ fn pinned(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", pin.display())),
     };
+    ctx.receive_images()?;
     let found = crate::pipeline::find(&ctx.cfg, ctx.job_registry.as_ref(), r, digest.as_deref())?;
     if digest.is_none() {
         vk_fs::write_atomic(&pin, found.digest.as_bytes(), 0o600)?;
@@ -1372,7 +1372,7 @@ fn resolve_service_image(
     let (cfg, state) = (&ctx.cfg, ctx.cfg.state_dir());
     match PipelineRef::parse(image)? {
         Some(r) => crate::pipeline::resolve_found(cfg, state, &r, pinned(ctx, unit, &r)?),
-        None => crate::pipeline::resolve_ref(cfg, state, ctx.job_registry.as_ref(), image),
+        None => ctx.resolve_image(image),
     }
 }
 
@@ -1648,12 +1648,11 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
             })
         }
         crate::compose::Source::Image(image) => {
-            let job = ctx.job_registry.as_ref();
             let crate::image::ResolvedImage::Disk {
                 rootfs,
                 config,
                 guard,
-            } = crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)?;
+            } = ctx.resolve_image(image)?;
             let config = Some(crate::compose::merged_config(
                 &config.unwrap_or_default(),
                 unit,
@@ -2922,12 +2921,10 @@ fn plan_services(
         }
         // A kernel image is pulled under the job's registry rules, as the service's own
         // `image:` is, and held for the job's life like it.
-        let job = ctx.job_registry.as_ref();
-        let (kernel_image, kernel_guard) = crate::units::kernel_image(&unit.kernel, |image| {
-            crate::pipeline::resolve_ref(&ctx.cfg, ctx.cfg.state_dir(), job, image)
-        })
-        .with_context(|| format!("service {}", unit.name))?
-        .unzip();
+        let (kernel_image, kernel_guard) =
+            crate::units::kernel_image(&unit.kernel, |image| ctx.resolve_image(image))
+                .with_context(|| format!("service {}", unit.name))?
+                .unzip();
         guards.extend(kernel_guard.flatten());
         let prov = match service_media(&unit.source) {
             ServiceMedia::Bundle => return Err(windows_service_refused(&unit)),
