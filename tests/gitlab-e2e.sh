@@ -131,6 +131,8 @@ done
 RUN_ID=$(date +%Y%m%d-%H%M%S)
 RUN=${RUN:-$REPO/target/e2e/$RUN_ID}
 [ ! -e "$RUN" ] || [ -z "$(ls -A "$RUN")" ] || die "--run-dir $RUN is not empty"
+# The node refuses to share CI tools if another user could replace their directory.
+umask 022
 mkdir -p "$RUN"
 RUN=$(cd "$RUN" && pwd)
 LOGS=$RUN/logs
