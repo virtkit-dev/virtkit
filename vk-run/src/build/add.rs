@@ -973,6 +973,14 @@ enum Codec {
     Zstd,
 }
 
+/// Whether `c` is an `ADD` that unpacks `path`. The caller must check that a source of `c` names
+/// or matches `path` itself: `ADD` does not unpack an archive inside a directory that it copies.
+pub fn unpacks(c: &Copy, path: &Path) -> bool {
+    c.add.as_ref().is_some_and(|a| a.unpack != Some(false))
+        && path.is_file()
+        && archive_codec(path).is_ok_and(|codec| codec.is_some())
+}
+
 /// Detect tar and its compression from the file contents. Other files follow `COPY` rules.
 fn archive_codec(path: &Path) -> Result<Option<Codec>> {
     let mut magic = [0u8; 6];
