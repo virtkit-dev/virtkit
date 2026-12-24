@@ -587,8 +587,10 @@ impl MintCtx {
         };
         let claims = JobClaims::of(gitlab, ci);
         let now = crate::now_secs();
+        let resolved = crate::store::resolve(namespaces, &claims);
         let with = Claims {
             share: share.cloned(),
+            images: resolved.pipeline_images.filter(|_| reg.takes_images()),
             kid: key.public.kid.clone(),
             aud: id.clone(),
             // As long as a job's ID and a token's.
@@ -597,7 +599,7 @@ impl MintCtx {
             pipeline: (claims.pipeline_id > 0).then(|| format!("{gitlab}/{}", claims.pipeline_id)),
             iat: now,
             exp: now,
-            grants: crate::store::resolve(namespaces, &claims).grants,
+            grants: resolved.grants,
             ci: (self.instance_ids.get(gitlab))
                 .and_then(|instance| ci_claims(instance, ci, reg.takes_pipeline_sources())),
             dirs: dirs.to_vec(),
@@ -704,6 +706,7 @@ pub fn for_job(
             .filter(|_| row.takes_job_claims())
             .map(String::as_str),
         sources: row.takes_pipeline_sources(),
+        images: row.takes_images() && matches!(route, Some(ArtifactRoute::Own)),
         dirs: if taken { dirs } else { &[] },
         space: route.is_some(),
         share: share.filter(|_| taken),
@@ -788,6 +791,9 @@ struct MintTarget<'a> {
     /// Whether the registry takes the source of the job's pipeline in those claims
     /// ([`vk_hub_proto::registry::Inventory::pipeline_sources`]).
     sources: bool,
+    /// Whether the registry is the artifact registry the node reaches, and shares the images of
+    /// the job's pipeline ([`vk_hub_proto::registry::Inventory::shares_images`]).
+    images: bool,
     /// The job's directory grants, when its node reaches the artifact registry.
     dirs: &'a [DirGrant],
     /// Whether the job gets its pipeline's space ([`JobRegistry::space`]): its node reaches
@@ -830,6 +836,7 @@ fn mint_for_job(
         media,
         instance,
         sources,
+        images,
         dirs,
         space,
         share,
@@ -849,8 +856,10 @@ fn mint_for_job(
         .saturating_add(JOB_TOKEN_MARGIN)
         .min(hub.token_keys.max_token.as_secs())
         .max(1);
+    let identity = instance.and_then(|id| ci_claims(id, ci, sources));
     let claims = Claims {
         share: None,
+        images: (resolved.pipeline_images).filter(|_| images && identity.is_some()),
         kid: signer.public().kid.clone(),
         aud: registry.clone(),
         sub: format!("job:{job}"),
@@ -859,7 +868,7 @@ fn mint_for_job(
         iat: now,
         exp: now.saturating_add(ttl),
         grants: resolved.grants,
-        ci: instance.and_then(|id| ci_claims(id, ci, sources)),
+        ci: identity,
         dirs: Vec::new(),
     };
     // Directory grants and a right to share that fit no token, even one of their own: the
@@ -983,6 +992,7 @@ fn mint_for_job(
                 ci: None,
                 dirs: Vec::new(),
                 share: None,
+                images: None,
                 ..claims.clone()
             })
         })
@@ -1211,6 +1221,7 @@ pub fn for_node(
     let now = crate::now_secs();
     let claims = Claims {
         share: None,
+        images: None,
         kid: signer.public().kid.clone(),
         aud: registry.clone(),
         sub: vk_hub_proto::token::node_subject(id),
@@ -1403,6 +1414,7 @@ pub(crate) fn mint_for(
     let now = crate::now_secs();
     let claims = Claims {
         share: None,
+        images: None,
         kid: signer.public().kid.clone(),
         aud: id.to_string(),
         sub: sub.to_string(),

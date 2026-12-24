@@ -101,6 +101,7 @@ fn token_of(signer: &Signer, pipeline: u64, change: impl FnOnce(&mut Claims)) ->
     let now = vk_peer::now_secs();
     let mut claims = Claims {
         share: None,
+        images: None,
         kid: String::new(),
         aud: AUD.into(),
         sub: format!("job:{pipeline}"),

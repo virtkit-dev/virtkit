@@ -14045,6 +14045,7 @@ mod tests {
     fn claims(grants: &[(&str, &str)]) -> vk_hub_proto::token::Claims {
         vk_hub_proto::token::Claims {
             share: None,
+            images: None,
             kid: "00112233445566778899aabbccddeeff".into(),
             aud: "00112233445566778899aabbccddeeff".into(),
             sub: "job:j".into(),

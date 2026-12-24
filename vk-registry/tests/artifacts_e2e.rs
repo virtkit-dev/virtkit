@@ -98,6 +98,7 @@ fn token_with(
     };
     signer
         .sign(Claims {
+            images: None,
             share,
             kid: String::new(),
             aud: AUD.into(),

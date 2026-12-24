@@ -177,6 +177,12 @@ impl RegistryRow {
         self.takes_job_claims() && self.inventory.as_ref().is_some_and(|i| i.pipeline_sources)
     }
 
+    /// Whether the current session advertises support for sharing a pipeline's images too.
+    pub fn takes_images(&self) -> bool {
+        self.takes_job_claims()
+            && (self.inventory.as_ref()).is_some_and(|i| i.artifacts && i.shares_images)
+    }
+
     /// Whether it could be the hub's artifact registry with none named: it takes tokens at a
     /// bound URL and has said it serves an artifact store. It counts from its last inventory,
     /// whichever session sent it, so one restarting is no less a candidate meanwhile.

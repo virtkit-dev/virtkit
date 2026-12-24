@@ -417,6 +417,13 @@ impl NamespaceRow {
         self.path.split('/').any(|c| c == "{scope}")
     }
 
+    /// Does the path identify a single pipeline by instance, project and pipeline ID?
+    fn names_pipeline(&self) -> bool {
+        ["{gitlab}", "{project_id}", "{pipeline_id}"]
+            .iter()
+            .all(|p| self.path.split('/').any(|c| c == *p))
+    }
+
     /// Whether the path starts at [`ALIAS_ROOT`], which [`NamespaceRow::check`] refuses for a
     /// namespace stored now; one stored before still may.
     fn under_alias_root(&self) -> bool {
@@ -705,6 +712,8 @@ pub struct Resolved {
     pub cache_repo: Option<String>,
     /// [`CI_PIPELINE`]'s path for the job, when it selects the job.
     pub pipeline_prefix: Option<String>,
+    /// The same, when it is the pipeline's alone and the job reads and writes it.
+    pub pipeline_images: Option<String>,
     /// The aliases of the namespaces selecting the job, with the prefix each stands for.
     pub areas: Vec<Area>,
     /// [`CI_BUILD`]'s path for the job, when it selects the job.
@@ -733,7 +742,11 @@ pub fn resolve(ns: &[NamespaceRow], c: &JobClaims) -> Resolved {
         }
         match n.name.as_str() {
             CI_CACHE => out.cache_repo = Some(prefix.clone()),
-            CI_PIPELINE => out.pipeline_prefix = Some(prefix.clone()),
+            CI_PIPELINE => {
+                out.pipeline_images =
+                    (grant.read && grant.write && n.names_pipeline()).then(|| prefix.clone());
+                out.pipeline_prefix = Some(prefix.clone());
+            }
             // Legacy namespaces keep their grants but supply a build prefix only if they pass
             // the checks, so no job's builds land where another project's may.
             CI_BUILD if n.check_ci_build().is_ok() => out.build_prefix = Some(prefix.clone()),
@@ -1403,6 +1416,7 @@ mod tests {
         let r = resolve(&defaults(0), &claims(false, 7));
         assert_eq!(r.cache_repo.as_deref(), Some("ci-cache/gl/42/unprotected"));
         assert_eq!(r.pipeline_prefix.as_deref(), Some("ci-pipeline/gl/42/7"));
+        assert_eq!(r.pipeline_images, r.pipeline_prefix);
         assert_eq!(
             r.build_prefix.as_deref(),
             Some("ci-build/gl/42/unprotected/all")
@@ -1413,6 +1427,7 @@ mod tests {
         assert_eq!(r.grants[2].rights(), "rwl");
         let no_pipeline = resolve(&defaults(0), &claims(true, 0));
         assert_eq!(no_pipeline.pipeline_prefix, None);
+        assert_eq!(no_pipeline.pipeline_images, None);
         assert_eq!(no_pipeline.grants.len(), 2);
         for d in defaults(0) {
             d.check().unwrap();

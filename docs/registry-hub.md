@@ -701,7 +701,11 @@ though within them it can claim protection.
     `ci` with a commit;
   - `share`, optional, lists the branches the job may share its pipeline's files with (`to`). It
     requires `ci` with a commit on a relay-confirmed branch and a registry advertising
-    `shares`.
+    `shares`;
+  - `images`, optional, gives the pipeline's `ci-pipeline` image prefix. The path must
+    identify the instance, project and pipeline, and the job needs read and write access.
+    The claim requires `ci` and goes only to the artifact registry the node reaches,
+    which must advertise `shares_images`.
 
   `ci` and `dirs` require a registry advertising `job_claims`.
 - **Directory grants.** The hub config's `[[subject]]` tables grant directories of

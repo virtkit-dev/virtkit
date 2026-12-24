@@ -6568,6 +6568,58 @@ async fn a_job_token_names_its_pipeline_s_source_only_for_a_registry_taking_it()
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Include the image prefix only for an artifact registry that supports image sharing.
+/// An older registry would reject the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_token_says_where_its_images_are_only_for_a_registry_sharing_them() {
+    let dir = scratch("token-images");
+    let (addr, hub) = start_jobs(&dir, Duration::from_secs(60)).await;
+    let key = jobs_key(&hub);
+    approve(&hub, "42:group/project");
+    let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
+    let mut node = ready_node(addr, &hub, 16384 * 8).await;
+    let mut inventory = hub.db.node(&node.id).unwrap().unwrap().inventory.unwrap();
+    inventory.registry = Some(super::tokens::REGISTRY_URL.into());
+    inventory.job_tokens = true;
+    inventory.dir_grants = true;
+    inventory.artifact_space = true;
+    hub.db
+        .record_inventory(&node.id, inventory, true, now_secs())
+        .unwrap();
+    for (n, artifacts, shares_images) in [(1, true, false), (2, false, true), (3, true, true)] {
+        let inventory = vk_hub_proto::registry::Inventory {
+            hostname: "reg-1".into(),
+            tokens: true,
+            job_claims: true,
+            artifacts,
+            shares_images,
+            ..vk_hub_proto::registry::Inventory::default()
+        };
+        let write = crate::store::RegistryWrite::Inventory(inventory);
+        hub.db
+            .record_registry(&registry, write, now_secs())
+            .unwrap();
+        let body = bound_body(n, 42, "group/project", 600);
+        let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+        assert_eq!(resp.status, 201, "{resp:?}");
+        let HubJobMsg::Start(start) = node.job().await else {
+            panic!("expected a start");
+        };
+        let access = start.registry.expect("a registry token");
+        let keys = (hub.db.registry(&registry).unwrap().unwrap().desired)
+            .unwrap()
+            .token_keys
+            .unwrap();
+        let claims = vk_peer::token::verify(&access.token, &keys, &registry, now_secs()).unwrap();
+        let said = access
+            .pipeline_prefix
+            .filter(|_| artifacts && shares_images);
+        assert_eq!(claims.images, said, "{artifacts} {shares_images}");
+        assert_eq!(claims.images.is_some(), n == 3);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A job granted directories starts only where its token can carry them all: on a node
 /// lending its guest the job's token, both it and its registry taking directory grants in
 /// their current sessions, the registry serving an artifact store and with a signing key

@@ -141,6 +141,7 @@ mod tests {
     fn claims() -> Claims {
         Claims {
             share: None,
+            images: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: "job:j1".into(),

@@ -99,6 +99,7 @@ impl Probe {
 fn too_large(job: &DirJob, dirs: &[DirGrant], share: Option<&Shares>) -> bool {
     let id = "0".repeat(32);
     let claims = vk_hub_proto::token::Claims {
+        images: None,
         kid: id.clone(),
         aud: id.clone(),
         sub: format!("job:{id}"),
