@@ -70,6 +70,10 @@ All notable changes to virtkit will be documented in this file.
   `tags`, `manifests` and `blobs` before contacting the registry.
 - **`ADD <url>` sends `User-Agent: virtkit/<version>`.** Without this header,
   sites such as fedorapeople.org returned HTML instead of the file.
+- **A build context can be a symlink to a directory.** `COPY`, `ADD` and bind mounts failed when
+  the context given with `--context` was such a symlink. With `--build-context` or
+  `additional_contexts`, `COPY --from=NAME . /` used the cached layer even after a file had
+  changed.
 - **`ADD <url>` hides credentials.** Build progress and errors omit the URL's
   user, password and query string.
 - **`vk-agent ls` and `cp` say why the registry refuses a path**, instead of only

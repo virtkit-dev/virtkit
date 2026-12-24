@@ -531,6 +531,10 @@ fn load_inputs(dockerfiles: &[PathBuf], contexts: &[PathBuf]) -> Result<Vec<Plan
             // fails inside the guest with `Connection refused` (os error 111).
             let context = std::path::absolute(&context)
                 .with_context(|| format!("resolving build context {}", context.display()))?;
+            // libkrun does not follow a symlink at the root of a share: use the directory that it
+            // leads to. Keep the path of a context that does not exist, because a Dockerfile that
+            // reads no context file builds without it.
+            let context = context.canonicalize().unwrap_or(context);
             Ok(PlanInput {
                 dockerfile: parser::parse(&src)
                     .with_context(|| format!("parsing {}", dockerfile.display()))?,
@@ -3901,7 +3905,8 @@ pub fn parse_build_contexts(values: &[String]) -> Result<Vec<(String, PathBuf)>>
 /// Declared named contexts — `--build-context <name>=<dir>`, or a CI job's `buildcontext=` —
 /// as the plan's name → directory map, each resolved to an absolute path like the positional
 /// contexts are: the directory is read host-side (packed into an ext4, and hashed into the cache
-/// key), so a cwd-relative value must not be left for something later to re-resolve.
+/// key), so a cwd-relative value must not be left for something later to re-resolve. Symlinks are
+/// resolved too: otherwise, the key can cover only the symlink, not the files of the directory.
 fn named_context_map(
     build_contexts: &[(String, PathBuf)],
 ) -> Result<std::collections::BTreeMap<String, PathBuf>> {
@@ -3920,6 +3925,9 @@ fn named_context_map(
         if !abs.is_dir() {
             bail!("build context {name}: {} is not a directory", abs.display());
         }
+        let abs = abs
+            .canonicalize()
+            .with_context(|| format!("resolving build context {name} ({})", dir.display()))?;
         if out.insert(name.clone(), abs).is_some() {
             bail!("build context {name} declared more than once");
         }
@@ -7183,6 +7191,21 @@ mod tests {
         let err = load_inputs(&files[..1], &[tmp.clone(), tmp.clone()]).unwrap_err();
         assert!(format!("{err:#}").contains("zip positionally"), "{err:#}");
         assert!(load_inputs(&[], &[]).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A context given as a symlink is replaced by the directory it leads to.
+    #[test]
+    fn a_symlinked_context_is_resolved() {
+        let tmp = tmpdir("ctx-link").canonicalize().unwrap();
+        std::fs::create_dir_all(tmp.join("dir")).unwrap();
+        std::fs::write(tmp.join("Dockerfile"), "FROM scratch\n").unwrap();
+        let link = tmp.join("link");
+        std::os::unix::fs::symlink("dir", &link).unwrap();
+        let inputs = load_inputs(&[tmp.join("Dockerfile")], std::slice::from_ref(&link)).unwrap();
+        assert_eq!(inputs[0].context, tmp.join("dir"));
+        let named = named_context_map(&[("x".into(), link)]).unwrap();
+        assert_eq!(named["x"], tmp.join("dir"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
