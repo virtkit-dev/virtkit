@@ -39,7 +39,8 @@ enum FsServer {
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
     // As above, but with a virtiofsd-style soft UID/GID id-map applied at the
-    // FileSystem boundary (used when the share carries a non-empty uid/gid map).
+    // FileSystem boundary (used when the share carries a non-empty uid/gid map or
+    // hidden mode bits).
     ReadWriteMapped(Server<AugmentFs<IdMapFs<PassthroughFs>>>),
     ReadOnlyMapped(Server<AugmentFs<IdMapFs<PassthroughFsRo>>>),
     Null(Server<AugmentFs<NullFs>>),
@@ -343,6 +344,12 @@ fn offer_idmap(allow_idmap: bool, mapped: bool) -> bool {
     allow_idmap && !mapped
 }
 
+/// Whether a share needs the `IdMapFs` wrapper, which applies the id maps and clears the hidden
+/// mode bits.
+fn needs_wrap(mapped: bool, hidden_mode: u32) -> bool {
+    mapped || hidden_mode != 0
+}
+
 impl FsWorker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -356,14 +363,15 @@ impl FsWorker {
         read_only: bool,
         uid_map: Vec<String>,
         gid_map: Vec<String>,
+        hidden_mode: u32,
         virtual_entries: Vec<VirtualDirEntry<'static>>,
         stop_fd: EventFd,
         exit_code: Arc<AtomicI32>,
         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
     ) -> Result<Self, io::Error> {
-        // Parse the virtiofsd-style spec strings into id tables; empty maps yield
-        // empty (identity) tables and the passthrough is served without an id-map
-        // wrap, so behaviour is byte-identical to an unmapped share.
+        // Parse the virtiofsd-style spec strings into id tables. Empty maps yield empty
+        // (identity) tables. A share with empty maps and no hidden mode bits gets no
+        // `IdMapFs` wrapper.
         let parse = |maps: Vec<String>| -> Result<IdTable, io::Error> {
             let parsed = maps
                 .iter()
@@ -376,6 +384,7 @@ impl FsWorker {
         let gid_table = parse(gid_map)?;
         let mapped = !uid_table.is_empty() || !gid_table.is_empty();
         let allow_idmap = offer_idmap(allow_idmap, mapped);
+        let wrapped = needs_wrap(mapped, hidden_mode);
 
         let label = passthrough_cfg
             .as_ref()
@@ -384,8 +393,9 @@ impl FsWorker {
         let server = match passthrough_cfg {
             // A share rooted at a regular file → serve just that file (single-file bind),
             // never opening or exposing its parent directory. The single-file server does
-            // not apply id maps; a caller wanting one must use a directory share. Linux only:
-            // elsewhere a file root keeps failing in `PassthroughFs::new`.
+            // not apply id maps or hide mode bits: a caller that needs id maps or hidden
+            // mode bits must share a directory. Linux only: elsewhere a file root keeps
+            // failing in `PassthroughFs::new`.
             #[cfg(target_os = "linux")]
             Some(cfg)
                 if std::fs::metadata(&cfg.root_dir)
@@ -395,18 +405,18 @@ impl FsWorker {
                 let fs = super::single_file::SingleFileFs::new(cfg.root_dir.into(), read_only)?;
                 FsServer::SingleFile(Server::new(fs))
             }
-            Some(cfg) if read_only && mapped => {
+            Some(cfg) if read_only && wrapped => {
                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
-                let inner = IdMapFs::new(inner, uid_table, gid_table);
+                let inner = IdMapFs::new(inner, uid_table, gid_table, hidden_mode);
                 FsServer::ReadOnlyMapped(Server::new(AugmentFs::new(
                     inner,
                     &inode_alloc,
                     virtual_entries,
                 )))
             }
-            Some(cfg) if mapped => {
+            Some(cfg) if wrapped => {
                 let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
-                let inner = IdMapFs::new(inner, uid_table, gid_table);
+                let inner = IdMapFs::new(inner, uid_table, gid_table, hidden_mode);
                 FsServer::ReadWriteMapped(Server::new(AugmentFs::new(
                     inner,
                     &inode_alloc,
@@ -874,7 +884,8 @@ mod tests {
     use std::num::Wrapping;
 
     use super::{
-        AvailPosition, PollWindow, RingPositions, Stall, StallWatch, UsedPosition, offer_idmap,
+        AvailPosition, PollWindow, RingPositions, Stall, StallWatch, UsedPosition, needs_wrap,
+        offer_idmap,
     };
     use std::time::Duration;
 
@@ -936,6 +947,13 @@ mod tests {
         assert!(!offer_idmap(true, true));
         assert!(!offer_idmap(false, false));
         assert!(!offer_idmap(false, true));
+    }
+
+    #[test]
+    fn a_share_is_wrapped_for_a_map_or_hidden_bits() {
+        assert!(!needs_wrap(false, 0));
+        assert!(needs_wrap(true, 0));
+        assert!(needs_wrap(false, 0o022));
     }
 
     fn ring(avail_idx: u16, next_avail: u16, used: Option<(u16, u16)>) -> RingPositions {

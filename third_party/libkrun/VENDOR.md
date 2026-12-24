@@ -164,14 +164,22 @@ no `AugmentFs` wrapper or virtual entries. Elsewhere a file root still fails in
 virtio-fs shares. `idmap` parses virtiofsd-compatible `--uid-map`/`--gid-map` rules (`map:`,
 `squash-guest:`, `forbid-guest:`, …) and `IdMapFs` applies them at the `FileSystem` boundary,
 wrapped inside `AugmentFs` when a map is set (`Fs::set_id_maps`). virtkit squashes a CI job's
-checkout share onto the host runner user with it, so a non-root job can write it. Unmapped
-shares have no wrapper and are served exactly as upstream. A mapped share does not offer
-`FUSE_ALLOW_IDMAP` (2.0 offers it under `LinuxComplete`, 1.19 always): with it the guest
-kernel sends `FUSE_INVALID_UIDGID` for every request but the creating ones, which the soft
-map would translate, or let past `forbid-guest`, in place of the caller's ids. The 1.19
-tree's public `IdMap`/`IdMapFs`/`IdTable` re-exports are not carried. Covered by
-`idmap::tests` and `a_mapped_share_never_offers_allow_idmap`. A single-file share ignores
-the maps.
+checkout share onto the host runner user with it, so a non-root job can write it. A share with
+no map and no hidden mode bits (`Fs::set_hidden_mode`, below) has no `IdMapFs` wrapper and is
+served exactly as upstream. A mapped share does not offer `FUSE_ALLOW_IDMAP` (2.0 offers it
+under `LinuxComplete`, 1.19 always): with it the guest kernel sends `FUSE_INVALID_UIDGID` for
+every request but the creating ones, which the soft map would translate, or let past
+`forbid-guest`, in place of the caller's ids. The 1.19 tree's public
+`IdMap`/`IdMapFs`/`IdTable` re-exports are not carried. Covered by `idmap::tests` and
+`a_mapped_share_never_offers_allow_idmap`. A single-file share ignores the maps.
+
+`Fs::set_hidden_mode` leaves permission bits out of the modes the guest reads from the host
+tree. `IdMapFs` clears these bits, so it also wraps a share that has hidden bits but no map. A
+share with hidden bits and no map can still offer `FUSE_ALLOW_IDMAP`, because `IdMapFs`
+translates no ids there. Symlinks and virtual entries keep their modes. A single-file share
+ignores `set_hidden_mode`. The 1.19 tree has no such setting. Covered by
+`idmap::tests::{hidden_mode_bits,a_share_without_maps_hides_mode_bits}` and
+`a_share_is_wrapped_for_a_map_or_hidden_bits`.
 
 ### Share-option setters
 
@@ -188,6 +196,7 @@ Two differ from 1.19: the passthrough setters refuse a null share with `InvalidP
 1.19 dropped the options, and `set_dax_inode_min(Some(0))` marks every regular file, where
 1.19 took a floor of 0 as off. Rust-only (no `ffier` export). Additive: a device built
 without them behaves as upstream's. Covered by `fs_option_tests`.
+`set_hidden_mode` is described under "Id-mapped shares".
 
 ### virtio-blk (forward-ported from the 1.19 tree)
 
