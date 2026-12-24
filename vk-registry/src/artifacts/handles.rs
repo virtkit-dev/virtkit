@@ -4,7 +4,7 @@
 //! pipeline that minted it. The pipelines of a kind each have a file,
 //! `<kind>/<gitlab>/<project>/<pipeline>.json`: a list of rows, each kept by the sha256 of its
 //! handle, never the handle, with its expiry. A file changes under a lock and is replaced
-//! whole, durably, as a pipeline's delegations are; gc drops the expired rows. The locks are
+//! whole, durably; gc drops the expired rows. The locks are
 //! a fixed set the files share, so the store gains no lock file with each pipeline.
 //!
 //! A later release may add fields that restrict access. [`Artifacts::handle_row`] rejects

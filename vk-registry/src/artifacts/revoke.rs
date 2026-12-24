@@ -433,7 +433,7 @@ mod tests {
         let w = Writer::Job {
             ci,
             grants: &grants,
-            delegation: None,
+            lent: None,
             receiving: None,
         };
         a.apply(dir, "", ops, &w, None).unwrap()

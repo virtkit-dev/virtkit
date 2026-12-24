@@ -89,7 +89,8 @@ pub(super) fn rows_in<T: ReadableTable<&'static str, &'static [u8]>>(
 
 /// Older `handoff` rules specified recipients, which `share` rules omit.
 /// Ignore those rules. Jobs cannot share under them until the
-/// subject is set again.
+/// subject is set again. Drop each delegation-only grant in full. Removing just `via`
+/// would give the job direct access.
 fn row_of(bytes: &[u8]) -> Result<SubjectRow> {
     let refused = match decode::<SubjectRow>(bytes) {
         Ok(row) => return Ok(row),
@@ -100,18 +101,30 @@ fn row_of(bytes: &[u8]) -> Result<SubjectRow> {
     };
     let mut dropped = false;
     if let Some(subject) = row.get_mut("subject").and_then(|s| s.as_object_mut()) {
-        dropped |= subject.remove("handoff").is_some();
+        dropped |= drop_retired(subject);
         for route in (subject.get_mut("route").and_then(|r| r.as_array_mut()))
             .into_iter()
             .flatten()
         {
-            dropped |= (route.as_object_mut()).is_some_and(|r| r.remove("handoff").is_some());
+            dropped |= route.as_object_mut().is_some_and(drop_retired);
         }
     }
     match dropped {
         true => serde_json::from_value(row).context("reading a stored subject"),
         false => Err(refused),
     }
+}
+
+/// Remove retired rules from subject or route `part` for [`row_of`].
+/// Return whether any were present.
+fn drop_retired(part: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    let mut dropped = part.remove("handoff").is_some();
+    if let Some(grant) = part.get_mut("grant").and_then(|g| g.as_array_mut()) {
+        let held = grant.len();
+        grant.retain(|rule| rule.get("via").is_none());
+        dropped |= grant.len() < held;
+    }
+    dropped
 }
 
 /// The stored subjects and their generation, from the read `txn`.
@@ -341,13 +354,73 @@ mod tests {
         big.grant = (0..vk_hub_proto::token::MAX_DIR_GRANTS)
             .map(|n| crate::dirs::DirRule {
                 dir: format!("bastion:{}{n}/", "d".repeat(200)),
-                via: None,
                 trust: Vec::new(),
             })
             .collect();
         assert!(big.check().is_ok());
         let refused = db.put_dir_subject("big", &big, None, "uid 1", 4);
         assert!(refused.unwrap_err().to_string().contains("past the 16384"));
+    }
+
+    /// Rewrite the stored subject `name` with `edit`, as another release would have stored it.
+    fn rewrite(db: &Db, name: &str, edit: &dyn Fn(&mut serde_json::Value)) {
+        let (_, rows) = db.stored_dir_subjects().unwrap();
+        let row = rows.iter().find(|r| r.name == name).unwrap();
+        let mut row = serde_json::to_value(row).unwrap();
+        edit(&mut row["subject"]);
+        let txn = db.db.begin_write().unwrap();
+        let bytes = serde_json::to_vec(&row).unwrap();
+        (txn.open_table(DIR_SUBJECTS).unwrap())
+            .insert(name, bytes.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Ignore grants with `via` on both subjects and routes. Keep all other grants.
+    /// A route still matches even if it loses every grant.
+    #[test]
+    fn a_stored_grant_held_for_delegations_gives_nothing() {
+        let db = Db::open_memory().unwrap();
+        db.put_dir_subject("a", &subject("bastion:a/"), None, "uid 1", 1)
+            .unwrap();
+        db.put_dir_subject("b", &subject("bastion:b/"), None, "uid 1", 2)
+            .unwrap();
+        let job = crate::dirs::DirJob {
+            gitlab: GL.into(),
+            project_id: 4242,
+            ref_type: Some(vk_hub_proto::job::RefType::Branch),
+            git_ref: "main".into(),
+            ..Default::default()
+        };
+        let granted = || -> Vec<String> {
+            let rows = db.mint_snapshot().unwrap().subjects;
+            let subjects: Vec<DirSubject> = rows.into_iter().map(|r| r.subject).collect();
+            (crate::dirs::resolve(&subjects, &job).into_iter())
+                .map(|g| g.dir)
+                .collect()
+        };
+        assert_eq!(granted(), ["bastion:a/", "bastion:b/"]);
+        let held = serde_json::json!({"dir": "bastion:held/", "via": "delegation"});
+        rewrite(&db, "a", &|s| {
+            s["grant"].as_array_mut().unwrap().insert(0, held.clone());
+        });
+        assert_eq!(granted(), ["bastion:a/", "bastion:b/"]);
+        rewrite(&db, "a", &|s| s["grant"] = serde_json::json!([held]));
+        assert_eq!(granted(), ["bastion:b/"]);
+        rewrite(&db, "a", &|s| {
+            let s = s.as_object_mut().unwrap();
+            s.remove("grant");
+            let others = serde_json::json!({"dir": "bastion:others/"});
+            let routes = serde_json::json!([
+                {"refs": ["main"], "grant": [held]},
+                {"grant": [held, others]},
+            ]);
+            s.insert("route".into(), routes);
+        });
+        assert_eq!(granted(), ["bastion:b/"], "the first route stands");
+        let (_, rows) = db.stored_dir_subjects().unwrap();
+        let routes = &rows[0].subject.route;
+        assert_eq!((routes[0].grant.len(), routes[1].grant.len()), (0, 1));
     }
 
     /// A subject stored with the `handoff` rule of an earlier release keeps its grants, and any
@@ -357,17 +430,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let kept = subject("bastion:a/");
         db.put_dir_subject("a", &kept, None, "uid 1", 1).unwrap();
-        let store = |edit: &dyn Fn(&mut serde_json::Value)| {
-            let (_, rows) = db.stored_dir_subjects().unwrap();
-            let mut row = serde_json::to_value(&rows[0]).unwrap();
-            edit(&mut row["subject"]);
-            let txn = db.db.begin_write().unwrap();
-            let bytes = serde_json::to_vec(&row).unwrap();
-            (txn.open_table(DIR_SUBJECTS).unwrap())
-                .insert("a", bytes.as_slice())
-                .unwrap();
-            txn.commit().unwrap();
-        };
+        let store = |edit: &dyn Fn(&mut serde_json::Value)| rewrite(&db, "a", edit);
         store(&|s| {
             s["handoff"] = serde_json::json!({"from": "x/*", "issuer": "j", "publishers": ["p"]});
         });

@@ -155,7 +155,7 @@ pub struct Explained {
     #[serde(default)]
     pub share: Option<Shares>,
     /// Directories several subjects grant, with those subjects in the order tried. The
-    /// registry decides among a job's grants by the entry each owns, its trust and delegation.
+    /// registry decides among a job's grants by the entry each owns and its trust.
     #[serde(default)]
     pub overlaps: Vec<(String, Vec<String>)>,
     /// The report omitted matching subjects or cut a subject's grant list.
@@ -178,8 +178,14 @@ pub fn parse(text: &str) -> Result<DirSubject> {
             Ok([one]) => one,
             Err(all) => bail!("expected one [[subject]] table, found {}", all.len()),
         },
-        Err(_) => toml::from_str::<DirSubject>(text)
-            .map_err(|e| anyhow::anyhow!("not a [[subject]] table: {e}"))?,
+        Err(table) => toml::from_str::<DirSubject>(text).map_err(|keys| {
+            let tables = toml::from_str::<toml::Table>(text);
+            let e = match tables.is_ok_and(|t| t.contains_key("subject")) {
+                true => table,
+                false => keys,
+            };
+            anyhow::anyhow!("not a [[subject]] table: {e}")
+        })?,
     };
     if let Err(why) = crate::store::check_stored_subject(&subject) {
         bail!("{why}");
@@ -381,15 +387,21 @@ mod tests {
         let two = format!("[[subject]]\n{keys}[[subject]]\n{keys}");
         assert!(parse(&two).unwrap_err().to_string().contains("found 2"));
         assert!(parse(&format!("{keys}nope = 1\n")).is_err());
-        // Round-trip a project ID, multiple grants, delegation and multiple trust levels.
+        // Round-trip a project ID, multiple grants and multiple trust levels.
         let ids = format!(
             "gitlab = \"{GL}\"\nproject = 4242\nref_type = \"tag\"\n\
-             grant = [{{ dir = \"bastion:a/\", via = \"delegation\" }}, \
+             grant = [{{ dir = \"bastion:a/\" }}, \
              {{ dir = \"bastion:b/\", trust = [\"protected\", \"promoted\"] }}]\n"
         );
         let subject = parse(&ids).unwrap();
         assert_eq!(subject.project, crate::dirs::ProjectSel::Id(4242));
         assert_eq!(parse(&to_toml(&subject).unwrap()).unwrap(), subject);
+        // A grant held for delegations is refused, as keys or as a table.
+        let held = ids.replace("bastion:a/\"", "bastion:a/\", via = \"delegation\"");
+        for text in [held.clone(), format!("[[subject]]\n{held}")] {
+            let refused = format!("{:#}", parse(&text).unwrap_err());
+            assert!(refused.contains("share --to child --write"), "{refused}");
+        }
         // As in `hub.toml`, a subject-level share rule requires protected target branches.
         let unprotected = keys.replace("protected = true", "protected = false");
         assert!(parse(&unprotected).is_err());

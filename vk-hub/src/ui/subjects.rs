@@ -240,7 +240,7 @@ fn routes(h: &mut Html, subject: &DirSubject) {
                 .map(|rule| DirGrant {
                     dir: rule.dir.clone(),
                     owned: None,
-                    via: rule.via,
+                    via: None,
                     trust: rule.trust.clone(),
                 })
                 .collect();
@@ -656,8 +656,8 @@ fn explanation(h: &mut Html, out: &Explained) {
     h.raw("</section>");
     if !out.overlaps.is_empty() {
         h.raw("<section><h2>Overlaps</h2><p class=\"sub\">Directories several subjects ")
-            .raw("grant. The registry chooses among a job's grants by the entry each owns, its ")
-            .raw("trust and delegation.</p><ul>");
+            .raw("grant. The registry chooses among a job's grants by the entry each owns ")
+            .raw("and its trust.</p><ul>");
         for (dir, sources) in &out.overlaps {
             h.raw("<li><code>")
                 .text(dir)

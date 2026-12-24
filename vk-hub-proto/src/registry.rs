@@ -192,12 +192,6 @@ pub struct Inventory {
     /// omit this flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub artifacts: bool,
-    /// Whether its artifact store takes delegations, and through one the writes of directory
-    /// grants held for them ([`Via::Delegation`]): an older one ignores such grants.
-    ///
-    /// [`Via::Delegation`]: crate::token::Via::Delegation
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub delegations: bool,
     /// Whether its artifact store shares a pipeline's files with another, and takes a token
     /// saying which branches its job may share with ([`Claims::share`]): an older one refuses such a token.
     ///
@@ -1068,6 +1062,17 @@ mod tests {
         assert_eq!(parse_size("1.5G"), None);
     }
 
+    /// A registry of an earlier release announces a flag this one does not know.
+    #[test]
+    fn an_earlier_registry_s_inventory_is_read() {
+        let mut json = serde_json::to_value(Inventory::default()).unwrap();
+        json["delegations"] = true.into();
+        assert_eq!(
+            serde_json::from_value::<Inventory>(json).unwrap(),
+            Inventory::default()
+        );
+    }
+
     /// Pin every message's JSON for compatibility across peer versions.
     #[test]
     fn messages_keep_their_json() {
@@ -1092,7 +1097,6 @@ mod tests {
                 pipeline_sources: false,
                 shares_images: false,
                 artifacts: false,
-                delegations: false,
                 shares: false,
                 files_put: false,
                 s3: false,

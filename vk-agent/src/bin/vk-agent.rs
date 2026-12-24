@@ -36,42 +36,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum ArtifactCmd {
-    /// Hand child pipelines a part of what this pipeline writes or sealed
-    ///
-    /// It prints a handle: pass it to a child pipeline as VK_ARTIFACT_DELEGATION. Its jobs name the
-    /// delegated path of this pipeline's files `delegated:<path>` in cp, ls and rm, and
-    /// what they write there is this pipeline's: in its space and quota, with its order. They
-    /// read the exports named with --read as `export:<id>/<path>`. Only jobs of another
-    /// pipeline of this pipeline's project, ref and commit can use it. It ends when the space
-    /// would, as that stands when it is created, or with --read alone when the last of the
-    /// exports does, unless --ttl, --revoke or --revoke-all ends it sooner.
-    #[command(arg_required_else_help = true)]
-    Delegate {
-        /// A path to write, pipeline/<path>: a directory and all below it with a trailing `/`
-        #[arg(long, value_name = "PATH")]
-        write: Option<String>,
-        /// A publication directory within this job's grants, <root>:<top>/<path> (repeatable)
-        #[arg(long, value_name = "DIR")]
-        publish: Vec<String>,
-        /// An export of this pipeline to read, export:<id> (repeatable)
-        #[arg(long, value_name = "EXPORT")]
-        read: Vec<String>,
-        /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: as the space, or its exports]
-        #[arg(long, value_name = "DURATION")]
-        ttl: Option<String>,
-        /// Revoke a delegation this pipeline created instead
-        #[arg(long, value_name = "HANDLE", conflicts_with_all = ["write", "publish", "read", "ttl"])]
-        revoke: Option<String>,
-        /// Revoke every delegation this pipeline created instead
-        #[arg(long, conflicts_with_all = ["write", "publish", "read", "ttl", "revoke"])]
-        revoke_all: bool,
-    },
     /// Seal a directory of the pipeline's space as an export, and print its ID
     ///
     /// The export holds the directory as it is now, whatever the space becomes: later jobs
-    /// read and publish it as `export:<id>/<path>`, and child pipelines through a delegation
-    /// that reads it. It lasts 3 days, counted in the pipeline's quota; a protected pipeline
-    /// may ask for up to 30 days.
+    /// of this pipeline read and publish it as `export:<id>/<path>`. It lasts 3 days, counted in
+    /// the pipeline's quota; a protected pipeline may ask for up to 30 days.
     Seal {
         /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: 3d]
         #[arg(long, value_name = "DURATION")]
@@ -85,9 +54,8 @@ enum ArtifactCmd {
     /// CHANGES are `add NAME SOURCE`, `replace NAME SOURCE`, `link NAME TARGET` and
     /// `remove NAME`, in any number: all land, or none, but where a newer pipeline already
     /// set an ordered path, which skips changes and says so. NAME is relative to DIR. SOURCE is
-    /// a file or directory of the pipeline (`pipeline/<path>`), of an export (`export:<id>/<path>`) or of
-    /// a delegated path (`delegated:<path>`). A job handed a delegation presents it: it then
-    /// publishes what the delegation covers as its parent pipeline.
+    /// a file or directory of the pipeline (`pipeline/<path>`) or of one of its exports
+    /// (`export:<id>/<path>`).
     #[command(arg_required_else_help = true)]
     Publish {
         /// The publication directory, <root>:<top>/<path>
@@ -100,11 +68,10 @@ enum ArtifactCmd {
     ///
     /// SOURCE is an export (`export:<id>/<path>`) or a publication directory this job
     /// reads. The URL serves that directory's files as they are now, to whoever holds it, for
-    /// an hour or --ttl, 24 hours at most and never longer than an export lasts, nor than a
-    /// delegation it was read through. It prints `/c/<handle>/` after --origin,
-    /// $VK_ARTIFACT_ORIGIN or the registry's distribution listener address, the first one
-    /// set, or that path alone: append a file's path. The URL is a secret: capture it into a
-    /// variable, and keep it out of the job's log.
+    /// an hour or --ttl, 24 hours at most and never longer than an export lasts. It prints
+    /// `/c/<handle>/` after --origin, $VK_ARTIFACT_ORIGIN or the registry's distribution listener
+    /// address, the first one set, or that path alone: append a file's path. The URL is a secret:
+    /// capture it into a variable, and keep it out of the job's log.
     #[command(arg_required_else_help = true)]
     Url {
         /// How long it lasts: <n>s, <n>m, <n>h or <n>d [default: 1h]
@@ -189,8 +156,7 @@ enum Commands {
     /// For CI jobs a fleet hub placed where the registry serves pipeline artifacts
     /// (`VK_ARTIFACTS` set). `<root>:<top>/<path>` names a publication directory the job's grants
     /// let it read; `parent/<path>` a path of the pipeline that triggered this one, where that one
-    /// lets it write (`vk-agent share --to child --write`); `delegated:<path>` one through the
-    /// delegation in `VK_ARTIFACT_DELEGATION`.
+    /// lets it write (`vk-agent share --to child --write`).
     #[command(arg_required_else_help = true)]
     Cp {
         /// A path the job reads whose chunks need no upload (repeatable, at most 16)
@@ -254,7 +220,7 @@ enum Commands {
         #[arg(required_unless_present = "write")]
         paths: Vec<String>,
     },
-    /// Seal, publish and hand over the files of this CI job's pipeline
+    /// Seal and publish the files of this CI job's pipeline
     #[command(subcommand, arg_required_else_help = true)]
     Artifact(ArtifactCmd),
     /// Build an image on the VM's host from a context here and print its reference
@@ -818,37 +784,6 @@ fn pipeline_files(cmd: Commands) -> i32 {
             _ => unreachable!("not a command on the pipeline's files"),
         };
         match cmd {
-            ArtifactCmd::Delegate {
-                revoke: Some(handle),
-                ..
-            } => {
-                if artifacts.undelegate(Some(&handle)).await? == 0 {
-                    eprintln!("vk-agent: the delegation was gone already");
-                }
-            }
-            ArtifactCmd::Delegate {
-                revoke_all: true, ..
-            } => {
-                let revoked = artifacts.undelegate(None).await?;
-                eprintln!("vk-agent: {revoked} delegations revoked");
-            }
-            ArtifactCmd::Delegate {
-                write,
-                publish,
-                read,
-                ttl,
-                revoke: None,
-                revoke_all: false,
-            } => {
-                let ttl = ttl
-                    .as_deref()
-                    .map(vk_agent::artifact::parse_ttl)
-                    .transpose()?;
-                let handle = artifacts
-                    .delegate(write.as_deref(), (&publish, &read), ttl)
-                    .await?;
-                println!("{handle}");
-            }
             ArtifactCmd::Seal { ttl, path } => {
                 let ttl = ttl
                     .as_deref()

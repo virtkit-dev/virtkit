@@ -43,7 +43,7 @@ All notable changes to virtkit will be documented in this file.
 - **Use `vk-agent cp`, `ls` and `rm` with `pipeline/<path>` for pipeline files.** For example,
   `vk-agent cp product.iso pipeline/iso/` uploads an ISO.
   These commands replace `vk-agent artifact put`, `get`, `ls` and
-  `rm`, which used bare paths. `artifact seal`, `publish` and `delegate --write` use
+  `rm`, which used bare paths. `artifact seal` and `publish` use
   `pipeline/<path>` too.
 - **Images built by `vk-agent build` are named `pipeline/NAME`**, no longer
   `pipeline/build/NAME`, which a job now refuses. Jobs passing on the reference the command
@@ -58,6 +58,22 @@ All notable changes to virtkit will be documented in this file.
   nodes to this release. Rolling back the registry makes received files writable. You can
   now name a publication root `handoff`. Stored subjects with a `handoff` rule keep their
   grants. Set those subjects again to enable sharing.
+
+- **`vk-agent share --to child` replaces `vk-agent artifact delegate`.** Children find shared
+  files among their own without reading an export (`--read`). Write back to `parent/PATH`
+  in place of `delegated:PATH`. Children publish under their own grants. Publishing as the
+  parent (`--publish`) is no longer available. Only pipelines started by a trigger job can
+  receive the share. Delegations also allowed manual, API and scheduled pipelines at the
+  same commit. Shares cannot be revoked and expire within 3 days. `VK_ARTIFACT_DELEGATION`
+  is ignored. Capability URLs issued through delegations stop working even if their
+  lifetime (at most 24 hours) has yet to expire. Upgrade agents, nodes and registry together.
+
+  Remove grants with `via = "delegation"` from `hub.toml` before upgrading or the hub will
+  refuse to start. The upgrade ignores those grants in stored subjects and previously
+  signed tokens. Other grants remain valid. An older hub with delegation grants keeps
+  affected jobs waiting once you upgrade the registry or nodes. You can now name a
+  publication root `delegated` and delete the unused `delegations/` directory in the
+  artifact store.
 
 ### Fixed
 

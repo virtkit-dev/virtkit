@@ -1,7 +1,8 @@
 use vk_hub_proto::token::{DirGrant, Trust};
 
 use super::super::batch::tests::{
-    add, content, job, link, listing, open, remove, replace, sha, spec_at, top, upload,
+    add, content, grant, job, link, listing, open, open_spec, provenance_at, remove, replace, sha,
+    spec_at, top, upload,
 };
 use super::super::batch::{Done, Outcome};
 use super::super::durable::log;
@@ -97,7 +98,7 @@ fn batch(
     let w = Writer::Job {
         ci,
         grants,
-        delegation: None,
+        lent: None,
         receiving: None,
     };
     a.apply(dir, "", ops, &w, None).unwrap()
@@ -726,7 +727,7 @@ fn a_share_is_received_once() {
     let w = Writer::Job {
         ci: &to,
         grants: &[],
-        delegation: None,
+        lent: None,
         receiving: Some(&handed),
     };
     let ops = [add("notes", "share:notes")];
@@ -737,7 +738,7 @@ fn a_share_is_received_once() {
     let w = Writer::Job {
         ci: &to,
         grants: &[],
-        delegation: None,
+        lent: None,
         receiving: Some(&other),
     };
     let refused = a.apply(&space_of(&to), "", &ops, &w, None).unwrap();
@@ -1287,7 +1288,7 @@ fn a_child_writes_the_path_its_parent_lends() {
         let w = Writer::Job {
             ci: &child,
             grants: &[],
-            delegation: Some(&lent),
+            lent: Some(&lent),
             receiving: None,
         };
         a.apply(&lent.space(), "", &[op], &w, None).unwrap()
@@ -1307,7 +1308,7 @@ fn a_child_writes_the_path_its_parent_lends() {
         );
     }
     assert_eq!(listing(&a, &space_of(&ci), "reports"), ["unit"]);
-    assert_eq!(lent.parent(), owner_of(&ci));
+    assert_eq!(lent.parent, owner_of(&ci));
 
     // One share a pipeline, though this one left nothing in its space.
     let second = shared_with_children(&a, &ci, &["out/a"], None);
@@ -1363,7 +1364,7 @@ fn a_parent_lends_neither_past_its_space_nor_what_it_received() {
         let w = Writer::Job {
             ci: &child,
             grants: &[],
-            delegation: Some(&lent),
+            lent: Some(&lent),
             receiving: None,
         };
         a.apply(&lent.space(), "", &[op], &w, None).unwrap()
@@ -1413,6 +1414,123 @@ fn a_child_is_trusted_as_its_parent() {
         matches!(refused, Err(BatchRefused::Denied { .. })),
         "{refused:?}"
     );
+}
+
+/// A batch of `ci` on `dir`, with the path `lent` to it.
+fn batch_lent(
+    a: &Artifacts,
+    lent: &Lent,
+    ci: &CiClaims,
+    (dir, grants): (&Directory, &[DirGrant]),
+    ops: &[Op],
+) -> std::result::Result<Done, BatchRefused> {
+    let w = Writer::Job {
+        ci,
+        grants,
+        lent: Some(lent),
+        receiving: None,
+    };
+    a.apply(dir, "", ops, &w, None).unwrap()
+}
+
+/// What a child writes in its parent's space is the parent's, so the child of a trigger job run
+/// again goes on where the first stopped. Elsewhere a child writes as itself.
+#[test]
+fn what_a_child_writes_is_its_parent_s() {
+    let a = open("share-child-owner");
+    let ci = job(100, "main", false);
+    let token = shared_with_children(&a, &ci, &[], Some("qa/"));
+    let (first, retried) = (child_of(&ci, 205), child_of(&ci, 310));
+    let [lent, again] = [&first, &retried].map(|child| {
+        receive(&a, &token, child).unwrap();
+        let now = vk_peer::now_secs();
+        a.lent(&token, child, now).unwrap().unwrap()
+    });
+    let space = lent.space();
+    assert_eq!(space, space_of(&ci));
+    let on = (&space, &[][..]);
+    let report = upload(&a, &first, b"r1");
+    let op = add("qa/report.xml", &report);
+    batch_lent(&a, &lent, &first, on, &[op]).unwrap();
+    let (_, record) = a.current(&space).unwrap().unwrap();
+    assert_eq!(record.owner.unwrap().pipeline, 100);
+    let (p, _) = provenance_at(&a, &space, "qa/report.xml");
+    assert_eq!(p.published.unwrap().pipeline, 205, "the child is on record");
+    assert_eq!(p.owner.unwrap().pipeline, 100);
+    let op = replace("qa/report.xml", &upload(&a, &retried, b"r2"));
+    batch_lent(&a, &again, &retried, on, &[op]).unwrap();
+    assert_eq!(content(&a, &space, "qa/report.xml"), sha(b"r2"));
+
+    // Nothing the parent staged or completed is the child's to add.
+    let parents = upload(&a, &ci, b"the parent's alone");
+    let refused = batch_lent(&a, &lent, &first, on, &[add("qa/theirs", &parents)]);
+    assert!(
+        matches!(refused, Err(BatchRefused::Incomplete(_))),
+        "{refused:?}"
+    );
+    // The parent's space takes nothing without the share, and the share opens no other.
+    let refused = batch(&a, &first, on, &[add("qa/x", &report)]);
+    assert!(
+        matches!(refused, Err(BatchRefused::Denied { .. })),
+        "{refused:?}"
+    );
+    let other = space_of(&retried);
+    let refused = batch_lent(&a, &lent, &first, (&other, &[]), &[add("qa/x", &report)]);
+    assert!(
+        matches!(refused, Err(BatchRefused::Denied { .. })),
+        "{refused:?}"
+    );
+
+    // A publication is the child's own, in its own order.
+    let grants = [grant("release:ci-iso/main/")];
+    let ops = [add("main/v1", &report), link("main/latest", "v1")];
+    batch_lent(&a, &lent, &first, (&top("ci-iso"), &grants), &ops).unwrap();
+    let (p, e) = provenance_at(&a, &top("ci-iso"), "main/latest");
+    assert_eq!((p.owner.unwrap().pipeline, e.order), (205, Some(205)));
+}
+
+/// What children add to their parent's space counts against its quota; what each uploads for
+/// it, against its own.
+#[test]
+fn what_a_child_adds_counts_against_its_parent_s_quota() {
+    let a = open_spec("share-child-quota", |s| {
+        s.quota.pipeline = super::super::quota::Quota {
+            bytes: Some(64),
+            entries: None,
+        };
+    });
+    let ci = job(100, "main", false);
+    let token = shared_with_children(&a, &ci, &[], Some("qa/"));
+    // Each 9-byte file costs the child 18 of its 64 bytes for staging and completion.
+    // The parent's space can hold seven such files.
+    let add_one = |n: u64| {
+        let child = child_of(&ci, 200 + n);
+        receive(&a, &token, &child).unwrap();
+        let lent = a
+            .lent(&token, &child, vk_peer::now_secs())
+            .unwrap()
+            .unwrap();
+        let file = upload(&a, &child, format!("report {n:02}").as_bytes());
+        let op = add(&format!("qa/{n}"), &file);
+        batch_lent(&a, &lent, &child, (&lent.space(), &[]), &[op])
+    };
+    for n in 0..7 {
+        add_one(n).unwrap();
+    }
+    match add_one(7) {
+        Err(BatchRefused::Quota(why)) => {
+            assert!(
+                why.starts_with("quota exceeded for the pipeline: 72 bytes, limit 64"),
+                "{why}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(listing(&a, &space_of(&ci), "qa").len(), 7);
+    // The children's own pipelines have room still, the refused one's too.
+    let child = child_of(&ci, 207);
+    let own = upload(&a, &child, b"mine");
+    batch(&a, &child, (&space_of(&child), &[]), &[add("mine", &own)]).unwrap();
 }
 
 /// Children run the images their parent shares, by the same names.

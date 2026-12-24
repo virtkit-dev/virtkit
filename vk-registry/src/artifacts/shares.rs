@@ -30,7 +30,6 @@ use vk_hub_proto::job::RefType;
 use vk_hub_proto::token::{CiClaims, Shares, real_commit};
 
 use super::batch::{Op, Refused as BatchRefused, SPACE_TTL, Writer};
-use super::delegations::Delegation;
 use super::dirs::{Directory, names};
 use super::exports::{self, Export, MAX_EXPORT_TTL};
 use super::handles::{self, Kind};
@@ -216,6 +215,25 @@ enum With<'a> {
 pub struct Handed {
     pub export: Export,
     pub received: Received,
+}
+
+/// A path in the parent's space where a share lets a child job write as the parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lent {
+    /// The parent pipeline owns the space. Entries count against its quota.
+    pub parent: DirOwner,
+    /// The path's names, and whether what is below it is lent too.
+    pub names: Vec<String>,
+    pub below: bool,
+    /// Log identifier combining the token's SHA-256 prefix and the issuing job.
+    pub share: String,
+}
+
+impl Lent {
+    /// The parent's space.
+    pub fn space(&self) -> Directory {
+        space_of(&self.parent)
+    }
 }
 
 /// What a pipeline holds of a share.
@@ -742,7 +760,7 @@ impl Artifacts {
         let writer = Writer::Job {
             ci,
             grants: &[],
-            delegation: None,
+            lent: None,
             receiving: Some(&handed),
         };
         let applied = self.apply(&space, "", &ops, &writer, None)?;
@@ -974,7 +992,7 @@ impl Artifacts {
         token: &str,
         ci: &CiClaims,
         now: u64,
-    ) -> Result<std::result::Result<Delegation, Refused>> {
+    ) -> Result<std::result::Result<Lent, Refused>> {
         let kind = kind_of(true, vk_hub_proto::token::shares_images(token));
         let Some((owner, key, row)) = self.handle_row::<Row>(kind, token, now)? else {
             return denied(
@@ -991,12 +1009,12 @@ impl Artifacts {
         let Some(write) = row.write else {
             return denied("the pipeline that triggered the job's lets it write no path");
         };
-        Ok(Ok(Delegation::of_share(
-            (owner, key),
-            (row.ref_type, row.git_ref, row.sha),
-            write,
-            (row.job_id, row.created, row.expires),
-        )))
+        Ok(Ok(Lent {
+            names: names(&write)?,
+            below: write.ends_with('/'),
+            share: format!("{} of job {}", key.get(..8).unwrap_or(&key), row.job_id),
+            parent: owner,
+        }))
     }
 
     /// Recheck the export for `handed` at `now` under the receiving space's lock.

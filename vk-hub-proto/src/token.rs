@@ -251,7 +251,8 @@ pub struct DirGrant {
     /// The job's ref owns that entry. Literal paths have `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned: Option<u8>,
-    /// How the grant applies. `None` for the job's own writes.
+    /// A restriction from an older hub. A restricted grant confers no rights
+    /// ([`DirGrant::publishable`]). New grants use `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Via>,
     /// Allowed sources for entries written under this grant. Empty accepts any source.
@@ -259,11 +260,11 @@ pub struct DirGrant {
     pub trust: Vec<Trust>,
 }
 
-/// The mechanism required to exercise a [`DirGrant`].
+/// Decode legacy [`DirGrant`] restrictions so the token's other grants still verify.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Via {
-    /// A delegation from a parent pipeline, written in the parent's order.
+    /// A delegation from a parent pipeline.
     Delegation,
 }
 
@@ -301,14 +302,17 @@ impl DirGrant {
     }
 
     /// A [`DirGrant::well_formed`] grant with a [`valid_root_name`] and either `*` or a
-    /// [`valid_top_name`] as its first path component. The hub issues only these grants.
-    /// The registry ignores the rest.
+    /// [`valid_top_name`] as its first path component, naming no [`DirGrant::via`]. The hub
+    /// issues only these grants. Whatever reads grants ignores the rest.
     pub fn publishable(&self) -> bool {
         let Some((root, path)) = self.dir.split_once(':') else {
             return false;
         };
         let top = path.split('/').next().unwrap_or_default();
-        self.well_formed() && valid_root_name(root) && (top == "*" || valid_top_name(top))
+        self.via.is_none()
+            && self.well_formed()
+            && valid_root_name(root)
+            && (top == "*" || valid_top_name(top))
     }
 
     /// The entry [`DirGrant::owned`] names, as `<root>:<path>`.
@@ -333,9 +337,9 @@ pub fn valid_top_name(name: &str) -> bool {
 }
 
 /// Prefixes reserved for batch sources and paths outside publication roots
-/// (`space:<path>`, `delegated:<path>`). Grants naming these roots still decode
+/// (`space:<path>`, `export:<id>/<path>`). Grants naming these roots still decode
 /// but give no access because the registry rejects the roots.
-pub const RESERVED_ROOTS: [&str; 4] = ["file", "space", "export", "delegated"];
+pub const RESERVED_ROOTS: [&str; 3] = ["file", "space", "export"];
 
 /// Whether `name` may name a publication root: a repository name component
 /// ([`valid_component`]) that is not one of a repository's own directories (`tags`,
@@ -983,6 +987,13 @@ mod tests {
             assert!(!dir(unusable).publishable(), "{unusable}");
         }
         assert!(dir("release:*/x").publishable());
+        assert!(dir("delegated:x/").publishable());
+        // One an earlier hub restricted to delegations verifies, and gives nothing.
+        let via = DirGrant {
+            via: Some(Via::Delegation),
+            ..dir("release:ci-iso/")
+        };
+        assert!(via.well_formed() && !via.publishable());
         assert_eq!(
             publication_repository("release", "Ci-ISO_2").as_deref(),
             Some("publish/release/Ci-ISO_2")

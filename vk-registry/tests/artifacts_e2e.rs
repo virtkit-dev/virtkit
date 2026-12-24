@@ -2664,133 +2664,113 @@ async fn a_base_changed_after_a_probe_supplies_what_it_then_holds() {
     assert_eq!(body["missing"], serde_json::json!([digest(x)]));
 }
 
-/// `POST /artifacts/delegations` of `ask` with token `t`: its status and body.
-async fn delegate(
-    http: &reqwest::Client,
-    url: &str,
-    t: &str,
-    ask: serde_json::Value,
-) -> (u16, serde_json::Value) {
+/// The token of a share of `t`'s pipeline that lets its children write `write`.
+async fn share_with_children(http: &reqwest::Client, url: &str, t: &str, write: &str) -> String {
     let r = http
-        .post(format!("{url}/artifacts/delegations"))
+        .post(format!("{url}/artifacts/shares"))
         .bearer_auth(t)
-        .json(&ask)
+        .json(&serde_json::json!({ "paths": [], "children": true, "write": write }))
         .send()
         .await
         .unwrap();
-    (r.status().as_u16(), r.json().await.unwrap_or_default())
+    let status = r.status().as_u16();
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(status, 201, "{body}");
+    body["token"].as_str().unwrap().to_string()
 }
 
-/// A client presenting the delegation `handle` with every request.
-fn presenting(handle: &str) -> reqwest::Client {
+/// A client presenting the share `token` with every request.
+fn receiving(token: &str) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert("x-vk-delegation", handle.parse().unwrap());
+    headers.insert("x-vk-share", token.parse().unwrap());
     reqwest::Client::builder()
         .default_headers(headers)
         .build()
         .unwrap()
 }
 
-/// A parent pipeline delegates a path of its space and a publication directory it is granted
-/// for delegations only. The children of its bridge, the first and the one a retry starts,
-/// write both as the parent: into its space, and with its order, so that the late child of an
-/// older build moves no head back. A pipeline at another commit, on another ref, or of another
-/// project or instance gets nothing from the handle, nor anyone once it is revoked or expired.
+/// The claims of a job of a pipeline a trigger job of `main` started.
+fn child_ci(pipeline: u64) -> CiClaims {
+    CiClaims {
+        source: Some("parent_pipeline".into()),
+        ..branch_ci(pipeline, "main", false)
+    }
+}
+
+/// A child and the child started by a trigger retry can write the shared parent path.
+/// Neither can access the parent's staging area or follow links outside that path.
+/// The token excludes the parent itself and pipelines on another commit, ref,
+/// project or instance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn child_pipelines_write_through_their_parent_s_delegation() {
+async fn child_pipelines_write_the_path_their_parent_shares() {
     let _ = vk_tls::install_default();
-    let dir = tmp("delegations");
+    let dir = tmp("child-shares");
     let (state, signer, _) = open_state(&dir);
     let url = spawn(state);
     let http = reqwest::Client::new();
-    // What the hub grants every job of the branch: the builds, through a delegation only.
-    let grants = vec![DirGrant {
-        via: Some(vk_hub_proto::token::Via::Delegation),
-        ..dir_grant("release:iso/main/", None)
-    }];
+    let grants = vec![dir_grant("release:iso/main/", None)];
     let job = |ci: CiClaims| token(&signer, Some(ci), grants.clone());
-    let main = |pipeline: u64| job(branch_ci(pipeline, "main", false));
-    let (parent, first, retried) = (main(100), main(205), main(310));
-    let ask = serde_json::json!({ "write": "qa/", "publish": ["release:iso/main/"] });
-
-    // Within the job's grants only, and never through a delegation itself.
-    let (status, body) = delegate(
-        &http,
-        &url,
-        &parent,
-        serde_json::json!({ "publish": ["release:iso/other/"] }),
-    )
-    .await;
-    assert_eq!(status, 403, "{body}");
-    let (status, body) = delegate(&http, &url, &parent, serde_json::json!({})).await;
-    assert_eq!(status, 400, "{body}");
-    let (status, body) = delegate(&http, &url, &job(ci(100)), ask.clone()).await;
-    assert_eq!(
-        status, 403,
-        "a ref kind the token does not vouch for: {body}"
-    );
-    let (status, made) = delegate(&http, &url, &parent, ask.clone()).await;
-    assert_eq!(status, 201, "{made}");
-    let handle = made["delegation"].as_str().unwrap().to_string();
-    assert!(made["expires"].as_u64().unwrap() > vk_peer::now_secs());
-    let through = presenting(&handle);
-    let (status, body) = delegate(&through, &url, &first, ask.clone()).await;
-    assert_eq!(status, 400, "{body}");
-
-    // The space: the first child writes the delegated path, the retried one replaces it.
-    let report = upload(&through, &url, &first, &[b"1 failed".as_slice()]).await;
-    let add = |path: &str, file: &str| serde_json::json!([{ "op": "add", "path": path, "source": format!("file:{file}") }]);
-    let replace = |path: &str, file: &str| serde_json::json!([{ "op": "replace", "path": path, "source": format!("file:{file}") }]);
-    let (status, done) = post_batch(
-        &through,
-        &url,
-        &first,
-        "delegated/",
-        add("qa/report.txt", &report),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{done}");
-    let again = upload(&through, &url, &retried, &[b"all passed".as_slice()]).await;
-    let (status, done) = post_batch(
-        &through,
-        &url,
-        &retried,
-        "delegated/qa/",
-        replace("report.txt", &again),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{done}");
-    assert_eq!(
-        read(&http, &url, &parent, "space/qa/report.txt").await,
-        (200, b"all passed".to_vec())
-    );
-    assert_eq!(
-        read(&through, &url, &first, "delegated/qa/report.txt").await,
-        (200, b"all passed".to_vec())
-    );
-    // Neither child has a space of its own for it, and the path is all they reach.
-    assert_eq!(read(&http, &url, &first, "space/").await.0, 404);
-    assert_eq!(read(&through, &url, &first, "delegated/").await.0, 403);
-    assert_eq!(read(&http, &url, &first, "delegated/qa/").await.0, 403);
-    let (status, body) = post_batch(
-        &through,
-        &url,
-        &first,
-        "delegated/",
-        add("iso/x", &report),
-        None,
-    )
-    .await;
-    assert_eq!(status, 403, "{body}");
-    let (status, body) =
-        post_batch(&through, &url, &first, "space/", add("x", &report), None).await;
-    assert_eq!(status, 400, "{body}");
-    // The delegation lends nothing the parent uploaded: not its chunks, to a probe or a
-    // completion, nor a file it completed, by its digest.
+    let parent = job(branch_ci(100, "main", false));
+    let (first, retried) = (job(child_ci(205)), job(child_ci(310)));
     let secret: &[u8] = b"the parent's alone";
     let parents = upload(&http, &url, &parent, &[secret]).await;
+    let ops = serde_json::json!([
+        { "op": "add", "path": "iso/a.iso", "source": format!("file:{parents}") },
+        { "op": "link", "path": "qa/up", "target": "../iso" },
+        { "op": "link", "path": "qa/file", "target": "../iso/a.iso" },
+    ]);
+    let (status, body) = post_batch(&http, &url, &parent, "space", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+    let through = receiving(&share_with_children(&http, &url, &parent, "qa/").await);
+
+    // The first child writes the path, the retried one replaces what it wrote.
+    let report = upload(&through, &url, &first, &[b"1 failed".as_slice()]).await;
+    let put = |op: &str, path: &str, file: &str| serde_json::json!([{ "op": op, "path": path, "source": format!("file:{file}") }]);
+    let ops = put("add", "qa/report.txt", &report);
+    let (status, body) = post_batch(&through, &url, &first, "parent/", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+    let again = upload(&through, &url, &retried, &[b"all passed".as_slice()]).await;
+    let ops = put("replace", "report.txt", &again);
+    let (status, body) = post_batch(&through, &url, &retried, "parent/qa/", ops, None).await;
+    assert_eq!(status, 200, "{body}");
+    for (http, t, path) in [
+        (&http, &parent, "space/qa/report.txt"),
+        (&through, &first, "parent/qa/report.txt"),
+    ] {
+        assert_eq!(
+            read(http, &url, t, path).await,
+            (200, b"all passed".to_vec()),
+            "{path}"
+        );
+    }
+    // Neither child has it in a space of its own, and the path is all they reach.
+    assert_eq!(read(&through, &url, &first, "space/").await.0, 404);
+    assert_eq!(read(&http, &url, &first, "parent/qa/").await.0, 403);
+    for path in [
+        "parent/",
+        "parent/iso/",
+        "parent/iso/a.iso",
+        "parent/qa/up/",
+        "parent/qa/up/a.iso",
+        "parent/qa/file",
+    ] {
+        let (status, body) = read(&through, &url, &first, path).await;
+        assert_eq!(status, 403, "{path}: {}", String::from_utf8_lossy(&body));
+    }
+    for ops in [
+        put("add", "iso/x", &report),
+        put("replace", "iso/a.iso", &report),
+        serde_json::json!([{ "op": "link", "path": "qa/out", "target": "../iso/a.iso" }]),
+    ] {
+        let (status, body) = post_batch(&through, &url, &first, "parent/", ops, None).await;
+        assert_eq!(status, 403, "{body}");
+    }
+    assert_eq!(
+        read(&http, &url, &parent, "space/iso/a.iso").await,
+        (200, secret.to_vec())
+    );
+
+    // What the parent staged is not the child's: not to a probe, a completion or a batch.
     let (status, body) = probe(&through, &url, &first, &[secret], &[]).await;
     assert_eq!(
         (status, &body["present"]),
@@ -2799,323 +2779,77 @@ async fn child_pipelines_write_through_their_parent_s_delegation() {
     let (status, body) = complete_with(&through, &url, &first, &[secret], &[]).await;
     assert_eq!(status, 409, "{body}");
     assert!(body["missing"].is_array(), "{body}");
-    let (status, body) = post_batch(
-        &through,
-        &url,
-        &first,
-        "delegated/",
-        add("qa/theirs", &parents),
-        None,
-    )
-    .await;
+    let ops = put("add", "qa/theirs", &parents);
+    let (status, body) = post_batch(&through, &url, &first, "parent/", ops, None).await;
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["incomplete"], serde_json::json!([parents]));
-    // The parent's own jobs do not write through it: they hold the grant for their children.
-    let (status, body) = post_batch(
-        &through,
-        &url,
-        &parent,
-        "release:iso/main/",
-        add("own.iso", &parents),
-        None,
-    )
-    .await;
-    assert_eq!(status, 403, "{body}");
-    assert_eq!(
-        read(&through, &url, &parent, "delegated/qa/report.txt")
-            .await
-            .0,
-        403
-    );
 
-    // Publication: only through the delegation, as the parent pipeline.
-    let v1 = upload(&through, &url, &first, &[b"build 100".as_slice()]).await;
-    let publish = |file: &str, name: &str| {
-        serde_json::json!([
-            { "op": "add", "path": name, "source": format!("file:{file}") },
-            { "op": "link", "path": "latest.iso", "target": name },
-        ])
-    };
+    // It publishes as itself: another child does not replace what it added.
     let (status, body) = post_batch(
-        &http,
-        &url,
-        &first,
-        "release:iso/main/",
-        publish(&v1, "v1.iso"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 403, "without the delegation: {body}");
-    let (status, done) = post_batch(
         &through,
         &url,
         &first,
         "release:iso/main/",
-        publish(&v1, "v1.iso"),
+        put("add", "v1.iso", &report),
         None,
     )
     .await;
-    assert_eq!(status, 200, "{done}");
-    assert_eq!(
-        read(&http, &url, &first, "release:iso/main/v1.iso").await.0,
-        403
-    );
-    assert_eq!(
-        read(&through, &url, &first, "release:iso/main/latest.iso").await,
-        (200, b"build 100".to_vec())
-    );
-    // The retried child replaces what the first added: both are the parent pipeline.
-    let fixed = upload(&through, &url, &retried, &[b"build 100, again".as_slice()]).await;
-    let (status, done) = post_batch(
-        &through,
-        &url,
-        &retried,
-        "release:iso/main/",
-        replace("v1.iso", &fixed),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{done}");
-    // A newer build's child sets the head; the old build's child, run late, is stale.
-    let (status, made) = delegate(&http, &url, &main(150), ask.clone()).await;
-    assert_eq!(status, 201, "{made}");
-    let newer = presenting(made["delegation"].as_str().unwrap());
-    let v2 = upload(&newer, &url, &main(400), &[b"build 150".as_slice()]).await;
-    let (status, done) = post_batch(
-        &newer,
-        &url,
-        &main(400),
-        "release:iso/main/",
-        publish(&v2, "v2.iso"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{done}");
-    assert_eq!(done["stale"], false);
-    let late = upload(&through, &url, &retried, &[b"build 100, late".as_slice()]).await;
-    let (status, done) = post_batch(
-        &through,
-        &url,
-        &retried,
-        "release:iso/main/",
-        publish(&late, "late.iso"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{done}");
-    assert_eq!(done["ops"], serde_json::json!(["applied", "stale"]));
-    assert_eq!(
-        read(&through, &url, &first, "release:iso/main/latest.iso").await,
-        (200, b"build 150".to_vec())
-    );
-    // The newer build's child does not replace the older build's file.
+    assert_eq!(status, 200, "{body}");
     let (status, body) = post_batch(
-        &newer,
+        &through,
         &url,
-        &main(400),
+        &retried,
         "release:iso/main/",
-        replace("late.iso", &v2),
+        put("replace", "v1.iso", &again),
         None,
     )
     .await;
     assert_eq!(status, 403, "{body}");
 
-    // Another commit, ref, project or instance: the handle is worth nothing.
     let strangers = [
         CiClaims {
             sha: Some("cd".repeat(20)),
-            ..branch_ci(500, "main", false)
+            ..child_ci(500)
         },
-        branch_ci(500, "feature", false),
+        CiClaims {
+            git_ref: "feature".into(),
+            ..child_ci(500)
+        },
         CiClaims {
             ref_type: Some(vk_hub_proto::job::RefType::Tag),
-            ..branch_ci(500, "main", false)
+            ..child_ci(500)
         },
         CiClaims {
             project_id: 8,
-            ..branch_ci(500, "main", false)
+            ..child_ci(500)
         },
         CiClaims {
             gitlab: "f".repeat(32),
-            ..branch_ci(500, "main", false)
+            ..child_ci(500)
         },
+        CiClaims {
+            source: Some("push".into()),
+            ..child_ci(500)
+        },
+        branch_ci(100, "main", false),
     ];
     for stranger in strangers {
         let t = job(stranger.clone());
-        let got = read(&through, &url, &t, "delegated/qa/report.txt").await.0;
+        let got = read(&through, &url, &t, "parent/qa/report.txt").await.0;
         assert_eq!(got, 403, "{stranger:?}");
-        let (status, _) = post_batch(
-            &through,
-            &url,
-            &t,
-            "delegated/",
-            add("qa/theirs", &report),
-            None,
-        )
-        .await;
+        let ops = put("add", "qa/theirs", &report);
+        let (status, _) = post_batch(&through, &url, &t, "parent/", ops, None).await;
         assert_eq!(status, 403, "{stranger:?}");
-        let (status, _) = post_batch(
-            &through,
-            &url,
-            &t,
-            "release:iso/main/",
-            add("theirs.iso", &v1),
-            None,
-        )
-        .await;
-        assert_eq!(status, 403, "{stranger:?}");
-        let r = through
-            .put(format!("{url}/artifacts/chunks/sha256:{}", sha256(b"x")))
-            .bearer_auth(&t)
-            .body(b"x".to_vec())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 403, "{stranger:?}");
     }
-
-    // Revoked by the parent alone; expired on its own.
-    let revoke = |t: String| {
-        let (http, url, handle) = (http.clone(), url.clone(), handle.clone());
-        async move {
-            let r = http
-                .post(format!("{url}/artifacts/delegations/revoke"))
-                .bearer_auth(t)
-                .json(&serde_json::json!({ "delegation": handle }))
-                .send()
-                .await
-                .unwrap();
-            let status = r.status().as_u16();
-            (
-                status,
-                r.json::<serde_json::Value>().await.unwrap_or_default(),
-            )
-        }
-    };
-    assert_eq!(revoke(first.clone()).await.0, 403);
-    assert_eq!(
-        revoke(parent.clone()).await,
-        (200, serde_json::json!({ "revoked": 1 }))
-    );
-    assert_eq!(
-        revoke(parent.clone()).await,
-        (200, serde_json::json!({ "revoked": 0 }))
-    );
-    assert_eq!(
-        read(&through, &url, &first, "delegated/qa/report.txt")
-            .await
-            .0,
-        403
-    );
-    let (status, _) = post_batch(
-        &through,
-        &url,
-        &first,
-        "delegated/",
-        add("qa/more", &report),
-        None,
-    )
-    .await;
-    assert_eq!(status, 403);
-    let (status, made) = delegate(
-        &http,
-        &url,
-        &parent,
-        serde_json::json!({ "write": "qa/", "ttl": 1 }),
-    )
-    .await;
-    assert_eq!(status, 201, "{made}");
-    let brief = presenting(made["delegation"].as_str().unwrap());
-    tokio::time::sleep(Duration::from_millis(2100)).await;
-    assert_eq!(
-        read(&brief, &url, &first, "delegated/qa/report.txt")
-            .await
-            .0,
-        403
-    );
-
-    // One that writes no path of the space takes no upload, and all go at once.
-    let (status, made) = delegate(
-        &http,
-        &url,
-        &parent,
-        serde_json::json!({ "publish": ["release:iso/main/"] }),
-    )
-    .await;
-    assert_eq!(status, 201, "{made}");
-    let publishing = presenting(made["delegation"].as_str().unwrap());
-    let chunk: &[u8] = b"published only";
-    let r = publishing
-        .put(format!("{url}/artifacts/chunks/sha256:{}", sha256(chunk)))
-        .bearer_auth(&first)
-        .body(chunk)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403);
-    assert_eq!(probe(&publishing, &url, &first, &[chunk], &[]).await.0, 403);
-    let refused = complete_with(&publishing, &url, &first, &[chunk], &[]).await;
-    assert_eq!(refused.0, 403, "{}", refused.1);
-    // What it publishes, its job uploads as its own, presenting nothing.
-    let own = upload(&http, &url, &first, &[chunk]).await;
-    let (status, done) = post_batch(
-        &publishing,
-        &url,
-        &first,
-        "release:iso/main/",
-        add("own.iso", &own),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{done}");
-    let all = |t: String, body: serde_json::Value| {
-        let (http, url) = (http.clone(), url.clone());
-        async move {
-            let r = http
-                .post(format!("{url}/artifacts/delegations/revoke"))
-                .bearer_auth(t)
-                .json(&body)
-                .send()
-                .await
-                .unwrap();
-            let status = r.status().as_u16();
-            (
-                status,
-                r.json::<serde_json::Value>().await.unwrap_or_default(),
-            )
-        }
-    };
-    let both = serde_json::json!({ "all": true, "delegation": handle });
-    assert_eq!(all(parent.clone(), both).await.0, 400);
-    assert_eq!(all(parent.clone(), serde_json::json!({})).await.0, 400);
-    // The first child's pipeline holds none; the parent's, the publishing one.
-    assert_eq!(
-        all(first.clone(), serde_json::json!({ "all": true })).await,
-        (200, serde_json::json!({ "revoked": 0 }))
-    );
-    assert_eq!(
-        all(parent.clone(), serde_json::json!({ "all": true })).await,
-        (200, serde_json::json!({ "revoked": 1 }))
-    );
-    let (status, body) = post_batch(
-        &publishing,
-        &url,
-        &first,
-        "release:iso/main/",
-        add("more.iso", &own),
-        None,
-    )
-    .await;
-    assert_eq!(status, 403, "{body}");
 }
 
-/// What children put in their parent's space through a delegation counts against the
-/// parent's quota; what they upload for it, against their own, whatever they present.
+/// What children put in their parent's space counts against the parent's quota; what they
+/// upload for it, against their own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delegated_upload_is_charged_to_the_job_that_sends_it() {
+async fn a_child_s_upload_is_charged_to_the_child() {
     use vk_registry::artifacts::quota::{PipelineQuotas, Quota};
     let _ = vk_tls::install_default();
-    let dir = tmp("delegated-quota");
+    let dir = tmp("child-quota");
     let quotas = PipelineQuotas {
         pipeline: Quota {
             bytes: Some(64),
@@ -3126,18 +2860,9 @@ async fn a_delegated_upload_is_charged_to_the_job_that_sends_it() {
     let (state, signer, _) = state_quota(&dir, vk_registry::auth::Auth::None, 1 << 30, quotas);
     let url = spawn(state);
     let http = reqwest::Client::new();
-    let job = |pipeline: u64| {
-        token(
-            &signer,
-            Some(branch_ci(pipeline, "main", false)),
-            Vec::new(),
-        )
-    };
-    let parent = job(100);
-    let (status, made) =
-        delegate(&http, &url, &parent, serde_json::json!({ "write": "qa/" })).await;
-    assert_eq!(status, 201, "{made}");
-    let through = presenting(made["delegation"].as_str().unwrap());
+    let job = |ci: CiClaims| token(&signer, Some(ci), Vec::new());
+    let parent = job(branch_ci(100, "main", false));
+    let through = receiving(&share_with_children(&http, &url, &parent, "qa/").await);
     let put = |t: String, chunk: Vec<u8>| {
         let (through, url) = (through.clone(), url.clone());
         async move {
@@ -3155,18 +2880,18 @@ async fn a_delegated_upload_is_charged_to_the_job_that_sends_it() {
             )
         }
     };
-    // Even with the delegation, a fourth 20-byte chunk exceeds the child's 64-byte quota.
+    // Even with the share, a fourth 20-byte chunk exceeds the child's 64-byte quota.
     for n in 0..3u8 {
-        assert_eq!(put(job(300), vec![n; 20]).await.0, 201);
+        assert_eq!(put(job(child_ci(300)), vec![n; 20]).await.0, 201);
     }
-    let (status, body) = put(job(300), vec![3; 20]).await;
+    let (status, body) = put(job(child_ci(300)), vec![3; 20]).await;
     assert_eq!(status, 507, "{body}");
     let why = body["errors"][0]["message"].as_str().unwrap();
     assert!(why.contains("the pipeline: 80 bytes, limit 64"), "{why}");
     // The parent's are untouched by it: ten bytes staged, and room for six files of nine in
     // its space, each uploaded by another child.
-    assert_eq!(
-        http.put(format!(
+    let staged = http
+        .put(format!(
             "{url}/artifacts/chunks/sha256:{}",
             sha256(b"0123456789")
         ))
@@ -3174,12 +2899,10 @@ async fn a_delegated_upload_is_charged_to_the_job_that_sends_it() {
         .body(b"0123456789".to_vec())
         .send()
         .await
-        .unwrap()
-        .status(),
-        201
-    );
+        .unwrap();
+    assert_eq!(staged.status(), 201);
     let add = |n: u64| {
-        let (through, url, child) = (through.clone(), url.clone(), job(200 + n));
+        let (through, url, child) = (through.clone(), url.clone(), job(child_ci(200 + n)));
         async move {
             let file = upload(
                 &through,
@@ -3189,7 +2912,7 @@ async fn a_delegated_upload_is_charged_to_the_job_that_sends_it() {
             )
             .await;
             let ops = serde_json::json!([{ "op": "add", "path": format!("qa/{n}"), "source": format!("file:{file}") }]);
-            post_batch(&through, &url, &child, "delegated/", ops, None).await
+            post_batch(&through, &url, &child, "parent/", ops, None).await
         }
     };
     for n in 0..6 {
@@ -3201,6 +2924,71 @@ async fn a_delegated_upload_is_charged_to_the_job_that_sends_it() {
     assert_eq!(body["errors"][0]["code"], "QUOTA", "{body}");
     let why = body["errors"][0]["message"].as_str().unwrap();
     assert!(why.contains("the pipeline: 73 bytes, limit 64"), "{why}");
+}
+
+/// A grant an earlier hub held for delegations gives nothing, whatever the request presents:
+/// it publishes, reads, lists and mints nothing, and names no base. The token's other grants
+/// stand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_held_for_delegations_gives_nothing() {
+    let _ = vk_tls::install_default();
+    let dir = tmp("held-grants");
+    let (state, signer, _) = open_state(&dir);
+    let url = spawn(state);
+    let http = reqwest::Client::new();
+    let ci = || Some(branch_ci(100, "main", false));
+    let publisher = token(&signer, ci(), vec![dir_grant("release:iso/main/", None)]);
+    let held = DirGrant {
+        via: Some(vk_hub_proto::token::Via::Delegation),
+        ..dir_grant("release:iso/main/", None)
+    };
+    let job = token(
+        &signer,
+        ci(),
+        vec![held, dir_grant("release:scratch/", None)],
+    );
+    let file = upload(&http, &url, &job, &[b"an image".as_slice()]).await;
+    let add =
+        serde_json::json!([{ "op": "add", "path": "a.iso", "source": format!("file:{file}") }]);
+    let (status, body) = post_batch(
+        &http,
+        &url,
+        &publisher,
+        "release:iso/main/",
+        add.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-vk-delegation", "vkd_x".parse().unwrap());
+    let presenting = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    for http in [&http, &presenting] {
+        for ops in [
+            serde_json::json!([{ "op": "add", "path": "b.iso", "source": format!("file:{file}") }]),
+            serde_json::json!([{ "op": "remove", "path": "a.iso" }]),
+        ] {
+            let (status, body) = post_batch(http, &url, &job, "release:iso/main/", ops, None).await;
+            assert_eq!(status, 403, "{body}");
+        }
+        for path in ["release:iso/main/a.iso", "release:iso/main/"] {
+            let (status, _) = read(http, &url, &job, path).await;
+            assert_eq!(status, 403, "{path}");
+        }
+        let ask = serde_json::json!({ "source": "release:iso/main/" });
+        let (status, body) = capability(http, &url, &job, ask).await;
+        assert_eq!(status, 403, "{body}");
+        let base = ["release:iso/main/a.iso"];
+        let (held, _) = probe(http, &url, &job, &[b"an image"], &base).await;
+        let (granted, _) = probe(http, &url, &publisher, &[b"an image"], &base).await;
+        assert_eq!((held, granted), (403, 200), "naming it as a base");
+    }
+    let (status, body) = post_batch(&http, &url, &job, "release:scratch/", add, None).await;
+    assert_eq!(status, 200, "{body}");
 }
 
 /// `POST /artifacts/exports` of `ask`: its status and body.
@@ -3302,95 +3090,6 @@ async fn a_job_seals_reads_and_publishes_an_export() {
     assert_eq!(status, 200, "{body}");
     let (status, bytes) = read(&http, &url, &build, "release:iso/main/a.iso").await;
     assert_eq!((status, bytes.as_slice()), (200, b"the image".as_slice()));
-}
-
-/// A parent pipeline hands its children a delegation that reads one of its exports: a child
-/// presenting it reads the export and publishes from it as itself, where its own grant takes
-/// only what a protected pipeline sealed; without the handle, or at another commit, it has
-/// nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_child_pipeline_reads_its_parent_s_export() {
-    let _ = vk_tls::install_default();
-    let dir = tmp("delegated-exports");
-    let (state, signer, _) = open_state(&dir);
-    let url = spawn(state);
-    let http = reqwest::Client::new();
-    let grants = vec![DirGrant {
-        trust: vec![vk_hub_proto::token::Trust::Protected],
-        ..dir_grant("release:delivery/", None)
-    }];
-    let job = |ci: CiClaims| token(&signer, Some(ci), grants.clone());
-    let (parent, child) = (
-        job(branch_ci(100, "main", true)),
-        job(branch_ci(205, "main", true)),
-    );
-    let elsewhere = job(CiClaims {
-        sha: Some("cd".repeat(20)),
-        ..branch_ci(206, "main", true)
-    });
-    let image = upload(&http, &url, &parent, &[b"a candidate".as_slice()]).await;
-    let put =
-        serde_json::json!([{ "op": "add", "path": "a.iso", "source": format!("file:{image}") }]);
-    let (status, body) = post_batch(&http, &url, &parent, "space/out", put, None).await;
-    assert_eq!(status, 200, "{body}");
-    let ask = serde_json::json!({ "path": "out", "ttl": 30 * 86_400 });
-    let (status, sealed) = seal(&http, &url, &parent, ask).await;
-    assert_eq!(status, 201, "{sealed}");
-    let id = sealed["export"].as_str().unwrap().to_string();
-    let ask = serde_json::json!({ "read": [format!("export:{id}")] });
-    let (status, made) = delegate(&http, &url, &parent, ask).await;
-    assert_eq!(status, 201, "{made}");
-    assert_eq!(made["expires"], sealed["expires"], "as long as the export");
-    let through = presenting(made["delegation"].as_str().unwrap());
-
-    let path = format!("export:{id}/a.iso");
-    let (status, bytes) = read(&through, &url, &child, &path).await;
-    assert_eq!((status, bytes.as_slice()), (200, b"a candidate".as_slice()));
-    let (status, _) = read(&http, &url, &child, &path).await;
-    assert_eq!(status, 404, "without the handle");
-    let (status, _) = read(&through, &url, &elsewhere, &path).await;
-    assert_eq!(status, 403, "at another commit");
-    // It reads, and writes nothing of the parent's.
-    let r = through
-        .put(format!("{url}/artifacts/chunks/sha256:{}", sha256(b"x")))
-        .bearer_auth(&child)
-        .body("x")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403);
-
-    let add = serde_json::json!([{ "op": "add", "path": "1.0", "source": format!("export:{id}") }]);
-    let (status, body) =
-        post_batch(&http, &url, &child, "release:delivery", add.clone(), None).await;
-    assert_eq!(status, 409, "without the handle: {body}");
-    let (status, body) = post_batch(&through, &url, &child, "release:delivery", add, None).await;
-    assert_eq!(status, 200, "{body}");
-    let (status, bytes) = read(&http, &url, &child, "release:delivery/1.0/a.iso").await;
-    assert_eq!((status, bytes.as_slice()), (200, b"a candidate".as_slice()));
-
-    // A capability URL the child mints for what it reads through the delegation lasts no
-    // longer than the delegation; one the parent mints for its own export is its own.
-    let ask = serde_json::json!({ "source": format!("export:{id}/") });
-    let (status, lent) = capability(&through, &url, &child, ask.clone()).await;
-    assert_eq!(status, 201, "{lent}");
-    let (status, own) = capability(&http, &url, &parent, ask).await;
-    assert_eq!(status, 201, "{own}");
-    let get = |minted: &serde_json::Value| {
-        let at = format!("{url}{}a.iso", minted["path"].as_str().unwrap());
-        let http = http.clone();
-        async move { http.get(at).send().await.unwrap().status().as_u16() }
-    };
-    assert_eq!((get(&lent).await, get(&own).await), (200, 200));
-    let r = http
-        .post(format!("{url}/artifacts/delegations/revoke"))
-        .bearer_auth(&parent)
-        .json(&serde_json::json!({ "all": true }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!((get(&lent).await, get(&own).await), (404, 200));
 }
 
 /// `POST /artifacts/capabilities` of `ask`: its status and body.

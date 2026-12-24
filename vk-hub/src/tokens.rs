@@ -341,8 +341,6 @@ enum ArtifactRoute<'a> {
 /// ([`MintCtx::takes_dirs`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirNeeds<'a> {
-    /// Some grant is held for delegations ([`vk_hub_proto::token::Via::Delegation`]).
-    pub delegations: bool,
     /// A share rule names the job ([`MintCtx::job_shares`]).
     pub shares: bool,
     /// The grants and the right to share, and the job they are for, by its instance's name
@@ -354,7 +352,6 @@ impl<'a> DirNeeds<'a> {
     /// The same of any job: whatever the size of this one's token.
     pub fn of_any(self) -> DirNeeds<'static> {
         DirNeeds {
-            delegations: self.delegations,
             shares: self.shares,
             job: None,
         }
@@ -369,7 +366,6 @@ impl<'a> DirNeeds<'a> {
         share: Option<&'a Shares>,
     ) -> DirNeeds<'a> {
         DirNeeds {
-            delegations: dirs.iter().any(|d| d.via.is_some()),
             shares: share.is_some(),
             job: Some((gitlab, spec, dirs, share)),
         }
@@ -528,9 +524,6 @@ impl MintCtx {
     }
 
     /// Node `row` must reach the artifact registry ([`MintCtx::artifact_route`]).
-    /// Delegated grants require registry support and guest commands to create and
-    /// present delegations (`Inventory::artifact_delegations`). Older registries
-    /// ignore these grants.
     /// A right to share requires the guest commands that share
     /// (`Inventory::artifact_shares`). Older registries reject the entire token.
     /// If the artifact claims and the node's other grants exceed one token, the
@@ -545,18 +538,6 @@ impl MintCtx {
                 && (row.inventory.as_ref()).is_some_and(|i| i.artifact_shares);
             registry && node
         };
-        let delegations = || {
-            let registry = self.artifact_registry().is_some_and(|(_, reg, _)| {
-                reg.inventory_session == reg.session
-                    && reg.inventory.as_ref().is_some_and(|i| i.delegations)
-            });
-            let node = row.inventory_session == row.session
-                && row
-                    .inventory
-                    .as_ref()
-                    .is_some_and(|i| i.artifact_delegations);
-            registry && node
-        };
         // Grants that fit no token with the job's others need a node taking a second one.
         let fit = |route| match (route, needs.job) {
             (ArtifactRoute::Own, Some(job)) => {
@@ -567,9 +548,7 @@ impl MintCtx {
             }
             _ => true,
         };
-        self.artifact_route(row).is_some_and(fit)
-            && (!needs.delegations || delegations())
-            && (!needs.shares || shares())
+        self.artifact_route(row).is_some_and(fit) && (!needs.shares || shares())
     }
 
     /// Whether one token for registry `own` holds a job's grants there with its directory
