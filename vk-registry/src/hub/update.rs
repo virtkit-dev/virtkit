@@ -459,7 +459,7 @@ pub(super) async fn prepare(link: &Arc<Link>, command: &Command) -> Result<()> {
             still_taken()?;
             eprintln!("vk-registry: hub: executing vk-registry {version} on trial");
             state.handover.begin()?;
-            let e = handover::exec_plain(&binary, deadline);
+            let e = handover::exec_plain(state, &binary, deadline).await;
             state.handover.resume();
             e
         }

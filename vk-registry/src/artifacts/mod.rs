@@ -156,6 +156,8 @@ pub struct Artifacts {
     /// the store's root and held open: a blob published into one needs no directory synced on
     /// its way ([`Artifacts::durable_dir`]).
     durable_dirs: Mutex<DurableDirs>,
+    /// The copies of files rebuilt from their folds, and the rebuilds under way.
+    copies: rebuild::copies::Copies,
 }
 
 type DurableDirs = std::collections::HashMap<PathBuf, durable::HeldShard>;
@@ -358,6 +360,7 @@ impl Artifacts {
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
             registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
             durable_dirs: Mutex::new(durable_dirs),
+            copies: rebuild::copies::Copies::default(),
         };
         artifacts.recount()?;
         Ok(artifacts)
@@ -400,6 +403,7 @@ impl Artifacts {
             body_slots: dist::BodySlots::new(dist::BODY_SLOTS),
             registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
             durable_dirs: Mutex::default(),
+            copies: rebuild::copies::Copies::default(),
         })
     }
 
@@ -662,6 +666,26 @@ impl Artifacts {
     /// Take writes again: a hand-over that did not happen.
     pub fn resume_writes(&self) {
         self.writes.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
+    }
+
+    /// Stop rebuilding files from their folds, because another program is about to be executed in
+    /// this process and would not know the child processes that rebuild files. Wait up to `within`
+    /// for these children to be gone, and return whether they are. No rebuild starts until
+    /// [`Artifacts::resume_rebuilds`].
+    pub fn stop_rebuilds(&self, within: Duration) -> bool {
+        self.copies.stop(within)
+    }
+
+    /// Allow rebuilds again after [`Artifacts::stop_rebuilds`], when the other program could not be
+    /// executed.
+    pub fn resume_rebuilds(&self) {
+        self.copies.resume();
+    }
+
+    /// Keep a rebuilt copy only while somebody reads it. Another process serves the store now, and
+    /// has copies of its own.
+    pub fn retire_rebuilds(&self) {
+        self.copies.retire();
     }
 
     /// Compact the publication histories and drop the expired delegations and handles, then

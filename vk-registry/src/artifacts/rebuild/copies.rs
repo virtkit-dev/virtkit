@@ -1,0 +1,1094 @@
+//! The copies of files rebuilt from their folds, and the rebuilds that make these copies. A copy is
+//! kept so that the file can be read again. Each file is rebuilt once for all the readers who wait
+//! for it, and only a few rebuilds run at once.
+//!
+//! Jobs and maintenance keys are both called jobs here. They wait for their turn and for room,
+//! first come first served. Room is the number of bytes and of files that the copies may take
+//! ([`Bounds`]). The other readers, those of the distribution surfaces, are called public readers
+//! here. They have a share of the turns and of the room, and are refused past that share.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::sync::watch;
+
+use super::worker::{Limits, Program, Stopped, Until};
+use crate::Lease;
+use crate::artifacts::Artifacts;
+use crate::artifacts::objects::fold::{Fold, MAX_FILE};
+
+/// The limits of the copies and the rebuilds of a store, in this process.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bounds {
+    /// Bytes of the copies, those being made included.
+    pub(crate) bytes: u64,
+    /// The number of copies. Each copy keeps a file descriptor open.
+    pub(crate) files: usize,
+    /// Bytes that must stay free on the filesystem beside the copies.
+    pub(crate) headroom: u64,
+    /// Rebuilds at once.
+    pub(crate) running: usize,
+    /// Rebuilds at once for public readers.
+    pub(crate) running_public: usize,
+    /// Rebuilds that public readers asked for and that wait for their turn: in total, and for one
+    /// client address.
+    pub(crate) waiting_public: usize,
+    pub(crate) waiting_client: usize,
+    /// Rebuilds that jobs asked for and that wait for their turn or for room.
+    pub(crate) waiting_jobs: usize,
+    /// The longest a reader waits for a rebuild. The virtual switch of a job's guest resets a
+    /// connection on which the guest has sent no packet for 15 minutes, so the registry has to
+    /// answer before that.
+    pub(crate) patience: Duration,
+}
+
+/// Public readers together hold at most 1/`PUBLIC_SHARE` of the room. One client address holds at
+/// most 1/`CLIENT_SHARE` of that part, because a client may read as slowly as it likes.
+const PUBLIC_SHARE: usize = 2;
+const CLIENT_SHARE: usize = 2;
+
+/// The largest file that can have a fold fits in the part of one client address, so any reader can
+/// get a copy of any file that has a fold.
+const _: () = assert!(MAX_FILE <= Bounds::ROOM / (PUBLIC_SHARE * CLIENT_SHARE) as u64);
+
+/// How often the registry looks for room again for a job that lacks room. Room appears when readers
+/// end, and when something else frees space on the filesystem.
+const LOOK_AGAIN: Duration = Duration::from_millis(200);
+
+impl Bounds {
+    const ROOM: u64 = 4 << 30;
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Bounds {
+            // Unit tests keep their stores on a filesystem that may have little free space.
+            bytes: if cfg!(test) { 64 << 20 } else { Bounds::ROOM },
+            files: 64,
+            headroom: if cfg!(test) { 0 } else { 1 << 30 },
+            running: 2,
+            running_public: 1,
+            waiting_public: 4,
+            waiting_client: 2,
+            waiting_jobs: 256,
+            patience: Duration::from_secs(14 * 60),
+        }
+    }
+}
+
+/// Who a rebuild is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Asker {
+    /// The client address that the connection limits count: an IPv4 address, or an IPv6 /64.
+    pub(crate) client: Option<IpAddr>,
+    /// Whether this is a job or a maintenance key. Otherwise it is a public reader, on a
+    /// distribution surface.
+    pub(crate) job: bool,
+}
+
+/// Why there is no copy to read.
+#[derive(Clone, Debug)]
+pub(crate) enum Refused {
+    /// What reading the file costs the reader, such as body slots, is not available now: try again.
+    Unpaid,
+    /// There was no room or no turn for the rebuild, or it did not end in time: try again once a
+    /// rebuild may have ended.
+    Busy,
+    /// The file is too large: a copy of it can never have room on this registry.
+    TooLarge(Arc<str>),
+    /// The way the store holds the file changed meanwhile, for example because the file was
+    /// unfolded: try again.
+    Changed,
+    /// The registry is being replaced: try again.
+    HandingOver,
+    /// The file was revoked meanwhile.
+    Revoked,
+    Failed(Arc<str>),
+}
+
+type Outcome = std::result::Result<Arc<Copy>, Refused>;
+
+/// A rebuilt file, checked to be the file asked for. The copy takes its room until the cache and
+/// the last reader of the copy have dropped it.
+pub(crate) struct Copy {
+    pub(crate) file: File,
+    room: Arc<Room>,
+}
+
+/// A copy, for as long as it is read.
+pub(crate) struct Reading {
+    pub(crate) copy: Arc<Copy>,
+    _share: Option<Share>,
+}
+
+/// What the copies take: those kept, those being made, and those only their readers still hold.
+#[derive(Default)]
+struct Used {
+    all: Taken,
+    /// The part of `all` taken by copies that a public reader has asked for, even if a copy was
+    /// first made for a job.
+    public: Taken,
+    /// The part of `all` reserved for copies that are being made. The filesystem may still count
+    /// this space as free.
+    making: Taken,
+    /// The copies that public readers hold, by client address. A copy is identified by the address
+    /// of its [`Room`] in memory. The value is the size of the copy in bytes, and the number of the
+    /// client's reads that hold the copy.
+    clients: HashMap<Option<IpAddr>, HashMap<usize, (u64, usize)>>,
+}
+
+impl Used {
+    /// What the copies held by `client` take, without the copy that `room` belongs to.
+    fn held_by(&self, client: Option<IpAddr>, room: Option<&Arc<Room>>) -> Taken {
+        let mut held = Taken::default();
+        let this = room.map(|r| Arc::as_ptr(r).addr());
+        for (room, (bytes, _)) in self.clients.get(&client).into_iter().flatten() {
+            if Some(*room) != this {
+                held.take(*bytes);
+            }
+        }
+        held
+    }
+}
+
+/// One read by a public reader, which holds a copy or a copy that is being made.
+struct Share {
+    client: Option<IpAddr>,
+    room: Arc<Room>,
+}
+
+impl Share {
+    fn new(used: &mut Used, client: Option<IpAddr>, room: &Arc<Room>) -> Share {
+        let held = used.clients.entry(client).or_default();
+        held.entry(Arc::as_ptr(room).addr())
+            .or_insert((room.bytes, 0))
+            .1 += 1;
+        Share {
+            client,
+            room: Arc::clone(room),
+        }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut used = lock(&self.room.used);
+        let Some(held) = used.clients.get_mut(&self.client) else {
+            return;
+        };
+        let room = Arc::as_ptr(&self.room).addr();
+        if let Some((_, reads)) = held.get_mut(&room) {
+            *reads -= 1;
+            if *reads == 0 {
+                held.remove(&room);
+            }
+        }
+        if held.is_empty() {
+            used.clients.remove(&self.client);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Taken {
+    bytes: u64,
+    files: usize,
+}
+
+impl Taken {
+    fn take(&mut self, bytes: u64) {
+        self.bytes += bytes;
+        self.files += 1;
+    }
+
+    fn give(&mut self, bytes: u64) {
+        self.bytes -= bytes;
+        self.files -= 1;
+    }
+
+    /// Whether one more copy, of `bytes`, fits within 1/`share` of `bounds`.
+    fn fits(&self, bytes: u64, bounds: &Bounds, share: usize) -> bool {
+        self.files < bounds.files.div_ceil(share)
+            && self.bytes.saturating_add(bytes) <= bounds.bytes / share as u64
+    }
+}
+
+/// The room of one copy, given back when it is dropped.
+struct Room {
+    used: Arc<Mutex<Used>>,
+    bytes: u64,
+    /// Whether this room counts in [`Used::making`], and whether it counts in [`Used::public`].
+    /// Both change only while `used` is locked.
+    making: AtomicBool,
+    public: AtomicBool,
+}
+
+impl Room {
+    fn made(&self) {
+        let mut used = lock(&self.used);
+        if self.making.swap(false, Ordering::Relaxed) {
+            used.making.give(self.bytes);
+        }
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.made();
+        let mut used = lock(&self.used);
+        used.all.give(self.bytes);
+        if *self.public.get_mut() {
+            used.public.give(self.bytes);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+enum Slot {
+    Making {
+        made: watch::Receiver<Option<Outcome>>,
+        /// The number of the [`Ticket`] of this rebuild.
+        number: u64,
+        /// `None` while a rebuild for a job waits for its turn.
+        room: Option<Arc<Room>>,
+    },
+    Kept {
+        copy: Arc<Copy>,
+        /// When it was last asked for, as [`State::clock`] counts.
+        used: u64,
+    },
+}
+
+#[derive(Default)]
+struct State {
+    /// By the file's sha256.
+    slots: HashMap<String, Slot>,
+    clock: u64,
+    /// The rebuilds that wait for their turn, and the rebuilds under way, by the number of their
+    /// [`Ticket`].
+    waiting: HashMap<u64, Asker>,
+    running: HashMap<u64, Asker>,
+    /// In the order they were asked for.
+    queue: VecDeque<Job>,
+    /// Whether a job in the queue lacked room when the queue was last looked at, and whether that
+    /// job holds back the jobs after it.
+    lacking: bool,
+    blocked: bool,
+    /// Whether a thread runs that looks for room again for the jobs that lack it.
+    looking: bool,
+    closed: bool,
+    /// Whether another process serves the store now: no copy is kept.
+    retired: bool,
+    /// Rebuilds asked for since the start, and readers who joined one.
+    #[cfg(test)]
+    begun: usize,
+    #[cfg(test)]
+    joined: usize,
+}
+
+impl State {
+    /// Drop the queued rebuilds nobody waits for any more, and their room.
+    fn forget_unwanted(&mut self) {
+        let State {
+            slots,
+            waiting,
+            queue,
+            ..
+        } = self;
+        queue.retain_mut(|job| {
+            let ticket = &mut job.ticket;
+            // The slot of this rebuild holds one receiver itself. More than one receiver means that
+            // somebody waits.
+            if ticket.told.receiver_count() > 1 {
+                return true;
+            }
+            // Drop the ticket without telling anybody: nobody waits, and telling would lock the
+            // state, which is already locked here.
+            ticket.otherwise = None;
+            waiting.remove(&ticket.number);
+            slots.remove(&ticket.sha256);
+            false
+        });
+    }
+}
+
+/// The copies of a store.
+pub(crate) struct Copies {
+    bounds: Bounds,
+    program: Program,
+    limits: Limits,
+    /// When both `state` and `used` are locked, `state` is locked first.
+    state: Mutex<State>,
+    used: Arc<Mutex<Used>>,
+    /// Tells the rebuilds under way to stop.
+    stop: AtomicBool,
+    /// Woken when a rebuild ends, when the rebuilds are stopped, and when no job that lacks room
+    /// holds back the others any more.
+    ended: Condvar,
+    /// The bytes that the filesystem would have free without the copies, if a test sets this.
+    /// Otherwise the filesystem is asked.
+    #[cfg(test)]
+    pub(super) beside: Mutex<Option<u64>>,
+}
+
+impl Default for Copies {
+    fn default() -> Self {
+        Copies::new(Bounds::default(), Program::default(), Limits::default())
+    }
+}
+
+/// What [`Copies::ask`] answers.
+pub(crate) enum Asked {
+    Copy(Reading),
+    /// Another reader's rebuild is making the copy.
+    Pending(Pending),
+    /// There is no copy and nobody is making it: the asker has to start the rebuild.
+    Begin(Ticket),
+    Refused(Refused),
+}
+
+/// A copy being made.
+pub(crate) struct Pending {
+    made: watch::Receiver<Option<Outcome>>,
+    share: Option<Share>,
+    patience: Duration,
+}
+
+impl Pending {
+    /// Wait for the copy. If this reader gives up, a rebuild that has begun goes on. A rebuild that
+    /// has not begun is dropped if nobody else waits for it.
+    pub(crate) async fn copy(mut self) -> std::result::Result<Reading, Refused> {
+        let made = self.made.wait_for(|o| o.is_some());
+        let Ok(outcome) = tokio::time::timeout(self.patience, made).await else {
+            return Err(Refused::Busy);
+        };
+        let ended = |_| Refused::Failed("a rebuild ended without a result".into());
+        let outcome = outcome.map_err(ended)?.clone();
+        let copy = outcome.unwrap_or(Err(Refused::Changed))?;
+        Ok(Reading {
+            copy,
+            _share: self.share,
+        })
+    }
+}
+
+impl Copies {
+    pub(crate) fn new(bounds: Bounds, program: Program, limits: Limits) -> Self {
+        Copies {
+            bounds,
+            program,
+            limits,
+            state: Mutex::default(),
+            used: Arc::default(),
+            stop: AtomicBool::new(false),
+            ended: Condvar::new(),
+            #[cfg(test)]
+            beside: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    /// The copy of the file `sha256` for `by`, or the rebuild that is making this copy. `None` if
+    /// there is neither.
+    pub(crate) fn find(&self, sha256: &str, by: Asker) -> Option<Asked> {
+        self.find_in(&mut self.state(), sha256, by)
+    }
+
+    fn find_in(&self, s: &mut State, sha256: &str, by: Asker) -> Option<Asked> {
+        s.clock += 1;
+        let now = s.clock;
+        // The clone holds the copy or its room from here on, so `share` below does not evict the
+        // copy.
+        let (found, room) = match s.slots.get_mut(sha256)? {
+            Slot::Kept { copy, used } => {
+                *used = now;
+                (Ok(Arc::clone(copy)), Some(Arc::clone(&copy.room)))
+            }
+            Slot::Making { made, room, .. } => (Err(made.clone()), room.clone()),
+        };
+        let share = match (by.job, room) {
+            (true, _) => None,
+            (false, Some(room)) => match self.share(s, &room, by) {
+                None => return Some(Asked::Refused(Refused::Busy)),
+                share => share,
+            },
+            // This rebuild was asked for by a job and has no room yet. Whether this public reader
+            // can have a share of that room is not known, so the reader is refused.
+            (false, None) => return Some(Asked::Refused(Refused::Busy)),
+        };
+        Some(match found {
+            Ok(copy) => Asked::Copy(Reading {
+                copy,
+                _share: share,
+            }),
+            Err(made) => Asked::Pending(Pending {
+                made,
+                share,
+                patience: self.bounds.patience,
+            }),
+        })
+    }
+
+    /// Ask for the file `sha256`, of `size` bytes, for `by`. The asker calls this before it checks
+    /// the fold, so that others who ask meanwhile wait for the same rebuild.
+    ///
+    /// A job gets its room together with its turn, so that jobs hold no room while they wait. A
+    /// public reader takes its room here, or is refused. `a` is the store that holds these copies.
+    pub(crate) fn ask(
+        &self,
+        a: &Arc<Artifacts>,
+        sha256: &str,
+        size: u64,
+        by: Asker,
+    ) -> Result<Asked> {
+        let mut s = self.state();
+        if let Some(found) = self.find_in(&mut s, sha256, by) {
+            #[cfg(test)]
+            {
+                s.joined += matches!(found, Asked::Pending(_)) as usize;
+            }
+            // If a job waits for this rebuild, the rebuild counts as a job's, even if a public
+            // reader asked for it first.
+            let state = &mut *s;
+            if by.job
+                && let Some(Slot::Making { number, .. }) = state.slots.get(sha256)
+                && let Some(waiting) = state.waiting.get_mut(number)
+                && !waiting.job
+            {
+                waiting.job = true;
+                drop(s);
+                self.pump();
+            }
+            return Ok(found);
+        }
+        if s.closed {
+            return Ok(Asked::Refused(Refused::HandingOver));
+        }
+        let root = a.store.root.as_ref();
+        if self.never_fits(size, root)? {
+            let why = format!("a file of {size} bytes is too large to rebuild on this registry");
+            return Ok(Asked::Refused(Refused::TooLarge(why.into())));
+        }
+        s.forget_unwanted();
+        if !self.admits(&s, by) {
+            return Ok(Asked::Refused(Refused::Busy));
+        }
+        let (room, share) = match by.job {
+            true => (None, None),
+            false => {
+                let room = self.room(&mut s, size, by, root)?;
+                let share = room.as_ref().and_then(|r| self.share(&mut s, r, by));
+                if share.is_none() {
+                    return Ok(Asked::Refused(Refused::Busy));
+                }
+                (room, share)
+            }
+        };
+        let (told, made) = watch::channel(None);
+        let number = s.clock;
+        s.waiting.insert(number, by);
+        #[cfg(test)]
+        {
+            s.begun += 1;
+        }
+        let slot = Slot::Making {
+            made,
+            number,
+            room: room.clone(),
+        };
+        s.slots.insert(sha256.to_string(), slot);
+        Ok(Asked::Begin(Ticket {
+            artifacts: Arc::clone(a),
+            sha256: sha256.to_string(),
+            number,
+            room,
+            share,
+            told,
+            otherwise: Some(Refused::Changed),
+        }))
+    }
+
+    /// Whether `by` may wait for a turn.
+    fn admits(&self, s: &State, by: Asker) -> bool {
+        let waiting =
+            |like: &dyn Fn(&Asker) -> bool| s.waiting.values().filter(|w| like(w)).count();
+        match by.job {
+            true => waiting(&|w| w.job) < self.bounds.waiting_jobs,
+            false => {
+                waiting(&|w| !w.job) < self.bounds.waiting_public
+                    && waiting(&|w| !w.job && w.client == by.client) < self.bounds.waiting_client
+            }
+        }
+    }
+
+    /// Whether one more rebuild may start: for a job if `job` is true, otherwise for a public
+    /// reader.
+    fn may_run(&self, s: &State, job: bool) -> bool {
+        let public = s.running.values().filter(|r| !r.job).count();
+        s.running.len() < self.bounds.running && (job || public < self.bounds.running_public)
+    }
+
+    /// The size of the filesystem of `root` and the space free on it, both in bytes.
+    fn space(&self, root: &vk_fs::Dir) -> Result<(u64, u64)> {
+        let fs = root
+            .statvfs()
+            .context("looking at the store's filesystem")?;
+        let bytes = |blocks: u64| blocks.saturating_mul(fs.f_frsize);
+        #[cfg(test)]
+        if let Some(beside) = *lock(&self.beside) {
+            let used = lock(&self.used);
+            let copies = used.all.bytes - used.making.bytes;
+            return Ok((bytes(fs.f_blocks), beside.saturating_sub(copies)));
+        }
+        Ok((bytes(fs.f_blocks), bytes(fs.f_bavail)))
+    }
+
+    /// Whether a copy of `bytes` can never have room on the filesystem of `root`, even if there is
+    /// no other copy.
+    fn never_fits(&self, bytes: u64, root: &vk_fs::Dir) -> Result<bool> {
+        let whole = self.space(root)?.0;
+        Ok(!Taken::default().fits(bytes, &self.bounds, 1)
+            || whole < bytes.saturating_add(self.bounds.headroom))
+    }
+
+    /// Take room for a copy of `bytes` for `by` on the filesystem of `root`. Copies that nobody
+    /// reads are evicted to make this room, the longest unused first. `None` if that does not free
+    /// enough.
+    fn room(
+        &self,
+        s: &mut State,
+        bytes: u64,
+        by: Asker,
+        root: &vk_fs::Dir,
+    ) -> Result<Option<Arc<Room>>> {
+        let free = self.space(root)?.1;
+        let (evicted, enough) = self.make_way(s, bytes, by, None, free);
+        // A job that lacks room is the next to get some. Evict the idle copies for it even if that
+        // is not enough yet, so that no reader takes up these copies again first. A public reader
+        // who is refused evicts nothing.
+        if enough || by.job {
+            for sha256 in &evicted {
+                s.slots.remove(sha256);
+            }
+        }
+        if !enough {
+            return Ok(None);
+        }
+        let mut used = lock(&self.used);
+        used.all.take(bytes);
+        used.making.take(bytes);
+        Ok(Some(Arc::new(Room {
+            used: Arc::clone(&self.used),
+            bytes,
+            making: AtomicBool::new(true),
+            public: AtomicBool::new(false),
+        })))
+    }
+
+    /// Give `by`, a public reader, a share in the copy that `room` belongs to. `None` if public
+    /// readers, or this client, have no share left for it. Public readers together stay within
+    /// their part of the room, even when they read copies made for jobs. The rest of the room is
+    /// left to jobs.
+    fn share(&self, s: &mut State, room: &Arc<Room>, by: Asker) -> Option<Share> {
+        let (evicted, enough) = self.make_way(s, room.bytes, by, Some(room), 0);
+        if !enough {
+            return None;
+        }
+        for sha256 in &evicted {
+            s.slots.remove(sha256);
+        }
+        let mut used = lock(&self.used);
+        if !room.public.swap(true, Ordering::Relaxed) {
+            used.public.take(room.bytes);
+        }
+        Some(Share::new(&mut used, by.client, room))
+    }
+
+    /// Choose the copies to evict so that `by` can hold a copy of `bytes`. With `room`, this is the
+    /// existing copy that `room` belongs to. Without `room`, it is a new copy, on a filesystem with
+    /// `free` bytes left. Returns the sha256 of the files whose copies to evict, the longest unused
+    /// first, and whether evicting them is enough.
+    ///
+    /// A copy that is being read is never chosen: it would keep its room after it is evicted.
+    /// Readers take a copy only while the state is locked, so a copy that is idle here stays idle.
+    fn make_way(
+        &self,
+        s: &State,
+        bytes: u64,
+        by: Asker,
+        room: Option<&Arc<Room>>,
+        mut free: u64,
+    ) -> (Vec<String>, bool) {
+        let used = lock(&self.used);
+        let bounds = &self.bounds;
+        let mut evicted = Vec::new();
+        let client = PUBLIC_SHARE * CLIENT_SHARE;
+        if !by.job && !(used.held_by(by.client, room)).fits(bytes, bounds, client) {
+            return (evicted, false);
+        }
+        let mut idle: Vec<_> = (s.slots.iter())
+            .filter_map(|(sha256, slot)| match slot {
+                Slot::Kept { copy, used } if Arc::strong_count(copy) == 1 => {
+                    Some((*used, sha256, &copy.room))
+                }
+                _ => None,
+            })
+            .collect();
+        idle.sort_unstable_by_key(|(used, ..)| *used);
+        let is_public = |room: &Room| room.public.load(Ordering::Relaxed);
+        let to_share = !by.job && !room.is_some_and(|r| is_public(r));
+        let (mut all, mut public) = (used.all, used.public);
+        // The filesystem may have less space than the copies may take. A public reader must then
+        // leave free what jobs may still take of their part of the room.
+        let theirs = bounds.bytes - bounds.bytes / PUBLIC_SHARE as u64;
+        loop {
+            let jobs = all.bytes - public.bytes;
+            let left = match by.job {
+                true => 0,
+                false => theirs.saturating_sub(jobs),
+            };
+            let kept = (used.making.bytes)
+                .saturating_add(bounds.headroom)
+                .saturating_add(left);
+            let public_only = if to_share && !public.fits(bytes, bounds, PUBLIC_SHARE) {
+                true
+            } else if room.is_none() && !all.fits(bytes, bounds, 1) {
+                false
+            } else if room.is_none() && free < kept.saturating_add(bytes) {
+                // While jobs have not used all their part, evicting a copy of the jobs does not
+                // help a public reader: the space it frees is left to jobs.
+                left > 0
+            } else {
+                return (evicted, true);
+            };
+            let next = idle
+                .iter()
+                .position(|(_, _, room)| !public_only || is_public(room));
+            let Some(next) = next else {
+                return (evicted, false);
+            };
+            let (_, sha256, room) = idle.remove(next);
+            all.give(room.bytes);
+            if is_public(room) {
+                public.give(room.bytes);
+            }
+            free = free.saturating_add(room.bytes);
+            evicted.push(sha256.clone());
+        }
+    }
+
+    /// Wait for a turn to rebuild a file of `bytes` whose copy is not kept, then take room for the
+    /// copy. Fails if there is no room at that time, or if the rebuilds are stopped.
+    pub(crate) fn trial(&self, bytes: u64, root: &vk_fs::Dir) -> Result<Trial<'_>> {
+        let by = Asker {
+            client: None,
+            job: true,
+        };
+        let mut s = self.state();
+        while !s.closed && (s.blocked || !self.may_run(&s, true)) {
+            s = self.ended.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        if s.closed {
+            return Err(Stopped.into());
+        }
+        let room =
+            (self.room(&mut s, bytes, by, root)?).context("no room to rebuild a file, for now")?;
+        s.clock += 1;
+        let number = s.clock;
+        s.running.insert(number, by);
+        Ok(Trial {
+            copies: self,
+            number,
+            room: Some(room),
+        })
+    }
+
+    /// Start the rebuilds whose turn it is.
+    fn pump(&self) {
+        while let Some((job, room)) = self.next() {
+            // If the thread cannot be started, the job is dropped, and those who wait for the file
+            // are told.
+            let started = std::thread::Builder::new()
+                .name("vk-rebuild".into())
+                .spawn(move || job.run(room));
+            if let Err(e) = started {
+                eprintln!("vk-registry: artifacts: cannot start a thread to rebuild a file: {e}");
+            }
+        }
+    }
+
+    /// Take out of the queue the first rebuild that can start: it has both its turn and its room. A
+    /// rebuild for a job gets its room here. If looking for room fails with an error, the rebuild
+    /// is returned with this error, and the caller ends it with the error.
+    ///
+    /// A job that lacks room holds back the jobs after it, because they would take the room it
+    /// waits for. It does not hold back a rebuild that already has its room: the job may be waiting
+    /// for that very room. It holds back nobody if it lacks room although there is no copy at all:
+    /// then only something outside this process can free space.
+    fn next(&self) -> Option<(Job, Result<()>)> {
+        let mut s = self.state();
+        s.forget_unwanted();
+        if s.running.len() >= self.bounds.running {
+            return None;
+        }
+        let (mut lacking, mut blocked) = (false, false);
+        let mut next = None;
+        for i in 0..s.queue.len() {
+            let ticket = &s.queue[i].ticket;
+            let by = s.waiting[&ticket.number];
+            if !self.may_run(&s, by.job) {
+                continue;
+            }
+            if ticket.room.is_some() {
+                next = Some((i, Ok(None)));
+                break;
+            }
+            if blocked {
+                continue;
+            }
+            let (a, bytes) = (Arc::clone(&ticket.artifacts), s.queue[i].fold.info.size);
+            match self.room(&mut s, bytes, by, a.store.root.as_ref()) {
+                Ok(None) => {
+                    lacking = true;
+                    blocked = lock(&self.used).all.files > 0;
+                }
+                room => {
+                    next = Some((i, room));
+                    break;
+                }
+            }
+        }
+        let freed = std::mem::replace(&mut s.blocked, blocked) && !blocked;
+        s.lacking = lacking;
+        if lacking && !s.looking {
+            s.looking = self.look_again(&s.queue[0].ticket.artifacts);
+        }
+        if freed {
+            self.ended.notify_all();
+        }
+        let (i, room) = next?;
+        let mut job = s.queue.remove(i)?;
+        let ticket = &mut job.ticket;
+        if let Some(by) = s.waiting.remove(&ticket.number) {
+            s.running.insert(ticket.number, by);
+        }
+        let room = room.map(|new| {
+            if new.is_some() {
+                ticket.room = new;
+            }
+            if let Some(Slot::Making { room, .. }) = s.slots.get_mut(&ticket.sha256) {
+                room.clone_from(&ticket.room);
+            }
+        });
+        Some((job, room))
+    }
+
+    /// Start a thread that looks for room until no job lacks any. Returns whether the thread was
+    /// started.
+    fn look_again(&self, a: &Arc<Artifacts>) -> bool {
+        let a = Arc::clone(a);
+        let started = std::thread::Builder::new()
+            .name("vk-rebuild-room".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(LOOK_AGAIN);
+                    a.copies.pump();
+                    let mut s = a.copies.state();
+                    if !s.lacking || s.queue.is_empty() {
+                        s.looking = false;
+                        return;
+                    }
+                }
+            });
+        if let Err(e) = &started {
+            eprintln!("vk-registry: artifacts: cannot start a thread to wait for room: {e}");
+        }
+        started.is_ok()
+    }
+
+    /// Stop every rebuild and start no new rebuild, because another program is about to be executed
+    /// in this process. Returns whether all rebuilds ended within `patience`, with their child
+    /// processes reaped.
+    pub(crate) fn stop(&self, patience: Duration) -> bool {
+        let queued = {
+            let mut s = self.state();
+            s.closed = true;
+            (s.lacking, s.blocked) = (false, false);
+            std::mem::take(&mut s.queue)
+        };
+        self.stop.store(true, Ordering::Relaxed);
+        for job in queued {
+            job.ticket.end(Err(Refused::HandingOver));
+        }
+        // Wake the threads that wait for the turn of a trial. They find the rebuilds stopped, and
+        // fail.
+        self.ended.notify_all();
+        let (s, _) = self
+            .ended
+            .wait_timeout_while(self.state(), patience, |s| !s.running.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        s.running.is_empty()
+    }
+
+    /// Allow rebuilds again, after [`Copies::stop`].
+    pub(crate) fn resume(&self) {
+        self.stop.store(false, Ordering::Relaxed);
+        self.state().closed = false;
+    }
+
+    /// Keep no copies any more. Another process serves the store now, and this process only
+    /// finishes the reads it has open. A copy that is being read is dropped with its last reader.
+    pub(crate) fn retire(&self) {
+        let mut s = self.state();
+        s.retired = true;
+        s.slots
+            .retain(|_, slot| matches!(slot, Slot::Making { .. }));
+    }
+}
+
+/// The turn and the room of a trial: a rebuild whose copy is not kept and that nobody else waits
+/// for. Both are given back when this is dropped.
+pub(crate) struct Trial<'a> {
+    copies: &'a Copies,
+    number: u64,
+    room: Option<Arc<Room>>,
+}
+
+impl Trial<'_> {
+    /// What the rebuild is run with.
+    pub(crate) fn how(&self) -> (&Program, &Limits, Until<'_>) {
+        let copies = self.copies;
+        let until = Until {
+            deadline: Instant::now() + copies.limits.wall,
+            stop: &copies.stop,
+        };
+        (&copies.program, &copies.limits, until)
+    }
+}
+
+impl Drop for Trial<'_> {
+    fn drop(&mut self) {
+        // Give the room back before the turn, so that the rebuild that gets the turn next finds
+        // this room.
+        self.room = None;
+        self.copies.state().running.remove(&self.number);
+        self.copies.ended.notify_all();
+        self.copies.pump();
+    }
+}
+
+/// A rebuild that was asked for: its place among the rebuilds that wait, then its turn and its
+/// room. Those who wait for the file are always told how the rebuild ended. If the ticket is
+/// dropped, they are told what `otherwise` says.
+pub(crate) struct Ticket {
+    artifacts: Arc<Artifacts>,
+    sha256: String,
+    number: u64,
+    /// `None` while a job waits for its turn.
+    room: Option<Arc<Room>>,
+    /// The share of the public reader who asked, until [`Ticket::start`] hands it to that reader.
+    share: Option<Share>,
+    told: watch::Sender<Option<Outcome>>,
+    /// What those who wait are told if this ticket is dropped. `None` once they have been told how
+    /// the rebuild ended.
+    otherwise: Option<Refused>,
+}
+
+impl Ticket {
+    /// Have the file rebuilt from `fold`, whose blobs `lease` holds. `charge` is what the asker
+    /// pays for the rebuild. It is held until the rebuild ends, even if the asker no longer waits.
+    pub(crate) fn start(
+        mut self,
+        fold: Fold,
+        lease: Lease,
+        charge: Arc<dyn Send + Sync>,
+    ) -> Pending {
+        let a = Arc::clone(&self.artifacts);
+        let pending = Pending {
+            made: self.told.subscribe(),
+            share: self.share.take(),
+            patience: a.copies.bounds.patience,
+        };
+        self.otherwise = Some(Refused::Failed("a rebuild was given up".into()));
+        let job = Job {
+            ticket: self,
+            fold,
+            _lease: lease,
+            _charge: charge,
+        };
+        let late = {
+            let mut s = a.copies.state();
+            if s.closed {
+                Some(job)
+            } else {
+                s.queue.push_back(job);
+                None
+            }
+        };
+        match late {
+            Some(job) => job.ticket.end(Err(Refused::HandingOver)),
+            None => a.copies.pump(),
+        }
+        pending
+    }
+
+    /// Tell those who wait how the rebuild ended, and leave its turn to the next rebuild.
+    pub(crate) fn end(mut self, outcome: Outcome) {
+        self.tell(outcome);
+    }
+
+    fn tell(&mut self, outcome: Outcome) {
+        if self.otherwise.take().is_none() {
+            return;
+        }
+        // Give the room back before anybody can ask for this file again.
+        self.room = None;
+        let copies = &self.artifacts.copies;
+        {
+            let mut s = copies.state();
+            s.waiting.remove(&self.number);
+            s.running.remove(&self.number);
+            s.slots.remove(&self.sha256);
+            if let Ok(copy) = &outcome
+                && !s.retired
+            {
+                s.clock += 1;
+                let kept = Slot::Kept {
+                    copy: Arc::clone(copy),
+                    used: s.clock,
+                };
+                s.slots.insert(self.sha256.clone(), kept);
+            }
+        }
+        self.told.send_replace(Some(outcome));
+        copies.ended.notify_all();
+        copies.pump();
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Some(otherwise) = self.otherwise.clone() {
+            self.tell(Err(otherwise));
+        }
+    }
+}
+
+/// Turn the failure `e` of a rebuild into what the readers of the file object `file` are told.
+pub(crate) fn refusal(file: &str, e: &anyhow::Error) -> Refused {
+    let full = |e: &std::io::Error| {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        matches!(e.kind(), StorageFull | QuotaExceeded)
+    };
+    if e.is::<Stopped>() {
+        Refused::HandingOver
+    } else if e.chain().any(|c| c.downcast_ref().is_some_and(full)) {
+        eprintln!("vk-registry: artifacts: no room to rebuild a file: {e:#}");
+        Refused::Busy
+    } else {
+        Refused::Failed(format!("the file {file} cannot be read: {e:#}").into())
+    }
+}
+
+/// A rebuild in the queue or under way.
+struct Job {
+    ticket: Ticket,
+    fold: Fold,
+    /// Keeps the blobs of the fold in the store until the rebuild ends. The fold may be replaced or
+    /// removed before that, and a gc may run.
+    _lease: Lease,
+    _charge: Arc<dyn Send + Sync>,
+}
+
+impl Job {
+    /// Rebuild the file, and tell those who wait. This runs on a thread of its own. If `room` is an
+    /// error, the job got no room, and the rebuild ends with that error.
+    fn run(mut self, room: Result<()>) {
+        let rebuilt = room.and_then(|()| self.rebuilt());
+        let outcome = rebuilt.map_err(|e| refusal(&self.fold.file, &e));
+        let Job { ticket, .. } = self;
+        ticket.end(outcome.and_then(|copy| copy));
+    }
+
+    fn rebuilt(&mut self) -> Result<Outcome> {
+        let a = &self.ticket.artifacts;
+        let until = Until {
+            deadline: Instant::now() + a.copies.limits.wall,
+            stop: &a.copies.stop,
+        };
+        let file = super::private_file(&a.store)?;
+        let (program, limits) = (&a.copies.program, &a.copies.limits);
+        super::rebuild(&a.store, &self.fold, &file, program, limits, &until)?;
+        // The file may have been revoked during the rebuild, which takes a while.
+        if a.revocations()?.revoked(&self.ticket.sha256) {
+            return Ok(Err(Refused::Revoked));
+        }
+        let room = self
+            .ticket
+            .room
+            .take()
+            .context("the rebuilt copy has no room")?;
+        room.made();
+        Ok(Ok(Arc::new(Copy { file, room })))
+    }
+}
+
+#[cfg(test)]
+impl Copies {
+    /// How many rebuilds were asked for, wait for their turn, and run.
+    pub(super) fn counts(&self) -> (usize, usize, usize) {
+        let s = self.state();
+        (s.begun, s.waiting.len(), s.running.len())
+    }
+
+    /// How many readers joined a rebuild asked for by another.
+    pub(super) fn joined(&self) -> usize {
+        self.state().joined
+    }
+
+    /// Who the rebuilds under way are for, in the order the rebuilds were asked for.
+    pub(super) fn running(&self) -> Vec<Asker> {
+        let s = self.state();
+        let mut running: Vec<_> = s.running.iter().collect();
+        running.sort_by_key(|(number, _)| **number);
+        running.into_iter().map(|(_, by)| *by).collect()
+    }
+
+    /// The bytes and files the copies take, and the bytes of those being made.
+    pub(super) fn taken(&self) -> (u64, usize, u64) {
+        let used = lock(&self.used);
+        (used.all.bytes, used.all.files, used.making.bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A full disk does not mean that the file is damaged: the reader is refused for now, and can
+    /// try again.
+    #[test]
+    fn a_full_disk_refuses_the_one_request() {
+        let failed = |errno| {
+            let e = std::io::Error::from_raw_os_error(errno);
+            refusal(
+                "f",
+                &anyhow::Error::from(e).context("writing the rebuilt file"),
+            )
+        };
+        assert!(matches!(failed(libc::ENOSPC), Refused::Busy));
+        assert!(matches!(failed(libc::EDQUOT), Refused::Busy));
+        assert!(matches!(failed(libc::EIO), Refused::Failed(_)));
+    }
+}

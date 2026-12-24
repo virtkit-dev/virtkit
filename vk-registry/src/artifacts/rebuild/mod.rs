@@ -1,6 +1,8 @@
 //! Rebuilds a file from its fold ([`super::objects::fold`]). Once gc has freed the file's chunks,
 //! this is the only way to get the file back.
 
+pub(crate) mod body;
+pub(crate) mod copies;
 pub mod worker;
 
 use std::fs::File;
@@ -14,6 +16,11 @@ use super::objects::Chunk;
 use super::objects::fold::{self, Fold, MAX_LEAF, MAX_RECIPE, Span};
 use crate::{Store, digest_hex};
 use worker::{Limits, Program, Until};
+
+/// What a reader is told when a file is not rebuilt for now. `BUSY`: there is no turn or no room.
+/// `CHANGED`: the file changed in the store meanwhile, or the registry is being replaced.
+pub(super) const BUSY: &str = "no capacity to rebuild this file now: try again";
+pub(super) const CHANGED: &str = "this file is temporarily unavailable: try again";
 
 /// Rebuild the whole file of `fold` into `to`, and check that the result is that file. `to` must be
 /// empty, and nothing else may use it. The digest of every blob is checked, and a child process
@@ -181,6 +188,9 @@ fn unnamed(dir: &std::sync::Arc<vk_fs::Dir>) -> Result<File> {
     name.unlink().with_context(|| format!("removing {name}"))?;
     Ok(file)
 }
+
+#[cfg(test)]
+mod reads;
 
 #[cfg(test)]
 pub(crate) mod tests {

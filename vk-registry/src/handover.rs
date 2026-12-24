@@ -93,6 +93,10 @@ const MAX_CARRIED: u64 = 256 << 20;
 /// at most a chunk or a directory change, or a file's completion, which stops between chunks.
 const ARTIFACT_WRITES_DRAIN: Duration = Duration::from_secs(30);
 
+/// How long the registry waits for the child processes that rebuild files to be gone, before it
+/// executes another program. The children are killed first.
+const REBUILDS_END: Duration = Duration::from_secs(10);
+
 /// How long the requests open have to end before the registry executes its release.
 pub const GRACE: Duration = Duration::from_secs(5);
 
@@ -781,8 +785,42 @@ fn fd_env(carried: Option<RawFd>, pipes: Option<(RawFd, RawFd)>) -> Vec<(OsStrin
 
 /// Execute `binary` in place of the registry, handed nothing: [`Shape::Plain`]. Returns only
 /// on failure.
-pub fn exec_plain(binary: &Binary, deadline: u64) -> anyhow::Error {
+pub async fn exec_plain(state: &Arc<ServerState>, binary: &Binary, deadline: u64) -> anyhow::Error {
+    let _stopped = stop_rebuilds(state).await;
     vk_peer::update::exec_with(binary, Some(deadline), &fd_env(None, None))
+}
+
+/// While this value exists, no file is rebuilt. Dropping it allows rebuilds again, for when the
+/// other program could not be executed.
+struct RebuildsStopped(Arc<ServerState>);
+
+impl Drop for RebuildsStopped {
+    fn drop(&mut self) {
+        if let Some(a) = self.0.store.artifacts() {
+            a.resume_rebuilds();
+        }
+    }
+}
+
+/// Kill and reap the child processes that rebuild files, before another program is executed in this
+/// process: that program would neither know them nor reap them.
+///
+/// An overlapping release does not need this. This process then goes on with the reads it has open
+/// and with their rebuilds, and its children end with it.
+async fn stop_rebuilds(state: &Arc<ServerState>) -> RebuildsStopped {
+    let stopped = RebuildsStopped(state.clone());
+    let state = state.clone();
+    let ended = tokio::task::spawn_blocking(move || {
+        (state.store.artifacts()).is_none_or(|a| a.stop_rebuilds(REBUILDS_END))
+    })
+    .await;
+    if !matches!(ended, Ok(true)) {
+        eprintln!(
+            "vk-registry: hub: a file is still being rebuilt; executing the release kills the \
+             process that rebuilds it, without reaping it"
+        );
+    }
+    stopped
 }
 
 /// Before an [`exec`]: stop accepting and give the requests open [`GRACE`] to end, while this
@@ -809,6 +847,7 @@ pub async fn exec(
     handed: Handed,
     dirs: bool,
 ) -> anyhow::Error {
+    let _stopped = stop_rebuilds(state).await;
     let carried = handed.file.as_raw_fd();
     let e = match state.handover.passing.prepare() {
         Ok(prepared) => match set_cloexec(carried, false) {
@@ -903,6 +942,11 @@ pub async fn overlap(
         return e.context("the release did not take over");
     }
     drop(handed);
+    // This process may go on for a long time, until its last open request ends. Until then, it
+    // keeps only the copies that are being read.
+    if let Some(a) = state.store.artifacts() {
+        a.retire_rebuilds();
+    }
     let pid = child.id();
     // Never reaped here: should the release end, its exit stays for the service manager to
     // see once this process has left, as the manager watches the main process it was named.

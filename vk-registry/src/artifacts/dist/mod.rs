@@ -34,7 +34,8 @@ use super::capabilities;
 use super::dirs::{Directory, Resolved, Walk};
 use super::objects::{self, Entry, FileInfo};
 use super::policy::Access;
-use super::routes::ChunkReader;
+use super::rebuild::body::{self, FileReader, Opened, Waiting, Wanted};
+use super::rebuild::copies::{Asker, Refused};
 use crate::accounts::{Action, Scope};
 use crate::{Body, ServerState, body_of, error_response};
 use file::{Conditions, Outcome, Validators};
@@ -67,7 +68,8 @@ pub const BODY_SLOTS: usize = 256;
 /// One client address holds at most this share of a surface's body slots: an IPv4 address,
 /// or an IPv6 /64.
 pub const BODY_SLOTS_PER_CLIENT_SHARE: usize = 4;
-/// A body takes one slot more per this many chunks it leased.
+/// A body takes one more slot per this many chunks that it reads. If the file has to be rebuilt
+/// from its fold, all the chunks of the file count.
 pub const BODY_WEIGHT_CHUNKS: usize = 16_384;
 /// The most entries one listing shows.
 pub const MAX_LISTED: usize = 65_536;
@@ -770,9 +772,14 @@ fn challenge() -> Response<Body> {
 
 /// 503 with a `Retry-After` of a second.
 pub(crate) fn unavailable(message: &str) -> Response<Body> {
+    unavailable_for("1", message)
+}
+
+/// 503 with a `Retry-After` of `seconds`.
+fn unavailable_for(seconds: &'static str, message: &str) -> Response<Body> {
     let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", message);
     resp.headers_mut()
-        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        .insert(RETRY_AFTER, HeaderValue::from_static(seconds));
     resp
 }
 
@@ -1013,11 +1020,12 @@ async fn route(
                 peer,
                 via,
             };
+            let peer = ask.peer.clone();
             let render = Render::of(&target, &limits, alias, via);
             let rendered = move |(found, base)| Ok((render.apply(found)?, base));
             match blocking(&a, move |a| resolve(a, ask), rendered).await? {
                 None => unavailable("too many reads at once: try again"),
-                Some((found, base)) => respond(found, base.as_ref(), &answer)?,
+                Some((found, base)) => respond(found.whole(&peer).await?, base.as_ref(), &answer)?,
             }
         }
     };
@@ -1100,12 +1108,13 @@ async fn through_capability(
         listings,
         peer,
     };
+    let peer = ask.peer.clone();
     let render = Render::of(answer.target, answer.limits, None, Via::Listener);
     let rendered = move |found| render.apply(found);
     Ok(
         match blocking(a, move |a| resolve_capability(a, ask), rendered).await? {
             None => unavailable("too many reads at once: try again"),
-            Some(found) => respond(found, None, answer)?,
+            Some(found) => respond(found.whole(&peer).await?, None, answer)?,
         },
     )
 }
@@ -1313,7 +1322,14 @@ enum Found {
         entry: Box<Entry>,
         info: FileInfo,
         outcome: Outcome,
-        body: Option<Box<ChunkReader>>,
+        body: Option<Box<FileReader>>,
+    },
+    /// A file being rebuilt. The GET is answered once the whole file is rebuilt.
+    Waiting {
+        entry: Box<Entry>,
+        info: FileInfo,
+        outcome: Outcome,
+        waiting: Waiting,
     },
     /// A revoked file.
     Gone,
@@ -1346,6 +1362,50 @@ enum Found {
     Missing,
     /// No body slot was free.
     Busy,
+    /// The file cannot be rebuilt now. Holds the seconds to wait before asking again, then the
+    /// reason.
+    NotRebuilt(&'static str, &'static str),
+}
+
+impl Found {
+    /// If the file is being rebuilt, wait until it is whole. The body then holds `peer`'s watch, if
+    /// there is one.
+    async fn whole(self, peer: &Peer) -> Result<Found> {
+        let Found::Waiting {
+            entry,
+            info,
+            outcome,
+            waiting,
+        } = self
+        else {
+            return Ok(self);
+        };
+        match waiting.reader().await {
+            Ok(reader) => Ok(Found::File {
+                entry,
+                info,
+                outcome,
+                body: Some(Box::new(reader.holding(peer.watched()))),
+            }),
+            Err(why) => not_rebuilt(why),
+        }
+    }
+}
+
+/// About how long a rebuild takes, in seconds.
+const REBUILD_RETRY_AFTER: &str = "10";
+
+/// What a request gets when the file had to be rebuilt and there is no copy to send.
+fn not_rebuilt(why: Refused) -> Result<Found> {
+    Ok(match why {
+        Refused::Unpaid => Found::Busy,
+        Refused::Busy => Found::NotRebuilt(REBUILD_RETRY_AFTER, crate::artifacts::rebuild::BUSY),
+        Refused::Changed | Refused::HandingOver => {
+            Found::NotRebuilt("1", crate::artifacts::rebuild::CHANGED)
+        }
+        Refused::Revoked => Found::Gone,
+        Refused::TooLarge(why) | Refused::Failed(why) => anyhow::bail!("{why}"),
+    })
 }
 
 /// Read the record and clock once under the shared store lock. Select the tree, follow
@@ -1635,9 +1695,12 @@ fn index(roots: Vec<String>, rep: listing::Rep) -> Found {
     }
 }
 
-/// What a request with `conditions` gets of the file `entry`, under a URL whose bytes never
-/// change when `immutable`: its body leased, after it took its weight of `slots` for
-/// `peer`, for a GET that sends bytes; the body holds `peer`'s watch, if any.
+/// What a request with `conditions` gets of the file `entry`, under a URL whose bytes never change
+/// when `immutable`. For a GET that sends bytes, the body first takes its weight of `slots` for
+/// `peer`, then what it reads is leased. The body holds `peer`'s watch, if there is one.
+///
+/// A file whose chunks a gc freed is rebuilt from its fold. Such a rebuild takes as many slots as
+/// reading the whole file.
 #[allow(clippy::too_many_arguments)]
 fn file(
     a: &Arc<Artifacts>,
@@ -1682,19 +1745,35 @@ fn file(
             });
         }
     };
-    let touched = touched(&chunks, start, len);
-    let Some(slots) = slots.take(peer.client, 1 + touched / BODY_WEIGHT_CHUNKS) else {
-        return Ok(Found::Busy);
+    let wanted = Wanted {
+        object: &entry.object,
+        info: &info,
+        chunks,
+        start,
+        len,
     };
-    // The connection's reader is held to its pace while the body holds its slots.
-    let watched = peer.watch.as_ref().map(stall::Watch::hold);
-    let body =
-        Box::new(ChunkReader::open_range(a, shared, chunks, start, len)?.holding((slots, watched)));
-    Ok(Found::File {
-        entry,
-        info,
-        outcome,
-        body: Some(body),
+    let by = Asker {
+        client: peer.client.map(|Client(ip)| ip),
+        job: false,
+    };
+    let opened = body::open(a, shared, wanted, by, &|chunks| {
+        let permit = slots.take(peer.client, 1 + chunks / BODY_WEIGHT_CHUNKS)?;
+        Some(Arc::new(permit))
+    })?;
+    Ok(match opened {
+        Opened::Ready(reader) => Found::File {
+            entry,
+            info,
+            outcome,
+            body: Some(Box::new(reader.holding(peer.watched()))),
+        },
+        Opened::Waiting(waiting) => Found::Waiting {
+            entry,
+            info,
+            outcome,
+            waiting,
+        },
+        Opened::Refused(why) => not_rebuilt(why)?,
     })
 }
 
@@ -1745,6 +1824,12 @@ impl Peer {
             client: req.extensions().get::<Client>().copied(),
             watch: req.extensions().get::<stall::Watch>().cloned(),
         }
+    }
+
+    /// Hold the connection's reader to its minimum pace for as long as the returned value is held,
+    /// which is as long as a body holds its slots.
+    fn watched(&self) -> Option<stall::Watched> {
+        self.watch.as_ref().map(stall::Watch::hold)
     }
 }
 
@@ -1806,21 +1891,6 @@ impl Drop for BodyPermit {
             }
         }
     }
-}
-
-/// Number of chunks overlapping the byte range `start..start + len`.
-fn touched(chunks: &[objects::Chunk], start: u64, len: u64) -> usize {
-    let end = start.saturating_add(len);
-    let mut at = 0u64;
-    let mut n = 0;
-    for c in chunks {
-        let next = at.saturating_add(c.size);
-        if next > start && at < end {
-            n += 1;
-        }
-        at = next;
-    }
-    n
 }
 
 /// The request's path as a page shows it: its names, HTML-escaped, without a trailing
@@ -1997,8 +2067,8 @@ fn status_of(outcome: Outcome) -> StatusCode {
     }
 }
 
-/// The answer to `found`, read in `base`, whose tree it names on the statuses that answer
-/// from it.
+/// The answer to `found`, which [`Found::whole`] has already waited for. `found` was read in
+/// `base`. The answer names the tree of `base` on the statuses that answer from that tree.
 fn respond(found: Found, base: Option<&Base>, answer: &Answer) -> Result<Response<Body>> {
     let mut resp = respond_found(found, answer)?;
     if let Some(base) = base
@@ -2020,7 +2090,9 @@ fn respond_found(found: Found, answer: &Answer) -> Result<Response<Body>> {
     let head = answer.head;
     Ok(match found {
         Found::Missing => not_found(),
+        Found::Waiting { .. } => anyhow::bail!("a file still being rebuilt was about to be sent"),
         Found::Busy => unavailable("too many downloads at once: try again"),
+        Found::NotRebuilt(seconds, why) => unavailable_for(seconds, why),
         Found::Gone => error_response(StatusCode::GONE, "REVOKED", "this file is revoked"),
         Found::Redirect => redirect(target, answer.query, answer.alias, answer.via)?,
         Found::Refused(listing::Refused::TooLarge) => too_large(target),
@@ -2680,20 +2752,6 @@ mod tests {
         assert_eq!(a.read_slots.available_permits(), READ_SLOTS);
         drop(waiters);
         assert_eq!(blocking(&a, |_| Ok(1), Ok).await.unwrap(), Some(1));
-    }
-
-    #[test]
-    fn chunks_touched_by_a_range() {
-        let c = |size| objects::Chunk {
-            digest: String::new(),
-            size,
-        };
-        let chunks = [c(4), c(4), c(4)];
-        assert_eq!(touched(&chunks, 0, 12), 3);
-        assert_eq!(touched(&chunks, 1, 2), 1);
-        assert_eq!(touched(&chunks, 3, 2), 2);
-        assert_eq!(touched(&chunks, 11, 1), 1);
-        assert_eq!(touched(&chunks, 0, 0), 0);
     }
 
     #[test]

@@ -1,12 +1,16 @@
-//! Runs the `vk-registry` binary as the child process that rebuilds a span of a file.
+//! Files rebuilt by the `vk-registry` binary itself. One test runs only the child process that
+//! rebuilds. The other runs a registry that serves a file whose chunks are gone.
 
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use vk_registry::artifacts::objects::fold;
 use vk_registry::artifacts::rebuild::worker::SUBCOMMAND;
+
+mod folded;
 
 /// The hidden subcommand reads a recipe and its leaves from standard input, writes the rebuilt
 /// bytes back there, then closes the socket and exits with success.
@@ -40,4 +44,63 @@ fn the_binary_rebuilds_a_span() {
     ours.read_to_end(&mut out).unwrap();
     assert!(child.wait().unwrap().success());
     assert!(out == gzip);
+}
+
+/// A process that is killed when the test ends, whether the test passes or fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A registry serves a published file whose chunks are gone. A child process of the registry
+/// rebuilds the file.
+#[test]
+fn a_registry_serves_a_folded_file() {
+    let dir = std::env::temp_dir().join(format!("vk-registry-rebuild-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bytes = folded::publish_folded(&dir.join("image"), &dir.join("artifacts"));
+
+    let ports = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let [addr, dist] = ports.map(|l| l.local_addr().unwrap());
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "addr = \"{addr}\"\nroot = {:?}\n[artifacts]\nroot = {:?}\ncap = \"1G\"\n\
+             [[publish.root]]\nname = \"product\"\naccess = \"anonymous\"\nhttp = true\n\
+             [dist]\nhttp_addr = \"{dist}\"\n",
+            dir.join("image"),
+            dir.join("artifacts"),
+        ),
+    )
+    .unwrap();
+    let registry = Command::new(env!("CARGO_BIN_EXE_vk-registry"))
+        .args(["serve", "--config"])
+        .arg(&config)
+        .env_remove("NOTIFY_SOCKET")
+        .spawn()
+        .unwrap();
+    let _registry = Running(registry);
+    let patience = Instant::now() + Duration::from_secs(60);
+    let mut stream = loop {
+        match std::net::TcpStream::connect(dist) {
+            Ok(stream) => break stream,
+            Err(e) => assert!(Instant::now() < patience, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let get = "GET /product/top/f.gz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    stream.write_all(get.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let status = String::from_utf8_lossy(&answer[..head]);
+    assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+    assert!(answer[head..] == bytes);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,7 +4,8 @@
 //! download under way when it hands over finish whole, on the process they started on; a new
 //! connection every few milliseconds is answered throughout; and once the transfers are done
 //! the registry names the release the main process and exits, the release in session with the
-//! hub, installed over the installed copy and the update reported done.
+//! hub, installed over the installed copy and the update reported done. While the old process
+//! finishes its transfers, it keeps none of the files that it rebuilt from their folds.
 
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ use vk_hub_proto::registry::{
 };
 use vk_hub_proto::{CommandAck, HubMsg, NodeMsg, Outcome};
 use vk_peer::identity::Identity;
+
+mod folded;
 
 const REGISTRY_ID: &str = "fedcba9876543210fedcba9876543210";
 const COMMAND_ID: &str = "0123456789abcdef0123456789abcdef";
@@ -480,6 +483,15 @@ async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
     }
 }
 
+/// The number of files without a name that process `pid` has open below `dir`.
+fn unnamed_below(dir: &std::path::Path, pid: u32) -> usize {
+    let open = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap();
+    // A descriptor may be closed before its link is read: skip it.
+    open.filter_map(|fd| std::fs::read_link(fd.unwrap().path()).ok())
+        .filter(|to| to.starts_with(dir) && to.to_string_lossy().ends_with(" (deleted)"))
+        .count()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_connection() {
     let manager_dir = temp_dir("update-e2e-manager");
@@ -583,6 +595,19 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
         })
     };
 
+    // Read a file that the registry has to rebuild. The registry keeps the copy for later reads.
+    let artifacts = dir.join("artifacts");
+    let bytes = folded::publish_folded(&dir.join("store"), &artifacts);
+    let mut s = TcpStream::connect(&dist).await.unwrap();
+    s.write_all(b"GET /product/top/f.gz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let (head, mut read) = response_head(&mut s).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{}", shown(&head));
+    s.read_to_end(&mut read).await.unwrap();
+    assert!(read == bytes);
+    assert_eq!(unnamed_below(&artifacts, registry.id()), 1);
+
     let stop = Arc::new(AtomicBool::new(false));
     let answered = Arc::new(AtomicUsize::new(0));
     let asking = tokio::spawn(ask_constantly(
@@ -612,6 +637,11 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
         "{}",
         shown("the registry ended before its transfers did")
     );
+    wait!(30, "the registry keeps the file it rebuilt", async {
+        while unnamed_below(&artifacts, registry.id()) > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
     serving.store(true, Ordering::SeqCst);
 
     let downloaded = wait!(60, "the download did not finish", download).unwrap();

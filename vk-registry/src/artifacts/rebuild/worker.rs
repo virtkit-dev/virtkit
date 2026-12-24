@@ -571,7 +571,17 @@ pub(crate) mod tests {
         let mut socket = unsafe { std::fs::File::from_raw_fd(0) };
         let mut asked = Vec::new();
         let mut read = || socket.read_to_end(&mut asked).unwrap();
-        match mode.to_str().unwrap() {
+        // `gated:PATH` does nothing until PATH is there, then rebuilds.
+        let mode = match mode.to_str().unwrap().split_once(':') {
+            Some(("gated", gate)) => {
+                while !std::path::Path::new(gate).exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                "rebuild".into()
+            }
+            _ => mode.into_string().unwrap(),
+        };
+        match mode.as_str() {
             "rebuild" => {
                 std::mem::forget(socket);
                 std::process::exit(match serve() == ExitCode::SUCCESS {

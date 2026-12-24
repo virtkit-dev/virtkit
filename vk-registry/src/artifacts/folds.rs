@@ -4,8 +4,6 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -13,9 +11,8 @@ use super::dirs::CURRENT;
 use super::files::MAX_CHUNK;
 use super::import::sums::MAX_SUMS;
 use super::objects::fold::{self, Fold, Span};
-use super::objects::{self, Chunk, FileBody, FileInfo, MAX_OBJECT};
+use super::objects::{self, Chunk, FileBody, FileInfo, MAX_OBJECT, ObjectRef};
 use super::rebuild;
-use super::rebuild::worker::{Limits, Program, Until};
 use super::{Artifacts, WriteRefused, durable};
 use crate::{GC_LOCK, Hex, Lease, LockGuard, STORE_LOCK, Store, Wait, digest_hex};
 
@@ -282,6 +279,36 @@ pub struct FoldChange<'a> {
 }
 
 impl Artifacts {
+    /// The fold tagged for the file object `file`, if this fold can stand in for the file's chunks
+    /// ([`Store::check_fold`]). Otherwise, the reason why there is no such fold.
+    ///
+    /// The caller holds the store lock shared since it looked for the chunks, so no gc has freed
+    /// any since. The file may have been unfolded since, though. Whoever removes a fold stores the
+    /// chunks first, so a caller that finds no fold has to look for the chunks again.
+    pub(crate) fn fold_of(&self, file: &ObjectRef) -> Result<Held<Fold>> {
+        #[cfg(test)]
+        if let Some(meanwhile) = tests::BEFORE_FOLD.take() {
+            meanwhile();
+        }
+        let repository = fold::repository(&file.digest)?;
+        let Some((named, _)) = self.store.tag_target(&repository, CURRENT) else {
+            return Ok(Err("it has no fold".into()));
+        };
+        let file = digest_hex(&file.digest).context("a file's digest")?;
+        Ok(self.store.check_fold(file, &named)?.map(|s| s.fold.fold))
+    }
+
+    /// Whether a fold is tagged for the file object `file`. Unlike [`Artifacts::fold_of`], this
+    /// does not check that the fold can stand in for the file's chunks.
+    pub(crate) fn has_fold(&self, file: &ObjectRef) -> Result<bool> {
+        #[cfg(test)]
+        if let Some(meanwhile) = tests::BEFORE_TAG.take() {
+            meanwhile();
+        }
+        let repository = fold::repository(&file.digest)?;
+        Ok(self.store.tag_target(&repository, CURRENT).is_some())
+    }
+
     /// Start changing the fold of the file object `file`; `None` if that object or a part of it
     /// is missing or damaged. Its chunks may be.
     pub fn change_fold(&self, file: &str) -> Result<Option<FoldChange<'_>>> {
@@ -391,19 +418,16 @@ impl FoldChange<'_> {
         Ok((fold, built))
     }
 
-    /// Rebuild the file from `spans`, and check that the result is the file. The blobs come from
-    /// the store, and the limits are those of a read of the folded file. This takes a while, and
-    /// holds no store lock.
+    /// Rebuild the file from `spans` as a read of the file would, from the store and within the
+    /// same limits, and check that the result is the file. This takes a while, because it also
+    /// waits for its turn among the rebuilds of this process. It holds no lock meanwhile.
     pub fn try_rebuild(&self, spans: &[Span]) -> Result<()> {
         let (fold, _) = self.fold_of_spans(spans.to_vec())?;
-        let store = &self.artifacts.store;
-        let limits = Limits::default();
-        let until = Until {
-            deadline: Instant::now() + limits.wall,
-            stop: &AtomicBool::new(false),
-        };
+        let (store, copies) = (&self.artifacts.store, &self.artifacts.copies);
+        let trial = copies.trial(fold.info.size, store.root.as_ref())?;
         let to = rebuild::private_file(store)?;
-        rebuild::rebuild(store, &fold, &to, &Program::default(), &limits, &until)
+        let (program, limits, until) = trial.how();
+        rebuild::rebuild(store, &fold, &to, program, limits, &until)
     }
 
     /// Publish the fold of `spans`, in place of the one the file has, if any: its digest. The
@@ -610,6 +634,13 @@ pub(crate) mod tests {
     std::thread_local! {
         /// Whether files of up to [`MAX_SUMS`] may be folded, as most of these tests do.
         pub(super) static FOLD_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        /// Hooks that this thread runs once, after a read has found a chunk missing. `BEFORE_TAG`
+        /// runs before the read looks for the tag of the file's fold, `BEFORE_FOLD` before it reads
+        /// the fold.
+        pub(crate) static BEFORE_FOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        pub(crate) static BEFORE_TAG: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// What the engine of these tests is told: drop the first byte of each of its leaves.
@@ -997,7 +1028,7 @@ pub(crate) mod tests {
     }
 
     /// [`published`], the file in chunks of `cut` bytes.
-    fn published_as(a: &Artifacts, top: &str, bytes: &[u8], cut: usize) -> String {
+    pub(crate) fn published_as(a: &Artifacts, top: &str, bytes: &[u8], cut: usize) -> String {
         let (info, object) = store_cut(a, bytes, cut);
         name(a, top, |set| {
             vec![Entry {
@@ -1032,7 +1063,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn gc(a: &Artifacts) -> GcReport {
+    pub(crate) fn gc(a: &Artifacts) -> GcReport {
         pass(a, false, &|_| {})
     }
 
@@ -1045,7 +1076,7 @@ pub(crate) mod tests {
     }
 
     /// The chunks of `file` only.
-    fn chunks_of(a: &Artifacts, file: &str) -> Vec<String> {
+    pub(crate) fn chunks_of(a: &Artifacts, file: &str) -> Vec<String> {
         let stored = a.store.stored_file(digest_hex(file).unwrap()).unwrap();
         stored
             .ok()
@@ -1057,7 +1088,7 @@ pub(crate) mod tests {
     }
 
     /// Every blob the fold tagged for `file` needs, its objects included.
-    fn blobs_of_fold(a: &Artifacts, file: &str) -> Vec<String> {
+    pub(crate) fn blobs_of_fold(a: &Artifacts, file: &str) -> Vec<String> {
         let named = std::fs::read_to_string(tag(a, file)).unwrap();
         let stored = a.store.stored_fold(digest_hex(&named).unwrap()).unwrap();
         let stored = stored.ok().unwrap();
