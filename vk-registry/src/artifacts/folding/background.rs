@@ -426,7 +426,11 @@ impl Passes {
         let dirs = a.publication_dirs_past(&mut |at, e| unread.push((at, e)));
         let whole = unread.is_empty();
         for (root, e) in unread {
-            self.unread(&format!("{root}:"), &e, say);
+            let what = match root.is_empty() {
+                true => "the list of publication roots".to_string(),
+                false => format!("{root}:"),
+            };
+            self.unread(&what, &e, say);
         }
         let mut there = HashSet::new();
         for dir in dirs {
@@ -992,6 +996,13 @@ mod tests {
         assert_eq!(pass(&a, &mut passes), [""; 0]);
         std::fs::rename(&aside, &blob).unwrap();
         assert_eq!(folded(&pass(&a, &mut passes)), ["release:a/f"]);
+        let publish = a.root().join("repos/publish");
+        std::fs::rename(&publish, &aside).unwrap();
+        std::fs::write(&publish, "").unwrap();
+        let said = pass(&a, &mut passes);
+        let what = "cannot read the list of publication roots, ";
+        assert!(said[0].starts_with(what), "{said:?}");
+        assert_eq!(said.len(), 1, "{said:?}");
     }
 
     /// What it took a child to find out is not found out again by the next process. A file that

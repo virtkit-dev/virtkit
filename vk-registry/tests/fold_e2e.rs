@@ -168,7 +168,7 @@ fn a_running_registry_folds_and_unfolds() {
     };
     let (status, said) = site.run("fold", &["--all", "--dry-run"]);
     assert_eq!(
-        (status, said.matches("would be folded").count()),
+        (status, said.matches(": would be folded: ").count()),
         (0, 2),
         "{said}"
     );

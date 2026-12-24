@@ -361,7 +361,7 @@ pub(crate) fn run(
         }
     }
     if let Some(status) = ends {
-        return Ok(end(status, json!({ "summary": totals })));
+        return Ok(end(status, json!({ "op": params.op, "summary": totals })));
     }
     let mut reasons = Vec::new();
     if full {
@@ -384,7 +384,7 @@ pub(crate) fn run(
             status = "failed";
         }
     }
-    let mut more = json!({ "summary": totals });
+    let mut more = json!({ "op": params.op, "summary": totals });
     if !reasons.is_empty() {
         more["reason"] = json!(reasons.join("; "));
     }
@@ -437,16 +437,35 @@ pub(crate) fn in_words(event: &Value) -> Option<String> {
             text("tag")
         )),
         "end" => {
-            let mut said = text("status").to_string();
+            let mut said = match text("status") {
+                "again" => "some files could not be done for now: run the command again",
+                "busy" => {
+                    "another `fold` or `unfold` command is running: run the command again once \
+                     that one is done"
+                }
+                "starting" => "the registry is starting: run the command again",
+                "read-only" => {
+                    "the registry is read-only: run the command again once the registry accepts \
+                     writes"
+                }
+                "handing-over" => "the registry is restarting: run the command again",
+                "cancelled" => "interrupted: run the command again",
+                status => status,
+            }
+            .to_string();
             if let Some(r) = event["reason"].as_str() {
                 said.push_str(&format!(": {r}"));
             }
             let s = &event["summary"];
             if let Some(files) = s["files"].as_u64() {
                 let n = |key: &str| s[key].as_u64().unwrap_or(0);
+                let (done, added) = match event["op"] == json!(Op::Plan) {
+                    true => ("would be folded", "would be added"),
+                    false => ("done", "added"),
+                };
                 said.push_str(&format!(
-                    "; {files} files: {} done, {} left as they are, {} to try again, {} failed; {} \
-                     added to the store",
+                    "; {files} files: {} {done}, {} left as they are, {} to try again, {} failed; \
+                     {} {added} to the store",
                     n("done"),
                     n("left"),
                     n("retry"),
@@ -652,6 +671,29 @@ pub(crate) mod tests {
         assert_eq!(end["status"], "complete");
     }
 
+    /// The last line says what a dry run would do, and when to run the command again.
+    #[test]
+    fn the_last_line_says_what_to_do() {
+        let a = open("runs-last-line");
+        publish(&a, "x", &[("a", &a_zip(8))]);
+        let said = |op| in_words(&ran(&a, op, &[]).1).unwrap();
+        let plan = said(Op::Plan);
+        assert!(plan.contains("1 would be folded") && plan.contains("would be added"));
+        let fold = said(Op::Fold);
+        assert!(fold.contains("1 done") && !fold.contains("would"), "{fold}");
+        for status in [
+            "again",
+            "busy",
+            "starting",
+            "read-only",
+            "handing-over",
+            "cancelled",
+        ] {
+            let said = in_words(&end(status, json!({}))).unwrap();
+            assert!(said.contains("run the command again"), "{said}");
+        }
+    }
+
     /// A file that an unfold leaves folded is a failure, not a file left as it is.
     #[test]
     fn an_unfold_that_fails_says_so() {
@@ -661,7 +703,12 @@ pub(crate) mod tests {
         gc(&a);
         a.copies.program = program("crash");
         let (said, end) = ran(&a, Op::Unfold, &["release:x/"]);
-        assert!(said[0].1.starts_with("cannot be folded"), "{said:?}");
+        assert!(
+            said[0]
+                .1
+                .starts_with("the file cannot be taken apart or rebuilt"),
+            "{said:?}"
+        );
         assert_eq!(end["status"], "incomplete");
         assert_eq!(
             (&end["summary"]["failed"], &end["summary"]["left"]),

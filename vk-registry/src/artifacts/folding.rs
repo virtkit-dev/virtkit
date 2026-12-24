@@ -132,7 +132,9 @@ impl std::fmt::Display for Left {
             Left::Large => "too large to be folded",
             Left::Format => "neither a ZIP nor a gzip file",
             Left::Nothing => "nothing in the file can be decompressed",
-            Left::Unfit(why) => return write!(f, "cannot be folded: {why}"),
+            Left::Unfit(why) => {
+                return write!(f, "the file cannot be taken apart or rebuilt: {why}");
+            }
             Left::Slow => "the file takes too long to take apart or to rebuild",
             Left::NotWorth(_) => "folding the file would not save enough space",
             Left::Busy => "the store is busy",
