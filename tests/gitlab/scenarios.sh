@@ -598,10 +598,11 @@ EOF
   SC_DETAIL="pipeline $p shared its build with $target: pipeline $t published it and ran its image, pipeline $p2 was refused"
 }
 
-# The bridge passes a delegation handle to the child pipeline through dotenv.
-# The child writes and lists `delegated:qa/`. Other paths in the parent's space
-# and forged handles fail. The parent reads the report, then reads its replacement
-# after the retried bridge starts another child with the same handle.
+# A job shares a file and an image with the child pipeline, and `qa/` for it to write. The
+# trigger job passes the token on. The child reads the file, runs the image, and writes and lists
+# `parent/qa/`. It can neither change the file nor reach the rest of its parent's; a forged token
+# is refused, and so is the token in the pipeline that shared. The parent reads the report, then
+# its replacement after the trigger job, run again, starts another child with the same token.
 sc_child_pipeline_artifacts() {
   local p c d r k files want b c2 k2 deadline
   files=$(mktemp -d "$RUN/files.XXXXXX")
@@ -611,37 +612,47 @@ sc_child_pipeline_artifacts() {
 report:
   script:
     - echo "child-space=$VK_ARTIFACTS"
+    - vk-agent cp pipeline/out/build.log .
+    - echo "read=$(cat build.log)"
     - echo "passed in $CI_PIPELINE_ID" > report.txt
-    - vk-agent cp report.txt delegated:qa/
-    - vk-agent ls delegated:qa/
-    - rc=0; vk-agent cp report.txt delegated:out/ || rc=$?; echo "write-outside-rc=$rc"
-    - rc=0; vk-agent cp delegated:out/build.log . || rc=$?; echo "read-outside-rc=$rc"
-    - forged="${VK_ARTIFACT_DELEGATION%????????}00000000"
-    - rc=0; VK_ARTIFACT_DELEGATION=$forged vk-agent ls delegated:qa/ || rc=$?; echo "forged-rc=$rc"
-    - rc=0; VK_ARTIFACT_DELEGATION= vk-agent ls delegated:qa/ || rc=$?; echo "none-rc=$rc"
+    - vk-agent cp report.txt parent/qa/
+    - vk-agent ls parent/qa/
+    - rc=0; vk-agent cp report.txt pipeline/out/build.log || rc=$?; echo "change-rc=$rc"
+    - rc=0; vk-agent cp report.txt parent/out/ || rc=$?; echo "write-outside-rc=$rc"
+    - rc=0; vk-agent cp parent/out/build.log . || rc=$?; echo "read-outside-rc=$rc"
+    - forged="${VK_SHARE_TOKEN%????????}00000000"
+    - rc=0; VK_SHARE_TOKEN=$forged vk-agent ls parent/qa/ || rc=$?; echo "forged-rc=$rc"
+    - rc=0; VK_SHARE_TOKEN= vk-agent ls parent/qa/ || rc=$?; echo "none-rc=$rc"
+run-shared:
+  variables:
+    MICROVM_IMAGE: pipeline/runner
+  script: [cat /shared-marker.txt]
 EOF
   } >"$files/child.yml"
   p=$({
     ci_header
     cat <<'EOF'
 stages: [build, qa, check]
-delegate:
+share:
   stage: build
   script:
-    - echo built > build.log
+    - echo "built in $CI_PIPELINE_ID" > build.log
     - vk-agent cp build.log pipeline/out/
-    - handle=$(vk-agent artifact delegate --write pipeline/qa/ --ttl 1h)
-    - echo "VK_ARTIFACT_DELEGATION=$handle" > bridge.env
-    - rc=0; VK_ARTIFACT_DELEGATION=$handle vk-agent ls delegated:qa/ || rc=$?; echo "own-rc=$rc"
-    - grep -q '^VK_ARTIFACT_DELEGATION=vk[d]_' bridge.env
+    - mkdir ctx && echo "shared-image-of-$CI_PIPELINE_ID" > ctx/marker.txt
+    - printf 'FROM %s\nCOPY marker.txt /shared-marker.txt\n' "$E2E_JOB_IMAGE" > runner.Dockerfile
+    - vk-agent build -f runner.Dockerfile --as pipeline/runner ctx
+    - token=$(vk-agent share --to child --write pipeline/qa/ pipeline/out/ pipeline/runner)
+    - echo "E2E_CHILD_TOKEN=$token" > share.env
+    - rc=0; VK_SHARE_TOKEN=$token vk-agent ls parent/qa/ || rc=$?; echo "own-rc=$rc"
+    - grep -q '^E2E_CHILD_TOKEN=vk[s]ci_' share.env
   artifacts:
     reports:
-      dotenv: bridge.env
+      dotenv: share.env
 qa:
   stage: qa
-  needs: [delegate]
+  needs: [share]
   variables:
-    VK_ARTIFACT_DELEGATION: $VK_ARTIFACT_DELEGATION
+    VK_SHARE_TOKEN: $E2E_CHILD_TOKEN
   trigger:
     include: child.yml
     strategy: depend
@@ -652,6 +663,7 @@ check:
     - vk-agent cp pipeline/qa/report.txt .
     - echo "report=$(cat report.txt)"
 EOF
+    printf 'variables:\n  E2E_JOB_IMAGE: %s\n' "$JOB_IMAGE"
   } | PUSH_FILES=$files push_scenario child_pipeline_artifacts) || return 1
   rm -rf "$files"
   wait_pipeline "$p" success || return 1
@@ -661,24 +673,28 @@ EOF
     bad "pipeline $p's bridge qa names no child pipeline"
     return 1
   }
-  d=$(job "$p" delegate)
+  d=$(job "$p" share)
   k=$(job "$p" check)
   r=$(job "$c" report)
   keep_job "$r"
   grep -qE "${LINE}child-space=space/[0-9a-f]+/$GL_PROJECT_ID/$c\$" "$RUN/jobs/$r.log" ||
     bad "job $r, of the child pipeline $c, was not told that pipeline's own space"
   trace_has "$r" report.txt
-  for want in "write-outside-rc=[1-9][0-9]*" "read-outside-rc=[1-9][0-9]*" \
-    "forged-rc=[1-9][0-9]*" "none-rc=[1-9][0-9]*"; do
+  for want in "read=built in $p" "change-rc=[1-9][0-9]*" "write-outside-rc=[1-9][0-9]*" \
+    "read-outside-rc=[1-9][0-9]*" "forged-rc=[1-9][0-9]*" "none-rc=[1-9][0-9]*"; do
     grep -qE "${LINE}${want}\$" "$RUN/jobs/$r.log" || bad "job $r's trace lacks a line '$want'"
   done
   grep -qE "${LINE}report=passed in $c\$" "$RUN/jobs/$k.log" ||
     bad "job $k did not read, in its pipeline's space, what the child pipeline $c wrote"
   grep -qE "${LINE}own-rc=[1-9][0-9]*\$" "$RUN/jobs/$d.log" ||
-    bad "job $d, of the pipeline that delegated, used its own delegation"
-  trace_lacks "$d" vkd_ vkt_
-  trace_lacks "$r" vkd_ vkt_
-  # Retry the bridge to check that the next child can reuse the handle.
+    bad "job $d, of the pipeline that shared, received its own share"
+  trace_lacks "$d" vksc_ vksci_ vkt_
+  trace_lacks "$r" vksc_ vksci_ vkt_
+  r=$(job "$c" run-shared)
+  keep_job "$r"
+  grep -qE "${LINE}shared-image-of-$p\$" "$RUN/jobs/$r.log" ||
+    bad "job $r, of the child pipeline $c, did not run its parent's image"
+  # Run the trigger job again: the next child receives the same share.
   b=$(api GET "/projects/$GL_PROJECT_ID/pipelines/$p/bridges" |
     jq -r '[.[] | select(.name == "qa")] | max_by(.id).id // empty')
   api POST "/projects/$GL_PROJECT_ID/jobs/$b/retry" >/dev/null || {
@@ -712,7 +728,7 @@ EOF
   keep_job "$k2"
   grep -qE "${LINE}report=passed in $c2\$" "$RUN/jobs/$k2.log" ||
     bad "job $k2 did not read what the retried bridge's child pipeline $c2 wrote"
-  SC_DETAIL="pipeline $p: its children $c and $c2 wrote the delegated path of its space, and no other"
+  SC_DETAIL="pipeline $p: its children $c and $c2 read what it shared, and wrote the path it named, no other"
 }
 
 # A job builds an image from a context it made (`vk-agent build`) and later jobs of its

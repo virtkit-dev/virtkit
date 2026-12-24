@@ -33,6 +33,10 @@ All notable changes to virtkit will be documented in this file.
   The image is read-only. Use one registry for images and files and keep
   `{gitlab}`, `{project_id}` and `{pipeline_id}` in the hub's `ci-pipeline` namespace.
   The registry now reserves repositories under `held/`.
+- **Any job can share files and images with child pipelines using `vk-agent share --to child`.**
+  Pass the token as `VK_SHARE_TOKEN` in the trigger job. Up to 16 child pipelines can use it.
+  Add `--write pipeline/PATH/` to let them write to that directory in the parent's space as
+  `parent/PATH/`. Upgrade the hub, relays, artifact registry and nodes first.
 
 ### Changed
 

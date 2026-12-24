@@ -1346,7 +1346,8 @@ read-only registry refuses their writes as it refuses the image store's.
 | `POST /artifacts/capabilities` | `{"source", "ttl"}` → 201 `{"capability", "path", "expires"[, "url"]}`: a capability URL reading a directory the job reads, below |
 | `POST /artifacts/capabilities/revoke` | `{"capability"}` or `{"all": true}` → `{"revoked": <count>}`; a maintenance key's `{"capability"}` or `{"gitlab", "project", "pipeline"}`, below |
 | `GET`/`HEAD /c/<handle>/<path>` | The handle grants access to a file in its tree. `GET` supports a single byte range |
-| `POST /artifacts/shares` | `{"paths", "target"}` → 201 `{"token", "target", "expires"}`: a share of paths of the job's pipeline, below |
+| `POST /artifacts/shares` | `{"paths", "target"}` or `{"paths", "children": true, "write"}` → 201 `{"token", "target", "expires"}`: a share of paths of the job's pipeline, below |
+| `GET`/`HEAD`/`POST /artifacts/dir/parent/<path>` | with `x-vk-share`, the path of the parent pipeline's space the share lets the job write |
 | `POST /artifacts/delegations` | `{"write", "publish", "read", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
 | `POST /artifacts/delegations/revoke` | `{"delegation"}` or `{"all": true}` → `{"revoked": <count>}` |
 | `GET`/`HEAD`/`POST /artifacts/dir/delegated/<path>` | with `x-vk-delegation`, the delegated path of the parent pipeline's space |
@@ -1723,6 +1724,23 @@ The hub lists the target branches allowed by its `[[subject]]`
   trusting `promoted` accepts it. A grant trusting only `protected` requires that job to have
   run on a protected ref. Copies elsewhere in the space, directories containing additional
   content and newly sealed exports belong to the receiving pipeline.
+- **Child pipelines.** Any job on a confirmed ref at a known commit can send
+  `{"paths", "children": true, "write": "<path>"}` regardless of `share.to`.
+  Tokens start with `vksc_`, or `vksci_` for shares with images. Recipients follow the
+  steps above with source `parent_pipeline` on the same ref and commit, protected or
+  otherwise. Retrying a trigger starts a new pipeline with the same variables, so up
+  to 16 children may receive the share. No claim identifies the parent. The token
+  distinguishes its children from other eligible pipelines. Child shares carry no
+  promotion. A grant trusting only `promoted` rejects them. A grant trusting `protected`
+  accepts files sealed by a parent job on a protected ref.
+
+  `write`, optional, is a path of the parent's space, with a trailing `/` for a directory and all
+  below it; `paths` may then be empty. A job whose pipeline received the share reaches it as
+  `parent/<path>` with the token in `x-vk-share`: it reads and writes there as the parent, in its
+  quota and order. The parent's received files stay read-only. Each request requires a
+  live share, which expires no later than the parent's space was due to expire at issue.
+  A write grant with no shared files or images leaves only a receipt in the child.
+  The receipt lasts 7 days and presenting the token renews it at most once a day.
 
 `promoted` records that the job the rule names shared the files and that GitLab accepted a push
 of the integration pipeline's commit to the protected branch. The integration pipeline must

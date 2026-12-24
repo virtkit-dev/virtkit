@@ -52,10 +52,11 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   granted to the project's branches and checks the published copy. Publication to
   another branch's directory fails. The job checks the format of the distribution
   listener's HTTPS URL for the export. Its trace must contain no capability handle),
-  `child_pipeline_artifacts` (`vk-agent artifact delegate` of a path of the pipeline's space,
-  the handle passed to a child pipeline, whose job writes `delegated:` there and is refused
-  the rest of the space and a forged handle; a later job of the parent reads it, and again
-  what the child of the bridge retried wrote there with the same handle),
+  `child_pipeline_artifacts` (`vk-agent share --to child` shares a file, an image and a
+  writable directory. The trigger passes the token to a child whose jobs read the file,
+  run the image and write to `parent/qa/`. They cannot change the file, access other parent
+  paths or use a forged token. The parent reads the report, retries the trigger with the
+  same token and reads the new child's replacement report),
   `share` (an integration branch builds an ISO and an image. Its `push-commits` job shares them
   and passes the token to the protected branch with `git push -o ci.variable=VK_SHARE_TOKEN=…`.
   The resulting pipeline finds the ISO at the same path, publishes it to a directory that

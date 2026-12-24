@@ -188,8 +188,9 @@ enum Commands {
     ///
     /// For CI jobs a fleet hub placed where the registry serves pipeline artifacts
     /// (`VK_ARTIFACTS` set). `<root>:<top>/<path>` names a publication directory the job's grants
-    /// let it read; `delegated:<path>` a path of the parent pipeline, through the delegation in
-    /// `VK_ARTIFACT_DELEGATION`.
+    /// let it read; `parent/<path>` a path of the pipeline that triggered this one, where that one
+    /// lets it write (`vk-agent share --to child --write`); `delegated:<path>` one through the
+    /// delegation in `VK_ARTIFACT_DELEGATION`.
     #[command(arg_required_else_help = true)]
     Cp {
         /// A path the job reads whose chunks need no upload (repeatable, at most 16)
@@ -224,7 +225,7 @@ enum Commands {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// Share files and images with the pipeline a push starts, and print the token
+    /// Share files and images with another pipeline, and print the token
     ///
     /// The paths are shared as they are now, for 3 days. Pass the token to the push of this
     /// pipeline's commit (`git push -o ci.variable=VK_SHARE_TOKEN=<token>`): the jobs of the
@@ -233,15 +234,24 @@ enum Commands {
     /// `pipeline/NAME` naming an image (`vk-agent build`, `snapshot`) shares it: those jobs run it
     /// by the same name.
     ///
-    /// Only the job a share rule of the hub names shares, on a ref the rule is for. The token is a
-    /// secret: capture it into a variable, and keep it out of the job's log.
+    /// Only the job a share rule of the hub names shares so, on a ref the rule is for.
+    ///
+    /// With `--to child`, any job shares with the pipelines this one triggers: a trigger job passes
+    /// them the token as `VK_SHARE_TOKEN` in its `variables:`. Up to 16 receive it, each of this
+    /// pipeline's ref and commit. `--write` names what they may write here, which they call
+    /// `parent/<path>`: the share then ends with this pipeline's files, if sooner.
+    ///
+    /// The token is a secret: capture it into a variable, and keep it out of the job's log.
     #[command(arg_required_else_help = true)]
     Share {
-        /// The branch the push moves [default: the one the hub's rules name for this job]
-        #[arg(long, value_name = "BRANCH")]
+        /// The branch the push moves, or `child` [default: the hub's rule's only branch]
+        #[arg(long, value_name = "BRANCH|child")]
         to: Option<String>,
+        /// With `--to child`, what it writes: pipeline/<path>, a directory with a trailing `/`
+        #[arg(long, value_name = "PATH")]
+        write: Option<String>,
         /// The files, directories and images to share, pipeline/<path>
-        #[arg(required = true)]
+        #[arg(required_unless_present = "write")]
         paths: Vec<String>,
     },
     /// Seal, publish and hand over the files of this CI job's pipeline
@@ -794,11 +804,14 @@ fn pipeline_files(cmd: Commands) -> i32 {
                 artifacts.rm(&parsed(&paths)?, recursive).await?;
                 return Ok(());
             }
-            Commands::Share { to, paths } => {
-                println!(
-                    "{}",
-                    artifacts.share(&parsed(&paths)?, to.as_deref()).await?
-                );
+            Commands::Share { to, write, paths } => {
+                let paths = parsed(&paths)?;
+                let token = match (to.as_deref(), write.as_deref()) {
+                    (Some("child"), write) => artifacts.share_with_children(&paths, write).await?,
+                    (_, Some(_)) => anyhow::bail!("--write goes with --to child"),
+                    (to, None) => artifacts.share(&paths, to).await?,
+                };
+                println!("{token}");
                 return Ok(());
             }
             Commands::Artifact(cmd) => cmd,

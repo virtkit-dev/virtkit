@@ -1741,6 +1741,113 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
     assert!(format!("{:#}", second.unwrap_err()).contains("another pipeline"));
 }
 
+/// A child pipeline reads what its parent shared as its own files, and writes the directory the
+/// parent named, `parent/<path>`: nothing else of the parent's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_pipeline_reads_and_writes_what_its_parent_shares() {
+    let dir = scratch("artifact-child-share");
+    let (url, signer) = registry(dir.as_path(), PipelineQuotas::default());
+    let t = |s: &str| Target::parse(s).unwrap();
+    let names = |l: Vec<Listed>| l.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    let of = |pipeline: u64, source: Option<&str>| {
+        let token = token_of(&signer, pipeline, |claims| {
+            let ci = claims.ci.as_mut().unwrap();
+            ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
+            ci.source = source.map(str::to_string);
+        });
+        Artifacts::with_token(&url, &token).unwrap()
+    };
+    let parent = of(100, Some("push"));
+    let file = dir.as_path().join("a.iso");
+    std::fs::write(&file, b"the image").unwrap();
+    let files = [file.clone()];
+    parent.put(&files, "pipeline/iso/", &[]).await.unwrap();
+    parent.put(&files, "pipeline/private/", &[]).await.unwrap();
+
+    for no in ["pipeline/", "parent/reports/", "release:iso/main/"] {
+        let refused = parent.share_with_children(&[], Some(no)).await.unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("share names"),
+            "{no}: {refused:#}"
+        );
+    }
+    let token = parent
+        .share_with_children(&[t("pipeline/iso/")], Some("pipeline/reports/"))
+        .await
+        .unwrap();
+    let without = of(200, Some("parent_pipeline"));
+    let no_token = without.ls(&t("parent/reports")).await.unwrap_err();
+    assert!(format!("{no_token:#}").contains(SHARE_VAR), "{no_token:#}");
+
+    let child = |pipeline| {
+        of(pipeline, Some("parent_pipeline"))
+            .with_share(&token)
+            .unwrap()
+    };
+    let first = child(200);
+    assert_eq!(names(first.ls(&t("pipeline/")).await.unwrap()), ["iso"]);
+    let got = dir.as_path().join("got");
+    first.get(&t("pipeline/iso/a.iso"), &got).await.unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), b"the image");
+    let report = dir.as_path().join("unit.xml");
+    std::fs::write(&report, b"<passed/>").unwrap();
+    let reports = [report.clone()];
+    first.put(&reports, "parent/reports/", &[]).await.unwrap();
+    // The trigger run again, with the same token.
+    std::fs::write(&report, b"<again/>").unwrap();
+    child(201)
+        .put(&reports, "parent/reports/", &[])
+        .await
+        .unwrap();
+    child(201)
+        .put(&reports, "parent/reports/old/", &[])
+        .await
+        .unwrap();
+    child(201)
+        .rm(&[t("parent/reports/old")], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(first.ls(&t("parent/reports")).await.unwrap()),
+        ["unit.xml"]
+    );
+    parent
+        .get(&t("pipeline/reports/unit.xml"), &got)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), b"<again/>");
+
+    let refused = |r: Result<Sent>, says: &str| {
+        let why = format!("{:#}", r.unwrap_err());
+        assert!(why.contains(says), "{why}");
+    };
+    refused(
+        first.put(&files, "parent/private/", &[]).await,
+        "no grant covers",
+    );
+    refused(
+        first.put(&files, "pipeline/iso/", &[]).await,
+        "never changes it",
+    );
+    refused(
+        first
+            .put(&files, "pipeline/mine/", &[t("parent/reports")])
+            .await,
+        "a base is not",
+    );
+    assert!(first.ls(&t("parent/private")).await.is_err());
+    assert!(first.ls(&t("parent/")).await.is_err());
+    let mixed = first
+        .rm(&[t("parent/reports/unit.xml"), t("pipeline/x")], false)
+        .await;
+    assert!(format!("{:#}", mixed.unwrap_err()).contains("one of them at a time"));
+    let pushed = of(202, Some("push")).with_share(&token).unwrap();
+    refused(
+        pushed.put(&reports, "parent/reports/", &[]).await,
+        "trigger job",
+    );
+}
+
 /// Forward requests to `upstream` and drop the first reply on each of the first `lose`
 /// connections. Return the proxy URL and its connection count.
 fn lossy(upstream: &str, lose: usize) -> (String, Arc<std::sync::atomic::AtomicUsize>) {

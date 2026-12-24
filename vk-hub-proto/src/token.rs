@@ -114,6 +114,20 @@ pub struct Claims {
 /// What the token of a share starts with when it holds images.
 pub const IMAGES_SHARE_PREFIX: &str = "vksi_";
 
+/// Token prefixes for child shares without and with images, respectively.
+pub const CHILD_SHARE_PREFIX: &str = "vksc_";
+pub const CHILD_IMAGES_SHARE_PREFIX: &str = "vksci_";
+
+/// Whether `token` identifies a share for child pipelines.
+pub fn shared_with_children(token: &str) -> bool {
+    token.starts_with(CHILD_SHARE_PREFIX) || token.starts_with(CHILD_IMAGES_SHARE_PREFIX)
+}
+
+/// Whether the share identified by `token` includes images.
+pub fn shares_images(token: &str) -> bool {
+    token.starts_with(IMAGES_SHARE_PREFIX) || token.starts_with(CHILD_IMAGES_SHARE_PREFIX)
+}
+
 /// The most branches a token's [`Shares`] name.
 pub const MAX_SHARE_REFS: usize = 8;
 

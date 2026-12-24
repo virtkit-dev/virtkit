@@ -1346,6 +1346,9 @@ pub struct Received {
     pub tree: String,
     pub sealer: Box<CiClaims>,
     pub promotion: Promotion,
+    /// Whether the pipeline that triggered this one shared it, which promotes nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_parent: bool,
     /// Each from the space's top, none below another.
     pub paths: Vec<String>,
 }
@@ -1386,7 +1389,7 @@ impl Received {
             id: self.export.clone(),
             tree: self.tree.clone(),
             sealer: self.sealer.clone(),
-            promotion: Some(self.promotion.clone()),
+            promotion: (!self.from_parent).then(|| self.promotion.clone()),
         }
     }
 }

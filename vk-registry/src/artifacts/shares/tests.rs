@@ -122,7 +122,7 @@ fn the_rule_s_issuer_shares_paths_of_its_own_space() {
     };
     let shared = share(&ci, Some(&part), &["out/a.iso"], None).unwrap();
     assert!(shared.token.starts_with("vks_"));
-    assert_eq!(shared.target, "main");
+    assert_eq!(shared.target.as_deref(), Some("main"));
     for part in [None, Some(&Shares::default())] {
         let why = denied(share(&ci, part, &["out"], None));
         assert!(why.contains("issuer"), "{why}");
@@ -158,7 +158,7 @@ fn the_rule_s_issuer_shares_paths_of_its_own_space() {
     let why = denied(share(&ci, Some(&several), &["out"], Some("stable")));
     assert!(why.contains("stable"), "{why}");
     let to = share(&ci, Some(&several), &["out"], Some("release")).unwrap();
-    assert_eq!(to.target, "release");
+    assert_eq!(to.target.as_deref(), Some("release"));
     let why = denied(share(&ci, Some(&part), &["out"], Some("release")));
     assert!(why.contains("release"), "{why}");
     // A pipeline holds so many.
@@ -1112,4 +1112,333 @@ fn received_images_last_while_jobs_present_the_share() {
     assert_eq!(lasts(later), Some(later + 7 * DAY), "once a day");
     let why = denied(receive_with((&a, &s), &shared.token, &to, later + 7 * DAY));
     assert!(why.contains("expired"), "{why}");
+}
+
+/// A job of a pipeline of `ci`'s ref and commit that a trigger job starts.
+fn child_of(ci: &CiClaims, pipeline: u64) -> CiClaims {
+    CiClaims {
+        source: Some("parent_pipeline".into()),
+        pipeline,
+        job_id: pipeline * 10,
+        ..ci.clone()
+    }
+}
+
+/// The token of `what` of `ci`'s pipeline, shared with its children, which write `write`.
+fn shared_with_children(
+    a: &Artifacts,
+    ci: &CiClaims,
+    what: &[&str],
+    write: Option<&str>,
+) -> String {
+    let shared = a.share_with_children(ci, (&paths(what), write), None);
+    let shared = shared.unwrap().unwrap();
+    assert_eq!(shared.target, None);
+    shared.token
+}
+
+/// Each trigger retry starts a new child that can read its own copy of the same share,
+/// up to the recipient limit. Other pipelines cannot receive it.
+#[test]
+fn child_pipelines_receive_what_their_parent_shares() {
+    let a = open("share-child");
+    let ci = job(100, "feature", false);
+    put(
+        &a,
+        &ci,
+        &[("out/a.iso", b"the image"), ("log", b"not shared")],
+    );
+    let token = shared_with_children(&a, &ci, &["out/"], None);
+    assert!(token.starts_with("vksc_"), "{token}");
+
+    let refused = |to: CiClaims, says: &str| {
+        let why = denied(receive(&a, &token, &to));
+        assert!(why.contains(says), "{why}");
+        assert!(a.current(&space_of(&to)).unwrap().is_none(), "{says}");
+    };
+    let child = |pipeline| child_of(&ci, pipeline);
+    refused(
+        CiClaims {
+            source: Some("push".into()),
+            ..child(200)
+        },
+        "push",
+    );
+    refused(
+        CiClaims {
+            source: None,
+            ..child(200)
+        },
+        "nor the hub said",
+    );
+    refused(
+        CiClaims {
+            git_ref: "main".into(),
+            ..child(200)
+        },
+        "feature",
+    );
+    refused(
+        CiClaims {
+            ref_type: Some(RefType::Tag),
+            ..child(200)
+        },
+        "feature",
+    );
+    refused(
+        CiClaims {
+            sha: Some("cd".repeat(20)),
+            ..child(200)
+        },
+        "another commit",
+    );
+    refused(
+        CiClaims {
+            project_id: 8,
+            ..child(200)
+        },
+        "another project",
+    );
+    denied(receive(&a, &token, &child(100)));
+
+    for pipeline in 0..MAX_CHILDREN as u64 {
+        for _ in 0..2 {
+            receive(&a, &token, &child(300 + pipeline)).unwrap();
+        }
+        let space = space_of(&child(300 + pipeline));
+        assert_eq!(content(&a, &space, "out/a.iso"), sha(b"the image"));
+        assert_eq!(listing(&a, &space, ""), ["out"]);
+    }
+    refused(child(400), "received this share already");
+    receive(&a, &token, &child(300)).unwrap();
+
+    // It reads them, and writes its own files beside; and takes one share.
+    let first = child(300);
+    let own = |path: &str| add(path, &upload(&a, &first, b"own"));
+    let write = |op: Op| batch(&a, &first, (&space_of(&first), &[]), &[op]);
+    assert!(matches!(
+        write(own("out/b")),
+        Err(BatchRefused::Denied { .. })
+    ));
+    write(own("mine")).unwrap();
+    let second = shared_with_children(&a, &ci, &["log"], None);
+    denied(receive(&a, &second, &first));
+    // Nothing lets it write its parent's.
+    let now = vk_peer::now_secs();
+    denied(a.lent(&token, &first, now).unwrap());
+}
+
+/// What a child received is not promoted: it publishes from it as its parent does.
+#[test]
+fn what_a_parent_shares_is_not_promoted() {
+    let a = open("share-child-publish");
+    let token = shared(&a, 90);
+    // A pipeline that received a promoted share shares it with its child.
+    let ci = target(100);
+    receive(&a, &token, &ci).unwrap();
+    let token = shared_with_children(&a, &ci, &["notes"], None);
+    let child = child_of(&ci, 300);
+    receive(&a, &token, &child).unwrap();
+    let publish = |ci: &CiClaims, trust: Trust| {
+        let grants = [trusting("release:ci-iso/main/", &[trust])];
+        let op = add(&format!("main/{}", ci.pipeline), "space:notes");
+        batch(&a, ci, (&top("ci-iso"), &grants), &[op])
+    };
+    publish(&ci, Trust::Promoted).unwrap();
+    let refused = publish(&child, Trust::Promoted);
+    assert!(
+        matches!(refused, Err(BatchRefused::Denied { .. })),
+        "{refused:?}"
+    );
+    publish(&child, Trust::Protected).unwrap();
+    let Source::Export {
+        sealer, promotion, ..
+    } = source_of(&a, &top("ci-iso"), "main/300")
+    else {
+        panic!("not from an export");
+    };
+    assert_eq!((sealer.pipeline, promotion), (100, None));
+}
+
+/// A share lets child pipelines write one path of their parent's space, as the parent, for as
+/// long as it lasts; it may share nothing else.
+#[test]
+fn a_child_writes_the_path_its_parent_lends() {
+    let a = open("share-child-write");
+    let ci = job(100, "feature", false);
+    put(&a, &ci, &[("out/a", b"a"), ("reports/old", b"old")]);
+    let token = shared_with_children(&a, &ci, &[], Some("reports/"));
+    let (child, other) = (child_of(&ci, 300), child_of(&ci, 301));
+    let now = vk_peer::now_secs();
+    let why = denied(a.lent(&token, &child, now).unwrap());
+    assert!(why.contains("did not receive"), "{why}");
+    receive(&a, &token, &child).unwrap();
+    receive(&a, &token, &child).unwrap();
+    assert!(a.current(&space_of(&child)).unwrap().is_none());
+    denied(a.lent(&token, &other, now).unwrap());
+    let elsewhere = CiClaims {
+        project_id: 8,
+        ..child.clone()
+    };
+    denied(a.lent(&token, &elsewhere, now).unwrap());
+
+    let lent = a.lent(&token, &child, now).unwrap().unwrap();
+    let write = |op: Op| {
+        let w = Writer::Job {
+            ci: &child,
+            grants: &[],
+            delegation: Some(&lent),
+            receiving: None,
+        };
+        a.apply(&lent.space(), "", &[op], &w, None).unwrap()
+    };
+    let file = upload(&a, &child, b"passed");
+    write(add("reports/unit/a.xml", &file)).unwrap();
+    write(remove("reports/old")).unwrap();
+    for op in [
+        add("out/b", &file),
+        remove("out/a"),
+        link("reports/l", "../out/a"),
+    ] {
+        let refused = write(op);
+        assert!(
+            matches!(refused, Err(BatchRefused::Denied { .. })),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(listing(&a, &space_of(&ci), "reports"), ["unit"]);
+    assert_eq!(lent.parent(), owner_of(&ci));
+
+    // One share a pipeline, though this one left nothing in its space.
+    let second = shared_with_children(&a, &ci, &["out/a"], None);
+    denied(receive(&a, &second, &child));
+    // It lends nothing past its end, and the child's jobs still present it: to a registry
+    // started since, taking no writes.
+    let past = now + exports::EXPORT_TTL + 60;
+    let a = reopened(a);
+    denied(a.lent(&token, &child, past).unwrap());
+    let ask = |token: &str, ci: &CiClaims, at, writes| {
+        let source = ci.source.as_deref();
+        a.receive(token, (ci, source), None, (at, writes)).unwrap()
+    };
+    let present = |token: &str, ci: &CiClaims, at| ask(token, ci, at, false);
+    for at in [now, past] {
+        present(&token, &child, at).unwrap();
+        denied(present(&second, &child, at));
+    }
+    assert_eq!(present(&token, &other, now), Err(Refused::ReadOnly));
+    denied(present(&token, &other, past));
+    // For a week past the last job that did.
+    ask(&token, &child, past, true).unwrap();
+    present(&token, &child, now + SPACE_TTL + 60).unwrap();
+    denied(present(&token, &child, past + SPACE_TTL + 60));
+
+    for no in ["", "../x", "a/*/b"] {
+        let refused = a.share_with_children(&ci, (&[], Some(no)), None).unwrap();
+        assert!(
+            matches!(refused, Err(Refused::Invalid(_))),
+            "{no:?}: {refused:?}"
+        );
+    }
+    let nothing = a.share_with_children(&ci, (&[], None), None).unwrap();
+    assert!(matches!(nothing, Err(Refused::Invalid(_))), "{nothing:?}");
+    // A share with a pushed pipeline lends nothing, whatever its token is called.
+    let pushed = shared(&a, 90).replacen("vks_", "vksc_", 1);
+    denied(a.lent(&pushed, &child, now).unwrap());
+    denied(receive(&a, &pushed, &other));
+}
+
+/// What a parent lends ends no later than its space did, and holds nothing it received.
+#[test]
+fn a_parent_lends_neither_past_its_space_nor_what_it_received() {
+    let a = open("share-child-bounds");
+    let ci = target(100);
+    receive(&a, &shared(&a, 90), &ci).unwrap();
+    let token = shared_with_children(&a, &ci, &[], Some("out/"));
+    let child = child_of(&ci, 300);
+    receive(&a, &token, &child).unwrap();
+    let now = vk_peer::now_secs();
+    let lent = a.lent(&token, &child, now).unwrap().unwrap();
+    let write = |op: Op| {
+        let w = Writer::Job {
+            ci: &child,
+            grants: &[],
+            delegation: Some(&lent),
+            receiving: None,
+        };
+        a.apply(&lent.space(), "", &[op], &w, None).unwrap()
+    };
+    let file = upload(&a, &child, b"theirs");
+    for op in [add("out/iso/a.iso", &file), remove("out/iso")] {
+        let refused = write(op);
+        assert!(
+            matches!(refused, Err(BatchRefused::Denied { .. })),
+            "{refused:?}"
+        );
+    }
+    write(add("out/new", &file)).unwrap();
+
+    let ends = |ci: &CiClaims| {
+        let shared = a.share_with_children(ci, (&[], Some("out/")), None);
+        shared.unwrap().unwrap().expires
+    };
+    assert!(ends(&job(101, "feature", false)) >= now + exports::EXPORT_TTL);
+    let short = job(102, "feature", false);
+    let soon = now + 3600;
+    let txn = a.begin(&space_of(&short)).unwrap();
+    let tree = super::super::objects::tree(Vec::new()).unwrap();
+    let tree = txn.put_tree(&tree).unwrap();
+    txn.commit(&tree, Retention::Expires(soon), None, false, now)
+        .unwrap();
+    assert_eq!(ends(&short), soon);
+}
+
+/// A tag's pipeline shares with its children, and one trusted for less than a protected ref
+/// passes that on.
+#[test]
+fn a_child_is_trusted_as_its_parent() {
+    let a = open("share-child-trust");
+    let tag = CiClaims {
+        ref_type: Some(RefType::Tag),
+        ..job(100, "v1", false)
+    };
+    put(&a, &tag, &[("notes", b"notes")]);
+    let token = shared_with_children(&a, &tag, &["notes"], None);
+    let child = child_of(&tag, 300);
+    receive(&a, &token, &child).unwrap();
+    let grants = [trusting("release:ci-iso/main/", &[Trust::Protected])];
+    let op = add("main/x", "space:notes");
+    let refused = batch(&a, &child, (&top("ci-iso"), &grants), &[op]);
+    assert!(
+        matches!(refused, Err(BatchRefused::Denied { .. })),
+        "{refused:?}"
+    );
+}
+
+/// Children run the images their parent shares, by the same names.
+#[test]
+fn child_pipelines_receive_images() {
+    let a = open("share-child-image");
+    let s = image_store(&a);
+    let ci = job(100, "feature", false);
+    let digest = publish(&s, &ci, "box", b"a disk");
+    let own = prefix(&ci);
+    let images = Images {
+        store: &s,
+        prefix: &own,
+    };
+    let what = paths(&["box"]);
+    let shared = a.share_with_children(&ci, (&what, Some("reports/")), Some(images));
+    let token = shared.unwrap().unwrap().token;
+    assert!(token.starts_with("vksci_"), "{token}");
+    let now = vk_peer::now_secs();
+    for pipeline in [300, 301] {
+        let child = child_of(&ci, pipeline);
+        receive_with((&a, &s), &token, &child, now).unwrap();
+        assert_eq!(
+            image_of(&s, &child, "box", "current").as_ref(),
+            Some(&digest)
+        );
+        a.lent(&token, &child, now).unwrap().unwrap();
+    }
 }

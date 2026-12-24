@@ -1,5 +1,5 @@
-//! What a pipeline shares with the one its push starts on a protected branch: files of its
-//! space, at the paths they have there, and images, under their names.
+//! A pipeline can share files and images with its children or with the pipeline its push
+//! starts on a protected branch. Files keep their paths and images keep their names.
 //!
 //! A job authorized by the hub ([`Shares`]) shares files with a target branch. The files are
 //! frozen in an export identified by a token ([`super::handles`]). The push passes the
@@ -13,21 +13,28 @@
 //!
 //! The image store keeps both shared and received images ([`crate::held`]).
 //! The pipeline receives images first, even when the share also includes files.
+//!
+//! Any job can share with child pipelines on the same ref and commit without a hub rule.
+//! Children inherit no promotion. GitLab's source identifies a trigger but omits the parent,
+//! so the token distinguishes its children. Up to [`MAX_CHILDREN`] can receive a share because
+//! retrying a trigger starts another child with the same variables. A share can also let
+//! children write to a path in the parent's space ([`Artifacts::lent`]).
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Mutex, MutexGuard};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::job::RefType;
 use vk_hub_proto::token::{CiClaims, Shares, real_commit};
 
-use super::batch::{Op, Refused as BatchRefused, Writer};
+use super::batch::{Op, Refused as BatchRefused, SPACE_TTL, Writer};
+use super::delegations::Delegation;
 use super::dirs::{Directory, names};
 use super::exports::{self, Export, MAX_EXPORT_TTL};
 use super::handles::{self, Kind};
-use super::objects::{DirOwner, Promotion, Received};
+use super::objects::{DirOwner, MAX_DEPTH, Promotion, Received, Retention};
 use super::{Artifacts, WriteRefused};
 
 /// The header a job presents a share's token in.
@@ -43,6 +50,9 @@ pub const MAX_PER_PIPELINE: usize = 16;
 /// Maximum number of paths per share.
 pub const MAX_PATHS: usize = 64;
 
+/// Maximum number of child pipelines per share.
+pub const MAX_CHILDREN: usize = 16;
+
 const KIND: Kind = Kind {
     dir: "shares",
     prefix: "vks_",
@@ -54,6 +64,25 @@ const IMAGES_KIND: Kind = Kind {
     prefix: vk_hub_proto::token::IMAGES_SHARE_PREFIX,
     ..KIND
 };
+
+/// Child shares with and without images.
+const CHILD_KIND: Kind = Kind {
+    prefix: vk_hub_proto::token::CHILD_SHARE_PREFIX,
+    ..KIND
+};
+const CHILD_IMAGES_KIND: Kind = Kind {
+    prefix: vk_hub_proto::token::CHILD_IMAGES_SHARE_PREFIX,
+    ..KIND
+};
+
+fn kind_of(child: bool, of_images: bool) -> &'static Kind {
+    match (child, of_images) {
+        (false, false) => &KIND,
+        (false, true) => &IMAGES_KIND,
+        (true, false) => &CHILD_KIND,
+        (true, true) => &CHILD_IMAGES_KIND,
+    }
+}
 
 /// One file per target pipeline with one row for its chosen share, keyed by the same
 /// hash as the share itself. Receipts have no tokens of their own.
@@ -80,8 +109,12 @@ struct Receipt {
     /// The pipeline that shared.
     source_pipeline: u64,
     created: u64,
-    /// When the share does.
+    /// Expires with the share until `received`, then after [`SPACE_TTL`], renewed at most daily.
     expires: u64,
+    /// For shares without files or images, only this receipt records success.
+    /// Neither the pipeline space nor the image store has a record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    received: bool,
 }
 
 /// Serialize sharing and receipt per pipeline. Pipelines may share a lock. Take it before
@@ -119,12 +152,17 @@ struct Row {
     /// The sha256 of its token.
     key: String,
     /// The ref of the pipeline that shares, and the job that did.
+    ref_type: RefType,
     #[serde(rename = "ref")]
     git_ref: String,
     job_id: u64,
     job_name: String,
-    /// The branch it shares with.
-    target: String,
+    /// The branch it shares with: none when it is for child pipelines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    /// The path of the space child pipelines write, a directory with a trailing `/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write: Option<String>,
     /// The pipeline's commit, which the push makes the target's head.
     sha: String,
     /// The export holding the paths, and the digest of its tree: neither without a path.
@@ -139,12 +177,12 @@ struct Row {
     images: Option<String>,
     created: u64,
     expires: u64,
-    /// The pipeline it is for, once one received it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    received: Option<Receiver>,
+    /// The pipelines that received it: one, or up to [`MAX_CHILDREN`] children.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    received: Vec<Receiver>,
 }
 
-/// The first job to present a share's token: its pipeline keeps it.
+/// The first job of a pipeline to present a share's token: its pipeline keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receiver {
@@ -159,9 +197,17 @@ struct Receiver {
 pub struct Shared {
     /// The token: a secret, given once.
     pub token: String,
-    /// The branch it shares with.
-    pub target: String,
+    /// The branch it shares with, if not with child pipelines.
+    pub target: Option<String>,
     pub expires: u64,
+}
+
+/// Whom a job shares with.
+enum With<'a> {
+    /// The pipeline a push to a branch starts.
+    Pushed(&'a str),
+    /// Child pipelines and the optional path they can write in the parent's space.
+    Children { write: Option<&'a str> },
 }
 
 /// A share its pipeline is receiving: the export holding its paths, and what the space's
@@ -176,6 +222,8 @@ pub struct Handed {
 enum Holds {
     /// All of it.
     All,
+    /// Expiry of the receipt for a share with neither files nor images.
+    Noted(u64),
     /// Not all of it yet, if anything.
     Nothing,
     /// Another share.
@@ -225,6 +273,45 @@ impl From<exports::Refused> for Refused {
             exports::Refused::Quota(why) => Refused::Quota(why),
             exports::Refused::Full => Refused::Full,
             exports::Refused::HandingOver => Refused::HandingOver,
+        }
+    }
+}
+
+impl Row {
+    /// Whether a pipeline of `ci`, started by `source`, may receive it; `Err` says why not.
+    fn admits(&self, ci: &CiClaims, source: Option<&str>) -> std::result::Result<(), String> {
+        let (admitted, starts, by) = match &self.target {
+            Some(branch) => {
+                if ci.ref_type != Some(RefType::Branch) || !ci.protected || ci.git_ref != *branch {
+                    return Err(format!(
+                        "this share is for a pipeline of the protected branch {branch:?}"
+                    ));
+                }
+                ("push", format!("a push to {branch:?} starts"), "a push")
+            }
+            None => {
+                if ci.ref_type != Some(self.ref_type) || ci.git_ref != self.git_ref {
+                    return Err(format!(
+                        "this share is for the child pipelines of one of {:?}",
+                        self.git_ref
+                    ));
+                }
+                let starts = "a trigger job of the one it is of starts".to_string();
+                ("parent_pipeline", starts, "a trigger job")
+            }
+        };
+        if !real_commit(&self.sha) || ci.sha.as_deref() != Some(&self.sha) {
+            return Err("this share is for another commit than the job's".into());
+        }
+        match source {
+            Some(source) if source == admitted => Ok(()),
+            Some(source) => Err(format!(
+                "this share is for the pipeline {starts}: {source:?} started the job's"
+            )),
+            None => Err(format!(
+                "this share is for the pipeline {by} starts, and neither GitLab nor the hub said \
+                 what started the job's"
+            )),
         }
     }
 }
@@ -311,11 +398,54 @@ impl Artifacts {
                 ));
             }
         };
-        let (Some(RefType::Branch), Some(sha)) = (ci.ref_type, ci.sha.as_deref()) else {
+        if ci.ref_type != Some(RefType::Branch) {
             return denied("a job of a confirmed branch shares, at a known commit");
+        }
+        self.share_with(ci, &With::Pushed(target), paths, images)
+    }
+
+    /// Share `paths` as in [`Artifacts::share`], with the children of job `ci`'s pipeline.
+    /// If `write` grants access to a parent path, cap the share's lifetime at the current
+    /// expiry of the parent's space.
+    pub fn share_with_children(
+        &self,
+        ci: &CiClaims,
+        (paths, write): (&[String], Option<&str>),
+        images: Option<Images<'_>>,
+    ) -> Result<std::result::Result<Shared, Refused>> {
+        if let Some(path) = write {
+            // `*` names no entry here, and any where a grant's path is matched.
+            let fits = |n: &[String]| {
+                (1..=MAX_DEPTH as usize).contains(&n.len())
+                    && !n.iter().any(|n| n == ".." || n == "*")
+            };
+            if !names(path).is_ok_and(|n| fits(&n)) {
+                return Ok(Err(Refused::Invalid(format!(
+                    "write {path:?}: a path below pipeline/"
+                ))));
+            }
+        }
+        self.share_with(ci, &With::Children { write }, paths, images)
+    }
+
+    fn share_with(
+        &self,
+        ci: &CiClaims,
+        with: &With<'_>,
+        paths: &[String],
+        images: Option<Images<'_>>,
+    ) -> Result<std::result::Result<Shared, Refused>> {
+        let invalid = |why: String| Ok(Err(Refused::Invalid(why)));
+        let (Some(ref_type), Some(sha)) = (ci.ref_type, ci.sha.as_deref()) else {
+            return denied("a job of a confirmed branch or tag shares, at a known commit");
         };
+        let (target, write) = match with {
+            With::Pushed(target) => (Some(*target), None),
+            With::Children { write } => (None, *write),
+        };
+        let fewest = usize::from(write.is_none());
         let mut paths = match chosen(paths) {
-            Some(paths) if (1..=MAX_PATHS).contains(&paths.len()) => paths,
+            Some(paths) if (fewest..=MAX_PATHS).contains(&paths.len()) => paths,
             Some(_) => return invalid(format!("paths: 1 to {MAX_PATHS}, below pipeline/")),
             None => return invalid(format!("{paths:?}: paths below pipeline/")),
         };
@@ -351,11 +481,7 @@ impl Artifacts {
         };
         // Keep only outermost paths in the receipt.
         paths.dedup_by(|path, kept| path.starts_with(kept));
-        let kind = if named.is_empty() {
-            &KIND
-        } else {
-            &IMAGES_KIND
-        };
+        let kind = kind_of(target.is_none(), !named.is_empty());
         let (token, key) = handles::mint(kind, &owner)?;
         let now = vk_peer::now_secs();
         let (export, tree, expires) = match sealed {
@@ -365,6 +491,16 @@ impl Artifacts {
         let expires = match export.is_empty() {
             true => now.saturating_add(exports::EXPORT_TTL),
             false => expires,
+        };
+        let expires = match write {
+            Some(_) => match self.current(&space_of(&owner))? {
+                Some((_, record)) => match record.retention {
+                    Retention::Expires(at) => expires.min(at),
+                    Retention::Keep => bail!("a space kept for good"),
+                },
+                None => expires,
+            },
+            None => expires,
         };
         let images = images.filter(|_| !named.is_empty());
         if let Some(i) = images {
@@ -377,10 +513,12 @@ impl Artifacts {
         let mut rows = self.live_shares(&owner)?;
         rows.push(serde_json::to_value(Row {
             key,
+            ref_type,
             git_ref: ci.git_ref.clone(),
             job_id: ci.job_id,
             job_name: ci.job_name.clone(),
-            target: target.to_string(),
+            target: target.map(str::to_string),
+            write: write.map(str::to_string),
             sha: sha.to_string(),
             export,
             tree,
@@ -388,12 +526,12 @@ impl Artifacts {
             images: images.map(|i| i.prefix.to_string()),
             created: now,
             expires,
-            received: None,
+            received: Vec::new(),
         })?);
         self.write_handles(&KIND, &owner, &rows)?;
         Ok(Ok(Shared {
             token,
-            target: target.to_string(),
+            target: target.map(str::to_string),
             expires,
         }))
     }
@@ -459,8 +597,9 @@ impl Artifacts {
     ) -> Result<std::result::Result<(), Refused>> {
         let gone = || denied("this share is unknown or expired");
         let another = || denied("the job's pipeline received another share already");
-        let of_images = token.starts_with(IMAGES_KIND.prefix);
-        let kind = if of_images { &IMAGES_KIND } else { &KIND };
+        let child = vk_hub_proto::token::shared_with_children(token);
+        let of_images = vk_hub_proto::token::shares_images(token);
+        let kind = kind_of(child, of_images);
         let Some((owner, key)) = handles::parse(kind, token) else {
             return Ok(Err(Refused::Invalid("not a share's token".into())));
         };
@@ -473,13 +612,24 @@ impl Artifacts {
         }
         let own = owner_of(ci);
         let space = space_of(&own);
-        let state = || self.held_of(&space, images, (&key, of_images), now);
+        let state = || self.held_of(&own, images, (&key, of_images), now);
         match state()? {
             Holds::All => {
                 if let Some(i) = images.filter(|_| of_images && writes)
                     && let Ok(_writing) = self.writing()
                 {
                     i.store.renew_received(i.prefix, now)?;
+                }
+                return Ok(Ok(()));
+            }
+            Holds::Noted(until) => {
+                // For as long again, once a day at most: its jobs present the share for as long
+                // as the pipeline runs any.
+                if writes
+                    && until < now.saturating_add(SPACE_TTL - 24 * 3600)
+                    && let Ok(_writing) = self.writing()
+                {
+                    self.note_received(&own, &key, now)?;
                 }
                 return Ok(Ok(()));
             }
@@ -490,7 +640,7 @@ impl Artifacts {
         // between the looks at its images and at its files.
         let _turn = self.sharing.take(&own);
         match state()? {
-            Holds::All => return Ok(Ok(())),
+            Holds::All | Holds::Noted(_) => return Ok(Ok(())),
             Holds::Another => return another(),
             Holds::Expired => return denied("the images the job's pipeline received expired"),
             Holds::Nothing => {}
@@ -501,30 +651,11 @@ impl Artifacts {
         if owner.gitlab != ci.gitlab || owner.project_id != ci.project_id {
             return denied("this share is another project's");
         }
-        if ci.ref_type != Some(RefType::Branch) || !ci.protected || ci.git_ref != row.target {
-            return denied(format!(
-                "this share is for a pipeline of the protected branch {:?}",
-                row.target
-            ));
+        if let Err(why) = row.admits(ci, source) {
+            return denied(why);
         }
-        if !real_commit(&row.sha) || ci.sha.as_deref() != Some(&row.sha) {
-            return denied("this share is for another commit than the job's");
-        }
-        match source {
-            Some("push") if owner != own => {}
-            Some(source) => {
-                return denied(format!(
-                    "this share is for the pipeline a push to {:?} starts: {source:?} started \
-                     the job's",
-                    row.target
-                ));
-            }
-            None => {
-                return denied(
-                    "this share is for the pipeline a push starts, and neither GitLab nor the \
-                     hub said what started the job's",
-                );
-            }
+        if owner == own {
+            return denied("this share is for another pipeline than the one it is of");
         }
         if !writes {
             return Ok(Err(Refused::ReadOnly));
@@ -556,7 +687,10 @@ impl Artifacts {
             }
             if !self.give(&owner, &key, ci, now)? {
                 self.forget_choice(&own, &key)?;
-                return denied("another pipeline received this share");
+                return denied(match child {
+                    true => format!("{MAX_CHILDREN} pipelines received this share already"),
+                    false => "another pipeline received this share".to_string(),
+                });
             }
             if let Some((to, held)) = &held
                 && let Err(why) = to.store.receive_images(to.prefix, held, now)?
@@ -564,6 +698,9 @@ impl Artifacts {
                 return Ok(Err(Refused::Conflict(format!(
                     "receiving the share: {why}"
                 ))));
+            }
+            if export.is_none() && held.is_none() {
+                self.note_received(&own, &key, now)?;
             }
         }
         let shared: Vec<&str> = (held.iter())
@@ -591,6 +728,7 @@ impl Artifacts {
                     source_pipeline: owner.pipeline,
                     redeeming_pipeline: ci.pipeline,
                 },
+                from_parent: child,
                 paths: row.paths.clone(),
             },
             export,
@@ -635,11 +773,11 @@ impl Artifacts {
         })
     }
 
-    /// What the pipeline of `space` and `images` holds of the share kept by `key`, `of_images` or
-    /// of files alone.
+    /// What `own`'s pipeline, whose images are `images`, holds of the share kept by `key`,
+    /// `of_images` or not.
     fn held_of(
         &self,
-        space: &Directory,
+        own: &DirOwner,
         images: Option<Images<'_>>,
         (key, of_images): (&str, bool),
         now: u64,
@@ -651,7 +789,8 @@ impl Artifacts {
         if (held.as_ref()).is_some_and(|(_, h)| h.key != key) {
             return Ok(Holds::Another);
         }
-        let files = match self.current(space)? {
+        let space = space_of(own);
+        let files = match self.current(&space)? {
             Some((digest, record)) => {
                 (record.received).map(|r| (digest, r.promotion.ticket == key))
             }
@@ -673,8 +812,46 @@ impl Artifacts {
                 self.settle_images(i, key)?;
                 Ok(Holds::All)
             }
-            (None, _) => Ok(Holds::Nothing),
+            (None, Some(_)) => Ok(Holds::Nothing),
+            (None, None) => self.noted(own, key, now),
         }
+    }
+
+    /// Has `own` received share `key` with neither files nor images?
+    fn noted(&self, own: &DirOwner, key: &str, now: u64) -> Result<Holds> {
+        for row in self.read_handles(&RECEIPTS, own)? {
+            let receipt: Receipt = serde_json::from_value(row)?;
+            if !receipt.received || receipt.expires <= now {
+                continue;
+            }
+            if receipt.key != key {
+                return Ok(Holds::Another);
+            }
+            let of = format!(
+                "receipts/{}/{}/{}",
+                own.gitlab, own.project_id, own.pipeline
+            );
+            self.settle_receipt((of, receipt.key), |a, _| {
+                let _lock = a.lock_handles(&RECEIPTS, own)?;
+                a.settle_handles(&RECEIPTS, own, true)
+            })?;
+            return Ok(Holds::Noted(receipt.expires));
+        }
+        Ok(Holds::Nothing)
+    }
+
+    /// Note, durably, that `own`'s pipeline received the share kept by `key`, which it chose and
+    /// was given, for as long as a space lasts. Under [`Artifacts::writing`].
+    fn note_received(&self, own: &DirOwner, key: &str, now: u64) -> Result<()> {
+        let _lock = self.lock_handles(&RECEIPTS, own)?;
+        let mut rows = self.read_handles(&RECEIPTS, own)?;
+        let row = rows.iter_mut().find(|r| handles::key_of(r) == key);
+        let row = row.context("the pipeline's choice is gone")?;
+        let mut receipt: Receipt = serde_json::from_value(row.clone())?;
+        receipt.received = true;
+        receipt.expires = now.saturating_add(SPACE_TTL);
+        *row = serde_json::to_value(receipt)?;
+        self.write_handles(&RECEIPTS, own, &rows)
     }
 
     fn settle_images(&self, images: Images<'_>, key: &str) -> Result<()> {
@@ -711,7 +888,7 @@ impl Artifacts {
             for row in self.read_handles(&KIND, &from)? {
                 if handles::key_of(&row) == chosen.key {
                     let row: Row = serde_json::from_value(row)?;
-                    if row.received.is_some_and(|r| r.pipeline == own.pipeline) {
+                    if row.received.iter().any(|r| r.pipeline == own.pipeline) {
                         return Ok(false);
                     }
                 }
@@ -722,6 +899,7 @@ impl Artifacts {
             source_pipeline: source.pipeline,
             created: now,
             expires,
+            received: false,
         };
         self.write_handles(&RECEIPTS, own, &[serde_json::to_value(receipt)?])?;
         Ok(true)
@@ -756,7 +934,8 @@ impl Artifacts {
     }
 
     /// Give `owner`'s share kept by `key` to the pipeline of job `ci`, durably. Whether it is
-    /// that pipeline's, now or already. Under [`Artifacts::writing`].
+    /// that pipeline's, now or already: not once as many received it as may. Under
+    /// [`Artifacts::writing`].
     fn give(&self, owner: &DirOwner, key: &str, ci: &CiClaims, now: u64) -> Result<bool> {
         let _lock = self.lock_handles(&KIND, owner)?;
         let mut rows = self.read_handles(&KIND, owner)?;
@@ -764,15 +943,20 @@ impl Artifacts {
             return Ok(false);
         };
         let mut row: Row = serde_json::from_value(kept.clone())?;
-        if let Some(r) = &row.received {
-            let ours = r.pipeline == ci.pipeline;
-            if ours {
-                // By a write that may have failed before its sync.
-                self.settle_handles(&KIND, owner, true)?;
-            }
-            return Ok(ours);
+        if row.received.iter().any(|r| r.pipeline == ci.pipeline) {
+            // By a write that may have failed before its sync.
+            self.settle_handles(&KIND, owner, true)?;
+            return Ok(true);
         }
-        row.received = Some(Receiver {
+        let most = if row.target.is_none() {
+            MAX_CHILDREN
+        } else {
+            1
+        };
+        if row.received.len() >= most {
+            return Ok(false);
+        }
+        row.received.push(Receiver {
             pipeline: ci.pipeline,
             job_id: ci.job_id,
             job_name: ci.job_name.clone(),
@@ -781,6 +965,38 @@ impl Artifacts {
         *kept = serde_json::to_value(&row)?;
         self.write_handles(&KIND, owner, &rows)?;
         Ok(true)
+    }
+
+    /// Look up the path that `token` lets job `ci` write as its parent at `now`.
+    /// The job's pipeline must already have received the share.
+    pub fn lent(
+        &self,
+        token: &str,
+        ci: &CiClaims,
+        now: u64,
+    ) -> Result<std::result::Result<Delegation, Refused>> {
+        let kind = kind_of(true, vk_hub_proto::token::shares_images(token));
+        let Some((owner, key, row)) = self.handle_row::<Row>(kind, token, now)? else {
+            return denied(
+                "parent/ is what the pipeline that triggered the job's lets it write: this share is \
+                 unknown, expired, or not with child pipelines",
+            );
+        };
+        let ours = owner.gitlab == ci.gitlab
+            && owner.project_id == ci.project_id
+            && row.received.iter().any(|r| r.pipeline == ci.pipeline);
+        if !ours {
+            return denied("the job's pipeline did not receive this share");
+        }
+        let Some(write) = row.write else {
+            return denied("the pipeline that triggered the job's lets it write no path");
+        };
+        Ok(Ok(Delegation::of_share(
+            (owner, key),
+            (row.ref_type, row.git_ref, row.sha),
+            write,
+            (row.job_id, row.created, row.expires),
+        )))
     }
 
     /// Recheck the export for `handed` at `now` under the receiving space's lock.

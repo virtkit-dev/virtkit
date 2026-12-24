@@ -90,7 +90,8 @@ pub struct JobCtx {
     /// `[registry] guest_credential = "job"`.
     pub job_registry: Option<vk_hub_proto::dispatch::JobRegistry>,
     /// Incoming `VK_SHARE_TOKEN`. A push to a protected
-    /// branch set it. A child pipeline inheriting it has nothing to receive.
+    /// branch or a trigger job set it. Ignore inherited tokens when the pipeline
+    /// source doesn't match the kind of share.
     pub share: Option<String>,
     /// The hub's egress layer for a placed job, from the same start: what the rules that select
     /// it allow, enforced below the node's cap, and what its dry-run rules would. For any other
@@ -182,8 +183,7 @@ impl JobCtx {
     /// Receive shared images for the whole pipeline before image lookup.
     /// Return their names.
     pub fn receive_images(&self) -> Result<Vec<String>> {
-        let images = (self.share.as_ref())
-            .filter(|t| t.starts_with(vk_hub_proto::token::IMAGES_SHARE_PREFIX));
+        let images = (self.share.as_ref()).filter(|t| vk_hub_proto::token::shares_images(t));
         match images {
             Some(token) => crate::pipeline::receive(&self.cfg, self.job_registry.as_ref(), token),
             None => Ok(Vec::new()),
@@ -285,9 +285,17 @@ impl JobCtx {
             }
             None => (None, None),
         };
-        let share = job_var("VK_SHARE_TOKEN")
-            .filter(|_| job_var("CI_PIPELINE_SOURCE").as_deref() == Some("push"))
-            .filter(|_| job_var("CI_COMMIT_REF_PROTECTED").as_deref() == Some("true"));
+        let source = job_var("CI_PIPELINE_SOURCE");
+        let share =
+            job_var("VK_SHARE_TOKEN").filter(
+                |token| match vk_hub_proto::token::shared_with_children(token) {
+                    true => source.as_deref() == Some("parent_pipeline"),
+                    false => {
+                        source.as_deref() == Some("push")
+                            && job_var("CI_COMMIT_REF_PROTECTED").as_deref() == Some("true")
+                    }
+                },
+            );
         let cfg = with_job_token(cfg, job_registry.as_ref());
         let egress_record = env(JOB_EGRESS)
             .filter(|_| hub_placed)
@@ -1321,8 +1329,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The node presents a share in the pipeline a push to a protected branch started: one
-    /// another pipeline inherited says nothing of what it holds.
+    /// The node presents a share in the pipeline a push to a protected branch started, or a
+    /// child's in one a trigger job did: one another pipeline inherited says nothing of what it
+    /// holds.
     #[test]
     fn a_share_is_received_in_the_pushed_pipeline() {
         let share = |token: &str, source: &str, protected: &str| {
@@ -1339,6 +1348,11 @@ mod tests {
             ctx.unwrap().share
         };
         assert_eq!(share("vksi_x", "push", "true").as_deref(), Some("vksi_x"));
+        for (token, protected) in [("vksc_x", "true"), ("vksci_x", "false")] {
+            let received = share(token, "parent_pipeline", protected);
+            assert_eq!(received.as_deref(), Some(token));
+            assert_eq!(share(token, "push", "true"), None);
+        }
         for (source, protected) in [
             ("parent_pipeline", "true"),
             ("api", "true"),
