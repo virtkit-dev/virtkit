@@ -1134,6 +1134,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A process that the node takes for the supervisor of the job in `job`: one of its arguments
+    /// is the job dir. It is killed when dropped.
+    fn supervisor_of(job: &Path) -> crate::testchild::Kept {
+        let child = crate::testchild::Kept::spawn(
+            std::process::Command::new("sh")
+                .args(["-c", "while :; do sleep 1; done", "sh"])
+                .arg(job),
+        );
+        std::fs::write(job.join("supervisor.pid"), child.id().to_string()).unwrap();
+        // `spawn` can return before the arguments appear in /proc/<pid>/cmdline.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while crate::vm::live_supervisor_pid_in(job).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the arguments of the stand-in supervisor never appeared"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child
+    }
+
     /// A reset is for the job a failed cleanup left running: its drain does not wait for it,
     /// nor for the admission it holds, but does wait for one still being asked for.
     #[test]
@@ -1141,13 +1162,8 @@ mod tests {
         let dir = scratch("reset-drain");
         let job = dir.join("state").join("jobs").join("77");
         std::fs::create_dir_all(&job).unwrap();
-        // A live supervisor, as the drain recognizes one: its pid, with the job dir among its
-        // arguments, and its admission entry held.
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "while :; do sleep 1; done", job.to_str().unwrap()])
-            .spawn()
-            .unwrap();
-        std::fs::write(job.join("supervisor.pid"), child.id().to_string()).unwrap();
+        // A job that runs: a live supervisor, and its admission entry held.
+        let supervisor = supervisor_of(&job);
         let admit = dir.join("state").join("admit");
         std::fs::create_dir_all(&admit).unwrap();
         std::fs::write(admit.join("77"), "1024 1 granted\n").unwrap();
@@ -1195,8 +1211,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(core.state(), NodeState::Maintenance);
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(supervisor);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1215,21 +1230,7 @@ mod tests {
         .unwrap();
         let job = dir.join("state").join("jobs").join("41");
         std::fs::create_dir_all(&job).unwrap();
-        /// The supervisor's stand-in, killed however the test ends.
-        struct Killed(std::process::Child);
-        impl Drop for Killed {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let child = Killed(
-            std::process::Command::new("sh")
-                .args(["-c", "while :; do sleep 1; done", job.to_str().unwrap()])
-                .spawn()
-                .unwrap(),
-        );
-        std::fs::write(job.join("supervisor.pid"), child.0.id().to_string()).unwrap();
+        let supervisor = supervisor_of(&job);
         let core = Core::open(&dir, issuer(), Runner::None).unwrap();
         let cfg = cfg(&dir);
         let ack = core
@@ -1249,7 +1250,7 @@ mod tests {
         std::fs::write(placed.join(journal::RESULT), "{}").unwrap();
         step(&core, &cfg);
         assert_eq!(core.state(), NodeState::Maintenance);
-        drop(child);
+        drop(supervisor);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
