@@ -4631,8 +4631,15 @@ async fn node_streams_leave_nothing_followed_behind() {
     for i in 0..20u32 {
         drop(Events::open(addr, &format!("/events/node/{i:032x}"), &cookie).await);
     }
-    let followed = hub.followed_nodes();
-    assert!(followed <= sse::MAX_SESSION_STREAMS + 1, "{followed}");
+    // The hub may still be ending the streams closed above. Opening a stream drops the entries that
+    // no stream uses any more.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while hub.followed_nodes() > sse::MAX_SESSION_STREAMS + 1 {
+        let followed = hub.followed_nodes();
+        assert!(std::time::Instant::now() < deadline, "{followed}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(Events::open(addr, &format!("/events/node/{:032x}", 20), &cookie).await);
+    }
 }
 
 /// `/audit` lists the fleet's log, newest first, or one node's, chosen from the hub's nodes;

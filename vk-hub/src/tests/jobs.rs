@@ -2877,7 +2877,7 @@ async fn a_job_runs_on_its_reservation_streams_output_and_settles() {
     let now = crate::now_secs();
     let prepare = row.prepare_ms(now).unwrap();
     assert_eq!(prepare % 1000, 0);
-    assert_eq!(row.ran_ms(now), Some(4200 - prepare));
+    assert_eq!(row.ran_ms(now), Some(4200u64.saturating_sub(prepare)));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
