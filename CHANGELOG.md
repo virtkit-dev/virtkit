@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated the packet parser behind VM networking for two flaws in functions vk does not call
+  (RUSTSEC-2026-0720, RUSTSEC-2026-0721).
+
 ## [0.142.1] - 2026-12-23
 
 ### Changed
