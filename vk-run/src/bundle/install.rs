@@ -442,7 +442,7 @@ mod tests {
 
     use super::*;
     use crate::bundle::media::NO_REGISTRY;
-    use crate::bundle::media::testutil::{OFFLINE, local_registry};
+    use crate::bundle::media::testutil::{local_registry, media_from};
     use crate::winiso::testutil::source;
     use crate::winiso::{Source, install_key};
 
@@ -585,12 +585,7 @@ mod tests {
             .unwrap();
         }
 
-        let from = MediaSource {
-            dir: &cache,
-            registry: Ok(&rg),
-            approved: None,
-            downloads: &OFFLINE,
-        };
+        let from = media_from(&cache, Ok(&rg), None);
         let base = base(
             &source,
             size,
@@ -674,12 +669,7 @@ mod tests {
         .unwrap();
         std::fs::write(settled.join("base.json"), r#"{"password": "p"}"#).unwrap();
         let refs = crate::bundle::cache::Refs::default();
-        let from = MediaSource {
-            dir: &cache,
-            registry: Err(NO_REGISTRY),
-            approved: None,
-            downloads: &OFFLINE,
-        };
+        let from = media_from(&cache, Err(NO_REGISTRY), None);
         let base = base(
             &source, size, 1, "1G", &cache, from, false, None, true, &refs,
         )
@@ -707,12 +697,7 @@ mod tests {
             product_key: None,
         };
         let cache = tmp.join("root/winiso");
-        let from = MediaSource {
-            dir: &cache,
-            registry: Err(NO_REGISTRY),
-            approved: None,
-            downloads: &OFFLINE,
-        };
+        let from = media_from(&cache, Err(NO_REGISTRY), None);
         let key = "ab".repeat(32);
         let install = cache.join("install").join(&key);
         let disk = install.join(BUILT_DISK);
@@ -817,12 +802,7 @@ mod tests {
                 installs: Default::default(),
             };
             for _ in 0..2 {
-                let from = MediaSource {
-                    dir: &cache,
-                    registry: Err(NO_REGISTRY),
-                    approved: None,
-                    downloads: &OFFLINE,
-                };
+                let from = media_from(&cache, Err(NO_REGISTRY), None);
                 let refs = crate::bundle::cache::Refs::default();
                 let err = base(
                     &source,

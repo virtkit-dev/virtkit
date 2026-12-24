@@ -672,7 +672,7 @@ fn media(
     from: MediaSource<'_>,
     refs: &crate::bundle::cache::Refs,
 ) -> Result<Medium> {
-    let (cache, registry) = (from.dir, from.registry);
+    let cache = from.dir;
     // With approved media, check context files against their pinned digests and external
     // media against the approval list before trusting the cache, whoever built it.
     if from.approved.is_some() {
@@ -710,7 +710,7 @@ fn media(
                     .with_context(|| format!("opening {}", path.display()))?,
             )
         } else if source.bios() {
-            let iso = iso.local_or_fetched(cache, registry, from.approved, from.downloads)?;
+            let iso = iso.local_or_fetched(from)?;
             Medium::Cds {
                 iso: iso.open_verified(cache)?,
                 answer: file("answer.iso")?,
@@ -723,16 +723,12 @@ fn media(
         return built(&source.iso);
     }
     let source = &Source {
-        iso: source
-            .iso
-            .local_or_fetched(cache, registry, from.approved, from.downloads)?,
-        drivers: source
-            .drivers
-            .local_or_fetched(cache, registry, from.approved, from.downloads)?,
+        iso: source.iso.local_or_fetched(from)?,
+        drivers: source.drivers.local_or_fetched(from)?,
         serial_rng_drivers: source
             .serial_rng_drivers
             .as_ref()
-            .map(|p| p.local_or_fetched(cache, registry, from.approved, from.downloads))
+            .map(|p| p.local_or_fetched(from))
             .transpose()?,
         ..source.clone()
     };
@@ -1191,7 +1187,7 @@ mod tests {
     use super::*;
     use crate::bundle::install::keys;
     use crate::bundle::media::NO_REGISTRY;
-    use crate::bundle::media::testutil::{DIGEST, OFFLINE};
+    use crate::bundle::media::testutil::{DIGEST, media_from};
 
     #[test]
     fn a_winiso_stage_names_its_iso_drivers_and_edition() {
@@ -1946,22 +1942,19 @@ mod tests {
             std::fs::write(made.join(file), b"").unwrap();
         }
         let refs = crate::bundle::cache::Refs::default();
-        fn with<'a>(cache: &'a Path, approved: Option<&'a [String]>) -> MediaSource<'a> {
-            MediaSource {
-                dir: cache,
-                registry: Err(NO_REGISTRY),
-                approved,
-                downloads: &OFFLINE,
-            }
-        }
         assert!(matches!(
-            media(&source, with(&cache, None), &refs).unwrap(),
+            media(&source, media_from(&cache, Err(NO_REGISTRY), None), &refs).unwrap(),
             Medium::Disk(m) if m == made.join("media.img")
         ));
         let only_iso = [iso.clone()];
         let err = format!(
             "{:#}",
-            media(&source, with(&cache, Some(&only_iso)), &refs).unwrap_err()
+            media(
+                &source,
+                media_from(&cache, Err(NO_REGISTRY), Some(&only_iso)),
+                &refs
+            )
+            .unwrap_err()
         );
         assert!(
             err.contains("[executor] windows_media") && err.contains(&drivers),
@@ -1969,7 +1962,7 @@ mod tests {
         );
         let both = [iso.clone(), drivers.clone()];
         assert!(matches!(
-            media(&source, with(&cache, Some(&both)), &refs).unwrap(),
+            media(&source, media_from(&cache, Err(NO_REGISTRY), Some(&both)), &refs).unwrap(),
             Medium::Disk(m) if m == made.join("media.img")
         ));
         // In the context with other bytes: refused before the cached medium is trusted.
@@ -1977,7 +1970,12 @@ mod tests {
         std::fs::write(&source.drivers.path, b"not the pinned bytes").unwrap();
         let err = format!(
             "{:#}",
-            media(&source, with(&cache, Some(&only_iso)), &refs).unwrap_err()
+            media(
+                &source,
+                media_from(&cache, Err(NO_REGISTRY), Some(&only_iso)),
+                &refs
+            )
+            .unwrap_err()
         );
         assert!(err.contains("the Dockerfile pins"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2016,12 +2014,7 @@ mod tests {
         };
         let refs = crate::bundle::cache::Refs::default();
         // Stops at the ISO's digest, which these bytes do not have.
-        let from = MediaSource {
-            dir: &cache,
-            registry: Err(NO_REGISTRY),
-            approved: None,
-            downloads: &OFFLINE,
-        };
+        let from = media_from(&cache, Err(NO_REGISTRY), None);
         assert!(media(&source, from, &refs).is_err());
         assert!(linked.join("virtio.iso").exists(), "the drivers are linked");
         assert!(refs.holds(&cache.join("media").join(source.media_dir_key())));
