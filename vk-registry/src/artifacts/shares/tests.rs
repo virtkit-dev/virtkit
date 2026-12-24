@@ -1132,7 +1132,12 @@ fn a_share_of_images_cut_short_is_received_by_the_next_request() {
             // Everything is received. Only the write that notes it in the receipt failed: the
             // request succeeds, and the next one notes it.
             crashed.unwrap().unwrap();
-            assert!(!noted(&a));
+            if noted(&a) {
+                // The number of writes varies by a few from one run to another. This run was
+                // interrupted after the write to the receipt: interrupt the next one earlier.
+                cut -= 2;
+                continue;
+            }
             receive_with((&a, &s), &shared.token, &to, now).unwrap();
             assert!(noted(&a));
             break;
