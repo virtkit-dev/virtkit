@@ -9,8 +9,9 @@
 use std::cell::Cell;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use crate::artifacts::folding::background::{DISPLACED, Passes};
 use crate::artifacts::folding::run::{self, Params};
 use crate::artifacts::{Artifacts, ArtifactsSpec};
 use crate::layout;
@@ -40,12 +42,23 @@ struct Wire {
     params: Params,
 }
 
-/// Does the runs that a registry is asked for, one at a time.
+/// The longest time between two passes of the background work, and before the first pass. If files
+/// are to be folded at a younger age than this, that age is the time between passes, but never less
+/// than [`PASS_LEAST`].
+const PASS_EVERY: Duration = Duration::from_secs(3600);
+const PASS_FIRST: Duration = Duration::from_secs(300);
+const PASS_LEAST: Duration = Duration::from_secs(10);
+
+/// The runs that commands ask of a registry, one at a time, and the background work between them.
 pub(crate) struct Folder {
     store: Arc<crate::Store>,
     /// Set once the registry serves, after it has restored a hub's read-only mode.
     ready: AtomicBool,
     running: Running,
+    /// Held by a pass of the background work, or by a run. A run first stops the pass under way.
+    work: Mutex<()>,
+    /// Whether a run ended since the last pass.
+    ran: AtomicBool,
 }
 
 impl Folder {
@@ -54,7 +67,76 @@ impl Folder {
             store,
             ready: AtomicBool::new(false),
             running: Running::default(),
+            work: Mutex::default(),
+            ran: AtomicBool::new(false),
         }
+    }
+
+    /// Start to fold files as they age, until the process ends, if the configuration asks for it.
+    /// `displaced` is the same as for [`serve`].
+    pub(crate) fn fold_as_they_age(
+        self: &Arc<Self>,
+        displaced: impl Fn() -> Option<String> + Send + 'static,
+    ) -> Result<()> {
+        let artifacts = self.store.artifacts();
+        let Some(after) = artifacts.and_then(|a| a.fold_after) else {
+            return Ok(());
+        };
+        let every = after.clamp(PASS_LEAST, PASS_EVERY);
+        let folder = Arc::clone(self);
+        let mut passes = Passes::new(after, Box::new(std::time::SystemTime::now));
+        std::thread::Builder::new()
+            .name("vk-fold".into())
+            .spawn(move || {
+                std::thread::sleep(every.min(PASS_FIRST));
+                loop {
+                    let pass = std::panic::AssertUnwindSafe(|| {
+                        folder.pass(&mut passes, &displaced, &|line| {
+                            eprintln!("vk-registry: fold: {line}");
+                        });
+                    });
+                    if std::panic::catch_unwind(pass).is_err() {
+                        eprintln!(
+                            "vk-registry: fold: a round failed on an internal error (a panic): the \
+                             next round starts as usual"
+                        );
+                    }
+                    std::thread::sleep(every);
+                }
+            })
+            .context("starting the thread that folds files in the background")?;
+        Ok(())
+    }
+
+    /// Do one pass of the background work, unless a run is under way. A run that arrives during the
+    /// pass ends it.
+    fn pass(
+        &self,
+        passes: &mut Passes,
+        displaced: &dyn Fn() -> Option<String>,
+        say: &dyn Fn(&str),
+    ) {
+        let Some(artifacts) = self.store.artifacts() else {
+            return;
+        };
+        let _work = match self.work.try_lock() {
+            Ok(work) => work,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if self.ran.swap(false, Ordering::SeqCst) {
+            passes.look_again();
+        }
+        let stopped = || {
+            if self.running.shown().is_some() {
+                Some("a `vk-registry fold` command is running")
+            } else if self.store.read_only() {
+                Some("the registry is read-only")
+            } else {
+                displaced().map(|_| DISPLACED)
+            }
+        };
+        passes.pass(artifacts, &stopped, say);
     }
 
     /// Accept requests from now on, because the registry serves.
@@ -104,6 +186,9 @@ async fn serve_one(
         if let Err(e) = wire.params.check() {
             return Err(refused(&format!("{e:#}")));
         }
+        if let Err(e) = run::allowed(&artifacts, &wire.params) {
+            return Err(refused(&format!("{e:#}")));
+        }
         let shown = json!({"params": wire.params, "peer": peer.to_string()});
         let slot = folder.running.take(shown)?;
         Ok((wire.params, artifacts, slot))
@@ -131,7 +216,11 @@ async fn serve_one(
                 None
             }
         };
-        run::run(&artifacts, &params, &stopped, &|e| events.send(e))
+        // A pass of the background work ends once it sees that the slot is taken.
+        let _work = folder.work.lock().unwrap_or_else(|e| e.into_inner());
+        let ended = run::run(&artifacts, &params, &stopped, &|e| events.send(e));
+        folder.ran.store(true, Ordering::SeqCst);
+        ended
     };
     local::relay(rd, wr, "fold", started, work, move |ended| {
         let ended =
@@ -387,6 +476,115 @@ mod tests {
         assert_eq!(exit_of("busy"), exit::AGAIN);
         drop(slot);
         assert_eq!(ask(all, false).await, "complete");
+    }
+
+    /// A command does not wait for the background work, and is not told of it. The fold under way
+    /// ends, and a later pass folds that file. While files are folded as they age, unfold is
+    /// refused.
+    #[tokio::test]
+    async fn a_command_stops_the_background_work() {
+        use crate::artifacts::dirs::tests::age;
+        use crate::artifacts::folding::run::tests::{a_zip, publish};
+        use crate::artifacts::rebuild::worker::tests::program;
+
+        let (image, mut spec) = stores("fold-socket-background");
+        let after = Duration::from_secs(48 * 3600);
+        spec.fold_after = Some(after);
+        let store = Arc::new(crate::Store::new(image.clone()).unwrap());
+        let mut artifacts = Artifacts::open(&spec, &image).unwrap();
+        publish(&artifacts, "x", &[("a", &a_zip(1))]);
+        age(&spec.root.join("blobs"), 2 * after);
+        publish(&artifacts, "y", &[("b", b"text")]);
+        artifacts.copies.taker = program("hang");
+        store.bind_artifacts(Arc::new(artifacts)).unwrap();
+        let folder = Arc::new(Folder::new(Arc::clone(&store)));
+        folder.serving();
+        let ask = |request: Value| {
+            let folder = Arc::clone(&folder);
+            async move {
+                let (client, server) = UnixStream::pair().unwrap();
+                let peer = Peer { uid: 0, pid: None };
+                let served = tokio::spawn(serve_one(server, folder, peer, || None));
+                let (rd, mut wr) = client.into_split();
+                let request = format!("{}\n", json!({"v": 1, "params": request}));
+                wr.write_all(request.as_bytes()).await.unwrap();
+                let mut events = BufReader::new(rd).lines();
+                let mut last = Value::Null;
+                while let Some(event) = events.next_line().await.unwrap() {
+                    last = serde_json::from_str(&event).unwrap();
+                }
+                served.await.unwrap().unwrap();
+                last
+            }
+        };
+        let passes = Passes::new(after, Box::new(std::time::SystemTime::now));
+        let passes = Arc::new(Mutex::new(passes));
+        let pass = || {
+            let (folder, passes) = (Arc::clone(&folder), Arc::clone(&passes));
+            tokio::task::spawn_blocking(move || {
+                let said = Mutex::new(Vec::new());
+                let say = |line: &str| said.lock().unwrap().push(line.to_string());
+                folder.pass(&mut passes.lock().unwrap(), &|| None, &say);
+                said.into_inner().unwrap()
+            })
+        };
+        let begun = || async {
+            let tried = spec.root.join(".fold-tried");
+            while !std::fs::read_to_string(&tried).is_ok_and(|t| t.contains("begun")) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+
+        let under_way = pass();
+        begun().await;
+        // A command that is refused does not stop the pass.
+        let unfold = ask(json!({"op": "unfold", "all": true})).await;
+        assert_eq!(unfold["status"], "refused");
+        let why = unfold["reason"].as_str().unwrap();
+        assert!(why.contains("[artifacts.fold]"), "{why}");
+        assert!(!under_way.is_finished());
+        let fold = ask(json!({"op": "fold", "targets": ["release:y/"], "all": false})).await;
+        assert_eq!(fold["status"], "complete");
+        // The next pass looks at every directory again.
+        assert!(folder.ran.load(Ordering::SeqCst));
+        let stopped = "round ended: stopped: a `vk-registry fold` command is running";
+        assert_eq!(under_way.await.unwrap(), [stopped]);
+
+        // A hub that makes the registry read-only also stops the pass. No pass is made meanwhile.
+        let under_way = pass();
+        begun().await;
+        store.set_read_only(true);
+        let stopped = "round ended: stopped: the registry is read-only";
+        assert_eq!(under_way.await.unwrap(), [stopped]);
+        assert_eq!(pass().await.unwrap(), [""; 0]);
+        store.set_read_only(false);
+        // No pass is made during a run.
+        let slot = folder.running.take(json!({})).ok().unwrap();
+        assert_eq!(pass().await.unwrap(), [""; 0]);
+        drop(slot);
+        let _run = folder.work.lock().unwrap();
+        folder.pass(&mut passes.lock().unwrap(), &|| None, &|line| {
+            panic!("{line}")
+        });
+    }
+
+    /// Without `[artifacts.fold]`, the registry folds no file by itself.
+    #[test]
+    fn files_are_folded_as_they_age_only_if_the_configuration_says_so() {
+        for (tag, after) in [
+            ("fold-off", None),
+            ("fold-on", Some(Duration::from_secs(60))),
+        ] {
+            let (image, mut spec) = stores(tag);
+            spec.fold_after = after;
+            let store = Arc::new(crate::Store::new(image.clone()).unwrap());
+            let artifacts = Artifacts::open(&spec, &image).unwrap();
+            store.bind_artifacts(Arc::new(artifacts)).unwrap();
+            let folder = Arc::new(Folder::new(store));
+            folder.fold_as_they_age(|| None).unwrap();
+            // The background thread holds a reference.
+            assert_eq!(Arc::strong_count(&folder), 1 + after.is_some() as usize);
+        }
     }
 
     /// The command does not create a store, refuses a store that is not an artifact store, and

@@ -1092,15 +1092,20 @@ impl Drop for Ticket {
     }
 }
 
-/// Turn the failure `e` of a rebuild into what the readers of the file object `file` are told.
-pub(crate) fn refusal(file: &str, e: &anyhow::Error) -> Refused {
+/// Whether `e` comes from a filesystem that is full, or from a disk quota that is used up.
+pub(crate) fn is_full(e: &anyhow::Error) -> bool {
     let full = |e: &std::io::Error| {
         use std::io::ErrorKind::{QuotaExceeded, StorageFull};
         matches!(e.kind(), StorageFull | QuotaExceeded)
     };
+    e.chain().any(|c| c.downcast_ref().is_some_and(full))
+}
+
+/// Turn the failure `e` of a rebuild into what the readers of the file object `file` are told.
+pub(crate) fn refusal(file: &str, e: &anyhow::Error) -> Refused {
     if e.is::<Stopped>() {
         Refused::HandingOver
-    } else if e.chain().any(|c| c.downcast_ref().is_some_and(full)) {
+    } else if is_full(e) {
         eprintln!("vk-registry: artifacts: no room to rebuild a file: {e:#}");
         Refused::Busy
     } else {

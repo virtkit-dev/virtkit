@@ -49,6 +49,9 @@ pub struct ArtifactsSpec {
     pub quota: quota::PipelineQuotas,
     /// `[dist]`: the listener serving the publication roots read-only, if any.
     pub dist: Option<dist::DistSpec>,
+    /// `[artifacts.fold]`: how long after its publication the registry folds a file by itself. With
+    /// `None`, the registry folds no file by itself.
+    pub fold_after: Option<Duration>,
 }
 
 /// Why the store took no write.
@@ -192,7 +195,9 @@ pub struct Artifacts {
     /// its way ([`Artifacts::durable_dir`]).
     durable_dirs: Mutex<DurableDirs>,
     /// The copies of files rebuilt from their folds, and the rebuilds under way.
-    copies: rebuild::copies::Copies,
+    pub(crate) copies: rebuild::copies::Copies,
+    /// [`ArtifactsSpec::fold_after`].
+    pub(crate) fold_after: Option<Duration>,
 }
 
 type DurableDirs = std::collections::HashMap<PathBuf, durable::HeldShard>;
@@ -412,6 +417,7 @@ impl Artifacts {
             registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
             durable_dirs: Mutex::new(durable_dirs),
             copies: rebuild::copies::Copies::default(),
+            fold_after: spec.fold_after,
         };
         artifacts.recount()?;
         Ok(artifacts)
@@ -456,6 +462,7 @@ impl Artifacts {
             registry_body_slots: dist::BodySlots::new(dist::REGISTRY_BODY_SLOTS),
             durable_dirs: Mutex::default(),
             copies: rebuild::copies::Copies::default(),
+            fold_after: None,
         })
     }
 
@@ -666,6 +673,27 @@ impl Artifacts {
             }
         }
         Err(WriteRefused::Full)
+    }
+
+    /// The stamp of the gc that the last count saw, and what background work added since that gc.
+    pub(crate) fn background(&self) -> (Option<String>, u64) {
+        let u = self.usage();
+        (u.stamp.clone(), u.background)
+    }
+
+    /// Count `added` as added by background work. A previous process says that it added this much
+    /// since the gc of stamp `since`. If another gc ran since, nothing changes.
+    pub(crate) fn restore_background(&self, since: Option<&str>, added: u64) {
+        let mut u = self.usage();
+        if u.stamp.as_deref() == since {
+            u.background = u.background.max(added);
+        }
+    }
+
+    /// The stamp of the last gc, and [`Artifacts::used`]. Work that was refused room gets none
+    /// until the stamp changes or the bytes used go down.
+    pub(crate) fn fullness(&self) -> (Option<String>, u64) {
+        (gc_stamp(&self.store), self.used())
     }
 
     /// A reservation of nothing whose writes may pass the cap, charged all the same: for the

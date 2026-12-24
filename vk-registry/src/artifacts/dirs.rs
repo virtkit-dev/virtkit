@@ -268,10 +268,25 @@ impl Artifacts {
 
     /// Publication directories found on disk. Check for a record under the directory lock.
     pub(super) fn publication_dirs(&self) -> Result<Vec<Directory>> {
+        let mut failed = None;
+        let dirs = self.publication_dirs_past(&mut |_, e| {
+            failed.get_or_insert(e);
+        });
+        failed.map_or(Ok(dirs), Err)
+    }
+
+    /// [`Artifacts::publication_dirs`], but going past what cannot be listed. `failed` is given
+    /// each error, and the name of the root it is in. The name is empty for an error in the list of
+    /// roots itself.
+    pub(super) fn publication_dirs_past(
+        &self,
+        failed: &mut dyn FnMut(String, anyhow::Error),
+    ) -> Vec<Directory> {
         let publish = self.store.root.at("repos/publish");
         let mut dirs = Vec::new();
-        for root in subdirs(&publish)? {
-            for top in subdirs(&publish.clone().join(&root))? {
+        for root in subdirs_past(&publish, &mut |e| failed(String::new(), e)) {
+            let at = publish.clone().join(&root);
+            for top in subdirs_past(&at, &mut |e| failed(root.clone(), e)) {
                 let dir = Directory::Publish {
                     root: root.clone(),
                     top,
@@ -282,7 +297,32 @@ impl Artifacts {
                 }
             }
         }
-        Ok(dirs)
+        dirs
+    }
+
+    /// Call `found` for every file below `tree`, and `failed` for every directory that cannot be
+    /// read. Both are given the names that lead there: those of `tree` itself, which are `at`, then
+    /// those below. A link is skipped: what it leads to in the tree is found under its own name.
+    pub(super) fn files_past(
+        &self,
+        tree: &ObjectRef,
+        at: &mut Vec<String>,
+        found: &mut dyn FnMut(&[String], &Entry, &FileInfo),
+        failed: &mut dyn FnMut(&[String], anyhow::Error),
+    ) {
+        let entries = match self.entries(tree) {
+            Ok(entries) => entries,
+            Err(e) => return failed(at, e),
+        };
+        for e in entries {
+            at.push(e.name.clone());
+            match &e.kind {
+                Kind::File(info) => found(at, &e, info),
+                Kind::Dir(_) => self.files_past(&e.object, at, found, failed),
+                Kind::Link { .. } => {}
+            }
+            at.pop();
+        }
     }
 
     /// Every space of project `project_id` of instance `gitlab` laid out on disk, expired or
@@ -625,16 +665,29 @@ impl Artifacts {
 
 /// The names of the directories in `p` ([`child_dirs`]), sorted; none for a missing `p`.
 pub(crate) fn subdirs(p: &vk_fs::At<'_>) -> Result<Vec<String>> {
-    let listing = || format!("listing {p}");
+    let mut failed = None;
+    let names = subdirs_past(p, &mut |e| {
+        failed.get_or_insert(e);
+    });
+    failed.map_or(Ok(names), Err)
+}
+
+/// [`subdirs`], but going past what cannot be read: `failed` is given each error, as in
+/// [`child_dirs_past`].
+fn subdirs_past(p: &vk_fs::At<'_>, failed: &mut dyn FnMut(anyhow::Error)) -> Vec<String> {
     let dir = match p.base().dir(p.rel()) {
         Ok(dir) => dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(listing),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failed(anyhow::Error::from(e).context(format!("listing {p}")));
+            }
+            return Vec::new();
+        }
     };
-    let names = child_dirs(&dir)?.into_iter();
+    let names = child_dirs_past(&dir, failed).into_iter();
     let mut names: Vec<String> = names.filter_map(|n| n.into_string().ok()).collect();
     names.sort();
-    Ok(names)
+    names
 }
 
 /// The names of the directories in `dir`. A symlink is an error: what it leads to is no part of

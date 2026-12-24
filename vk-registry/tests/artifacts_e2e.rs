@@ -169,6 +169,7 @@ fn artifacts_dist(
         }],
         maintenance_keys: Some(maintenance_keys(dir)),
         dist,
+        fold_after: None,
     };
     Arc::new(Artifacts::open(&spec, &dir.join("store")).unwrap())
 }

@@ -3,6 +3,7 @@
 //! which runs the engine. Each call works on one file and may be stopped at any point. What a
 //! stopped call has stored is reused by the next call, or freed by a gc.
 
+pub(crate) mod background;
 pub mod run;
 
 use std::collections::HashSet;

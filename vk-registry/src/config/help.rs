@@ -28,6 +28,8 @@ enum Table {
     Flat,
     /// `[artifacts]`
     Artifacts,
+    /// `[artifacts.fold]`
+    ArtifactsFold,
     /// `[[publish.root]]`, repeatable
     PublishRoot,
     /// `[dist]`
@@ -365,6 +367,22 @@ const KEYS: &[Key] = &[
                <root>/.import.sock [default: none, no import]",
     },
     Key {
+        table: Table::Artifacts,
+        name: "fold",
+        help: "table, below: with it, the registry folds published ZIP\n\
+               and gzip files by itself once they are old enough. A\n\
+               folded file is stored decompressed, so that versions\n\
+               share what they have in common [default: no table, only\n\
+               `vk-registry fold` folds files]",
+    },
+    Key {
+        table: Table::ArtifactsFold,
+        name: "after",
+        help: "how long after its publication a file is folded, such as\n\
+               \"90m\", \"48h\" or \"7d\" [default: 48h]. While this table\n\
+               is there, even empty, `vk-registry unfold` is refused",
+    },
+    Key {
         table: Table::PublishRoot,
         name: "name",
         help: "required root name, as directory grants name it",
@@ -593,6 +611,10 @@ fn render() -> String {
             "[artifacts] — the store of the files pipelines share and publish:",
         ),
         (
+            Table::ArtifactsFold,
+            "[artifacts.fold] — folding published files as they age:",
+        ),
+        (
             Table::PublishRoot,
             "[[publish.root]] — a publication root taking writes, and its policies:",
         ),
@@ -630,8 +652,8 @@ fn render() -> String {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        FileArtifacts, FileConfig, FileDist, FileDistAlias, FileDistHost, FileFlat, FileGcPrefix,
-        FileHub, FileOidc, FilePublishRoot, FileUpstream,
+        FileArtifacts, FileConfig, FileDist, FileDistAlias, FileDistHost, FileFlat, FileFold,
+        FileGcPrefix, FileHub, FileOidc, FilePublishRoot, FileUpstream,
     };
     use super::*;
 
@@ -676,6 +698,7 @@ mod tests {
         let gc_prefix = toml::from_str::<FileGcPrefix>("nope = 1\n").map(|_| ());
         let flat = toml::from_str::<FileFlat>("nope = 1\n").map(|_| ());
         let artifacts = toml::from_str::<FileArtifacts>("nope = 1\n").map(|_| ());
+        let fold = toml::from_str::<FileFold>("nope = 1\n").map(|_| ());
         let publish_root = toml::from_str::<FilePublishRoot>("nope = 1\n").map(|_| ());
         let dist = toml::from_str::<FileDist>("nope = 1\n").map(|_| ());
         let dist_host = toml::from_str::<FileDistHost>("nope = 1\n").map(|_| ());
@@ -688,6 +711,7 @@ mod tests {
             (Table::GcPrefix, gc_prefix.unwrap_err()),
             (Table::Flat, flat.unwrap_err()),
             (Table::Artifacts, artifacts.unwrap_err()),
+            (Table::ArtifactsFold, fold.unwrap_err()),
             (Table::PublishRoot, publish_root.unwrap_err()),
             (Table::Dist, dist.unwrap_err()),
             (Table::DistHost, dist_host.unwrap_err()),

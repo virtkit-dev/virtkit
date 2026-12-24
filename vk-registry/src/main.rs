@@ -823,20 +823,9 @@ async fn start(cli: Cli) -> ExitCode {
 
 /// `--min-age`: seconds, or a number of `s`, `m`, `h` or `d`.
 fn parse_age(s: &str) -> Result<u64, String> {
-    let (n, unit) = match s.char_indices().last() {
-        Some((i, c)) if c.is_ascii_alphabetic() => (&s[..i], c),
-        _ => (s, 's'),
-    };
-    let unit = match unit {
-        's' => 1,
-        'm' => 60,
-        'h' => 3600,
-        'd' => 86_400,
-        _ => return Err(format!("{s:?}: a duration such as 90s, 30m, 12h or 1d")),
-    };
-    n.parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(unit))
+    let seconds = s.parse::<u64>().ok();
+    seconds
+        .or_else(|| vk_registry::config::parse_duration(s).map(|d| d.as_secs()))
         .ok_or_else(|| format!("{s:?}: a duration such as 90s, 30m, 12h or 1d"))
 }
 

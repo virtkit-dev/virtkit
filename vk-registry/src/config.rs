@@ -13,6 +13,7 @@ use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -524,6 +525,45 @@ struct FileArtifacts {
     maintenance_keys: Option<PathBuf>,
     quota: Option<FileQuotas>,
     import_from: Option<Vec<PathBuf>>,
+    fold: Option<FileFold>,
+}
+
+/// `[artifacts.fold]`: published files are folded as they age.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileFold {
+    after: Option<String>,
+}
+
+/// The default of `[artifacts.fold] after`.
+const FOLD_AFTER: Duration = Duration::from_secs(48 * 3600);
+
+impl FileFold {
+    fn after(self) -> Result<Duration> {
+        let Some(after) = self.after else {
+            return Ok(FOLD_AFTER);
+        };
+        parse_duration(&after).with_context(|| {
+            format!(
+                "[artifacts.fold] after = {after:?} is not a duration: use a number followed by \
+                 s, m, h or d, such as \"48h\""
+            )
+        })
+    }
+}
+
+/// Parse a duration: a number followed by `s`, `m`, `h` or `d`.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let (at, unit) = s.char_indices().last()?;
+    let unit = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        _ => return None,
+    };
+    let n = s[..at].parse::<u64>().ok()?;
+    Some(Duration::from_secs(n.checked_mul(unit)?))
 }
 
 /// `[artifacts] import_from`, checked.
@@ -575,6 +615,7 @@ impl FileArtifacts {
                 None => Default::default(),
             },
             dist: None,
+            fold_after: self.fold.map(FileFold::after).transpose()?,
         })
     }
 }
@@ -1199,6 +1240,10 @@ impl ServerConfig {
         // Preserve the hash without `[artifacts]`. Omit the host-specific root.
         if let Some(a) = &self.artifacts {
             described.push_str(&format!(" artifacts.cap={}", a.cap));
+            // Added only when set, like the settings below: the hash stays the same without them.
+            if let Some(after) = a.fold_after {
+                described.push_str(&format!(" artifacts.fold={}s", after.as_secs()));
+            }
             if a.quota != Default::default() {
                 described.push_str(&format!(" artifacts.quota={:?}", a.quota));
             }
@@ -1421,9 +1466,10 @@ impl ServerConfig {
         }
     }
 
-    /// What `vk-registry fold` and `unfold` need from a `serve` config file: the root of the image
-    /// store, which the artifact store must stay apart from, then the root and the cap of the
-    /// artifact store. Every other setting is left out.
+    /// The stores that a `serve` config file describes, for `vk-registry fold` and `unfold`. The
+    /// first result is the image store's root, which the artifact store must stay apart from. The
+    /// second is the artifact store: its root, its cap, and the age at which files are folded. All
+    /// other settings are left out.
     pub(crate) fn fold_store_of(path: &Path) -> Result<(PathBuf, crate::artifacts::ArtifactsSpec)> {
         let f = read_file(path)?;
         let image = match f.root {
@@ -1437,6 +1483,7 @@ impl ServerConfig {
         let spec = crate::artifacts::ArtifactsSpec {
             root: spec.root,
             cap: spec.cap,
+            fold_after: spec.fold_after,
             ..Default::default()
         };
         Ok((image, spec))
@@ -3465,6 +3512,57 @@ cap = 1
         assert_eq!(cfg.hub_facts().config_hash, with);
         cfg.artifacts = Some(spec("/a", 1 << 41));
         assert_ne!(cfg.hub_facts().config_hash, with);
+    }
+
+    /// With `[artifacts.fold]`, files are folded as they age, after 48 h by default. The registry
+    /// and a command that works on its store read the same value. A value that is not a duration is
+    /// an error, and so is an unknown key. The config hash covers the section only when it is
+    /// there.
+    #[test]
+    fn files_are_folded_as_they_age_only_with_their_section() {
+        let dir = crate::testtmp::root().join("config-fold");
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |fold: &str| {
+            let path = dir.join("config.toml");
+            let text = format!(
+                "root = {:?}\n[artifacts]\nroot = {:?}\ncap = \"1G\"\n{fold}",
+                dir.join("image"),
+                dir.join("artifacts")
+            );
+            std::fs::write(&path, text).unwrap();
+            let cfg = ServerConfig::load(&path, None, None)?;
+            let after = cfg.artifacts.as_ref().unwrap().fold_after;
+            let alone = ServerConfig::fold_store_of(&path).unwrap().1.fold_after;
+            assert_eq!(after, alone);
+            anyhow::Ok((after.map(|a| a.as_secs()), cfg.hub_facts().config_hash))
+        };
+        let after = |fold: &str| load(fold).unwrap().0;
+        assert_eq!(after(""), None);
+        assert_eq!(after("[artifacts.fold]\n"), Some(48 * 3600));
+        for (text, seconds) in [("90s", 90), ("30m", 1800), ("12h", 43_200), ("7d", 604_800)] {
+            let fold = format!("[artifacts.fold]\nafter = {text:?}\n");
+            assert_eq!(after(&fold), Some(seconds));
+        }
+        for wrong in [
+            "after = \"soon\"",
+            "after = \"48\"",
+            "after = \"-1h\"",
+            "after = \"\"",
+            "after = \"99999999999999999999d\"",
+            "after = \"9999999999999999d\"",
+            "after = 48",
+            "every = \"1h\"",
+        ] {
+            let e = load(&format!("[artifacts.fold]\n{wrong}\n")).unwrap_err();
+            let name = wrong.split(' ').next().unwrap();
+            assert!(format!("{e:#}").contains(name), "{wrong}: {e:#}");
+        }
+        let hash = |fold: &str| load(fold).unwrap().1;
+        assert_eq!(
+            hash("[artifacts.fold]\n"),
+            hash("[artifacts.fold]\nafter = \"2d\"\n")
+        );
+        assert_ne!(hash("[artifacts.fold]\n"), hash(""));
     }
 
     /// The config hash includes each root's policies regardless of root order.

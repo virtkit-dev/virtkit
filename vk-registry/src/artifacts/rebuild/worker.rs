@@ -170,6 +170,28 @@ impl std::fmt::Display for Failed {
 
 impl std::error::Error for Failed {}
 
+/// Marks the error of a child that could not be started, whatever the cause.
+#[derive(Debug)]
+struct NotStarted;
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot start a process to fold or rebuild a file")
+    }
+}
+
+impl std::error::Error for NotStarted {}
+
+/// Whether `e` says that a child could not be started, or that the host lacks memory, processes or
+/// descriptors. Any other file would then fail as well.
+pub(crate) fn is_short(e: &anyhow::Error) -> bool {
+    let short = |e: &std::io::Error| {
+        let lacks = [libc::ENOMEM, libc::EAGAIN, libc::EMFILE, libc::ENFILE];
+        e.raw_os_error().is_some_and(|n| lacks.contains(&n))
+    };
+    e.is::<NotStarted>() || e.chain().any(|c| c.downcast_ref().is_some_and(short))
+}
+
 /// When a rebuild must end, even unfinished: at `deadline`, or once `stop` returns true.
 #[derive(Clone, Copy)]
 pub struct Until<'a> {
@@ -450,7 +472,7 @@ fn wait_for(fds: &mut [libc::pollfd], left: Duration) -> Result<()> {
 /// Start a child. Returns the child and the registry's end of the socket.
 fn start(program: &Program, limits: &Limits, until: &Until<'_>) -> Result<(Worker, UnixStream)> {
     until.left()?;
-    let (ours, theirs) = UnixStream::pair().context("creating the rebuild socket")?;
+    let (ours, theirs) = UnixStream::pair().context(NotStarted)?;
     let mut cmd = Command::new(&program.exe);
     cmd.arg0("vk-registry")
         .args(&program.args)
@@ -465,7 +487,7 @@ fn start(program: &Program, limits: &Limits, until: &Until<'_>) -> Result<(Worke
     let parent = std::process::id();
     // SAFETY: `confine` makes system calls only, all async-signal-safe.
     unsafe { cmd.pre_exec(move || confine(&limits, parent)) };
-    let child = spawn(cmd, until).context("starting a process to rebuild a file")?;
+    let child = spawn(cmd, until).context(NotStarted)?;
     Ok((Worker(child), ours))
 }
 

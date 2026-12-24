@@ -1,16 +1,16 @@
 //! Folding or unfolding many files: the work that `vk-registry fold` and `unfold` ask for, whether
 //! the running registry or the command itself does it.
 
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::super::dirs::{CURRENT, Directory, Resolved, child_dirs};
+use super::super::dirs::{CURRENT, Directory, Resolved, child_dirs, subdirs};
 use super::super::folds::tag_at;
-use super::super::objects::{Kind, MANIFEST, ObjectRef, fold};
+use super::super::objects::{MANIFEST, ObjectRef, fold};
 use super::super::rebuild::worker::Until;
 use super::super::{Artifacts, import};
 use super::{Gain, Left};
@@ -18,7 +18,7 @@ use crate::local::end;
 use crate::{digest_hex, human_bytes};
 
 /// The most time that one file may take, including the waits for a turn and for a gc.
-const PER_FILE: Duration = Duration::from_secs(3600);
+pub(super) const PER_FILE: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +53,18 @@ impl Params {
         }
         Ok(())
     }
+}
+
+/// Refuse to unfold files while the registry folds files by itself: it would fold them again.
+pub(crate) fn allowed(a: &Artifacts, params: &Params) -> Result<()> {
+    if params.op == Op::Unfold && a.fold_after.is_some() {
+        bail!(
+            "unfold is refused while the configuration has an [artifacts.fold] section, because \
+             the registry would fold the files again: remove the [artifacts.fold] section, \
+             restart the registry, then run unfold again"
+        );
+    }
+    Ok(())
 }
 
 /// What became of one file.
@@ -155,18 +167,32 @@ impl Artifacts {
     }
 
     fn files_below(&self, at: &str, tree: &ObjectRef, files: &mut Files) -> Result<()> {
-        for e in self
-            .entries(tree)
-            .with_context(|| format!("reading {at}"))?
-        {
-            let at = format!("{at}/{}", e.name);
-            match e.kind {
-                Kind::File(_) => files.add(at, &e.object.digest),
-                Kind::Dir(_) => self.files_below(&at, &e.object, files)?,
-                Kind::Link { .. } => {}
-            }
+        let mut failed = None;
+        self.files_past(
+            tree,
+            &mut vec![at.to_string()],
+            &mut |names, e, _| files.add(names.join("/"), &e.object.digest),
+            &mut |names, e| {
+                failed.get_or_insert_with(|| e.context(format!("reading {}", names.join("/"))));
+            },
+        );
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// When each file object that has a fold was folded, by the hex digest of the file object. This
+    /// is the time of the fold's tag, and the tag is not read. If the tag cannot be looked at, the
+    /// file object counts as folded long ago.
+    pub(super) fn folded_at(&self) -> Result<HashMap<String, SystemTime>> {
+        let mut folds = HashMap::new();
+        let at = self.store.root.at("repos").join(fold::REPOSITORIES);
+        for hex in subdirs(&at)? {
+            match at.clone().join(&hex).join("tags").join(CURRENT).stat() {
+                Ok(tag) => folds.insert(hex, tag.modified()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => folds.insert(hex, SystemTime::UNIX_EPOCH),
+            };
         }
-        Ok(())
+        Ok(folds)
     }
 
     /// The file objects that have a fold, whether or not the fold is sound and whether or not
@@ -223,6 +249,7 @@ pub(crate) fn run(
     emit: &dyn Fn(&Value),
 ) -> Result<Value> {
     params.check()?;
+    allowed(a, params)?;
     let every_fold = params.op == Op::Unfold && params.all;
     let files = if every_fold {
         let (folds, others) = a.folds()?;
@@ -443,28 +470,28 @@ pub(crate) fn in_words(event: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::super::super::dirs::tests::{age, open, released_binary};
     use super::super::super::folds::tests::{
         BEFORE_FOLDS, DAY, chunks_of, gc, has, name, store_cut, tag,
     };
-    use super::super::super::objects::Entry;
+    use super::super::super::objects::{Entry, Kind};
     use super::super::super::rebuild::tests::{gzip, words, zip};
     use super::super::super::rebuild::worker::tests::program;
     use super::*;
     use crate::local::{exit, exit_of};
 
     /// A ZIP of four members with the same content, whose fold takes about a third of its size.
-    fn a_zip(seed: u64) -> Vec<u8> {
+    pub(crate) fn a_zip(seed: u64) -> Vec<u8> {
         let content = words(seed, 300_000);
         zip(&["a", "b", "c", "d"].map(|name| (name, &content[..])))
     }
 
     /// Make the directory `top` name `files`, which are given in the order of their names. A file
     /// of no bytes stands for a link to the first file.
-    fn publish(a: &Artifacts, top: &str, files: &[(&str, &[u8])]) -> Vec<String> {
+    pub(crate) fn publish(a: &Artifacts, top: &str, files: &[(&str, &[u8])]) -> Vec<String> {
         let mut digests = Vec::new();
         name(a, top, |set| {
             let mut entries = Vec::new();
@@ -494,7 +521,7 @@ mod tests {
         digests
     }
 
-    fn params(op: Op, targets: &[&str]) -> Params {
+    pub(crate) fn params(op: Op, targets: &[&str]) -> Params {
         Params {
             op,
             targets: targets.iter().map(|t| t.to_string()).collect(),
@@ -664,6 +691,22 @@ mod tests {
             (&end["status"], &end["summary"]["failed"]),
             (&json!("incomplete"), &json!(1))
         );
+    }
+
+    /// While files are folded as they age, every unfold is refused, and a fold still works.
+    #[test]
+    fn no_file_is_unfolded_while_files_are_folded_as_they_age() {
+        let mut a = open("runs-aging");
+        publish(&a, "x", &[("a", &a_zip(30))]);
+        a.fold_after = Some(Duration::from_secs(1));
+        assert_eq!(ran(&a, Op::Fold, &[]).1["summary"]["done"], 1);
+        for targets in [&[][..], &["release:x/a"], &["release:x/"]] {
+            let e = run(&a, &params(Op::Unfold, targets), &|| None, &|_| {}).unwrap_err();
+            assert!(e.to_string().contains("[artifacts.fold]"), "{e:#}");
+        }
+        assert_eq!(a.folds().unwrap().0.len(), 1);
+        a.fold_after = None;
+        assert_eq!(ran(&a, Op::Unfold, &[]).1["summary"]["done"], 1);
     }
 
     /// A run that cannot continue says whether to run the command again, or what to do first.

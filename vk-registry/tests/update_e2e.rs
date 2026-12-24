@@ -40,7 +40,11 @@ const STEP: usize = 64 << 10;
 const PACE: Duration = Duration::from_millis(20);
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vk-registry-{tag}-{}", std::process::id()));
+    dir_in(&std::env::temp_dir(), tag)
+}
+
+fn dir_in(parent: &std::path::Path, tag: &str) -> PathBuf {
+    let dir = parent.join(format!("vk-registry-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -386,7 +390,11 @@ struct Setup {
 }
 
 async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
-    let dir = temp_dir(tag);
+    setup_in(temp_dir(tag), notify, "").await
+}
+
+/// [`setup`] in `dir`, with `more` at the end of the configuration.
+async fn setup_in(dir: PathBuf, notify: Option<&std::path::Path>, more: &str) -> Setup {
     let root = dir.join("store");
     // Stores from before shards: one sharded keeps out a release older than 0.142.0, this
     // one too while it is not the running binary.
@@ -427,7 +435,7 @@ async fn setup(tag: &str, notify: Option<&std::path::Path>) -> Setup {
             "addr = \"{addr}\"\nroot = \"{}\"\n[hub]\nallow = [\"update\"]\n\
              [artifacts]\nroot = \"{}\"\ncap = \"1G\"\n\
              [[publish.root]]\nname = \"product\"\naccess = \"anonymous\"\nhttp = true\n\
-             [dist]\nhttp_addr = \"{dist}\"\n",
+             [dist]\nhttp_addr = \"{dist}\"\n{more}",
             root.display(),
             dir.join("artifacts").display()
         ),
@@ -818,6 +826,181 @@ async fn an_update_elsewhere_executes_the_release_refusing_no_connection() {
     registry.wait().unwrap();
     served.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wait for the child of process `pid` that takes a file apart, and return the child's pid. The
+/// child runs under the name `vk-registry`, whatever name the registry was started by.
+async fn child_of(pid: u32) -> i32 {
+    loop {
+        for of in std::fs::read_dir("/proc").unwrap() {
+            let of = of.unwrap().path();
+            let read = |name: &str| std::fs::read(of.join(name)).unwrap_or_default();
+            // The parent's pid is the second field after the process name, which is in parentheses.
+            let stat = String::from_utf8_lossy(&read("stat")).into_owned();
+            let parent = (stat.rsplit(')').next()).and_then(|s| s.split_whitespace().nth(1));
+            if parent == Some(&pid.to_string()) && read("cmdline").starts_with(b"vk-registry\0") {
+                return of.file_name().unwrap().to_str().unwrap().parse().unwrap();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// An update arrives while the registry folds a file by itself, in either shape of update. The
+/// hand-over ends the fold, which does not count as a try. The new release folds the file later.
+/// The file reads the same throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_stops_a_fold_that_the_release_does_later() {
+    tokio::join!(
+        an_update_during_a_fold(false),
+        an_update_during_a_fold(true)
+    );
+}
+
+async fn an_update_during_a_fold(beside: bool) {
+    let tag = format!("update-e2e-fold-{beside}");
+    let manager_dir = temp_dir(&format!("{tag}-manager"));
+    let notify_path = manager_dir.join("notify");
+    let manager = UnixDatagram::bind(&notify_path).unwrap();
+    manager
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    // With this age, the registry looks for files to fold every 10 seconds.
+    let fold = "[artifacts.fold]\nafter = \"1s\"\n";
+    // The registry folds by itself only if the disk has several GiB free. A `/tmp` in memory may
+    // have less.
+    let dir = dir_in("/var/tmp".as_ref(), &tag);
+    let Setup {
+        dir,
+        dist,
+        go,
+        mut seen,
+        served,
+        log,
+        mut registry,
+        _group,
+        ..
+    } = setup_in(dir, beside.then_some(&notify_path), fold).await;
+    let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+    macro_rules! wait {
+        ($secs:expr, $what:expr, $fut:expr) => {
+            tokio::time::timeout(Duration::from_secs($secs), $fut)
+                .await
+                .unwrap_or_else(|_| panic!("{}; the registry logged:\n{}", $what, logged()))
+        };
+    }
+    let first = wait!(60, "no session", next_session(&mut seen));
+
+    let artifacts = dir.join("artifacts");
+    let mut x = 1u64;
+    let mut content = Vec::new();
+    while content.len() < 1 << 20 {
+        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        content.extend(format!("{:08x} ", x >> 32).into_bytes());
+    }
+    let mut file = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+    for _ in 0..4 {
+        std::io::Write::write_all(&mut file, &content).unwrap();
+    }
+    let bytes = Arc::new(file.finish().unwrap());
+    let (store, objects) = folded::publish(&dir.join("store"), &artifacts, &[("f.gz", &bytes)]);
+    drop(store);
+    let hex = objects[0]
+        .digest
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_string();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let read = Arc::new(AtomicUsize::new(0));
+    let reading = {
+        let (dist, bytes) = (dist.clone(), Arc::clone(&bytes));
+        let (stop, read) = (Arc::clone(&stop), Arc::clone(&read));
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                let mut s = TcpStream::connect(&dist).await.unwrap();
+                s.write_all(
+                    b"GET /product/top/f.gz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let (head, mut body) = response_head(&mut s).await;
+                assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+                s.read_to_end(&mut body).await.unwrap();
+                assert!(body == *bytes);
+                read.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+
+    // When the file's last try began, and how many tries the file had.
+    let tried = || {
+        let tried = std::fs::read(artifacts.join(".fold-tried")).ok()?;
+        let tried: serde_json::Value = serde_json::from_slice(&tried).unwrap();
+        let of = tried["files"].get(&hex)?;
+        Some((of["at"].as_u64().unwrap(), of["tries"].as_u64().unwrap()))
+    };
+    let child = wait!(120, "nothing is folded", child_of(registry.id()));
+    // A stopped child does not end by itself.
+    // SAFETY: kill takes a pid and a signal.
+    assert_eq!(unsafe { libc::kill(child, libc::SIGSTOP) }, 0);
+    let begun = tried().expect("a try under way");
+    assert_eq!(begun.1, 1);
+
+    go.notify_waiters();
+    let accepted = wait!(60, "the update not acked", ack(&mut seen));
+    assert_eq!(accepted.outcome, Outcome::Accepted, "{}", logged());
+    let next = session_after(&mut seen, &first);
+    wait!(120, "no session from the release", next);
+    // The new release may have begun a try since. That try is also counted as the first.
+    let now = tried();
+    assert!(
+        now.is_none_or(|(at, tries)| at != begun.0 && tries == 1),
+        "{begun:?}, then {now:?}: {}",
+        logged()
+    );
+    assert!(!alive(child), "{}", logged());
+    let stopped = "fold: round ended: stopped: the registry is restarting";
+    assert_eq!(logged().matches(stopped).count(), 1, "{}", logged());
+    let tag = (artifacts.join("repos/folds").join(&hex)).join("tags/current");
+    assert!(!tag.exists());
+
+    if beside {
+        tokio::task::spawn_blocking(move || main_pid(&manager))
+            .await
+            .unwrap();
+        wait!(60, "the registry did not end", async {
+            while registry.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+    wait!(120, "the release does not fold it", async {
+        while !(tag.exists() && logged().contains("): folded: ")) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let before = read.load(Ordering::SeqCst);
+    assert!(before > 0);
+    wait!(60, "it is not read once folded", async {
+        while read.load(Ordering::SeqCst) < before + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    // The registry logs the fold before it removes the file from the list of tries.
+    wait!(30, "its try is still listed", async {
+        while tried().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    stop.store(true, Ordering::SeqCst);
+    wait!(30, "the reading did not stop", reading).unwrap();
+    let _ = registry.kill();
+    let _ = registry.wait();
+    served.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&manager_dir);
 }
 
 /// A store moved away, and another made at its path, between the hand-over and the release's

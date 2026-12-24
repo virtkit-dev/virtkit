@@ -1,18 +1,17 @@
 # Folding published files
 
-Successive versions of a ZIP or gzip file often hold nearly the same content, yet the compressed
-files share almost no bytes: a small change in the content alters everything that is compressed
-after it. Each version therefore takes its full size in the artifact store.
+Successive versions of a ZIP or gzip file often hold nearly the same content, yet share almost no
+bytes: a small change upsets all that is compressed after it, so each version takes its full size
+in the artifact store. `vk-registry fold` stores such a file decompressed, along with what it takes
+to make the very same file again. Versions then share what they have in common. Readers see no
+difference: same bytes, digest, size and paths.
 
-`vk-registry fold` stores such a file decompressed, together with the information needed to make
-exactly the same file again. Versions then share the content they have in common. Readers see no
-difference: the file keeps the same bytes, digest, size and paths.
+Nothing is folded unless you ask for it. Either run the command, or add
+[`[artifacts.fold]`](#folding-files-as-they-age) to the registry's configuration: the registry then
+folds files by itself.
 
-Folding is manual. Nothing is folded until you run `vk-registry fold`. A file published after that
-is not folded until you run the command again.
-
-**vk-registry 0.142 and older cannot read a folded file.** Before you install an older release,
-follow [Before a downgrade](#before-a-downgrade).
+**vk-registry 0.142 and older cannot read a folded file.** See
+[Before a downgrade](#before-a-downgrade).
 
 ## Folding files
 
@@ -95,7 +94,80 @@ The exit status is:
 the same command, run again, continues where the interrupted one stopped. The next gc removes what
 the interrupted command stored but did not use.
 
+## Folding files as they age
+
+```toml
+[artifacts.fold]
+after = "48h"   # the default
+```
+
+With this section, the registry folds by itself the files that were published at least `after` ago,
+in every publication root. `after` is a number followed by `s`, `m`, `h` or `d`. Restart the
+registry after you change the section. The registry does not start if it cannot read the value.
+
+**When a file is folded:**
+
+- The age of a file counts from its publication, whatever date the file itself bears. Publishing the
+  directory again with the same entry for the file does not reset the age. Three things reset it:
+  uploading the same bytes again, publishing the file at another path, and recording another job or
+  author for the file.
+- The registry looks for files to fold in rounds. There is a round every hour, or every `after` if
+  that is shorter. The first round comes 5 minutes after the registry starts, or sooner if `after`
+  is shorter than 5 minutes.
+- In a round, the registry folds one file at a time, the oldest first. The files it already tried
+  come after the others. Readers go first: a fold starts only while no reader waits for a file to be
+  rebuilt.
+- The registry folds nothing by itself while it is read-only.
+- You can still run `vk-registry fold`, and the command goes first. The registry stops folding the
+  file it is working on, and folds that file later.
+
+**When a file is not folded:**
+
+- The registry leaves the same files as `vk-registry fold` does.
+- If a file does not gain enough, the registry tries it again once another file of the same
+  `ROOT:TOP/` is folded.
+- If a file takes too long, or if the process that works on it is killed, the registry tries it
+  again in a later round.
+- After three tries, the registry leaves the file alone until 30 days after the last try.
+- If a file cannot be taken apart, the registry does not try it again.
+- To have any of these files tried at once, run `vk-registry fold` on the file.
+- When a process is killed or cannot be started, the round ends. The host may be short of memory, so
+  the registry waits for the next round.
+
+**Room in the store:** folding needs a regular gc, because only a gc frees the space. To leave room
+for uploads and for readers, the registry ends the round in three cases:
+
+- Less than a tenth of the `cap` would be left. Folding starts again after the next gc.
+- Folding would have added more than a tenth of the `cap` since the last gc. Folding starts again
+  after the next gc.
+- Less than 5 GiB would be left free on the disk. Of these 5 GiB, 4 GiB are kept for the temporary
+  copies made for readers. The space that such copies already take is deducted from the 5 GiB. The
+  registry tries again in the next round.
+
+A large upload may still find the store full. A file that alone would add more than a tenth of the
+`cap` is left as it is.
+
+**What the log says:** the registry logs one line for each file folded, and one line for each round
+that did something or was cut short. If a round was cut short, its line ends with `stopped:` and the
+reason, such as `stopped: the registry is read-only`. A lack of room is logged once, then again
+after a gc if there is still no room:
+
+```text
+vk-registry: fold: product:iso/a.zip (49.0 MiB): folded: 11.2 MiB added, up to 48.1 MiB for a gc to free
+vk-registry: fold: round ended: 1 file folded: 11.2 MiB added, up to 48.1 MiB for a gc to free
+```
+
+`vk-registry status --root <artifact root>` shows how many files are folded: it is the number of
+tags of the repository `folds`.
+
+To stop, remove the section and restart the registry. The files already folded stay folded. A
+release that does not know the section does not start while the section is there.
+
 ## Unfolding files
+
+`unfold` is refused while the configuration has an [`[artifacts.fold]`](#folding-files-as-they-age)
+section, because the registry would fold the files again. Remove the section and restart the
+registry first.
 
 `vk-registry unfold` stores folded files again as they were before folding. It takes the same
 arguments as `fold`, except `--dry-run`. A file that cannot be made again within the time and memory
@@ -111,9 +183,12 @@ files. Run a gc, or raise the `cap` and restart the registry, then run `unfold` 
 
 ## Before a downgrade
 
-1. Stop folding files.
-2. Run `vk-registry unfold --all --config FILE` until it exits 0. No folded file is left then.
-3. Stop the registry and install the older release.
+1. If the registry's configuration has an `[artifacts.fold]` section, remove it and restart the
+   registry. While the section is there, `unfold` is refused, and an older release does not start.
+2. Run `vk-registry unfold --all --config FILE` until it exits 0: no folded file is left then.
+3. Stop the registry and install the older release. The older release ignores the file `.fold-tried`
+   in the artifact root, where the registry notes the files it could not fold. You may remove that
+   file.
 
 If you skip step 2, the older release fails to read every folded file whose compressed form a gc has
 freed. These files are not lost: a gc by the older release keeps their decompressed form, and the
