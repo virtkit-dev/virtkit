@@ -2716,7 +2716,8 @@ mod tests {
 
     #[test]
     fn fstat_and_fdinfo_read_what_statx_reads() {
-        for path in ["/", "/proc", "/dev/null"] {
+        // Not /proc itself: its link count changes whenever a process starts or exits.
+        for path in ["/", "/proc/version", "/dev/null"] {
             let f = File::open(path).unwrap();
             let (st, st_mnt) = fstat_mnt_id(&f).unwrap();
             // Nothing to compare against without statx.
