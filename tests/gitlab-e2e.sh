@@ -131,8 +131,21 @@ done
 RUN_ID=$(date +%Y%m%d-%H%M%S)
 RUN=${RUN:-$REPO/target/e2e/$RUN_ID}
 [ ! -e "$RUN" ] || [ -z "$(ls -A "$RUN")" ] || die "--run-dir $RUN is not empty"
+# The node refuses to share CI tools if another user could replace their directory.
+umask go-w
 mkdir -p "$RUN"
-RUN=$(cd "$RUN" && pwd)
+RUN=$(cd "$RUN" && pwd -P)
+dir=$RUN
+while :; do
+  owner=$(stat -c %u "$dir") mode=$((8#$(stat -c %a "$dir")))
+  [ "$owner" = 0 ] || [ "$owner" = "$(id -u)" ] ||
+    die "$dir belongs to another user: choose another --run-dir"
+  if ((mode & 8#022)) && ! ((mode & 8#1000)); then
+    die "other users can write to $dir: chmod go-w it, or choose another --run-dir"
+  fi
+  [ "$dir" != / ] || break
+  dir=$(dirname "$dir")
+done
 LOGS=$RUN/logs
 mkdir -p "$LOGS" "$RUN/results"
 E2E_MASKED_VALUE="e2eMasked$(openssl rand -hex 8)"
