@@ -294,7 +294,7 @@ fn copy_files(copy: &parser::Copy, context: &Path) -> Result<(Vec<(String, PathB
     let root = context
         .canonicalize()
         .with_context(|| format!("build context {}", context.display()))?;
-    let ignored = Ignore::load(&root);
+    let ignored = Ignore::load(&root)?;
     let mut into_dir = copy.dest.ends_with('/')
         || matches!(copy.dest.rsplit('/').next(), Some("." | ".."))
         || copy.sources.len() > 1;

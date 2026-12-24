@@ -4160,7 +4160,7 @@ fn context_files_hash(
     spelling: Sources,
 ) -> Result<String> {
     use sha2::{Digest, Sha256};
-    let ign = vk_core::dockerignore::Ignore::load(context);
+    let ign = vk_core::dockerignore::Ignore::load(context)?;
     let mut matched: Vec<PathBuf> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
     for src in sources {

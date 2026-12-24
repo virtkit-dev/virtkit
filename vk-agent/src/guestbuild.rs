@@ -61,7 +61,7 @@ pub fn entries(context: &Path) -> Result<Vec<Entry>> {
     if !meta.is_dir() {
         bail!("the build context {} is not a directory", context.display());
     }
-    let ignore = Ignore::load(context);
+    let ignore = Ignore::load(context)?;
     let mut out = Vec::new();
     walk(&ignore, context, Path::new(""), false, &mut out)?;
     for e in &out {

@@ -223,7 +223,7 @@ pub fn key(
         return Ok(None);
     };
     super::parser::check_add_sources(&c.sources, add.checksum.as_deref())?;
-    let ign = vk_core::dockerignore::Ignore::load(context);
+    let ign = vk_core::dockerignore::Ignore::load(context)?;
     let mut sources = Vec::new();
     for src in &c.sources {
         let source = if is_url(src) {

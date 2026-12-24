@@ -1138,7 +1138,7 @@ fn copy_cmd(mut args: &[String]) -> Result<()> {
             "--chmod" => {
                 chmod = Some(u32::from_str_radix(value, 8).context("invalid --chmod (octal)")?)
             }
-            "--ignore-root" => ignore = Some(Ignore::load(Path::new(value))),
+            "--ignore-root" => ignore = Some(Ignore::load(Path::new(value))?),
             "--root" => root = PathBuf::from(value),
             _ => break,
         }
@@ -1528,7 +1528,7 @@ mod tests {
         std::fs::write(ctx.join("build/junk"), "j").unwrap();
         std::fs::write(ctx.join("build/important"), "i").unwrap();
 
-        let ig = Ignore::load(&ctx);
+        let ig = Ignore::load(&ctx).unwrap();
         copy_spec(
             Path::new("/"),
             &[ctx.to_string_lossy().into_owned()],
@@ -1565,7 +1565,7 @@ mod tests {
         std::fs::write(ssh.join("ssh_host_ed25519_key.secret"), "s").unwrap();
         std::fs::write(ssh.join("sshd_config"), "c").unwrap();
         std::fs::write(ctx.join(".dockerignore"), "**/*.secret\n").unwrap();
-        let ig = Ignore::load(&ctx);
+        let ig = Ignore::load(&ctx).unwrap();
         let s = |p: &Path| p.to_string_lossy().into_owned();
         let one_src = |p: &str| [p.to_string()];
 
@@ -1625,7 +1625,7 @@ mod tests {
             std::fs::write(ctx.join(f), f).unwrap();
         }
         std::fs::write(ctx.join(".dockerignore"), "secrets\n").unwrap();
-        let ig = Ignore::load(&ctx);
+        let ig = Ignore::load(&ctx).unwrap();
         let dst = base.join("key");
         let dst_s = dst.to_string_lossy().into_owned();
         copy_spec(&ctx, &["*/key".into()], &dst_s, None, None, Some(&ig)).unwrap();
@@ -1724,7 +1724,7 @@ mod tests {
         std::fs::write(ctx.join("task/main.go"), "m").unwrap();
         std::fs::write(ctx.join("task/main_test.go"), "t").unwrap();
 
-        let ig = Ignore::load(&ctx);
+        let ig = Ignore::load(&ctx).unwrap();
         copy_spec(
             Path::new("/"),
             &[ctx.to_string_lossy().into_owned()],

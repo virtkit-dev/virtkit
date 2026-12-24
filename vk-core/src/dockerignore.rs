@@ -6,6 +6,8 @@
 
 use std::path::Path;
 
+use anyhow::{Context, Result};
+
 /// A loaded `.dockerignore`: the context root (to make paths relative) and its ordered
 /// patterns. Exclusion is computed per path as the parent directory's state overridden
 /// by the patterns matching that path (last match wins), so a `!pattern` re-includes —
@@ -18,10 +20,18 @@ pub struct Ignore {
 
 impl Ignore {
     /// Load `<root>/.dockerignore` (blank lines and `#` comments skipped; a leading `!`
-    /// marks a re-include; leading/trailing `/` trimmed). Absent file → no patterns.
-    pub fn load(root: &Path) -> Self {
-        let patterns = std::fs::read_to_string(root.join(".dockerignore"))
-            .unwrap_or_default()
+    /// marks a re-include; leading/trailing `/` trimmed). Absent file → no patterns. One that
+    /// cannot be read is an error, so what it excludes is never copied for want of patterns.
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join(".dockerignore");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let patterns = text
+            // Windows editors may write a byte order mark.
+            .trim_start_matches('\u{feff}')
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -34,10 +44,10 @@ impl Ignore {
                 (!pat.is_empty()).then(|| (neg, pat.to_string()))
             })
             .collect();
-        Ignore {
+        Ok(Ignore {
             root: root.to_path_buf(),
             patterns,
-        }
+        })
     }
 
     /// `path`'s context-relative form, or None if it is not under the root.
@@ -215,6 +225,27 @@ fn wildcard_match(pat: &str, s: &str) -> bool {
 mod tests {
     use super::{Ignore, glob_match};
 
+    #[test]
+    fn an_unreadable_file_is_an_error_not_an_empty_one() {
+        let root = std::env::temp_dir().join(format!("vk-ignore-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            !Ignore::load(&root)
+                .unwrap()
+                .excluded(&root.join("a"), false)
+        );
+        let file = root.join(".dockerignore");
+        std::fs::write(&file, "\u{feff}secret\n").unwrap();
+        let ig = Ignore::load(&root).unwrap();
+        assert!(ig.excluded(&root.join("secret"), false));
+        // Latin-1
+        std::fs::write(&file, b"# priv\xe9\nsecret\n").unwrap();
+        let err = format!("{:#}", Ignore::load(&root).err().unwrap());
+        assert!(err.contains(".dockerignore"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// An entry reached without its ancestors, as a wildcard match is, inherits their state.
     #[test]
     fn parent_excluded_folds_from_the_root() {
@@ -226,7 +257,7 @@ mod tests {
             std::fs::write(&p, f).unwrap();
         }
         std::fs::write(root.join(".dockerignore"), "secrets\n!secrets/public\n").unwrap();
-        let ig = Ignore::load(&root);
+        let ig = Ignore::load(&root).unwrap();
         let key = root.join("secrets/key");
         assert!(ig.parent_excluded(&key));
         assert!(
