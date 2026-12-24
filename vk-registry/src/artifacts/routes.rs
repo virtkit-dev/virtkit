@@ -192,7 +192,7 @@ fn too_large(what: &str) -> Response<Body> {
 }
 
 pub(crate) async fn route(
-    store: &crate::Store,
+    store: &Arc<crate::Store>,
     token: Option<&Claims>,
     path: &str,
     req: Request<Incoming>,
@@ -206,6 +206,7 @@ pub(crate) async fn route(
     // Older releases cannot read sealer or publication records that include the source.
     let source = ci.source.take();
     let dirs: Vec<_> = token.map(|c| c.dirs.clone()).unwrap_or_default();
+    let images = (token.and_then(|c| c.images.clone())).map(|p| (Arc::clone(store), p));
     let method = req.method().clone();
     if path == REVOKE_PATH {
         return Ok(denied("only a maintenance key revokes a file"));
@@ -232,14 +233,33 @@ pub(crate) async fn route(
         let job = ci.clone();
         // A read may receive it, which a read-only registry does not take for a write.
         let writes = !store.read_only();
+        let images = images.clone();
         let received = blocking(&artifacts, "receiving a share", move |a| {
             let now = vk_peer::now_secs();
-            a.receive(&token, (&job, source.as_deref()), now, writes)
+            let from = (&job, source.as_deref());
+            a.receive(&token, from, images_of(&images), (now, writes))
         })
         .await?;
         if let Err(r) = received {
             return Ok(share_refused(r));
         }
+    }
+    if path == shares::RECEIVE_PATH {
+        if method != Method::POST {
+            return Ok(not_allowed());
+        }
+        if !req.headers().contains_key(shares::HEADER) {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                &format!("a job presents the token of a share in {}", shares::HEADER),
+            ));
+        }
+        let names = blocking(&artifacts, "reading the images received", move |_| {
+            shares::received(images_of(&images), vk_peer::now_secs())
+        })
+        .await?;
+        return json(StatusCode::OK, &serde_json::json!({ "images": names }));
     }
     if path == SHARES_PATH {
         if method != Method::POST {
@@ -253,7 +273,7 @@ pub(crate) async fn route(
             ));
         }
         let claimed = token.and_then(|c| c.share.clone());
-        return share(artifacts, ci, claimed, req).await;
+        return share(artifacts, ci, (claimed, images), req).await;
     }
     if path == DELEGATIONS_PATH || path == UNDELEGATE_PATH {
         if method != Method::POST {
@@ -1002,13 +1022,21 @@ fn share_refused(r: shares::Refused) -> Response<Body> {
     }
 }
 
+/// Where a job's pipeline has its images, as its token says.
+fn images_of(claimed: &Option<(Arc<crate::Store>, String)>) -> Option<shares::Images<'_>> {
+    (claimed.as_ref()).map(|(store, prefix)| shares::Images { store, prefix })
+}
+
 /// `POST /artifacts/shares` `{"paths", "target"}` → 201 `{"token", "target", "expires"}`:
 /// share paths of the space of job `ci`'s pipeline with one of the branches `claimed`,
 /// those its token names.
 async fn share(
     artifacts: Arc<Artifacts>,
     ci: CiClaims,
-    claimed: Option<vk_hub_proto::token::Shares>,
+    (claimed, images): (
+        Option<vk_hub_proto::token::Shares>,
+        Option<(Arc<crate::Store>, String)>,
+    ),
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
     let body = match receive(req, MAX_DELEGATION_BODY).await {
@@ -1025,7 +1053,8 @@ async fn share(
         ));
     };
     let shared = blocking(&artifacts, "sharing paths", move |a| {
-        let shared = a.share(&ci, claimed.as_ref(), (&body.paths, body.target.as_deref()))?;
+        let what = (body.paths.as_slice(), body.target.as_deref());
+        let shared = a.share(&ci, claimed.as_ref(), what, images_of(&images))?;
         if let Ok(s) = &shared {
             eprintln!(
                 "vk-registry: artifacts: job {} of pipeline {} (project {}, ref {:?}) shared \

@@ -1591,7 +1591,7 @@ impl Link {
             revokes_subjects: true,
             job_claims: true,
             pipeline_sources: true,
-            shares_images: false,
+            shares_images: self.state.store.artifacts().is_some(),
             artifacts: self.state.store.artifacts().is_some(),
             delegations: self.state.store.artifacts().is_some(),
             shares: self.state.store.artifacts().is_some(),

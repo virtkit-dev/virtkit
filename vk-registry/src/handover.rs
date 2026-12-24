@@ -244,6 +244,8 @@ fn displaced(dir: &vk_fs::Dir, path: &Path) -> Option<String> {
 pub(crate) enum Changed {
     Image,
     Artifacts,
+    /// Both of those, as a share holding images does.
+    Both,
     /// The accounts db, in a store or outside both.
     Accounts,
 }
@@ -272,6 +274,9 @@ impl ServerState {
         let _ = self.displaced();
         let shown = |root: &Arc<vk_fs::Dir>| self.handover.lost(root, root.shown());
         match (what, &self.auth) {
+            (Changed::Both, _) => {
+                self.change_lost(Changed::Image) || self.change_lost(Changed::Artifacts)
+            }
             (Changed::Image, _) => shown(&self.store.root),
             (Changed::Artifacts, _) => {
                 (self.store.artifacts()).is_some_and(|a| shown(&a.store().root))

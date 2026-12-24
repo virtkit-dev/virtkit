@@ -126,6 +126,7 @@ pub mod flat;
 pub mod flatstore;
 pub(crate) mod forms;
 pub mod handover;
+mod held;
 pub mod hostlock;
 pub(crate) mod html;
 pub mod hub;
@@ -223,7 +224,10 @@ fn is_store_write(method: &Method, path: &str) -> bool {
     match method.as_str() {
         "GET" | "HEAD" | "OPTIONS" => false,
         _ if path.starts_with("/lock/") || path == EXISTS_PATH => false,
-        _ if path == artifacts::routes::PROBE_PATH => false,
+        // Refused there for a share yet to be received.
+        _ if path == artifacts::routes::PROBE_PATH || path == artifacts::shares::RECEIVE_PATH => {
+            false
+        }
         _ => changed(path) != handover::Changed::Accounts,
     }
 }
@@ -236,6 +240,7 @@ fn changed(path: &str) -> handover::Changed {
             Changed::Accounts
         }
         _ if path.starts_with("/settings/keys/") => Changed::Accounts,
+        _ if path == artifacts::routes::SHARES_PATH => Changed::Both,
         _ if path.starts_with(artifacts::routes::PREFIX) => Changed::Artifacts,
         _ => Changed::Image,
     }
@@ -1597,6 +1602,7 @@ impl Store {
         // but so a caller-supplied string is never what is persisted, and so a future reader
         // that skips the filter still cannot serve one.
         let _writes = self.flock_at(MANIFEST_WRITES_LOCK, libc::LOCK_EX)?;
+        self.refuse_held(name)?;
         self.atomic_write(
             &self.manifest_type_path(name, hex),
             manifest_media_type(ctype).as_bytes(),
@@ -1620,6 +1626,8 @@ impl Store {
         }
         let digest = if reference.starts_with("sha256:") {
             reference.to_string()
+        } else if let Some(digest) = self.received_tag(name, reference)? {
+            digest
         } else {
             let tag = self.tag_path(name, reference);
             match tag.read_to_string() {
@@ -1667,11 +1675,15 @@ impl Store {
             return Ok(vec![false; tags.len()]);
         }
         let _lock = self.lock_shared()?;
+        let received = self.received_image(name)?;
         Ok(tags
             .iter()
             .map(|tag| {
                 if !valid_reference(tag) || tag.starts_with("sha256:") {
                     return false;
+                }
+                if received.as_ref().is_some_and(|i| i.answers(tag)) {
+                    return true;
                 }
                 let path = self.tag_path(name, tag);
                 let Ok(digest) = path.read_to_string() else {
@@ -1709,6 +1721,9 @@ impl Store {
     pub fn record_blob(&self, name: &str, hex: &str) -> Result<()> {
         if !valid_name(name) || !is_blob_hex(hex) {
             bail!("cannot record blob {hex} in {name}: invalid name or digest");
+        }
+        if held::is_held(name) {
+            return self.refuse_held(name);
         }
         let path = self.repo_blob_path(name, hex);
         if path.is_file().unwrap_or(false) {
@@ -1912,6 +1927,8 @@ impl Store {
             bail!("invalid tag reference {name}:{tag}");
         }
         let _lock = self.lock_shared()?;
+        let _writes = self.flock_at(MANIFEST_WRITES_LOCK, libc::LOCK_EX)?;
+        self.refuse_held(name)?;
         let path = self.tag_path(name, tag);
         match path.unlink() {
             Ok(()) => Ok(true),
@@ -1933,6 +1950,7 @@ impl Store {
             bail!("{name:?} names no repository");
         }
         let _lock = self.lock_exclusive()?;
+        self.refuse_held(name)?;
         let Some(repos) = subdir_in(&self.root, "repos")? else {
             return Ok(false);
         };
@@ -2067,6 +2085,7 @@ impl Store {
         }
         let _lock = self.lock_shared()?;
         let _writes = self.flock_at(MANIFEST_WRITES_LOCK, libc::LOCK_EX)?;
+        self.refuse_held(name)?;
         let mut dropped = false;
         let mut remove = |path: &At<'_>| match path.unlink() {
             Ok(()) => {
@@ -5977,7 +5996,11 @@ async fn handle(
     let done = (routed.as_ref())
         .is_ok_and(|resp| resp.status().is_success() || resp.status().is_redirection());
     let changed_any = receives || (done && may_change(&method, &path, false));
-    let routed = if changed_any && state.change_lost(changed(&path)) {
+    let what = match receives {
+        true => handover::Changed::Both,
+        false => changed(&path),
+    };
+    let routed = if changed_any && state.change_lost(what) {
         Ok(restarting())
     } else {
         routed
@@ -5985,6 +6008,9 @@ async fn handle(
     let resp = routed.unwrap_or_else(|e| {
         if accounts::is_handed_over_error(&e) {
             return updating();
+        }
+        if let Some(reserved) = e.downcast_ref::<held::Reserved>() {
+            return error_response(StatusCode::FORBIDDEN, "DENIED", &reserved.to_string());
         }
         let path = artifacts::capabilities::logged(&path);
         eprintln!("vk-registry: {method} {path}: {e:#}");
@@ -11476,7 +11502,7 @@ mod tests {
     }
 
     /// Backdate every file under the directory `root` to `t`.
-    fn backdate_all(root: &Path, t: SystemTime) {
+    pub(crate) fn backdate_all(root: &Path, t: SystemTime) {
         let mut stack = vec![root.to_path_buf()];
         while let Some(d) = stack.pop() {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {

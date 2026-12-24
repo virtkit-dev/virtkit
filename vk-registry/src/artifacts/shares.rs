@@ -1,5 +1,5 @@
 //! What a pipeline shares with the one its push starts on a protected branch: files of its
-//! space, at the paths they have there.
+//! space, at the paths they have there, and images, under their names.
 //!
 //! A job authorized by the hub ([`Shares`]) shares files with a target branch. The files are
 //! frozen in an export identified by a token ([`super::handles`]). The push passes the
@@ -10,6 +10,9 @@
 //! For a push, one pipeline receives one share. Record the pipeline's choice first,
 //! then the share's recipient, before copying any paths. Publications from these paths
 //! record the [`Promotion`] alongside the job that sealed the export.
+//!
+//! The image store keeps both shared and received images ([`crate::held`]).
+//! The pipeline receives images first, even when the share also includes files.
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -30,6 +33,10 @@ use super::{Artifacts, WriteRefused};
 /// The header a job presents a share's token in.
 pub const HEADER: &str = "x-vk-share";
 
+/// Receive a share without another operation. The 200 response lists the received
+/// image names in `{"images"}`.
+pub const RECEIVE_PATH: &str = "/artifacts/shares/receive";
+
 /// Maximum number of live shares per pipeline.
 pub const MAX_PER_PIPELINE: usize = 16;
 
@@ -42,6 +49,12 @@ const KIND: Kind = Kind {
     longest: MAX_EXPORT_TTL,
 };
 
+/// A share holding images: its token says so, for a node to receive it before looking for one.
+const IMAGES_KIND: Kind = Kind {
+    prefix: vk_hub_proto::token::IMAGES_SHARE_PREFIX,
+    ..KIND
+};
+
 /// One file per target pipeline with one row for its chosen share, keyed by the same
 /// hash as the share itself. Receipts have no tokens of their own.
 const RECEIPTS: Kind = Kind {
@@ -49,6 +62,14 @@ const RECEIPTS: Kind = Kind {
     prefix: "",
     longest: MAX_EXPORT_TTL,
 };
+
+/// The job's image store and the pipeline prefix from its token
+/// ([`vk_hub_proto::token::Claims::images`]).
+#[derive(Clone, Copy)]
+pub struct Images<'a> {
+    pub store: &'a crate::Store,
+    pub prefix: &'a str,
+}
 
 /// A receipt, as kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,10 +127,16 @@ struct Row {
     target: String,
     /// The pipeline's commit, which the push makes the target's head.
     sha: String,
-    /// The export holding the paths, and the digest of its tree.
+    /// The export holding the paths, and the digest of its tree: neither without a path.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     export: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     tree: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     paths: Vec<String>,
+    /// Source pipeline's image prefix, if the share includes images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    images: Option<String>,
     created: u64,
     expires: u64,
     /// The pipeline it is for, once one received it.
@@ -143,6 +170,18 @@ pub struct Shared {
 pub struct Handed {
     pub export: Export,
     pub received: Received,
+}
+
+/// What a pipeline holds of a share.
+enum Holds {
+    /// All of it.
+    All,
+    /// Not all of it yet, if anything.
+    Nothing,
+    /// Another share.
+    Another,
+    /// Its files, the images it came with being past their time.
+    Expired,
 }
 
 /// Why nothing was shared or received.
@@ -202,6 +241,26 @@ fn owner_of(ci: &CiClaims) -> DirOwner {
     }
 }
 
+/// The names of the images the pipeline of `images` received.
+pub(super) fn received(images: Option<Images<'_>>, now: u64) -> Result<Vec<String>> {
+    let held = match images {
+        Some(i) => i.store.received_images(i.prefix, now)?,
+        None => None,
+    };
+    Ok(held.map_or(Vec::new(), |h| {
+        h.images.into_iter().map(|i| i.name).collect()
+    }))
+}
+
+/// The space of the pipeline of `owner`.
+fn space_of(owner: &DirOwner) -> Directory {
+    Directory::Space {
+        gitlab: owner.gitlab.clone(),
+        project_id: owner.project_id,
+        pipeline: owner.pipeline,
+    }
+}
+
 /// Sort and deduplicate `paths`. Return `None` if any path falls outside the space
 /// or names its root.
 fn chosen(paths: &[String]) -> Option<Vec<Vec<String>>> {
@@ -221,12 +280,13 @@ fn chosen(paths: &[String]) -> Option<Vec<Vec<String>>> {
 impl Artifacts {
     /// Snapshot `paths` in job `ci`'s pipeline for `target`, a branch listed in the
     /// token. With `None`, use the sole allowed branch. Keep the snapshot
-    /// for [`exports::EXPORT_TTL`].
+    /// for [`exports::EXPORT_TTL`]. A name in `images` shares that pipeline image.
     pub fn share(
         &self,
         ci: &CiClaims,
         share: Option<&Shares>,
         (paths, target): (&[String], Option<&str>),
+        images: Option<Images<'_>>,
     ) -> Result<std::result::Result<Shared, Refused>> {
         let invalid = |why: String| Ok(Err(Refused::Invalid(why)));
         let targets = share.map(|h| h.to.as_slice()).unwrap_or_default();
@@ -273,15 +333,47 @@ impl Artifacts {
         if self.live_shares(&owner)?.len() >= MAX_PER_PIPELINE {
             return Ok(Err(Refused::TooMany));
         }
-        let sealed = match self.seal_paths(ci, &joined(&paths))? {
-            Ok(sealed) => sealed,
-            Err(r) => return Ok(Err(r.into())),
+        let named = match self.images_among(&owner, &mut paths, images)? {
+            Ok(named) => named,
+            Err(why) => return invalid(why),
+        };
+        if let Some(i) = images.filter(|_| !named.is_empty())
+            && let Err(why) = i.store.may_share_images(i.prefix, &named)?
+        {
+            return Ok(Err(Refused::Conflict(why)));
+        }
+        let sealed = match paths.is_empty() {
+            true => None,
+            false => match self.seal_paths(ci, &joined(&paths))? {
+                Ok(sealed) => Some(sealed),
+                Err(r) => return Ok(Err(r.into())),
+            },
         };
         // Keep only outermost paths in the receipt.
         paths.dedup_by(|path, kept| path.starts_with(kept));
-        let (token, key) = handles::mint(&KIND, &owner)?;
-        let _lock = self.lock_handles(&KIND, &owner)?;
+        let kind = if named.is_empty() {
+            &KIND
+        } else {
+            &IMAGES_KIND
+        };
+        let (token, key) = handles::mint(kind, &owner)?;
         let now = vk_peer::now_secs();
+        let (export, tree, expires) = match sealed {
+            Some(s) => (s.id, s.tree, s.expires),
+            None => Default::default(),
+        };
+        let expires = match export.is_empty() {
+            true => now.saturating_add(exports::EXPORT_TTL),
+            false => expires,
+        };
+        let images = images.filter(|_| !named.is_empty());
+        if let Some(i) = images {
+            let share = (key.as_str(), !paths.is_empty(), expires);
+            if let Err(why) = i.store.share_images(i.prefix, &named, share)? {
+                return Ok(Err(Refused::Conflict(why)));
+            }
+        }
+        let _lock = self.lock_handles(&KIND, &owner)?;
         let mut rows = self.live_shares(&owner)?;
         rows.push(serde_json::to_value(Row {
             key,
@@ -290,19 +382,54 @@ impl Artifacts {
             job_name: ci.job_name.clone(),
             target: target.to_string(),
             sha: sha.to_string(),
-            export: sealed.id,
-            tree: sealed.tree,
+            export,
+            tree,
             paths: joined(&paths),
+            images: images.map(|i| i.prefix.to_string()),
             created: now,
-            expires: sealed.expires,
+            expires,
             received: None,
         })?);
         self.write_handles(&KIND, &owner, &rows)?;
         Ok(Ok(Shared {
             token,
             target: target.to_string(),
-            expires: sealed.expires,
+            expires,
         }))
+    }
+
+    /// Remove image names from `paths` and return them. Report any name that also
+    /// identifies a file or directory in the pipeline's space.
+    fn images_among(
+        &self,
+        owner: &DirOwner,
+        paths: &mut Vec<Vec<String>>,
+        images: Option<Images<'_>>,
+    ) -> Result<std::result::Result<Vec<String>, String>> {
+        let mut named = Vec::new();
+        let Some(images) = images else {
+            return Ok(Ok(named));
+        };
+        for path in paths.iter() {
+            if let [name] = path.as_slice()
+                && vk_hub_proto::token::valid_component(name)
+                && images.store.has_image(images.prefix, name)?
+            {
+                named.push(name.clone());
+            }
+        }
+        if let Some((_, space)) = self.current(&space_of(owner))? {
+            for name in &named {
+                if (self.entry_at(&space.current, std::slice::from_ref(name))?).is_some() {
+                    return Ok(Err(format!(
+                        "pipeline/{name} is both an image of the pipeline and a file or directory: \
+                         name what is below the directory, or rename one"
+                    )));
+                }
+            }
+        }
+        paths.retain(|p| !matches!(p.as_slice(), [name] if named.contains(name)));
+        Ok(Ok(named))
     }
 
     /// The rows of the live shares of `owner`'s pipeline.
@@ -316,55 +443,59 @@ impl Artifacts {
     /// Receive `token` in the space of job `ci`'s pipeline if eligible, checking the pipeline
     /// source `source`. Repeated requests for a share already received need no further work.
     ///
-    /// Three durable steps, in the pipeline's turn: its receipt names the share, so it takes no
-    /// other; the share names the pipeline, so no other takes it; the paths go into the space,
-    /// with the record of where they came from. A request cut between two of them is taken up by
-    /// the next one presenting the token. A share refused at the first step stays free, and a
-    /// pipeline refused at the second may receive another.
+    /// Serialize durable steps per pipeline. Record its choice of share, register the
+    /// recipient, store the images in `images`, then commit the paths and their origin.
+    /// The next request with the token resumes after an interruption. If the first step
+    /// fails, the share stays available. If the second fails, the pipeline can choose
+    /// another share. Roll back the images if the file batch is refused.
     ///
     /// Without `writes`, what the space received already is all it holds.
     pub fn receive(
         &self,
         token: &str,
         (ci, source): (&CiClaims, Option<&str>),
-        now: u64,
-        writes: bool,
+        images: Option<Images<'_>>,
+        (now, writes): (u64, bool),
     ) -> Result<std::result::Result<(), Refused>> {
         let gone = || denied("this share is unknown or expired");
         let another = || denied("the job's pipeline received another share already");
-        let Some((owner, key)) = handles::parse(&KIND, token) else {
+        let of_images = token.starts_with(IMAGES_KIND.prefix);
+        let kind = if of_images { &IMAGES_KIND } else { &KIND };
+        let Some((owner, key)) = handles::parse(kind, token) else {
             return Ok(Err(Refused::Invalid("not a share's token".into())));
         };
+        if of_images && images.is_none() {
+            return denied(
+                "this share holds images, and the job's token does not say where its pipeline has \
+                 its own: the hub's ci-pipeline namespace is to be the pipeline's alone, in the \
+                 registry that holds its files",
+            );
+        }
         let own = owner_of(ci);
-        let space = Directory::Space {
-            gitlab: own.gitlab.clone(),
-            project_id: own.project_id,
-            pipeline: own.pipeline,
-        };
-        // Whether the space received this share, or `None` for none.
-        let held = || -> Result<Option<bool>> {
-            let Some((digest, record)) = self.current(&space)? else {
-                return Ok(None);
-            };
-            let ours = record.received.map(|r| r.promotion.ticket == key);
-            if ours == Some(true) {
-                self.settle_receipt(&space, digest)?;
+        let space = space_of(&own);
+        let state = || self.held_of(&space, images, (&key, of_images), now);
+        match state()? {
+            Holds::All => {
+                if let Some(i) = images.filter(|_| of_images && writes)
+                    && let Ok(_writing) = self.writing()
+                {
+                    i.store.renew_received(i.prefix, now)?;
+                }
+                return Ok(Ok(()));
             }
-            Ok(ours)
-        };
-        match held()? {
-            Some(true) => return Ok(Ok(())),
-            Some(false) => return another(),
-            None => {}
+            Holds::Another => return another(),
+            Holds::Expired | Holds::Nothing => {}
         }
-        // Another request of the pipeline may have received one before this one's turn.
+        // Another request of the pipeline may have received one before this one's turn, or
+        // between the looks at its images and at its files.
         let _turn = self.sharing.take(&own);
-        match held()? {
-            Some(true) => return Ok(Ok(())),
-            Some(false) => return another(),
-            None => {}
+        match state()? {
+            Holds::All => return Ok(Ok(())),
+            Holds::Another => return another(),
+            Holds::Expired => return denied("the images the job's pipeline received expired"),
+            Holds::Nothing => {}
         }
-        let Some((_, _, row)) = self.handle_row::<Row>(&KIND, token, now)? else {
+        let Some((_, _, row)) = self.handle_row::<Row>(kind, token, now)? else {
             return gone();
         };
         if owner.gitlab != ci.gitlab || owner.project_id != ci.project_id {
@@ -398,6 +529,23 @@ impl Artifacts {
         if !writes {
             return Ok(Err(Refused::ReadOnly));
         }
+        // What the stores are to hold, looked at before the pipeline chooses the share.
+        let export = match row.paths.is_empty() {
+            true => None,
+            false => match (self.export(&export_of(&owner, &row.export))?)
+                .filter(|e| e.expires > now && e.tree.digest == row.tree)
+            {
+                Some(export) => Some(export),
+                None => return gone(),
+            },
+        };
+        let held = match (&row.images, images) {
+            (Some(prefix), Some(to)) => match to.store.shared_images(prefix, &key, now)? {
+                Some(held) => Some((to, held)),
+                None => return gone(),
+            },
+            _ => None,
+        };
         {
             let _writing = match self.writing() {
                 Ok(w) => w,
@@ -410,12 +558,28 @@ impl Artifacts {
                 self.forget_choice(&own, &key)?;
                 return denied("another pipeline received this share");
             }
+            if let Some((to, held)) = &held
+                && let Err(why) = to.store.receive_images(to.prefix, held, now)?
+            {
+                return Ok(Err(Refused::Conflict(format!(
+                    "receiving the share: {why}"
+                ))));
+            }
         }
-        let export = self
-            .export(&export_of(&owner, &row.export))?
-            .filter(|e| e.expires > now && e.tree.digest == row.tree);
+        let shared: Vec<&str> = (held.iter())
+            .flat_map(|(_, h)| h.images.iter().map(|i| i.name.as_str()))
+            .chain(row.paths.iter().map(String::as_str))
+            .collect();
+        let received = || {
+            eprintln!(
+                "vk-registry: artifacts: job {} of pipeline {} (project {}, ref {:?}) received \
+                 {shared:?} from pipeline {} (ref {:?})",
+                ci.job_id, ci.pipeline, ci.project_id, ci.git_ref, owner.pipeline, row.git_ref
+            );
+        };
         let Some(export) = export else {
-            return gone();
+            received();
+            return Ok(Ok(()));
         };
         let handed = Handed {
             received: Received {
@@ -443,19 +607,16 @@ impl Artifacts {
             delegation: None,
             receiving: Some(&handed),
         };
-        Ok(match self.apply(&space, "", &ops, &writer, None)? {
+        let applied = self.apply(&space, "", &ops, &writer, None)?;
+        if applied.is_err()
+            && let Some((to, held)) = &held
+            && let Ok(_writing) = self.writing()
+        {
+            to.store.forget_received(to.prefix, &held.key)?;
+        }
+        Ok(match applied {
             Ok(_) => {
-                eprintln!(
-                    "vk-registry: artifacts: job {} of pipeline {} (project {}, ref {:?}) \
-                     received {:?} from pipeline {} (ref {:?})",
-                    ci.job_id,
-                    ci.pipeline,
-                    ci.project_id,
-                    ci.git_ref,
-                    row.paths,
-                    owner.pipeline,
-                    row.git_ref
-                );
+                received();
                 Ok(())
             }
             Err(BatchRefused::Denied { reason, .. }) => Err(Refused::Denied(reason)),
@@ -472,6 +633,53 @@ impl Artifacts {
                 | BatchRefused::Changed { .. }),
             ) => bail!("receiving a share: {r:?}"),
         })
+    }
+
+    /// What the pipeline of `space` and `images` holds of the share kept by `key`, `of_images` or
+    /// of files alone.
+    fn held_of(
+        &self,
+        space: &Directory,
+        images: Option<Images<'_>>,
+        (key, of_images): (&str, bool),
+        now: u64,
+    ) -> Result<Holds> {
+        let held = match images {
+            Some(i) => (i.store.received_images(i.prefix, now)?).map(|held| (i, held)),
+            None => None,
+        };
+        if (held.as_ref()).is_some_and(|(_, h)| h.key != key) {
+            return Ok(Holds::Another);
+        }
+        let files = match self.current(space)? {
+            Some((digest, record)) => {
+                (record.received).map(|r| (digest, r.promotion.ticket == key))
+            }
+            None => None,
+        };
+        match (files, held) {
+            (Some((_, false)), _) => Ok(Holds::Another),
+            (Some(_), None) if of_images => Ok(Holds::Expired),
+            (Some((digest, true)), held) => {
+                self.settle_receipt((space.repository()?, digest), |a, repository| {
+                    a.sync_tag(repository)
+                })?;
+                if let Some((i, _)) = held {
+                    self.settle_images(i, key)?;
+                }
+                Ok(Holds::All)
+            }
+            (None, Some((i, held))) if !held.files => {
+                self.settle_images(i, key)?;
+                Ok(Holds::All)
+            }
+            (None, _) => Ok(Holds::Nothing),
+        }
+    }
+
+    fn settle_images(&self, images: Images<'_>, key: &str) -> Result<()> {
+        let known = (format!("held/{}", images.prefix), key.to_string());
+        self.settle_receipt(known, |_, _| images.store.sync_received(images.prefix))
     }
 
     /// Record `own`'s choice of share `key` from `source` until `expires`, durably.
@@ -527,15 +735,18 @@ impl Artifacts {
         self.write_handles(&RECEIPTS, own, &rows)
     }
 
-    /// Make durable `space`'s record of digest `record`, which says what it received: the write
-    /// of it may have failed before its sync. Once per record and process.
-    fn settle_receipt(&self, space: &Directory, record: String) -> Result<()> {
-        let known = (space.repository()?, record);
+    /// Call `sync` once per process for each `known` receipt record, identified by repository
+    /// and content. The original write may have failed before syncing.
+    fn settle_receipt(
+        &self,
+        known: (String, String),
+        sync: impl FnOnce(&Self, &str) -> Result<()>,
+    ) -> Result<()> {
         let durable = || self.receipts.0.lock().unwrap_or_else(|e| e.into_inner());
         if durable().contains(&known) {
             return Ok(());
         }
-        self.sync_tag(&known.0)?;
+        sync(self, &known.0)?;
         let mut durable = durable();
         if durable.len() >= DURABLE_MAX {
             durable.clear();

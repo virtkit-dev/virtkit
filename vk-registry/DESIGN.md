@@ -1659,7 +1659,7 @@ nothing under that ID.
 
 An integration pipeline builds and tests a commit, then pushes it to a protected branch.
 The pipeline that push starts receives the integration pipeline's shared files
-at their original paths.
+at their original paths and its images under their original names.
 
 The hub lists the target branches allowed by its `[[subject]]`
 [share rules](../docs/registry-hub.md) in the job token's `share.to`.
@@ -1694,6 +1694,30 @@ The hub lists the target branches allowed by its `[[subject]]`
   its descendants or its ancestors return 403. Other paths remain writable. Rolling back
   to an older registry allows those changes and loses the receipt information on the next
   write to the space.
+- **Images.** In `POST /artifacts/shares`, a single name such as `bastion` selects the image
+  `<prefix>/images/bastion` if it exists. A file or directory of the same name makes the
+  request ambiguous (400). The hub signs `<prefix>` as `images` in the job token for the
+  registry holding both stores. The share captures `current` at that point. Received
+  images and multi-image indexes return 409. Image shares use `vksi_` tokens and require
+  `images` in the receiving job's token too (403 otherwise).
+
+  Under `held/<prefix>`, each tag points to one OCI index with a fixed expiry. Garbage
+  collection keeps the referenced images until then. `share-<key>` expires with the share.
+  Only the registry writes under `held/`. Tokens, namespaces and `[[gc.prefix]]` cannot
+  use that prefix.
+
+  The registry writes `received` before applying file paths and removes it if the file
+  batch is refused. For images alone, writing `received` completes receipt. The index
+  resolves `current` and the producer's `job-<id>` for `<prefix>/images/<name>`. Manifest
+  and tag writes and deletes return 403 for all callers. A name already used by the
+  pipeline's own image returns 409. Receipt sets a 7-day lifetime. Presenting the
+  token can renew it for 7 days at most once a day. Presenting it after expiry returns
+  403, as it does once files in the same share expire with the receiving space.
+
+  To receive a share without another operation, send `POST /artifacts/shares/receive`
+  with the token in `x-vk-share`. The response lists the received images
+  (200 `{"images": ["<name>"]}`). Nodes call this before image lookup. Rolling back the
+  registry loses the received images and allows writes under their names.
 - **Publishing.** Use `space:<path>` in a batch. For each received path and its descendants,
   the entry records the promotion and the integration job that sealed the export. A grant
   trusting `promoted` accepts it. A grant trusting only `protected` requires that job to have

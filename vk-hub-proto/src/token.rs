@@ -63,6 +63,9 @@ pub const MAX_LABEL_LEN: usize = 128;
 /// Where plain files (`/files/`, `/s3/`) are stored as repositories.
 pub const FILES_REPO: &str = "files";
 
+/// Where a registry keeps what pipelines hold of each other's images. It alone writes there.
+pub const HELD_REPO: &str = "held";
+
 /// The first path component of a job's aliases on its guest registry proxy: `job/<alias>`
 /// stands for the prefix the alias names ([`crate::dispatch::Area`]). No namespace's path
 /// may start with it, so an alias never hides a real repository.
@@ -107,6 +110,9 @@ pub struct Claims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<String>,
 }
+
+/// What the token of a share starts with when it holds images.
+pub const IMAGES_SHARE_PREFIX: &str = "vksi_";
 
 /// The most branches a token's [`Shares`] name.
 pub const MAX_SHARE_REFS: usize = 8;
@@ -460,9 +466,12 @@ pub fn under(prefix: &str, path: &str) -> bool {
 
 /// Whether `prefix` may be a grant's: a repository name's grammar, lowercase components of
 /// `[a-z0-9]+` joined by `.`, `_`, `__` or `-` runs, separated by `/`, and not under
-/// [`FILES_REPO`], which grants reach through their own prefix.
+/// [`FILES_REPO`], which grants reach through their own prefix, nor [`HELD_REPO`].
 pub fn valid_prefix(prefix: &str) -> bool {
-    prefix.len() <= MAX_PREFIX_LEN && valid_path(prefix) && !under(FILES_REPO, prefix)
+    prefix.len() <= MAX_PREFIX_LEN
+        && valid_path(prefix)
+        && !under(FILES_REPO, prefix)
+        && !under(HELD_REPO, prefix)
 }
 
 /// A [`valid_prefix`] with at most [`MAX_PREFIX_COMPONENTS`] components and none of
@@ -1007,7 +1016,7 @@ mod tests {
         };
         assert!(images("ci-pipeline/gl/42/7", Some(ci())).well_formed());
         assert!(!images("ci-pipeline/gl/42/7", None).well_formed());
-        for bad in ["", "Ci", "files/x", "a//b"] {
+        for bad in ["", "Ci", "files/x", "held/ci-pipeline/gl/42/7", "a//b"] {
             assert!(!images(bad, Some(ci())).well_formed(), "{bad:?}");
         }
     }
