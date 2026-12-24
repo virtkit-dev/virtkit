@@ -10,14 +10,13 @@ use super::super::objects::Source;
 use super::*;
 
 /// The issuer job of an integration pipeline, and what the hub's rule lets it do.
-fn source(pipeline: u64) -> (CiClaims, Handoff) {
+fn source(pipeline: u64) -> (CiClaims, Shares) {
     let ci = CiClaims {
         job_name: "push-commits".into(),
         ..job(pipeline, "integration/main/fix", false)
     };
-    let part = Handoff {
-        issue: vec!["main".into()],
-        redeem: Vec::new(),
+    let part = Shares {
+        to: vec!["main".into()],
     };
     (ci, part)
 }
@@ -117,13 +116,13 @@ fn the_rule_s_issuer_shares_paths_of_its_own_space() {
     let a = open("share-issue");
     let (ci, part) = source(100);
     put(&a, &ci, &[("out/a.iso", b"the image"), ("out/b", b"b")]);
-    let share = |ci: &CiClaims, part: Option<&Handoff>, what: &[&str], target: Option<&str>| {
+    let share = |ci: &CiClaims, part: Option<&Shares>, what: &[&str], target: Option<&str>| {
         a.share(ci, part, (&paths(what), target)).unwrap()
     };
     let shared = share(&ci, Some(&part), &["out/a.iso"], None).unwrap();
     assert!(shared.token.starts_with("vks_"));
     assert_eq!(shared.target, "main");
-    for part in [None, Some(&Handoff::default())] {
+    for part in [None, Some(&Shares::default())] {
         let why = denied(share(&ci, part, &["out"], None));
         assert!(why.contains("issuer"), "{why}");
     }
@@ -150,9 +149,8 @@ fn the_rule_s_issuer_shares_paths_of_its_own_space() {
         assert!(matches!(gone, Err(Refused::Conflict(_))), "{gone:?}");
     }
     // A job its rules have share with several branches names the one, among them.
-    let several = Handoff {
-        issue: vec!["main".into(), "release".into()],
-        redeem: Vec::new(),
+    let several = Shares {
+        to: vec!["main".into(), "release".into()],
     };
     let none = share(&ci, Some(&several), &["out"], None);
     assert!(matches!(none, Err(Refused::Invalid(_))), "{none:?}");
@@ -773,7 +771,7 @@ async fn a_share_received_in_a_store_displaced_is_not_acknowledged() {
         (state.tokens).open(&aud, vec![signer.public().clone()], &[]);
         let now = vk_peer::now_secs();
         let token = (signer.sign(vk_hub_proto::token::Claims {
-            handoff: None,
+            share: None,
             kid: String::new(),
             aud,
             sub: "job:j1".into(),

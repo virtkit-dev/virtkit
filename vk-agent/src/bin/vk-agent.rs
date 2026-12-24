@@ -231,8 +231,8 @@ enum Commands {
     /// pipeline it starts on the protected branch then find the same files under `pipeline/`,
     /// where they read and publish them but do not change them. No other pipeline receives them.
     ///
-    /// Only the job a handoff rule of the hub names shares, on a ref the rule takes handoffs
-    /// from. The token is a secret: capture it into a variable, and keep it out of the job's log.
+    /// Only the job a share rule of the hub names shares, on a ref the rule is for. The token is a
+    /// secret: capture it into a variable, and keep it out of the job's log.
     #[command(arg_required_else_help = true)]
     Share {
         /// The branch the push moves [default: the one the hub's rules name for this job]

@@ -252,7 +252,7 @@ pub(crate) async fn route(
                 "a job shares paths of its own pipeline's space, presenting no delegation",
             ));
         }
-        let claimed = token.and_then(|c| c.handoff.clone());
+        let claimed = token.and_then(|c| c.share.clone());
         return share(artifacts, ci, claimed, req).await;
     }
     if path == DELEGATIONS_PATH || path == UNDELEGATE_PATH {
@@ -1003,12 +1003,12 @@ fn share_refused(r: shares::Refused) -> Response<Body> {
 }
 
 /// `POST /artifacts/shares` `{"paths", "target"}` → 201 `{"token", "target", "expires"}`:
-/// share paths of the space of job `ci`'s pipeline with one of the branches `claimed`, its
-/// token's handoff part, names.
+/// share paths of the space of job `ci`'s pipeline with one of the branches `claimed`,
+/// those its token names.
 async fn share(
     artifacts: Arc<Artifacts>,
     ci: CiClaims,
-    claimed: Option<vk_hub_proto::token::Handoff>,
+    claimed: Option<vk_hub_proto::token::Shares>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
     let body = match receive(req, MAX_DELEGATION_BODY).await {

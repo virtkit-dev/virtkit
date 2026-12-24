@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::job::RefType;
-use vk_hub_proto::token::{DirGrant, Handoff, MAX_DIR_GRANTS};
+use vk_hub_proto::token::{DirGrant, MAX_DIR_GRANTS, Shares};
 
 use crate::dirs::{DirJob, DirSubject};
 use crate::server::Hub;
@@ -94,9 +94,9 @@ impl Probe {
     }
 }
 
-/// Does a sample token with placeholder identity fields, `dirs`, `handoff` and no other
+/// Does a sample token with placeholder identity fields, `dirs`, `share` and no other
 /// grants exceed the size limit? Placement checks the actual claims.
-fn too_large(job: &DirJob, dirs: &[DirGrant], handoff: Option<&Handoff>) -> bool {
+fn too_large(job: &DirJob, dirs: &[DirGrant], share: Option<&Shares>) -> bool {
     let id = "0".repeat(32);
     let claims = vk_hub_proto::token::Claims {
         kid: id.clone(),
@@ -121,12 +121,12 @@ fn too_large(job: &DirJob, dirs: &[DirGrant], handoff: Option<&Handoff>) -> bool
             job_name: job.job_name.clone(),
         }),
         dirs: dirs.to_vec(),
-        handoff: handoff.cloned(),
+        share: share.cloned(),
     };
     !claims.fits()
 }
 
-/// One subject that selects the probed job, or names it in a handoff rule.
+/// One subject that selects the probed job, or names it in a share rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Matched {
     pub label: String,
@@ -135,15 +135,15 @@ pub struct Matched {
     pub route: Option<usize>,
     /// What the subject alone grants the job.
     pub grants: Vec<DirGrant>,
-    /// What the subject alone lets it do in handoffs.
+    /// The branches the subject alone lets it share with.
     #[serde(default)]
-    pub handoff: Option<Handoff>,
-    /// Why no grant expands for this job or why its handoff rule fails.
+    pub share: Option<Shares>,
+    /// Why no grant expands for this job or why its share rule fails.
     #[serde(default)]
     pub note: Option<String>,
 }
 
-/// Per-subject and combined grants and handoffs for the probed job.
+/// Per-subject and combined grants and branches to share with, for the probed job.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Explained {
     /// Stored subject generation used for this report.
@@ -152,7 +152,7 @@ pub struct Explained {
     /// Distinct grants in subject order, including the first excess grant on overflow.
     pub dirs: Vec<DirGrant>,
     #[serde(default)]
-    pub handoff: Option<Handoff>,
+    pub share: Option<Shares>,
     /// Directories several subjects grant, with those subjects in the order tried. The
     /// registry decides among a job's grants by the entry each owns, its trust and delegation.
     #[serde(default)]
@@ -160,7 +160,7 @@ pub struct Explained {
     /// The report omitted matching subjects or cut a subject's grant list.
     #[serde(default)]
     pub truncated: bool,
-    /// A handoff error, too many grants or an oversized sample token.
+    /// A share rule's error, too many grants or an oversized sample token.
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -224,7 +224,7 @@ pub fn remove(hub: &Hub, actor: &str, name: &str, expect: Option<u64>) -> Result
         .remove_dir_subject(name, expect, actor, crate::now_secs())
 }
 
-/// Resolve the probed job's grants and handoffs against the current snapshot.
+/// Resolve the probed job's grants and shares against the current snapshot.
 pub fn explain(db: &Db, probe: &Probe) -> Result<Explained> {
     if let Err(why) = probe.check() {
         bail!("{why}");
@@ -265,11 +265,11 @@ pub fn explain_in(generation: u64, labeled: &[(String, &DirSubject)], job: &DirJ
     let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (label, subject) in labeled {
         let one = std::slice::from_ref(*subject);
-        let (handoff, handoff_error) = match crate::dirs::handoff(one, job) {
+        let (share, share_error) = match crate::dirs::shares(one, job) {
             Ok(h) => (h, None),
             Err(e) => (None, Some(e)),
         };
-        if !subject.matches(job) && handoff.is_none() && handoff_error.is_none() {
+        if !subject.matches(job) && share.is_none() && share_error.is_none() {
             continue;
         }
         if listed >= MAX_LISTED {
@@ -289,13 +289,13 @@ pub fn explain_in(generation: u64, labeled: &[(String, &DirSubject)], job: &DirJ
             }
         }
         let applied = subject.applied(job);
-        let note = match handoff_error {
+        let note = match share_error {
             Some(e) => Some(e),
             None if subject.matches(job) && !subject.route.is_empty() && applied.is_none() => {
                 Some("it selects the job, but none of its routes does".to_string())
             }
             None if grants.is_empty()
-                && handoff.is_none()
+                && share.is_none()
                 && applied.is_some_and(|a| !a.grant.is_empty()) =>
             {
                 Some("it selects the job, but no grant expands to a directory for it".to_string())
@@ -306,13 +306,13 @@ pub fn explain_in(generation: u64, labeled: &[(String, &DirSubject)], job: &DirJ
             label: label.clone(),
             route: applied.and_then(|a| a.route).map(|i| i + 1),
             grants,
-            handoff,
+            share,
             note,
         });
     }
     let all: Vec<DirSubject> = labeled.iter().map(|(_, s)| (*s).clone()).collect();
     let dirs = crate::dirs::resolve(&all, job);
-    let (handoff, mut error) = match crate::dirs::handoff(&all, job) {
+    let (share, mut error) = match crate::dirs::shares(&all, job) {
         Ok(h) => (h, None),
         Err(e) => (None, Some(e)),
     };
@@ -320,7 +320,7 @@ pub fn explain_in(generation: u64, labeled: &[(String, &DirSubject)], job: &DirJ
         error = Some(format!(
             "the subjects grant it more than the {MAX_DIR_GRANTS} directories a token carries"
         ));
-    } else if error.is_none() && too_large(job, &dirs, handoff.as_ref()) {
+    } else if error.is_none() && too_large(job, &dirs, share.as_ref()) {
         error = Some(format!(
             "its {} directory grants take a token holding nothing else past {} bytes",
             dirs.len(),
@@ -334,7 +334,7 @@ pub fn explain_in(generation: u64, labeled: &[(String, &DirSubject)], job: &DirJ
         generation,
         matched,
         dirs,
-        handoff,
+        share,
         overlaps,
         truncated,
         error,
@@ -370,8 +370,7 @@ mod tests {
             "gitlab = \"{GL}\"\nproject = \"wab/**\"\nref_type = \"branch\"\n\
              protected = true\nrefs = [\"master\"]\n\
              grant = [{{ dir = \"bastion:ci-iso/{{branch}}/\", trust = [\"promoted\"] }}]\n\
-             handoff = {{ from = \"integration/{{target}}/*\", issuer = \"push\", \
-             publishers = [\"build iso\"] }}\n"
+             share = {{ from = \"integration/{{target}}/*\", issuer = \"push\" }}\n"
         );
         let subject = parse(&keys).unwrap();
         let table = to_toml(&subject).unwrap();
@@ -390,7 +389,7 @@ mod tests {
         let subject = parse(&ids).unwrap();
         assert_eq!(subject.project, crate::dirs::ProjectSel::Id(4242));
         assert_eq!(parse(&to_toml(&subject).unwrap()).unwrap(), subject);
-        // As in `hub.toml`, a subject-level handoff requires protected target branches.
+        // As in `hub.toml`, a subject-level share rule requires protected target branches.
         let unprotected = keys.replace("protected = true", "protected = false");
         assert!(parse(&unprotected).is_err());
     }
@@ -405,8 +404,7 @@ mod tests {
              grant = [{{ dir = \"{{product}}:ci-iso/scheduled/\" }}]\n\
              [[route]]\nrefs = [\"master\"]\n\
              grant = [{{ dir = \"{{product}}:ci-iso/{{branch}}/\" }}]\n\
-             handoff = {{ from = \"integration/{{target}}/*\", issuer = \"push\", \
-             publishers = [\"build\"] }}\n\
+             share = {{ from = \"integration/{{target}}/*\", issuer = \"push\" }}\n\
              [[route]]\ngrant = [{{ dir = \"{{product}}:ci-iso/others/\" }}]\n"
         );
         let subject = parse(&keys).unwrap();

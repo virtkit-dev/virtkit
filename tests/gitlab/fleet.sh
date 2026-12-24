@@ -145,7 +145,7 @@ project = "$GL_PROJECT_PATH"
 ref_type = "branch"
 protected = true
 refs = ["$SHARE_TARGET"]
-handoff = { from = "integration/{target}/*", issuer = "push-commits", publishers = ["publish"] }
+share = { from = "integration/{target}/*", issuer = "push-commits" }
 grant = [{ dir = "product:ci-iso/{branch}/", trust = ["promoted"] }]
 EOF
   stop_bg hub

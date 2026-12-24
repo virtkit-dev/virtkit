@@ -140,7 +140,7 @@ mod tests {
 
     fn claims() -> Claims {
         Claims {
-            handoff: None,
+            share: None,
             kid: String::new(),
             aud: AUD.into(),
             sub: "job:j1".into(),

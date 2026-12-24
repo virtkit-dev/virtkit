@@ -4878,14 +4878,14 @@ fn job_dirs(
     }
 }
 
-/// What the hub's handoff rules let `job` do with handoff tickets
-/// ([`crate::tokens::MintCtx::job_handoff`]); nothing for a job of no GitLab instance.
-fn job_handoff(
+/// The branches the hub's share rules let `job` share with
+/// ([`crate::tokens::MintCtx::job_shares`]); nothing for a job of no GitLab instance.
+fn job_shares(
     mint: &crate::tokens::MintCtx,
     job: &LiveJob,
-) -> Result<Option<vk_hub_proto::token::Handoff>, String> {
+) -> Result<Option<vk_hub_proto::token::Shares>, String> {
     match (job.row.gitlab.as_deref(), job.spec.as_deref()) {
-        (Some(gitlab), Some(spec)) => mint.job_handoff(gitlab, spec),
+        (Some(gitlab), Some(spec)) => mint.job_shares(gitlab, spec),
         _ => Ok(None),
     }
 }
@@ -4898,24 +4898,24 @@ fn job_exclusions(
     nodes: &[(String, NodeRow)],
 ) -> Exclusions {
     let mut all = lane_exclusions(policy, &job_lane(&job.row), nodes);
-    // Leave invalid grants and handoff rules to `place`. Excluding nodes would
+    // Leave invalid grants and share rules to `place`. Excluding nodes would
     // make the job wait for a configuration no node can satisfy.
-    let (grants, handoff) = match (job_dirs(mint, job), job_handoff(mint, job)) {
-        (Ok(grants), Ok(handoff)) => (grants, handoff),
+    let (grants, share) = match (job_dirs(mint, job), job_shares(mint, job)) {
+        (Ok(grants), Ok(share)) => (grants, share),
         _ => Default::default(),
     };
     let needs = match (job.row.gitlab.as_deref(), job.spec.as_deref()) {
         (Some(gitlab), Some(spec)) => {
-            crate::tokens::DirNeeds::of(gitlab, spec, &grants, handoff.as_ref())
+            crate::tokens::DirNeeds::of(gitlab, spec, &grants, share.as_ref())
         }
         _ => crate::tokens::DirNeeds::default(),
     };
-    let granted = match (needs.delegations, needs.handoffs) {
+    let granted = match (needs.delegations, needs.shares) {
         _ if !needs.any() => Granted::Nothing,
         (false, false) => Granted::Dirs,
         (true, false) => Granted::ForDelegations,
-        (false, true) => Granted::Handoffs,
-        (true, true) => Granted::HandoffsForDelegations,
+        (false, true) => Granted::Shares,
+        (true, true) => Granted::SharesForDelegations,
     };
     let mut dirs = HashSet::new();
     let mut sized = false;
@@ -4936,7 +4936,7 @@ fn job_exclusions(
     Exclusions { all, dirs, granted }
 }
 
-/// What directories and part in handoffs a job is granted, as far as it narrows the nodes that
+/// What directories and right to share a job is granted, as far as it narrows the nodes that
 /// take them ([`crate::tokens::MintCtx::takes_dirs`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Granted {
@@ -4946,25 +4946,25 @@ pub(super) enum Granted {
     Dirs,
     /// Some held for delegations, which not every artifact registry, nor every node, takes.
     ForDelegations,
-    /// A part in handoffs, with or without directories: likewise.
-    Handoffs,
+    /// A right to share, with or without directories: likewise.
+    Shares,
     /// Both.
-    HandoffsForDelegations,
-    /// Directories or handoff claims too many for one token with this job's other grants,
+    SharesForDelegations,
+    /// Directories or share claims too many for one token with this job's other grants,
     /// on some node that takes no second one: the nodes it may go to are its own, not those
     /// of every job granted directories.
     Sized,
 }
 
 /// Nodes a job may not go to: those its lane may not use ([`lane_exclusions`]) and, when the
-/// hub's `[[subject]]` tables grant it directories or a part in handoffs, those that would
+/// hub's `[[subject]]` tables grant it directories or a right to share, those that would
 /// not get them to it ([`crate::tokens::MintCtx::takes_dirs`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Exclusions {
     /// Every node excluded.
     pub all: HashSet<String>,
     /// Nodes the lane allows but that cannot deliver the job's directory grants or
-    /// handoff claims.
+    /// share claims.
     pub dirs: HashSet<String>,
     /// What it is granted: where it may go differs from its lane's other jobs.
     pub granted: Granted,
@@ -5036,10 +5036,10 @@ fn place(
             return Some((id.to_string(), row, events));
         }
     };
-    let handoff = match job_handoff(mint, job) {
-        Ok(handoff) => handoff,
+    let share = match job_shares(mint, job) {
+        Ok(share) => share,
         Err(why) => {
-            let message = format!("its part in handoffs cannot be issued: {why}");
+            let message = format!("its right to share cannot be issued: {why}");
             let (row, events) =
                 finish(state, id, Some(FailureClass::Configuration), Some(message))?;
             return Some((id.to_string(), row, events));
@@ -5118,14 +5118,14 @@ fn place(
         }
     };
     let minted = nodes.iter().find(|(n, _)| *n == node).map(|(n, row)| {
-        let granted = (&*spec, dirs.as_slice(), handoff.as_ref());
+        let granted = (&*spec, dirs.as_slice(), share.as_ref());
         crate::tokens::for_job(hub, mint, (n, row), id, granted, mint_key.as_deref())
     });
-    // A job granted directories, or a part in handoffs, starts only with a token carrying
+    // A job granted directories, or a right to share, starts only with a token carrying
     // them all.
-    if !dirs.is_empty() || handoff.is_some() {
+    if !dirs.is_empty() || share.is_some() {
         match &minted {
-            Some(Ok(m)) if m.access.dirs == dirs && m.handoff == handoff => {}
+            Some(Ok(m)) if m.access.dirs == dirs && m.share == share => {}
             Some(Err(not)) if let Some(why) = &not.too_large => {
                 let message = format!("its directory grants cannot be issued: {why}");
                 let (row, events) =
@@ -5137,7 +5137,7 @@ fn place(
                 // Try another node or retry this one after a pause.
                 eprintln!(
                     "vk-hub: job {id}: node {node} cannot get its directory grants or its \
-                     part in handoffs to it yet"
+                     right to share to it yet"
                 );
                 state.jobs.get_mut(id)?.tried.insert(node);
                 return None;

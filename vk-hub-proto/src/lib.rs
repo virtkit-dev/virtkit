@@ -836,10 +836,10 @@ pub struct Inventory {
     /// delegation: a job holding a directory grant for delegations waits for one that has.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub artifact_delegations: bool,
-    /// Whether the node's guests have the artifact commands that issue and present a handoff
-    /// ticket: a job a handoff rule names waits for one that has.
+    /// Whether the node's guests have the artifact commands that share a pipeline's
+    /// files and present a share: a job a share rule names waits for one that has.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub artifact_handoffs: bool,
+    pub artifact_shares: bool,
     /// Whether the node sends each placed job's egress report ([`job::JobResult::egress`]): a job
     /// placed on one that does not has no report to show.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1888,7 +1888,7 @@ mod tests {
             artifact_space: false,
             artifact_registry: false,
             artifact_delegations: false,
-            artifact_handoffs: false,
+            artifact_shares: false,
             egress_reports: false,
             egress_rules: false,
             egress_fallback: false,
@@ -2946,7 +2946,7 @@ mod tests {
         tokens["artifact_space"] = json!(true);
         tokens["artifact_registry"] = json!(true);
         tokens["artifact_delegations"] = json!(true);
-        tokens["artifact_handoffs"] = json!(true);
+        tokens["artifact_shares"] = json!(true);
         tokens["egress_reports"] = json!(true);
         tokens["egress_rules"] = json!(true);
         tokens["egress_fallback"] = json!(true);
@@ -2961,7 +2961,7 @@ mod tests {
                 artifact_space: true,
                 artifact_registry: true,
                 artifact_delegations: true,
-                artifact_handoffs: true,
+                artifact_shares: true,
                 egress_reports: true,
                 egress_rules: true,
                 egress_fallback: true,

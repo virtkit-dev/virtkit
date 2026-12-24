@@ -479,7 +479,7 @@ vk-agent rm -r pipeline/qa/
   job granted a directory `via = "delegation"` waits for such a node and registry, but a
   job using them with no such grant runs anywhere, and fails on an older node whose
   `vk-agent` has no `delegate`. The same holds for `seal`, `publish` and `url`: no job
-  waits for a node or a registry that has them. A job a handoff rule names does wait, for a
+  waits for a node or a registry that has them. A job a share rule names does wait, for a
   node and an artifact registry that have shares.
 - **Exports.** A space changes as jobs write it. `seal` snapshots a directory of it, and
   later jobs take exactly that:
@@ -547,7 +547,7 @@ vk-agent rm -r pipeline/qa/
   that log as holding credentials until they expire.
 - **Sharing with the pushed pipeline.** An integration branch builds and tests a commit, then
   pushes it to a protected branch. That branch's pipeline can publish the tested build without
-  rebuilding it. If the hub defines a [handoff rule](registry-hub.md#tokens) for the
+  rebuilding it. If the hub defines a [share rule](registry-hub.md#tokens) for the
   branch, the designated job shares the files and passes the token to `git push`.
 
   ```sh

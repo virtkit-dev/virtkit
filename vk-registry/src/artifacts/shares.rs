@@ -1,7 +1,7 @@
 //! What a pipeline shares with the one its push starts on a protected branch: files of its
 //! space, at the paths they have there.
 //!
-//! A job the hub's rule names ([`Handoff::issue`]) shares paths with a target branch. They are
+//! A job authorized by the hub ([`Shares`]) shares files with a target branch. The files are
 //! frozen in an export identified by a token ([`super::handles`]). The push passes the
 //! token as a pipeline variable. Each job presents it. The first request binds it to the
 //! receiving pipeline and copies the paths into its space. The space records their origin
@@ -18,7 +18,7 @@ use std::sync::{Mutex, MutexGuard};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::job::RefType;
-use vk_hub_proto::token::{CiClaims, Handoff, real_commit};
+use vk_hub_proto::token::{CiClaims, Shares, real_commit};
 
 use super::batch::{Op, Refused as BatchRefused, Writer};
 use super::dirs::{Directory, names};
@@ -220,27 +220,27 @@ fn chosen(paths: &[String]) -> Option<Vec<Vec<String>>> {
 
 impl Artifacts {
     /// Snapshot `paths` in job `ci`'s pipeline for `target`, a branch listed in the
-    /// token's `handoff` claim. With `None`, use the sole allowed branch. Keep the snapshot
+    /// token. With `None`, use the sole allowed branch. Keep the snapshot
     /// for [`exports::EXPORT_TTL`].
     pub fn share(
         &self,
         ci: &CiClaims,
-        handoff: Option<&Handoff>,
+        share: Option<&Shares>,
         (paths, target): (&[String], Option<&str>),
     ) -> Result<std::result::Result<Shared, Refused>> {
         let invalid = |why: String| Ok(Err(Refused::Invalid(why)));
-        let targets = handoff.map(|h| h.issue.as_slice()).unwrap_or_default();
+        let targets = share.map(|h| h.to.as_slice()).unwrap_or_default();
         if targets.is_empty() {
             return denied(
-                "no handoff rule of the hub names this job as the issuer for its ref: the job a \
-                 rule names shares, in a pipeline of a ref it takes handoffs from",
+                "no share rule of the hub names this job as the issuer for its ref: only the job a \
+                 rule names shares, in a pipeline of a ref the rule is for",
             );
         }
         let target = match (target, targets) {
             (Some(target), _) if targets.iter().any(|t| t == target) => target,
             (Some(target), _) => {
                 return denied(format!(
-                    "the hub's handoff rules have this job share with {targets:?}, not with \
+                    "the hub's share rules have this job share with {targets:?}, not with \
                      {target:?}"
                 ));
             }

@@ -6876,7 +6876,7 @@ async fn jobs_meet_in_the_artifact_registry(named: bool, stored: bool) {
         inventory.job_tokens = true;
         inventory.dir_grants = true;
         inventory.artifact_space = true;
-        inventory.artifact_handoffs = true;
+        inventory.artifact_shares = true;
         inventory.artifact_registry = artifact_registry;
         hub.db
             .record_inventory(&node_id, inventory, true, now_secs())
@@ -7235,7 +7235,7 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
         ref_type = "branch"
         protected = true
         refs = ["rel"]
-        handoff = {{ from = "main", issuer = "**", publishers = ["publish"] }}
+        share = {{ from = "main", issuer = "**" }}
         "#
     ))
     .unwrap();
@@ -7252,7 +7252,7 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
             tokens: true,
             job_claims: serves,
             artifacts: serves,
-            handoffs: serves,
+            shares: serves,
             ..vk_hub_proto::registry::Inventory::default()
         };
         let write = crate::store::RegistryWrite::Inventory(inventory);
@@ -7289,7 +7289,7 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
         inventory.job_tokens = true;
         inventory.dir_grants = true;
         inventory.artifact_space = true;
-        inventory.artifact_handoffs = true;
+        inventory.artifact_shares = true;
         inventory.artifact_registry = artifact_registry;
         hub.db
             .record_inventory(&node_id, inventory, true, now_secs())
@@ -7333,8 +7333,8 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
     );
     let there = verify(&to.token, &artifacts);
     assert_eq!((there.grants.len(), there.dirs.len()), (0, 88));
-    // The job's part in handoffs goes where its directory grants do.
-    let issue = |claims: &vk_hub_proto::token::Claims| claims.handoff.clone().map(|h| h.issue);
+    // The job's right to share goes where its directory grants do.
+    let issue = |claims: &vk_hub_proto::token::Claims| claims.share.clone().map(|h| h.to);
     assert_eq!(
         (issue(&own), issue(&there)),
         (None, Some(vec!["rel".to_string()]))
@@ -7712,12 +7712,12 @@ async fn a_job_under_egress_rules_takes_its_layer_to_a_node_that_enforces_them()
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The issuer's token names its target branch. The protected branch publisher's
-/// token pairs the source ref with the issuer. Both jobs need a compatible registry
-/// and node. Other jobs can run while they wait. Oversized rules fail the job.
+/// Only the issuer's token lists the target branch. Other jobs run while the issuer
+/// waits for a compatible registry and node. Too many target branches for one token
+/// fail the job.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
-    let dir = scratch("handoffs");
+async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
+    let dir = scratch("shares");
     let db = Db::open_memory().unwrap();
     let gl = db.add_gitlab("gl", GITLAB_URL, "u", now_secs()).unwrap().id;
     let subject = |text: String| {
@@ -7732,11 +7732,11 @@ async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
         ref_type = "branch"
         protected = true
         refs = ["main"]
-        handoff = {{ from = "integration/{{target}}/*", issuer = "push-commits", publishers = ["build-iso"] }}
+        share = {{ from = "integration/{{target}}/*", issuer = "push-commits" }}
         grant = [{{ dir = "alpha:ci-iso/{{branch}}/", trust = ["promoted"] }}]
         "#
     ));
-    // Nine branches a ref hands to: one more than a token names.
+    // Nine branches a ref shares with: one more than a token names.
     let wide = subject(format!(
         r#"
         gitlab = "{gl}"
@@ -7744,7 +7744,7 @@ async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
         ref_type = "branch"
         protected = true
         refs = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"]
-        handoff = {{ from = "wide/*", issuer = "push-wide", publishers = ["p"] }}
+        share = {{ from = "wide/*", issuer = "push-wide" }}
         "#
     ));
     // And every branch job of the project is granted a directory.
@@ -7761,14 +7761,14 @@ async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
     let key = jobs_key(&hub);
     approve(&hub, "42:group/project");
     let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
-    let announce_registry = |handoffs: bool| {
+    let announce_registry = |shares: bool| {
         let inventory = vk_hub_proto::registry::Inventory {
             hostname: "reg-1".into(),
             tokens: true,
             job_claims: true,
             artifacts: true,
             delegations: true,
-            handoffs,
+            shares,
             ..vk_hub_proto::registry::Inventory::default()
         };
         let write = crate::store::RegistryWrite::Inventory(inventory);
@@ -7781,13 +7781,13 @@ async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
     super::tokens::apply(&hub, &registry);
     let mut node = ready_node(addr, &hub, 16384 * 8).await;
     let node_id = node.id.clone();
-    let announce = |dir_grants: bool, artifact_handoffs: bool| {
+    let announce = |dir_grants: bool, artifact_shares: bool| {
         let mut inventory = hub.db.node(&node_id).unwrap().unwrap().inventory.unwrap();
         inventory.registry = Some(super::tokens::REGISTRY_URL.into());
         inventory.job_tokens = true;
         inventory.dir_grants = dir_grants;
         inventory.artifact_space = true;
-        inventory.artifact_handoffs = artifact_handoffs;
+        inventory.artifact_shares = artifact_shares;
         hub.db
             .record_inventory(&node_id, inventory, true, now_secs())
             .unwrap();
@@ -7838,30 +7838,19 @@ async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
     waits(&issuer);
     let other = submit("integration/main/fix", false, "build-iso", None).await;
     let claims = claims_of(node.job().await, &other);
-    assert_eq!((claims.handoff, claims.ci.is_some()), (None, true));
+    assert_eq!((claims.share, claims.ci.is_some()), (None, true));
     // And for a node whose guests have the commands, which an older node's have not.
     announce(true, false);
     announce_registry(true);
     node.quiet(Duration::from_millis(1500)).await;
     waits(&issuer);
     announce(true, true);
-    let handoff = claims_of(node.job().await, &issuer).handoff.unwrap();
-    assert_eq!(
-        (handoff.issue, handoff.redeem.len()),
-        (vec!["main".to_string()], 0)
-    );
+    let share = claims_of(node.job().await, &issuer).share.unwrap();
+    assert_eq!(share.to, ["main"]);
     // GitLab sends an all-zero previous hash for a pipeline started without a push.
     let publisher = submit("main", true, "build-iso", Some("0".repeat(40))).await;
     let claims = claims_of(node.job().await, &publisher);
-    let handoff = claims.handoff.unwrap();
-    assert_eq!(
-        handoff.redeem,
-        [vk_hub_proto::token::HandoffFrom {
-            from: "integration/main/*".into(),
-            issuer: "push-commits".into(),
-        }]
-    );
-    assert!(handoff.issue.is_empty());
+    assert_eq!(claims.share, None);
     assert_eq!(claims.dirs.len(), 2);
     let ci = claims.ci.unwrap();
     assert_eq!((ci.before_sha, ci.sha.is_some()), (None, true));
@@ -7873,11 +7862,11 @@ async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
         let before = "ab".repeat(20);
         let id = submit(git_ref, protected, name, Some(before.clone())).await;
         let claims = claims_of(node.job().await, &id);
-        assert_eq!(claims.handoff, None, "{git_ref} {name}");
+        assert_eq!(claims.share, None, "{git_ref} {name}");
         assert_eq!(claims.ci.unwrap().before_sha, Some(before));
     }
     // More branches than a token names: the job fails, saying so, whatever the fleet, though
-    // no node there takes a directory grant, let alone a part in handoffs.
+    // no node there takes a directory grant, let alone a right to share.
     announce(false, false);
     let wide = submit("wide/x", false, "push-wide", None).await;
     wait_until(|| {
@@ -7891,7 +7880,7 @@ async fn a_handoff_rule_reaches_the_registry_in_its_jobs_tokens() {
     assert_eq!(result.failure, Some(FailureClass::Configuration));
     let message = result.message.unwrap();
     assert!(
-        message.contains("handoff") && message.contains("9"),
+        message.contains("share") && message.contains("9"),
         "{message}"
     );
     std::fs::remove_dir_all(&dir).unwrap();

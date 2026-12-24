@@ -11,7 +11,7 @@ use anyhow::Result;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use vk_hub_proto::job::{RefType, valid_pipeline_source};
-use vk_hub_proto::token::{DirGrant, Handoff};
+use vk_hub_proto::token::{DirGrant, Shares};
 
 use super::fleet::FleetSite;
 use super::html::Html;
@@ -222,7 +222,7 @@ fn routes(h: &mut Html, subject: &DirSubject) {
             "</p><p class=\"sub\">The first matching route decides, even if it grants nothing.</p>",
         )
         .raw("<div class=\"scroll\"><table class=\"grid\"><thead><tr>");
-    pages::header_cells(h, &["ROUTE", "CONDITIONS", "GRANTS AND HANDOFF"]);
+    pages::header_cells(h, &["ROUTE", "CONDITIONS", "GRANTS AND SHARE RULE"]);
     h.raw("</tr></thead><tbody>");
     for (i, r) in subject.route.iter().enumerate() {
         let when = conditions(r.ref_type, r.protected, &r.refs, &r.jobs, &r.source);
@@ -246,13 +246,11 @@ fn routes(h: &mut Html, subject: &DirSubject) {
                 .collect();
             grants(h, &dirs, None);
         }
-        if let Some(rule) = &r.handoff {
-            h.raw("Handoff from <code>")
+        if let Some(rule) = &r.share {
+            h.raw("Files shared from <code>")
                 .text(&rule.from)
                 .raw("</code> by ")
-                .text(&rule.issuer)
-                .raw(" to ")
-                .text(rule.publishers.join(" | "));
+                .text(&rule.issuer);
         } else if r.grant.is_empty() {
             h.raw("nothing");
         }
@@ -647,7 +645,7 @@ fn explanation(h: &mut Html, out: &Explained) {
             h.raw(" · route ").text(n);
         }
         h.raw("</h3>");
-        grants(h, &m.grants, m.handoff.as_ref());
+        grants(h, &m.grants, m.share.as_ref());
         if let Some(note) = &m.note {
             h.raw("<p class=\"sub\">").text(note).raw("</p>");
         }
@@ -674,12 +672,12 @@ fn explanation(h: &mut Html, out: &Explained) {
     } else {
         "<section><h2>Resolved grants</h2>"
     });
-    grants(h, &out.dirs, out.handoff.as_ref());
+    grants(h, &out.dirs, out.share.as_ref());
     h.raw("<p class=\"sub\">Placement also checks the job's identity, and the token's ")
         .raw("size with the node's other grants.</p></section>");
 }
 
-fn grants(h: &mut Html, dirs: &[DirGrant], handoff: Option<&Handoff>) {
+fn grants(h: &mut Html, dirs: &[DirGrant], share: Option<&Shares>) {
     if dirs.is_empty() {
         h.raw("<p class=\"sub\">No directory grants.</p>");
     } else {
@@ -693,19 +691,10 @@ fn grants(h: &mut Html, dirs: &[DirGrant], handoff: Option<&Handoff>) {
         }
         h.raw("</ul>");
     }
-    if let Some(rule) = handoff {
-        h.raw("<p>Handoff</p><ul>");
-        for target in &rule.issue {
-            h.raw("<li>Issues tickets for <code>")
-                .text(target)
-                .raw("</code></li>");
-        }
-        for from in &rule.redeem {
-            h.raw("<li>Redeems tickets from <code>")
-                .text(&from.from)
-                .raw("</code> issued by ")
-                .text(&from.issuer)
-                .raw("</li>");
+    if let Some(rule) = share {
+        h.raw("<p>Shares files with</p><ul>");
+        for target in &rule.to {
+            h.raw("<li><code>").text(target).raw("</code></li>");
         }
         h.raw("</ul>");
     }

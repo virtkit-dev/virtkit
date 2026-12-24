@@ -699,11 +699,9 @@ though within them it can claim protection.
   - `dirs`, optional, lists `<root>:<path>` publication grants, each with `owned`, the number
     of path names making the entry a ref placeholder resolved to, when one did. They require
     `ci` with a commit;
-  - `handoff`, optional, lists the branches the job may share its pipeline's files with
-    (`issue`) and the shares its rule has it receive (`redeem`), which the registry does not
-    check. Each `redeem` entry pairs a source ref glob
-    (`from`) with an issuing job glob (`issuer`) from the same rule. `handoff` requires
-    `ci` with a commit on a relay-confirmed branch and a registry advertising `handoffs`.
+  - `share`, optional, lists the branches the job may share its pipeline's files with (`to`). It
+    requires `ci` with a commit on a relay-confirmed branch and a registry advertising
+    `shares`.
 
   `ci` and `dirs` require a registry advertising `job_claims`.
 - **Directory grants.** The hub config's `[[subject]]` tables grant directories of
@@ -732,14 +730,14 @@ though within them it can claim protection.
   These names remain valid below a root (`reports:qa/{product}/`).
   Rename any such root in `[[subject]]` and `[[publish.root]]`, and
   move what it holds on the registry, before upgrading.
-- **Routes.** A subject can replace `grant` and `handoff` with up to 32 ordered
+- **Routes.** A subject can replace `grant` and `share` with up to 32 ordered
   `[[subject.route]]` tables. Each route can narrow the subject's filters with `ref_type`,
   `protected`, `refs`, `jobs` and `source`. Omitted filters leave the subject's conditions
   in force. A route cannot contradict the subject's `ref_type` or `protected`. A route
   without filters must come last.
 
   For jobs that match the subject, the first matching route supplies the grants and
-  optional handoff rule. An empty `grant` list stops the search too. If no route matches,
+  optional share rule. An empty `grant` list stops the search too. If no route matches,
   the subject grants no directories. Grants from other subjects still apply.
 
   ```toml
@@ -759,20 +757,16 @@ though within them it can claim protection.
   [[subject.route]]
   refs = ["master", "wab-*"]
   grant = [{ dir = "{product}:ci-iso/{branch}/" }, { dir = "{product}:ci-doc/{branch}/" }]
-  handoff = { from = "integration/{target}/*", issuer = "integration-push-commits", publishers = ["build-*"] }
+  share = { from = "integration/{target}/*", issuer = "integration-push-commits" }
 
   [[subject.route]]                # every other branch
   grant = [{ dir = "{product}:ci-iso/others/" }, { dir = "{product}:ci-doc/others/{ref_}/" }]
   ```
 
-  A handoff route needs `ref_type = "branch"` and `refs`, either on the route or inherited
-  from the subject. It can omit `protected`. Issuing ignores the issuer's route. In the
-  example, a project job matching `issuer` on a branch matching `from` can issue tickets
-  for its targets even though the integration route grants no directories.
-
-  Only a matching publisher on a protected target branch gets `redeem` from the selected
-  route's handoff rule. A schedule on `master` takes the scheduled route and gets no
-  redemption rights from this subject.
+  A route with a share rule must specify or inherit `ref_type = "branch"` and `refs`.
+  It can omit `protected`. The rule applies regardless of which route the issuer takes.
+  Here, project jobs matching `issuer` on branches matching `from` can share with their
+  targets even though the integration route grants no directories.
 
   The node sets two variables that override job variables of the same name.
 
@@ -805,18 +799,17 @@ though within them it can claim protection.
   Each placement pass takes a snapshot for issuing tokens. It applies subjects
   in file order from `hub.toml`, then stored subjects in name order. Changes apply
   on the next pass. Issued tokens keep their directories until they expire.
-  For jobs with directory grants or handoff permissions, the token audit entry
+  For jobs with directory grants or a right to share, the token audit entry
   includes the stored subjects' generation when it is nonzero.
 
   `explain --gitlab <name> [--project <path>] [--project-id <n>] --ref <ref>
   [--ref-type branch|tag] [--protected] --job <name> [--source <source>]` shows matching
   subjects, each selected route, grants, owned entries, overlaps and the combined grants
-  and handoffs. Supply a project path, an ID or both. `explain` checks the size
+  and branches to share with. Supply a project path, an ID or both. `explain` checks the size
   of a sample token with no other grants. Placement checks the actual job
   identity and token size. The registry still defines its own publication roots.
-- **Handoff rules.** A `[[subject]]` can let a protected branch's pipeline publish
-  artifacts built on another ref after the push to that branch
-  ([shares](../vk-registry/DESIGN.md#shares)).
+- **Share rules.** A `[[subject]]` can let the pipelines of another ref share files with the
+  pipeline their push to a protected branch starts ([shares](../vk-registry/DESIGN.md#shares)).
 
   ```toml
   [[subject]]
@@ -825,34 +818,31 @@ though within them it can claim protection.
   ref_type = "branch"
   protected = true
   refs = ["main", "release-*"]
-  handoff = { from = "integration/{target}/*", issuer = "push-commits", publishers = ["build-iso", "sbom: *"] }
+  share = { from = "integration/{target}/*", issuer = "push-commits" }
   grant = [{ dir = "product:ci-iso/{branch}/", trust = ["promoted"] }]
   ```
 
-  A subject-level handoff rule requires `ref_type = "branch"`, `protected = true` and
-  `refs`. A route can omit `protected` (see *Routes*).
-  Directory grants are optional. `from` matches source refs. It may contain `{target}`
-  once, with no `*` before it. The target must match `refs`. For example,
-  `integration/release-2/fix` hands off to `release-2`. Without `{target}`, each
-  matching source can hand off to every other branch named literally in `refs`.
+  A subject-level share rule requires `ref_type = "branch"`, `protected = true` and `refs`. A
+  route can omit `protected` (see *Routes*). Directory grants are optional. `from` matches
+  source refs. It may contain `{target}` once, with no `*` before it. The target must match
+  `refs`. For example, `integration/release-2/fix` shares with `release-2`. Without `{target}`,
+  each matching source can share with every other branch named literally in `refs`.
 
-  `issuer` matches the issuing job's name. `publishers` lists 1 to 64 job name globs
-  for the jobs that publish what was shared. An issuer in the subject's project on a relay-confirmed
-  branch matching `from` gets its target branches in `handoff.issue`. The source branch
-  may be unprotected. Anyone who can push can choose branch and job names, but only
-  the target branch's pipeline can receive the share, at the pushed commit.
-
-  A publisher selected by the subject gets one `handoff.redeem` entry per distinct
-  `from` and `issuer` pair, with its branch substituted for `{target}`. Each list holds at most 8 entries.
-  Exceeding either limit or the token size limit fails the job with a configuration error.
+  `issuer` matches the job name. For a matching job in the subject's project on a
+  relay-confirmed branch matching `from`, the hub lists up to 8 targets in `share.to`.
+  Exceeding that count or the token size limit fails the job with a configuration error.
+  The source branch can be unprotected. Anyone who can push can choose branch and job
+  names. Only the target branch's pipeline at the pushed commit can receive the share.
+  All its jobs can read the files. Jobs with directory grants can publish them.
 
   A job a rule names starts only on a node that reaches the artifact registry (below), whose
-  guests have the handoff commands (`artifact_handoffs` in its inventory), once that registry
-  announces `handoffs` in its current session: an earlier registry would refuse the token
-  whole. It waits until then, other jobs running meanwhile, and its part goes with its
-  directory grants, in the artifact registry's own token where the node has two. Upgrade
-  the artifact registry and the nodes, then the hub, and state handoff rules last: a hub
-  of an earlier release refuses a config holding `handoff`.
+  guests support sharing (`artifact_shares` in the node inventory). The registry must
+  advertise `shares` in its current session. Older registries reject the entire token.
+  Other jobs run while the issuer waits. On nodes with two tokens, the artifact registry's
+  token carries both share permissions and directory grants. Receiving jobs do not wait
+  for support and cannot find the files on older nodes.
+  Upgrade the artifact registry, nodes and relays, then the hub. Add share rules last
+  because older hubs reject configurations containing `share`.
 
   A grant with `trust` accepts only sealed exports. `protected` requires a job on a
   protected ref to seal the export. `promoted` requires files shared under the hub's

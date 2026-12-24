@@ -87,7 +87,7 @@ fn token_with(
     sub: &str,
     ci: Option<CiClaims>,
     dirs: Vec<DirGrant>,
-    handoff: Option<vk_hub_proto::token::Handoff>,
+    share: Option<vk_hub_proto::token::Shares>,
 ) -> String {
     let now = vk_peer::now_secs();
     let all = |prefix: &str| Grant {
@@ -98,7 +98,7 @@ fn token_with(
     };
     signer
         .sign(Claims {
-            handoff,
+            share,
             kid: String::new(),
             aud: AUD.into(),
             sub: sub.into(),
@@ -3648,7 +3648,7 @@ async fn a_capability_url_reads_one_tree_and_nothing_else() {
 /// goes. A job the rule does not name, a pipeline no push started and a second one get nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_integration_branch_shares_its_build_with_the_target_s_pipeline() {
-    use vk_hub_proto::token::{Handoff, Trust};
+    use vk_hub_proto::token::{Shares, Trust};
     let _ = vk_tls::install_default();
     let dir = tmp("shares");
     let (state, signer, _) = open_state(&dir);
@@ -3658,11 +3658,10 @@ async fn an_integration_branch_shares_its_build_with_the_target_s_pipeline() {
         trust: vec![Trust::Promoted],
         ..dir_grant("release:iso/main/", None)
     }];
-    let issues = Handoff {
-        issue: vec!["main".into()],
-        redeem: Vec::new(),
+    let issues = Shares {
+        to: vec!["main".into()],
     };
-    let integration = |name: &str, part: Option<&Handoff>| {
+    let integration = |name: &str, part: Option<&Shares>| {
         let ci = CiClaims {
             job_name: name.into(),
             ..branch_ci(100, "integration/main/fix", false)

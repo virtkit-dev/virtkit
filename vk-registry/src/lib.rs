@@ -5973,7 +5973,7 @@ async fn handle(
         route(req, state.clone()).await
     };
     // Again once done: a change that went to a directory the registry started next does not
-    // serve is not acknowledged. A ticket is redeemed whatever its request came to.
+    // serve is not acknowledged. A share is received whatever its request came to.
     let done = (routed.as_ref())
         .is_ok_and(|resp| resp.status().is_success() || resp.status().is_redirection());
     let changed_any = receives || (done && may_change(&method, &path, false));
@@ -14044,7 +14044,7 @@ mod tests {
 
     fn claims(grants: &[(&str, &str)]) -> vk_hub_proto::token::Claims {
         vk_hub_proto::token::Claims {
-            handoff: None,
+            share: None,
             kid: "00112233445566778899aabbccddeeff".into(),
             aud: "00112233445566778899aabbccddeeff".into(),
             sub: "job:j".into(),

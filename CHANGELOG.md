@@ -40,8 +40,11 @@ All notable changes to virtkit will be documented in this file.
   the token it prints to `git push -o ci.variable=VK_SHARE_TOKEN=…`. The resulting pipeline
   can read the same `pipeline/PATH` and publish it under `trust = ["promoted"]`. The files
   are read-only. You can skip sealing an export, naming a base commit and using `handoff:` paths.
-  Upgrade the relay, hub, registry and agents to this release. Rolling back the registry makes
-  received files writable. You can now name a publication root `handoff`.
+  The hub rule is now `share = { from = "…", issuer = "…" }`. It drops `publishers` so every
+  job in the receiving pipeline can read the files. Upgrade the relay, hub, registry and
+  nodes to this release. Rolling back the registry makes received files writable. You can
+  now name a publication root `handoff`. Stored subjects with a `handoff` rule keep their
+  grants. Set those subjects again to enable sharing.
 
 ### Fixed
 

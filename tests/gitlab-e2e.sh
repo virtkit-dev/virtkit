@@ -139,7 +139,7 @@ LOGS=$RUN/logs
 mkdir -p "$LOGS" "$RUN/results"
 E2E_MASKED_VALUE="e2eMasked$(openssl rand -hex 8)"
 E2E_FILE_VALUE="e2e-file-content-$RUN_ID"
-# The protected branch of the `share` scenario, which the hub's handoff rule names.
+# The protected branch of the `share` scenario, which the hub's share rule names.
 SHARE_TARGET=e2e-share-main
 log "run dir: $RUN"
 

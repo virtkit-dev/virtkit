@@ -1661,11 +1661,11 @@ An integration pipeline builds and tests a commit, then pushes it to a protected
 The pipeline that push starts receives the integration pipeline's shared files
 at their original paths.
 
-The hub derives from its [handoff rules](../docs/registry-hub.md) in `[[subject]]` the
-branches a job may share with, `handoff.issue` in its token.
+The hub lists the target branches allowed by its `[[subject]]`
+[share rules](../docs/registry-hub.md) in the job token's `share.to`.
 
 - **Sharing.** `POST /artifacts/shares` `{"paths": ["<path>"], "target": "<branch>"}` requires a
-  job on a confirmed branch at a known commit. Its token must list the target in `issue`
+  job on a confirmed branch at a known commit. Its token must list the target in `share.to`
   (403 otherwise). Omit `target` only for a single branch. Supply 1 to 64 distinct paths
   in the pipeline's space. Invalid counts return 400. Missing paths return 409, as do
   selections that are links or traverse links. A directory can include internal links.

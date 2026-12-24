@@ -3893,8 +3893,8 @@ fn explained_text(out: &dir_subjects::Explained) -> String {
         for d in &m.grants {
             text.push_str(&format!("  grants  {}\n", grant(d)));
         }
-        if let Some(h) = &m.handoff {
-            text.push_str(&handoff_text(h));
+        if let Some(h) = &m.share {
+            text.push_str(&shares_text(h));
         }
         if let Some(note) = &m.note {
             text.push_str(&format!("  note    {note}\n"));
@@ -3914,8 +3914,8 @@ fn explained_text(out: &dir_subjects::Explained) -> String {
         for d in &out.dirs {
             text.push_str(&format!("  dir     {}\n", grant(d)));
         }
-        if let Some(h) = &out.handoff {
-            text.push_str(&handoff_text(h));
+        if let Some(h) = &out.share {
+            text.push_str(&shares_text(h));
         }
         text.push_str(
             "placement also holds the job's identity and the token's size to what a token \
@@ -3925,19 +3925,11 @@ fn explained_text(out: &dir_subjects::Explained) -> String {
     text
 }
 
-/// A job's part in handoffs, as `vk-hub subjects explain` prints it.
-fn handoff_text(h: &vk_hub_proto::token::Handoff) -> String {
-    let mut text = String::new();
-    for target in &h.issue {
-        text.push_str(&format!("  issues  tickets for {target}\n"));
-    }
-    for from in &h.redeem {
-        text.push_str(&format!(
-            "  redeems tickets from {} issued by {}\n",
-            from.from, from.issuer
-        ));
-    }
-    text
+/// The branches a job shares with, as `vk-hub subjects explain` prints them.
+fn shares_text(h: &vk_hub_proto::token::Shares) -> String {
+    (h.to.iter())
+        .map(|target| format!("  shares with {target}\n"))
+        .collect()
 }
 
 /// `vk-hub token-keys` and its subcommands, which block on the admin socket.

@@ -198,12 +198,12 @@ pub struct Inventory {
     /// [`Via::Delegation`]: crate::token::Via::Delegation
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegations: bool,
-    /// Whether its artifact store issues and redeems handoff tickets, and takes a token saying
-    /// what its job may do with them ([`Claims::handoff`]): an older one refuses such a token.
+    /// Whether its artifact store shares a pipeline's files with another, and takes a token
+    /// saying which branches its job may share with ([`Claims::share`]): an older one refuses such a token.
     ///
-    /// [`Claims::handoff`]: crate::token::Claims::handoff
+    /// [`Claims::share`]: crate::token::Claims::share
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub handoffs: bool,
+    pub shares: bool,
     /// Whether it takes files streamed to [`FILES_PATH`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files_put: bool,
@@ -1086,7 +1086,7 @@ mod tests {
                 pipeline_sources: false,
                 artifacts: false,
                 delegations: false,
-                handoffs: false,
+                shares: false,
                 files_put: false,
                 s3: false,
                 flat: false,
