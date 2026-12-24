@@ -48,6 +48,7 @@ pub use exec::pinned_base_key;
 pub use exec::vd_name;
 // Expose `FROM` digest resolution to `vk image-digest`.
 pub use exec::base_image_digest;
+mod modes;
 mod plan;
 mod progress;
 // The heartbeat cadence, wait format and plain-mode test, shared with the waits that run
@@ -1490,6 +1491,13 @@ pub fn build_units(units: Vec<BuildUnit>, opts: &Options) -> Result<HashMap<Stri
             progress.status(&line);
         }
 
+        // Skip a unit whose exports are all up to date, because it builds nothing.
+        let building = resolved_units.iter().filter(|u| !u.needed.is_empty());
+        modes::print(
+            &progress,
+            building.flat_map(|u| modes::warnings(&u.plan, &u.order, &u.resolved)),
+        );
+
         // The dashboard: every unit's needed stages under one flat id space (prefixed per
         // unit); one export tail per target that actually exports.
         let inits: Vec<StageInit> = resolved_units
@@ -2731,6 +2739,7 @@ fn drive(
         &targets,
         &HashSet::new(),
     )?;
+    modes::print(progress, modes::warnings(plan, order, &resolved));
     progress.init(stage_inits(plan, order, &resolved, &needed, 0, ""), 1);
     // Sequential driver: one stage at a time on the single `ex`, so neither the permit count
     // nor the memory gate has anything to hold back — they exist only to satisfy
@@ -3410,6 +3419,7 @@ fn drive_microvm(
         &HashSet::new(),
     )?;
     drop(probe);
+    modes::print(progress, modes::warnings(plan, order, &resolved));
     progress.init(stage_inits(plan, order, &resolved, &needed, 0, ""), 1);
 
     // Dependency edges over the needed subset. A fully-cached stage restores standalone,

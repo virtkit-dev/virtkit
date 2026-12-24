@@ -70,7 +70,9 @@ All notable changes to virtkit will be documented in this file.
   from a checkout made under umask 022 stay valid. A file that `ADD` unpacks keeps the mode it
   has in the archive.
   **Some Dockerfiles must change:** if the image needs a group- or world-writable file from the
-  context, set its mode with `--chmod`.
+  context, set its mode with `--chmod`, or with `chmod` in a `RUN`. The build warns when `COPY`
+  or `ADD` removes the world-writable bit of a file or directory. There is no warning if the root
+  of the context is itself world-writable, or for files that a `RUN` copies from a bind mount.
 
 ### Fixed
 

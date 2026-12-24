@@ -339,7 +339,13 @@ cache, run `vk build` without `--out`, `--disk` or `--tag`. A later `vk build` o
 
 A build hides the group and other write bits of the files and directories in its context,
 because these bits depend on the umask of the checkout. `COPY` gives mode 0644 to a file whose
-mode is 0664. To choose another mode, use `COPY --chmod`.
+mode is 0664. To choose another mode, use `COPY --chmod`, which gives the same mode to every
+file and directory it copies, or run `chmod` in a later `RUN`.
+
+The build warns when a `COPY` or `ADD` without `--chmod` removes the world-writable bit of a file
+or directory, even if a later `RUN` sets the mode. There is no warning if the root of the context
+is itself world-writable, as in a checkout made under umask 000, or for files that a `RUN` copies
+from a bind mount.
 
 A stage can declare resources without making the Dockerfile incompatible with Docker:
 
