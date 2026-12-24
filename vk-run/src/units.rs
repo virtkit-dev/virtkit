@@ -844,6 +844,7 @@ pub fn boot_unit(
             dax: if vol.is_file { None } else { dax },
             uid_map,
             gid_map,
+            hidden_mode: 0,
             cache: vol.cache(),
         });
     }

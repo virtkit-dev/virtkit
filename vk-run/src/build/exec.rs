@@ -2662,8 +2662,16 @@ impl Executor for MicroVm {
         std::fs::create_dir_all(&self.scratch)
             .with_context(|| format!("creating {}", self.scratch.display()))?;
         let ext4 = self.image_path(&label);
-        // Root-owned, as the stage's own context is (see `run::context_share`).
-        crate::ext4::build_from_dir_root_owned(dir, &ext4)
+        // Hide the owners and the mode bits that the stage's own context hides (see
+        // `run::context_share`). A context staged by `ADD` already has its final modes:
+        // `add::store` hid these bits on plain files, and unpacked files keep the modes of their
+        // archive.
+        let hidden_mode = if super::add::is_staged(name) {
+            0
+        } else {
+            crate::run::CONTEXT_HIDDEN_MODE as u16
+        };
+        crate::ext4::build_from_dir_root_owned(dir, hidden_mode, &ext4)
             .with_context(|| format!("packing build context {name} ({})", dir.display()))?;
         self.images.lock().unwrap().insert(label.clone(), ext4);
         Ok(Rootfs { label })
@@ -4101,7 +4109,7 @@ mod tests {
         std::fs::write(files.join("f"), content).unwrap();
         // The marker of a stage saved before its end.
         std::fs::create_dir(files.join(".virtkit-ephemeral")).unwrap();
-        crate::ext4::build_from_dir_root_owned(&files, &ext4).unwrap();
+        crate::ext4::build_from_dir_root_owned(&files, 0, &ext4).unwrap();
         let bytes = std::fs::read(&ext4).unwrap();
         let last = bytes.len() - 4096;
         let (root, away) = (dir.join("store"), dir.join("away"));

@@ -4160,7 +4160,8 @@ fn kv(kvs: &[(String, String)], sep: char) -> String {
 /// --mount=type=bind` from the context. Bind mounts name literal paths. [`Sources::Patterns`]
 /// also expands wildcards. A failed wildcard walk returns an error. A listed entry that
 /// cannot be read contributes a marker. `meta` omits permission bits overridden by `--chmod`.
-/// The build sees context files as root-owned, so owners are omitted (see `run::context_share`).
+/// The key leaves out the owners, and also the write bits of group and other. The build does
+/// not see them either (see `run::context_share`).
 fn context_files_hash(
     context: &Path,
     sources: &[String],
@@ -4198,10 +4199,12 @@ fn context_files_hash(
         match std::fs::symlink_metadata(f) {
             Ok(md) => {
                 use std::os::unix::fs::MetadataExt;
-                let mode = if meta.mode {
+                let mode = if !meta.mode {
+                    md.mode() & libc::S_IFMT
+                } else if md.file_type().is_symlink() {
                     md.mode()
                 } else {
-                    md.mode() & libc::S_IFMT
+                    md.mode() & !crate::run::CONTEXT_HIDDEN_MODE
                 };
                 h.update(format!("{mode:o}\0").as_bytes());
                 if md.file_type().is_symlink() {
@@ -6785,6 +6788,34 @@ mod tests {
             std::fs::write(ctx.join("d/other"), b"x").unwrap();
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Checkouts of one tree made under umask 002 and 022 have the same key, both for a COPY and
+    /// for a bind mount. The executable bit still changes the key.
+    #[test]
+    fn context_hash_ignores_the_checkout_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let ctx = tmpdir("ctx-umask");
+        std::fs::create_dir_all(ctx.join("d/sub")).unwrap();
+        std::fs::write(ctx.join("d/sub/f"), b"x").unwrap();
+        std::os::unix::fs::symlink("f", ctx.join("d/sub/l")).unwrap();
+        let srcs = vec!["d".to_string()];
+        let chmod = |dir, file| {
+            for (path, mode) in [("d/sub", dir), ("d/sub/f", file)] {
+                std::fs::set_permissions(ctx.join(path), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            }
+        };
+        for spelling in [Sources::Patterns, Sources::Literal] {
+            let h = || context_files_hash(&ctx, &srcs, SourceMeta::ALL, spelling).unwrap();
+            chmod(0o755, 0o644);
+            let umask_022 = h();
+            chmod(0o775, 0o664);
+            assert_eq!(umask_022, h(), "umask 002");
+            chmod(0o755, 0o755);
+            assert_ne!(umask_022, h(), "the executable bit");
+        }
+        let _ = std::fs::remove_dir_all(&ctx);
     }
 
     /// With --chmod, the key omits the mode bits; it keeps the rest.

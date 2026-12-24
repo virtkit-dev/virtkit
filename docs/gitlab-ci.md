@@ -281,7 +281,9 @@ one: retry the job once the node is upgraded.
   Dockerfile. The context travels as plain ustar: `context/` and a path below it must split
   at a `/` into at most 155 bytes before it and 100 after, which caps the path at 248 bytes.
 - A file keeps its permission bits, its owner's read bit added; a directory keeps its own,
-  its owner's three added. Neither keeps an owner, nor a setuid, setgid or sticky bit.
+  its owner's three added. Neither keeps an owner, nor a setuid, setgid or sticky bit. The
+  build then hides the group and other write bits, as
+  [every build does](../README.md#build-a-dockerfile).
 - The build arguments land in the job's host-side logs, as in the image's history: pass no
   secret in one.
 - `[executor] guest_build_max_context` (default `"8G"`, counted on the wire) and

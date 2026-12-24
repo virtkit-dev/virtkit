@@ -510,6 +510,7 @@ fn fs_device(share: &FsShare) -> Result<FsDevice<'static>> {
     }
     .map_err(krun("virtio-fs share"))?;
     fs.set_id_maps(share.uid_map.clone(), share.gid_map.clone());
+    fs.set_hidden_mode(share.hidden_mode);
     // The DAX window is guest address space reserved above RAM; `vmm::apply_dax_budget`
     // already sized it to the guest's RAM and span. With a floor, the guest
     // mounts `dax=inode` and maps only regular files at least that large.

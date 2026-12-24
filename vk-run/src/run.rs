@@ -3421,6 +3421,7 @@ async fn build_and_boot(
             dax,
             uid_map,
             gid_map,
+            hidden_mode: 0,
             cache: args.workdir_cache,
         });
     }
@@ -3538,6 +3539,7 @@ async fn build_and_boot(
             dax: if vol.is_file { None } else { dax },
             uid_map,
             gid_map,
+            hidden_mode: 0,
             cache: vol.cache(),
         });
     }
@@ -3593,6 +3595,7 @@ async fn build_and_boot(
                 dax: None,
                 uid_map: Vec::new(),
                 gid_map: Vec::new(),
+                hidden_mode: 0,
                 cache: crate::vmm::ShareCache::Auto,
             });
             push_knob(&mut cmdline, &vk_core::atop::cmdline_knob(secs));
@@ -6952,6 +6955,12 @@ pub const CONTEXT_MOUNT: &str = "/run/virtkit-context";
 /// checked it out, and a build sees them as Docker does, root's.
 const CONTEXT_OWNERS: &str = "squash-host:0:0:4294967295";
 
+/// Permission bits that a build never sees on the files of its context: group and other write.
+/// Git does not record these bits, so in a checkout they depend on the umask. Hide the same bits
+/// in the cache key and in the guest. If only the key left them out, a build could get a cached
+/// layer with the modes of another checkout.
+pub const CONTEXT_HIDDEN_MODE: u32 = 0o022;
+
 /// The read-only virtio-fs share of a build stage's context.
 fn context_share(ctx: &Path) -> crate::vmm::FsShare {
     crate::vmm::FsShare {
@@ -6963,6 +6972,7 @@ fn context_share(ctx: &Path) -> crate::vmm::FsShare {
         dax: None,
         uid_map: vec![CONTEXT_OWNERS.into()],
         gid_map: vec![CONTEXT_OWNERS.into()],
+        hidden_mode: CONTEXT_HIDDEN_MODE,
         cache: crate::vmm::ShareCache::Auto,
     }
 }
@@ -8720,6 +8730,7 @@ mod tests {
             dax: dax.and_then(Dax::share),
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            hidden_mode: 0,
             cache: crate::vmm::ShareCache::Auto,
         };
         let shares = [

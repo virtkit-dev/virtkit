@@ -426,6 +426,10 @@ pub struct FsShare {
     pub uid_map: Vec<String>,
     #[serde(default)]
     pub gid_map: Vec<String>,
+    /// Permission bits hidden from the guest in every mode it reads, except on symlinks. With 0,
+    /// the guest reads the modes of the host. A share of a single file ignores this setting.
+    #[serde(default)]
+    pub hidden_mode: u32,
     /// The share's cache policy: see [`ShareCache`].
     #[serde(default)]
     pub cache: ShareCache,
@@ -1703,6 +1707,7 @@ mod tests {
             }),
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            hidden_mode: 0,
             cache: ShareCache::Auto,
         }
     }

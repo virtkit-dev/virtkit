@@ -63,6 +63,14 @@ All notable changes to virtkit will be documented in this file.
   new hub does not start if `hub.toml` has a `handoff` rule. Add the `share` rules after
   upgrading the hub: an earlier hub does not start if `hub.toml` has a `share` rule.
 - **A publication root can be named `handoff`.** This name is no longer reserved.
+- **Checkouts made under umask 002 and 022 now share the build cache.** Git does not record the
+  group and other write bits of a file, so they depend on the umask of the checkout. A build now
+  hides these bits on the files of its context and of the contexts given with `--build-context`
+  or `additional_contexts`, for `COPY`, `ADD` and `RUN --mount=type=bind`. Cache entries built
+  from a checkout made under umask 022 stay valid. A file that `ADD` unpacks keeps the mode it
+  has in the archive.
+  **Some Dockerfiles must change:** if the image needs a group- or world-writable file from the
+  context, set its mode with `--chmod`.
 
 ### Fixed
 

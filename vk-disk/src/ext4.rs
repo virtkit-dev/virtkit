@@ -141,10 +141,12 @@ pub fn build_from_dir(src_dir: &Path, out: &Path) -> Result<()> {
         .map(drop)
 }
 
-/// [`build_from_dir`] with every entry owned by root, whoever owns it on the host.
-pub fn build_from_dir_root_owned(src_dir: &Path, out: &Path) -> Result<()> {
+/// Like [`build_from_dir`], but root owns every entry, and the permission bits set in
+/// `hidden_mode` are cleared. Symlinks keep their modes.
+pub fn build_from_dir_root_owned(src_dir: &Path, hidden_mode: u16, out: &Path) -> Result<()> {
     let mut b = walk_dir(src_dir)?;
     b.own_by_root();
+    b.hide_mode(hidden_mode);
     b.write_into(0, |size| raw_image_file(out, size)).map(drop)
 }
 
@@ -1035,6 +1037,14 @@ impl Tree {
     fn own_by_root(&mut self) {
         for n in &mut self.nodes {
             (n.uid, n.gid) = (0, 0);
+        }
+    }
+
+    fn hide_mode(&mut self, bits: u16) {
+        for n in &mut self.nodes {
+            if !matches!(n.kind, Kind::Symlink { .. }) {
+                n.mode &= !(bits & 0o7777);
+            }
         }
     }
 
@@ -2140,6 +2150,27 @@ mod tests {
         assert!(host == 0 || t.nodes.iter().any(|n| n.uid == host));
         t.own_by_root();
         assert!(t.nodes.iter().all(|n| (n.uid, n.gid) == (0, 0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_mode_bits_spare_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testtmp::root().join(format!("ext4-hide-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/f"), b"x").unwrap();
+        std::os::unix::fs::symlink("sub/f", dir.join("l")).unwrap();
+        for (path, mode) in [("sub", 0o775), ("sub/f", 0o664)] {
+            std::fs::set_permissions(dir.join(path), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        let mut t = super::walk_dir(&dir).unwrap();
+        t.hide_mode(0o022);
+        let has = |mode| t.nodes.iter().any(|n| n.mode == mode);
+        assert!(has(super::S_IFDIR | 0o755) && has(super::S_IFREG | 0o644));
+        assert!(has(super::S_IFLNK | 0o777), "a symlink");
+        assert!(!has(super::S_IFDIR | 0o775) && !has(super::S_IFREG | 0o664));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
