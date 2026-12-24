@@ -17,13 +17,12 @@ use super::Artifacts;
 use super::bases::{ChunkSet, MAX_BASE_CHUNKS, MAX_BASES};
 use super::batch::{MAX_OPS, Op, Outcome, Refused as BatchRefused, Writer};
 use super::capabilities;
-use super::delegations::{self, Delegation};
 use super::dirs::{Directory, Resolved, Walk, names};
 use super::exports;
 use super::files::{MAX_CHUNK, Refused, Staging};
 use super::objects::{Chunk, Entry, Kind};
 use super::pack;
-use super::shares;
+use super::shares::{self, Lent};
 use super::uploads;
 use crate::{Body, body_of, digest_hex, error_response};
 
@@ -212,27 +211,10 @@ pub(crate) async fn route(
     if path == REVOKE_PATH {
         return Ok(denied("only a maintenance key revokes a file"));
     }
-    // The delegation the job presents, checked against its token before anything else.
-    let delegation = match req.headers().get(delegations::HEADER) {
-        None => None,
-        Some(v) => {
-            let handle = v.to_str().unwrap_or_default().to_string();
-            let job = ci.clone();
-            let found = blocking(&artifacts, "reading a delegation", move |a| {
-                a.delegation(&handle, &job, vk_peer::now_secs())
-            })
-            .await?;
-            match found {
-                Ok(d) => Some(d),
-                Err(r) => return Ok(delegation_refused(r)),
-            }
-        }
-    };
     let in_parent = (path.strip_prefix("/artifacts/dir/"))
         .and_then(path_decode)
         .filter(|rest| below(PARENT, rest));
-    // Receive the share once the delegation is checked, before the request is handled, even a
-    // read.
+    // Receive the share before the request is handled, even a read.
     if let Some(v) = req.headers().get(shares::HEADER) {
         let token = v.to_str().unwrap_or_default().to_string();
         let job = ci.clone();
@@ -269,7 +251,7 @@ pub(crate) async fn route(
     }
     // A path below parent/ needs a live share. Each request checks it, and a batch checks it again
     // when it writes.
-    let delegation = match in_parent {
+    let lent = match in_parent {
         Some(_) => {
             let Some(v) = req.headers().get(shares::HEADER) else {
                 return Ok(denied(&format!(
@@ -285,11 +267,11 @@ pub(crate) async fn route(
             })
             .await?;
             match lent {
-                Ok(d) => Some(d),
+                Ok(l) => Some(l),
                 Err(r) => return Ok(share_refused(r)),
             }
         }
-        None => delegation,
+        None => None,
     };
     if path == shares::RECEIVE_PATH {
         if method != Method::POST {
@@ -315,67 +297,30 @@ pub(crate) async fn route(
         if method != Method::POST {
             return Ok(not_allowed());
         }
-        if delegation.is_some() {
-            return Ok(error_response(
-                StatusCode::BAD_REQUEST,
-                "BAD_REQUEST",
-                "a job can share only files of its own pipeline: send this request without a \
-                 delegation",
-            ));
-        }
         let claimed = token.and_then(|c| c.share.clone());
         return share(artifacts, ci, (claimed, images), req).await;
-    }
-    if path == DELEGATIONS_PATH || path == UNDELEGATE_PATH {
-        if method != Method::POST {
-            return Ok(not_allowed());
-        }
-        if delegation.is_some() {
-            return Ok(error_response(
-                StatusCode::BAD_REQUEST,
-                "BAD_REQUEST",
-                "a delegation is created and revoked by its own pipeline, presenting none",
-            ));
-        }
-        return delegations_route(artifacts, ci, dirs, path == UNDELEGATE_PATH, req).await;
     }
     if path == CAPABILITIES_PATH || path == UNCAPABILITY_PATH {
         if method != Method::POST {
             return Ok(not_allowed());
         }
         let revoke = path == UNCAPABILITY_PATH;
-        return capabilities_route(artifacts, ci, dirs, delegation, revoke, req).await;
+        return capabilities_route(artifacts, ci, dirs, revoke, req).await;
     }
     if path == EXPORTS_PATH {
         if method != Method::POST {
             return Ok(not_allowed());
         }
-        if delegation.is_some() {
-            return Ok(error_response(
-                StatusCode::BAD_REQUEST,
-                "BAD_REQUEST",
-                "a job seals a path of its own pipeline's space, presenting no delegation",
-            ));
-        }
         return seal(artifacts, ci, req).await;
     }
     // What a job uploads and completes is its own pipeline's, whatever it presents: the
-    // parent's staging area is no child's to read, probe or fill. A batch through the
-    // delegation then adds the files to the parent's space.
+    // child pipeline cannot read, probe or fill its parent's staging area. A batch on parent/ then
+    // adds the files to the parent's space.
     let staging = Staging {
         gitlab: ci.gitlab.clone(),
         project_id: ci.project_id,
         pipeline: ci.pipeline,
     };
-    let uploads = path.starts_with("/artifacts/chunks/")
-        || path == PROBE_PATH
-        || path == FILE_PATH
-        || path == PACK_PATH;
-    if uploads && delegation.as_ref().is_some_and(|d| d.write.is_none()) {
-        return Ok(denied(
-            "this delegation writes no path of its pipeline's space: it takes no upload",
-        ));
-    }
     if path == PACK_PATH {
         if !artifacts.takes_packs() {
             // A route that is not there, answered once the body is read, so that the client
@@ -424,8 +369,7 @@ pub(crate) async fn route(
         }
         if path == PROBE_PATH {
             let present = blocking(&artifacts, "probing chunks", move |a| {
-                let with = delegation.as_ref();
-                Ok(match base_sets(a, &ci, &dirs, with, &list.bases)? {
+                Ok(match base_sets(a, &ci, &dirs, &list.bases)? {
                     Ok(bases) => Ok(a.present(&staging, &list.chunks, &bases)?),
                     Err(refused) => Err(refused),
                 })
@@ -448,8 +392,7 @@ pub(crate) async fn route(
             };
         }
         let done = blocking(&artifacts, "completing a file", move |a| {
-            let with = delegation.as_ref();
-            Ok(match base_sets(a, &ci, &dirs, with, &list.bases)? {
+            Ok(match base_sets(a, &ci, &dirs, &list.bases)? {
                 Ok(bases) => Ok(a.complete_file(&staging, &list.chunks, &bases)?),
                 Err(refused) => Err(refused),
             })
@@ -494,20 +437,10 @@ pub(crate) async fn route(
             ));
         };
         if method == Method::POST {
-            // A batch through a delegation writes as the parent pipeline: the job's own space
-            // takes none.
-            if delegation.is_some() && (rest == "space" || rest.starts_with("space/")) {
-                return Ok(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "BAD_REQUEST",
-                    "a delegation writes delegated/<path> or a publication directory, not \
-                     the job's own space",
-                ));
-            }
             let who = Who::Job {
                 ci,
                 dirs,
-                delegation: delegation.map(Box::new),
+                lent: lent.map(Box::new),
             };
             return batch(artifacts, who, &rest, req).await;
         }
@@ -518,8 +451,12 @@ pub(crate) async fn route(
                 "not a path",
             ));
         }
-        let Some(within) = directory_of(&ci, &dirs, delegation.as_ref(), &rest) else {
-            return Ok(denied("no grant covers this path"));
+        let Some(within) = directory_of(&ci, &dirs, lent.as_ref(), &rest) else {
+            return Ok(denied(&match (&lent, rest.split_once('/')) {
+                (Some(l), Some((_, path))) => l.outside(path),
+                (Some(l), None) => l.outside(""),
+                (None, _) => "no grant covers this path".into(),
+            }));
         };
         let head = method == Method::HEAD;
         return blocking(&artifacts, "reading an artifact path", move |a| {
@@ -666,45 +603,39 @@ async fn revoke(
 
 /// Who sends a batch.
 enum Who {
-    /// A placed job, with its directory grants, and the delegation it presents, if any.
+    /// A placed job, with its directory grants. For a batch on `parent/`, `lent` is the path of the
+    /// parent's space that its share lets it write.
     Job {
         ci: CiClaims,
         dirs: Vec<vk_hub_proto::token::DirGrant>,
-        delegation: Option<Box<Delegation>>,
+        lent: Option<Box<Lent>>,
     },
     /// A maintenance key, by its name.
     Maintenance(String),
 }
 
-/// `POST /artifacts/dir/<directory>`: apply the batch of the body to `rest`, `space/<path>`
-/// or `<root>:<top>/<path>`, its operations' paths relative to it.
+/// `POST /artifacts/dir/<directory>`: apply the batch of the body to `rest`, `space/<path>`,
+/// `parent/<path>` or `<root>:<top>/<path>`, its operations' paths relative to it.
 async fn batch(
     artifacts: Arc<Artifacts>,
     who: Who,
     rest: &str,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
-    let (ci, delegation) = match &who {
-        Who::Job { ci, delegation, .. } => (Some(ci), delegation.as_deref()),
+    let (ci, lent) = match &who {
+        Who::Job { ci, lent, .. } => (Some(ci), lent.as_deref()),
         Who::Maintenance(_) => (None, None),
     };
-    let in_space = |name: &str| below(name, rest);
-    if ci.is_none() && (in_space("space") || in_space(DELEGATED) || in_space(PARENT)) {
+    if ci.is_none() && (below(SPACE, rest) || below(PARENT, rest)) {
         return Ok(denied(
             "a maintenance key reads and removes publication paths",
         ));
     }
-    if in_space(DELEGATED) && delegation.is_none() {
-        return Ok(denied(&format!(
-            "delegated/ is written with a delegation, in {}",
-            delegations::HEADER
-        )));
-    }
-    let Some((dir, base)) = target_of(ci, delegation, rest) else {
+    let Some((dir, base)) = target_of(ci, lent, rest) else {
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "NAME_INVALID",
-            "expected space/<path>, parent/<path>, delegated/<path> or <root>:<top>/<path>",
+            "expected space/<path>, parent/<path> or <root>:<top>/<path>",
         ));
     };
     let if_match = match req.headers().get(hyper::header::IF_MATCH) {
@@ -740,33 +671,22 @@ async fn batch(
     };
     let rest = rest.to_string();
     let done = blocking(&artifacts, "applying a batch", move |a| {
-        // Which delegation a job wrote through is on record nowhere else.
+        // Only this log line says which share the job used.
         if let Who::Job {
-            ci,
-            delegation: Some(d),
-            ..
+            ci, lent: Some(l), ..
         } = &who
-            && d.writes(&dir)
         {
             eprintln!(
                 "vk-registry: artifacts: job {} of pipeline {} (project {}) writes {rest} as \
-                 pipeline {} through delegation {}",
-                ci.job_id,
-                ci.pipeline,
-                ci.project_id,
-                d.pipeline,
-                d.named()
+                 pipeline {} through share {}",
+                ci.job_id, ci.pipeline, ci.project_id, l.parent.pipeline, l.share
             );
         }
         let writer = match &who {
-            Who::Job {
-                ci,
-                dirs,
-                delegation,
-            } => Writer::Job {
+            Who::Job { ci, dirs, lent } => Writer::Job {
                 ci,
                 grants: dirs,
-                delegation: delegation.as_deref(),
+                lent: lent.as_deref(),
                 receiving: None,
             },
             Who::Maintenance(_) => Writer::Maintenance,
@@ -851,8 +771,8 @@ fn record_condition(v: &str) -> Option<&str> {
     digest_hex(d).is_some().then_some(d)
 }
 
-/// The first name of the paths a delegation reaches in its parent pipeline's space.
-const DELEGATED: &str = "delegated";
+/// The first name of the paths of the job's own space.
+const SPACE: &str = "space";
 
 /// The first name of the path that a share lets a child pipeline write in its parent's space.
 const PARENT: &str = "parent";
@@ -865,29 +785,26 @@ fn below(name: &str, rest: &str) -> bool {
 /// What an export's paths start with, its ID after it: `export:<id>/<path>`.
 const EXPORT: &str = "export";
 
-/// Resolve `rest` to a directory and relative path. Job paths use `space/<path>` for
-/// the job's own space. `parent/<path>`, with a share, and `delegated/<path>`, with a delegation,
-/// are in the parent's space.
-/// `export:<id>/<path>` selects the parent's export if the delegation grants access,
-/// otherwise the job's own pipeline's export. `<root>:<top>/<path>` names a publication path.
+/// Resolve `rest` to a directory and relative path: `space/<path>` in the job's own space,
+/// `parent/<path>` in its parent's space if a share lets it write there, `export:<id>/<path>` in an
+/// export of its own pipeline, or `<root>:<top>/<path>` in a publication directory.
 fn target_of(
     ci: Option<&CiClaims>,
-    delegation: Option<&Delegation>,
+    lent: Option<&Lent>,
     rest: &str,
 ) -> Option<(Directory, String)> {
-    if let Some(name) = [PARENT, DELEGATED].iter().find(|name| below(name, rest)) {
+    if let Some(name) = [SPACE, PARENT].iter().find(|name| below(name, rest)) {
         let inner = rest[name.len()..].strip_prefix('/').unwrap_or_default();
-        return Some((delegation?.space(), inner.to_string()));
-    }
-    if let Some(inner) = rest
-        .strip_prefix("space/")
-        .or((rest == "space").then_some(""))
-    {
-        let ci = ci?;
-        let dir = Directory::Space {
-            gitlab: ci.gitlab.clone(),
-            project_id: ci.project_id,
-            pipeline: ci.pipeline,
+        let dir = match *name {
+            PARENT => lent?.space(),
+            _ => {
+                let ci = ci?;
+                Directory::Space {
+                    gitlab: ci.gitlab.clone(),
+                    project_id: ci.project_id,
+                    pipeline: ci.pipeline,
+                }
+            }
         };
         return Some((dir, inner.to_string()));
     }
@@ -895,22 +812,11 @@ fn target_of(
     let wanted = names(path).ok()?;
     let (top, inner) = wanted.split_first()?;
     if root == EXPORT {
-        // The parent's, where the delegation reads it; else the job's own pipeline's.
-        let of = match delegation.filter(|d| d.reads(top)) {
-            Some(d) => d.parent(),
-            None => {
-                let ci = ci?;
-                super::objects::DirOwner {
-                    gitlab: ci.gitlab.clone(),
-                    project_id: ci.project_id,
-                    pipeline: ci.pipeline,
-                }
-            }
-        };
+        let ci = ci?;
         let dir = Directory::Export {
-            gitlab: of.gitlab,
-            project_id: of.project_id,
-            pipeline: of.pipeline,
+            gitlab: ci.gitlab.clone(),
+            project_id: ci.project_id,
+            pipeline: ci.pipeline,
             id: top.clone(),
         };
         return Some((dir, inner.join("/")));
@@ -1108,7 +1014,7 @@ async fn share(
     ),
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
-    let body = match receive(req, MAX_DELEGATION_BODY).await {
+    let body = match receive(req, MAX_CAPABILITY_BODY).await {
         Received::Whole(b) => serde_json::from_slice::<ShareBody>(&b).ok(),
         Received::TooLarge => return Ok(too_large("the body of the share request is too large")),
         Received::Broken => None,
@@ -1199,20 +1105,22 @@ fn capability_refused(r: capabilities::Refused) -> Response<Body> {
     }
 }
 
+/// The most bytes in the body of a capability request or of a share request.
+const MAX_CAPABILITY_BODY: usize = 64 << 10;
+
 /// `POST /artifacts/capabilities` `{"source", "ttl"}` → 201 `{"capability", "path",
 /// "expires"}`: a capability reading the directory `source` names, as it stands, which job
-/// `ci` reads wholly, through its grants `dirs` or what it presents. With
-/// `revoke`, `POST /artifacts/capabilities/revoke` `{"capability"}` or `{"all": true}` →
-/// `{"revoked"}`, how many, instead.
+/// `ci` reads wholly, through its grants `dirs`. With `revoke`,
+/// `POST /artifacts/capabilities/revoke` `{"capability"}` or `{"all": true}` → `{"revoked"}`,
+/// how many, instead.
 async fn capabilities_route(
     artifacts: Arc<Artifacts>,
     ci: CiClaims,
     dirs: Vec<vk_hub_proto::token::DirGrant>,
-    delegation: Option<Delegation>,
     revoke: bool,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
-    let body = match receive(req, MAX_DELEGATION_BODY).await {
+    let body = match receive(req, MAX_CAPABILITY_BODY).await {
         Received::Whole(b) => b,
         Received::TooLarge => return Ok(too_large("a capability request's body is too large")),
         Received::Broken => Bytes::new(),
@@ -1245,7 +1153,7 @@ async fn capabilities_route(
              \"ttl\": <seconds>}",
         ));
     };
-    let Some(within) = directory_of(&ci, &dirs, delegation.as_ref(), &ask.source) else {
+    let Some(within) = directory_of(&ci, &dirs, None, &ask.source) else {
         return Ok(denied("no grant covers this path"));
     };
     let origin = match &within.dir {
@@ -1266,9 +1174,6 @@ async fn capabilities_route(
             path: within.path.clone(),
         },
     };
-    // What the job reads of it on its own, the delegation left out: where that is not the
-    // same directory, the capability hangs on the delegation.
-    let alone = directory_of(&ci, &dirs, None, &ask.source).filter(|w| w.dir == within.dir);
     let minted = blocking(&artifacts, "minting a capability", move |a| {
         // The time first, and a publication directory read between two batches: a batch
         // superseding this tree takes its own time once it holds the lock, so no earlier,
@@ -1300,28 +1205,7 @@ async fn capabilities_route(
             },
             _ => now.saturating_add(capabilities::MAX_TTL),
         };
-        // Only a job that needs the delegation to read this tree ties its capability
-        // to the delegation's expiry and revocation.
-        let own = match &alone {
-            Some(alone) => {
-                let _shared = a.store.lock_shared()?;
-                matches!(locate(a, alone)?, Ok(Some((_, Resolved::Dir(t)))) if t == tree)
-            }
-            None => false,
-        };
-        let lent = delegation.as_ref().filter(|_| !own);
-        let until = lent.map_or(until, |d| until.min(d.expires));
-        let lent = lent.map(|d| capabilities::Lent {
-            pipeline: d.pipeline,
-            key: d.key().to_string(),
-        });
-        let minted = a.mint_capability(
-            &ci,
-            (&tree, &ask.source),
-            (origin, lent),
-            ask.ttl,
-            (now, until),
-        )?;
+        let minted = a.mint_capability(&ci, (&tree, &ask.source), origin, ask.ttl, (now, until))?;
         if let Ok(m) = &minted {
             eprintln!(
                 "vk-registry: artifacts: job {} of pipeline {} (project {}) minted a \
@@ -1374,7 +1258,7 @@ async fn revoke_capabilities(
     name: String,
     req: Request<Incoming>,
 ) -> Result<Response<Body>> {
-    let body = match receive(req, MAX_DELEGATION_BODY).await {
+    let body = match receive(req, MAX_CAPABILITY_BODY).await {
         Received::Whole(b) => serde_json::from_slice::<RevokeCapabilitiesBody>(&b).ok(),
         Received::TooLarge => return Ok(too_large("a capability request's body is too large")),
         Received::Broken => None,
@@ -1431,127 +1315,6 @@ async fn revoke_capabilities(
     match done {
         Ok(revoked) => json(StatusCode::OK, &serde_json::json!({ "revoked": revoked })),
         Err(r) => Ok(capability_refused(r)),
-    }
-}
-
-/// Where a job creates a delegation of its pipeline, and where it revokes one.
-pub const DELEGATIONS_PATH: &str = "/artifacts/delegations";
-pub const UNDELEGATE_PATH: &str = "/artifacts/delegations/revoke";
-
-/// A delegation request's body: a few paths, with room to spare.
-const MAX_DELEGATION_BODY: usize = 64 << 10;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UndelegateBody {
-    #[serde(default)]
-    delegation: Option<String>,
-    #[serde(default)]
-    all: bool,
-}
-
-fn delegation_refused(r: delegations::Refused) -> Response<Body> {
-    match r {
-        delegations::Refused::Invalid(why) => {
-            error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &why)
-        }
-        delegations::Refused::Denied(why) => denied(&why),
-        delegations::Refused::TooMany => error_response(
-            StatusCode::CONFLICT,
-            "TOO_MANY",
-            &format!(
-                "the pipeline holds {} live delegations: revoke one, or all of them",
-                delegations::MAX_PER_PIPELINE
-            ),
-        ),
-        delegations::Refused::HandingOver => refused(Refused::HandingOver),
-    }
-}
-
-/// `POST /artifacts/delegations` `{"write", "publish", "read", "ttl"}` → 201 `{"delegation",
-/// "expires"}`: a delegation of job `ci`'s pipeline, within its grants `dirs`. With `revoke`,
-/// `POST /artifacts/delegations/revoke` `{"delegation"}` or `{"all": true}` → `{"revoked"}`,
-/// how many, instead.
-async fn delegations_route(
-    artifacts: Arc<Artifacts>,
-    ci: CiClaims,
-    dirs: Vec<vk_hub_proto::token::DirGrant>,
-    revoke: bool,
-    req: Request<Incoming>,
-) -> Result<Response<Body>> {
-    let body = match receive(req, MAX_DELEGATION_BODY).await {
-        Received::Whole(b) => b,
-        Received::TooLarge => {
-            return Ok(too_large(&format!(
-                "a delegation request's body is at most {MAX_DELEGATION_BODY} bytes"
-            )));
-        }
-        Received::Broken => Bytes::new(),
-    };
-    if revoke {
-        let body = match serde_json::from_slice::<UndelegateBody>(&body) {
-            Ok(b) if b.delegation.is_some() != b.all => b,
-            _ => {
-                return Ok(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "BAD_REQUEST",
-                    "expected {\"delegation\": \"vkd_…\"} or {\"all\": true}",
-                ));
-            }
-        };
-        let done = blocking(&artifacts, "revoking a delegation", move |a| {
-            let which = match &body.delegation {
-                Some(handle) => delegations::Revoking::One(handle),
-                None => delegations::Revoking::All,
-            };
-            let done = a.undelegate(which, &ci)?;
-            if let Ok(n @ 1..) = done {
-                eprintln!(
-                    "vk-registry: artifacts: job {} of pipeline {} (project {}) revoked {n} \
-                     of its delegations",
-                    ci.job_id, ci.pipeline, ci.project_id
-                );
-            }
-            Ok(done)
-        })
-        .await?;
-        return match done {
-            Ok(revoked) => json(StatusCode::OK, &serde_json::json!({ "revoked": revoked })),
-            Err(r) => Ok(delegation_refused(r)),
-        };
-    }
-    let Ok(ask) = serde_json::from_slice::<delegations::Ask>(&body) else {
-        return Ok(error_response(
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-            "expected {\"write\": \"<path>\", \"publish\": [\"<root>:<top>/<path>\", …], \
-             \"read\": [\"export:<id>\", …], \"ttl\": <seconds>}, each optional",
-        ));
-    };
-    let done = blocking(&artifacts, "creating a delegation", move |a| {
-        let done = a.delegate(&ci, &dirs, &ask)?;
-        if let Ok(created) = &done {
-            eprintln!(
-                "vk-registry: artifacts: job {} of pipeline {} (project {}) delegated write \
-                 {:?}, publish {:?} and read {:?} until {}",
-                ci.job_id,
-                ci.pipeline,
-                ci.project_id,
-                ask.write.as_deref().unwrap_or_default(),
-                ask.publish,
-                ask.read,
-                created.expires
-            );
-        }
-        Ok(done)
-    })
-    .await?;
-    match done {
-        Ok(created) => json(
-            StatusCode::CREATED,
-            &serde_json::json!({ "delegation": created.handle, "expires": created.expires }),
-        ),
-        Err(r) => Ok(delegation_refused(r)),
     }
 }
 
@@ -1705,34 +1468,29 @@ fn well_formed(rest: &str) -> bool {
         && names(path).is_ok()
 }
 
-/// The directory `rest` (`space/<path>`, `parent/<path>`, `delegated/<path>`,
-/// `export:<id>/<path>` or `<root>:<top>/<path>`) is in, and the path within it, if the job may
-/// read it: its own pipeline's space or exports; an export of its parent the delegation it presents
-/// reads; the path of its parent's space that this delegation or a share lets it write; or a publication path one of its own
-/// grants covers, or, presenting a delegation, one a grant held for delegations covers within
-/// the directories the delegation names.
+/// The directory `rest` (`space/<path>`, `parent/<path>`, `export:<id>/<path>` or
+/// `<root>:<top>/<path>`) is in, and the path within it, if the job may read it: its own
+/// pipeline's space or exports, the path `lent` of its parent's space, or a publication path that
+/// one of its grants covers.
 fn directory_of(
     ci: &CiClaims,
     dirs: &[vk_hub_proto::token::DirGrant],
-    delegation: Option<&Delegation>,
+    lent: Option<&Lent>,
     rest: &str,
 ) -> Option<Within> {
-    let (dir, path) = target_of(Some(ci), delegation, rest)?;
+    let (dir, path) = target_of(Some(ci), lent, rest)?;
     let inner = names(&path).ok()?;
     let Directory::Publish { root, top } = &dir else {
-        let delegated = below(DELEGATED, rest) || below(PARENT, rest);
+        // `lent` limits only the paths below parent/.
+        let lent = lent.filter(|_| below(PARENT, rest));
         let within = Within {
             dir,
             path,
-            granted: match delegated {
-                true => delegation?.write_path().into_iter().collect(),
-                false => Vec::new(),
-            },
-            all: !delegated,
+            granted: (lent.iter()).map(|l| (l.names.clone(), l.below)).collect(),
+            all: lent.is_none(),
         };
         return within.covers(&inner).then_some(within);
     };
-    let publish = delegation.map(|d| d.publish_paths(root));
     let mut granted: Vec<(Vec<String>, bool)> = Vec::new();
     for g in dirs.iter().filter(|g| g.publishable()) {
         let Some((groot, gpath)) = g.dir.split_once(':') else {
@@ -1741,24 +1499,11 @@ fn directory_of(
         if groot != root {
             continue;
         }
-        let names: Vec<String> = (gpath.trim_end_matches('/').split('/'))
-            .map(str::to_string)
-            .collect();
-        let whole = (names, gpath.ends_with('/'));
-        // Its own grants whole; with a delegation, every grant within what that names.
-        let mut covered = match &publish {
-            Some(publish) => delegations::narrowed(&whole, publish),
-            None => Vec::new(),
-        };
-        if g.via.is_none() {
-            covered.push(whole);
-        }
-        for (names, below) in covered {
-            if let Some((gtop, ginner)) = names.split_first()
-                && (gtop == "*" || gtop == top)
-            {
-                granted.push((ginner.to_vec(), below));
-            }
+        let mut names = gpath.trim_end_matches('/').split('/').map(str::to_string);
+        if let Some(gtop) = names.next()
+            && (gtop == "*" || gtop == *top)
+        {
+            granted.push((names.collect(), gpath.ends_with('/')));
         }
     }
     let within = Within {
@@ -1813,30 +1558,30 @@ fn locate(a: &Artifacts, within: &Within) -> Result<Located> {
         return Ok(Ok(None));
     };
     if !within.covers(&names) || links.iter().any(|l| !within.covers(l)) {
-        return Ok(Err(denied("this path leads outside what the grant covers")));
+        return Ok(Err(denied(
+            "a link on this path leads outside what the job may read",
+        )));
     }
     if matches!(resolved, Resolved::Dir(_)) && !within.covers_below(&names) {
         return Ok(Err(denied(
-            "the grant covers this entry, not what is below it",
+            "the job may read only a file at this path, not a directory",
         )));
     }
     Ok(Ok(Some((record_digest, resolved))))
 }
 
-/// The chunk sets of `bases`, paths job `ci` with directory grants `dirs` reads, with what
-/// it presents: none for one
+/// The chunk sets of `bases`, paths job `ci` with directory grants `dirs` reads: none for one
 /// that names nothing, `Err` with the answer refusing one it may not read, or one too large.
 fn base_sets(
     a: &Arc<Artifacts>,
     ci: &CiClaims,
     dirs: &[vk_hub_proto::token::DirGrant],
-    delegation: Option<&Delegation>,
     bases: &[String],
 ) -> Result<std::result::Result<Vec<Arc<ChunkSet>>, Response<Body>>> {
     let mut sets = Vec::with_capacity(bases.len());
     let _shared = a.store.lock_shared()?;
     for base in bases {
-        let Some(within) = directory_of(ci, dirs, delegation, base) else {
+        let Some(within) = directory_of(ci, dirs, None, base) else {
             return Ok(Err(denied(&format!("no grant covers the base {base:?}"))));
         };
         let resolved = match locate(a, &within)? {

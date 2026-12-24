@@ -281,7 +281,7 @@ mod tests {
         let writer = Writer::Job {
             ci: &ci(pipeline),
             grants: &[],
-            delegation: None,
+            lent: None,
             receiving: None,
         };
         a.apply(&dir, "", &ops, &writer, None).unwrap().unwrap();

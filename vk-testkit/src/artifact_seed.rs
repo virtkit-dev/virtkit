@@ -90,7 +90,7 @@ pub fn run(s: &Seed) -> Result<u8> {
     let writer = Writer::Job {
         ci: &ci,
         grants: &grants,
-        delegation: None,
+        lent: None,
         receiving: None,
     };
     let dir = Directory::Publish {

@@ -727,17 +727,36 @@ though within them it can claim protection.
   `{product}` expands once
   per configured product. `{branch}` preserves the branch name and `{ref_}` replaces `/` with
   `_`. Both require a relay-confirmed branch, at most one per template, and the grant records
-  the entry it resolved to (`owned`). A grant with `via = "delegation"` covers reads and
-  writes only through a [delegation](../vk-registry/DESIGN.md#delegations) from the parent
-  pipeline. The grants reach the node in `JobRegistry.dirs`, never
-  among `grants`. A granted job starts only on a node that reaches the artifact registry
-  (below); it waits until one does. A job whose grants can never be issued — its identity
-  does not fit a token, or they take a token holding nothing else past its size limit — fails
-  with a configuration error. The hub and registry reject `file`, `space`, `export`
-  and `delegated` as roots at startup, including products used in `{product}:`.
-  These names remain valid below a root (`reports:qa/{product}/`).
-  Rename any such root in `[[subject]]` and `[[publish.root]]`, and
-  move what it holds on the registry, before upgrading.
+  the entry it resolved to (`owned`). A grant covers what the job itself publishes. To let child
+  pipelines write files of their parent pipeline, no grant is needed: use
+  [`vk-agent share --to child --write`](../vk-registry/DESIGN.md#shares-with-child-pipelines).
+  Nodes receive directory grants in `JobRegistry.dirs`, separately from `grants`.
+  A job with directory grants waits for a node that can reach the artifact registry (below).
+  It fails with a configuration error if its identity does not fit in a token, or if a token
+  that contains only these grants exceeds the size limit.
+
+  At startup the hub and registry reject `file`, `space` and `export` as root names, including
+  products used in `{product}:`. These names remain valid below a root (`reports:qa/{product}/`).
+  Before upgrading, rename any such root in `[[subject]]` and `[[publish.root]]` and move
+  its contents on the registry.
+
+  Before 0.143, a grant with `via = "delegation"` could be used only by a child pipeline to which
+  the parent gave a delegation (`vk-agent artifact delegate`). Shares with child pipelines replace
+  delegations. To upgrade:
+
+  1. Remove every grant with `via` from `hub.toml` and from the stored subjects, and restart the
+     hub. Remove the whole grant, not only `via`: without it, the job itself could use the grant.
+     If a subject then has no grant and no share rule, remove the subject.
+     If you leave such grants, the earlier hub does not start the jobs that have them once the
+     artifact registry or the nodes are upgraded: they stay queued.
+  2. Upgrade the artifact registry, the nodes and the relays, then the hub. The upgraded hub does
+     not start if `hub.toml` still has a grant with `via`. It ignores these grants in stored
+     subjects and keeps the others.
+  3. In the CI files, use `share --to child`. If the child pipelines must publish, give their jobs
+     grants of their own.
+
+  The upgraded registry ignores these grants in the tokens of jobs already running. These jobs
+  keep their other rights. Delegations that jobs created before the upgrade no longer work.
 - **Routes.** A subject can replace `grant` and `share` with up to 32 ordered
   `[[subject.route]]` tables. Each route can narrow the subject's filters with `ref_type`,
   `protected`, `refs`, `jobs` and `source`. Omitted filters leave the subject's conditions
@@ -781,7 +800,7 @@ though within them it can claim protection.
   The node sets two variables that override job variables of the same name.
 
   - `VK_PUBLISH_DIRS` lists the job's publication grants as a JSON array in token format.
-    Each grant has `dir` and may include `owned`, `via` and `trust`. The array is `[]` without
+    Each grant has `dir` and may include `owned` and `trust`. The array is `[]` without
     a pipeline space or grants.
   - `VK_PIPELINE_SOURCE` gives every job the source the relay obtained from GitLab, or an
     empty string if unknown.
@@ -938,12 +957,6 @@ though within them it can claim protection.
   Directory grants that fit no token of their own fail the job, whichever node it would have
   gone to.
 
-  A job holding a grant with `via = "delegation"` also waits for the artifact registry to
-  announce `delegations`, as an earlier one ignores such grants, and for a node announcing
-  `artifact_delegations`, whose guests have `vk-agent artifact delegate` and take
-  `delegated:` paths. Upgrade the artifact registry and the nodes before granting through
-  delegations; a job that uses these commands with no such grant is not held back, and fails
-  on an older node.
 - **Signing keys.** The hub keeps them under `<data_dir>/token-keys/`, each with a `kid`.
   `vk-hub token-keys rotate` adds a new key and publishes it; with a fleet root pinned, a
   registry accepts the new key only once it has a root certificate

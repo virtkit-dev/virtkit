@@ -379,9 +379,9 @@ pub(crate) mod tests {
 
     use super::super::batch::tests::{
         GITLAB, add, content, grant, job, link, listing, open, open_spec, quota, remove, replace,
-        run, run_through, sha, top, upload,
+        run, sha, top, upload,
     };
-    use super::super::batch::{Op, Outcome, Refused as BatchRefused, SPACE_TTL, Writer};
+    use super::super::batch::{Op, Outcome, Refused as BatchRefused, Writer};
     use super::super::objects::{self, Source};
     use super::*;
 
@@ -442,7 +442,7 @@ pub(crate) mod tests {
         let w = Writer::Job {
             ci: &ci,
             grants: &[],
-            delegation: None,
+            lent: None,
             receiving: None,
         };
         let refused = a
@@ -912,186 +912,5 @@ pub(crate) mod tests {
         };
         assert!(sealer.protected);
         assert_eq!(sealer.pipeline, 2);
-    }
-
-    /// A delegation that only reads exports lasts as long as they do, past the space: a
-    /// child pipeline presenting it, days later, reads the parent's export and publishes
-    /// from it as itself, through its own grants. One that also writes ends with the space.
-    #[test]
-    fn a_reading_delegation_outlives_the_space() {
-        use super::super::delegations::{Ask, Refused as DelegationRefused};
-        let a = open("export-delegated");
-        let day = 86_400;
-        let parent = job(100, "main", true);
-        let child = CiClaims {
-            job_name: "release".into(),
-            ..job(205, "main", true)
-        };
-        put(&a, &parent, &[("out/f", b"a candidate"), ("qa/x", b"x")]);
-        let candidate = a.seal(&parent, "out", Some(30 * day)).unwrap().unwrap();
-        let short = a.seal(&parent, "out", Some(day)).unwrap().unwrap();
-        let read =
-            |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| format!("export:{id}")).collect() };
-        let ask = Ask {
-            read: read(&[&candidate.id, &short.id]),
-            ..Default::default()
-        };
-        let now = vk_peer::now_secs();
-        let reading = a.delegate(&parent, &[], &ask).unwrap().unwrap();
-        assert_eq!(
-            reading.expires, candidate.expires,
-            "the last of its exports'"
-        );
-        let writing = Ask {
-            write: Some("qa/".into()),
-            ..ask.clone()
-        };
-        let writing = a.delegate(&parent, &[], &writing).unwrap().unwrap();
-        assert!(writing.expires <= now + SPACE_TTL + 60, "the space's");
-        // Only live exports of the pipeline itself.
-        for (bad, denied) in [
-            (format!("export:{}", "0".repeat(32)), true),
-            (candidate.id.clone(), false),
-            ("export:x".to_string(), false),
-        ] {
-            let ask = Ask {
-                read: vec![bad.clone()],
-                ..Default::default()
-            };
-            match a.delegate(&parent, &[], &ask).unwrap() {
-                Err(DelegationRefused::Denied(_)) if denied => {}
-                Err(DelegationRefused::Invalid(_)) if !denied => {}
-                other => panic!("{bad}: {other:?}"),
-            }
-        }
-        assert!(matches!(
-            a.delegate(&child, &[], &ask).unwrap(),
-            Err(DelegationRefused::Denied(_))
-        ));
-        // Day 8: the space is gone, as its expiry and a gc leave it.
-        std::fs::remove_dir_all(
-            a.root()
-                .join("repos")
-                .join(space(&parent).repository().unwrap()),
-        )
-        .unwrap();
-        assert!(
-            a.delegation(&writing.handle, &child, now + 8 * day)
-                .unwrap()
-                .is_err()
-        );
-        let d = a
-            .delegation(&reading.handle, &child, now + 8 * day)
-            .unwrap()
-            .unwrap();
-        assert!(d.reads(&candidate.id) && !d.reads(&"0".repeat(32)));
-        // The child publishes the parent's export as itself, where only a protected
-        // pipeline's export goes.
-        let dir = top("delivery");
-        let grants = [trusting("release:delivery/", &[Trust::Protected])];
-        let source = format!("export:{}", candidate.id);
-        let ops = [add("1.0", &source)];
-        run_through(&a, &d, &dir, &child, &grants, &ops).unwrap();
-        assert_eq!(content(&a, &dir, "1.0/f"), sha(b"a candidate"));
-        let Source::Export { id, sealer, .. } = source_of(&a, &dir, "1.0/f") else {
-            panic!("not from an export");
-        };
-        assert_eq!((id, sealer.pipeline), (candidate.id.clone(), 100));
-        let (_, record) = a.current(&dir).unwrap().unwrap();
-        let entry = a.entry_at(&record.current, &["1.0".to_string()]).unwrap();
-        let set = entry.unwrap().set;
-        let config = objects::parse_set(&a.object(&set).unwrap()).unwrap();
-        let config = ObjectRef {
-            media_type: objects::SET_CONFIG.to_string(),
-            digest: config,
-            size: 0,
-        };
-        let provenance = objects::parse_provenance(&a.object(&config).unwrap()).unwrap();
-        assert_eq!(provenance.owner.unwrap().pipeline, 205, "the child's own");
-        // Without the delegation, or for an export it does not read, the child has none.
-        let alone = run(&a, &dir, "", &child, &grants, &[add("2.0", &source)]);
-        assert!(
-            matches!(alone, Err(BatchRefused::Conflict { .. })),
-            "{alone:?}"
-        );
-        let mine = a.seal(&parent, "", None);
-        assert!(matches!(mine, Ok(Err(Refused::Conflict(_)))), "{mine:?}");
-    }
-
-    /// A job presenting a delegation names what it reaches in its parent's space as a
-    /// source: within the delegated path only, links included.
-    #[test]
-    fn a_batch_takes_what_a_delegation_reaches() {
-        use super::super::delegations::Ask;
-        let a = open("export-delegated-source");
-        let parent = job(100, "main", false);
-        let child = job(205, "main", false);
-        put(
-            &a,
-            &parent,
-            &[
-                ("qa/report", b"1 failed"),
-                ("qa/sub/log", b"a log"),
-                ("out/secret", b"s"),
-            ],
-        );
-        let links = [link("qa/out", "../out/secret"), link("qa/in", "report")];
-        run(&a, &space(&parent), "", &parent, &[], &links).unwrap();
-        let ask = Ask {
-            write: Some("qa/".into()),
-            ..Default::default()
-        };
-        let made = a.delegate(&parent, &[], &ask).unwrap().unwrap();
-        let now = vk_peer::now_secs();
-        let d = a.delegation(&made.handle, &child, now).unwrap().unwrap();
-        let (dir, grants) = (top("reports"), [grant("release:reports/")]);
-        let ops = [
-            add("report", "delegated:qa/report"),
-            add("linked", "delegated:qa/in"),
-            add("logs", "delegated:qa/sub"),
-        ];
-        run_through(&a, &d, &dir, &child, &grants, &ops).unwrap();
-        assert_eq!(content(&a, &dir, "report"), sha(b"1 failed"));
-        assert_eq!(content(&a, &dir, "linked"), sha(b"1 failed"));
-        assert_eq!(content(&a, &dir, "logs/log"), sha(b"a log"));
-        assert_eq!(source_of(&a, &dir, "report"), Source::Writer);
-        for (source, denied) in [
-            ("delegated:out/secret", true),
-            ("delegated:qa/out", true),
-            ("delegated:qa", false),
-            ("delegated:qa/none", false),
-        ] {
-            match run_through(&a, &d, &dir, &child, &grants, &[add("x", source)]) {
-                Err(BatchRefused::Denied { .. }) if denied => {}
-                Err(BatchRefused::Conflict { .. }) if !denied => {}
-                other => panic!("{source}: {other:?}"),
-            }
-        }
-        // Not without a delegation, nor under a grant that takes only sealed exports.
-        let alone = run(
-            &a,
-            &dir,
-            "",
-            &child,
-            &grants,
-            &[add("x", "delegated:qa/report")],
-        );
-        assert!(
-            matches!(alone, Err(BatchRefused::Denied { .. })),
-            "{alone:?}"
-        );
-        let trusting = [trusting("release:reports/", &[Trust::Protected])];
-        let unsealed = run_through(
-            &a,
-            &d,
-            &dir,
-            &child,
-            &trusting,
-            &[add("y", "delegated:qa/report")],
-        );
-        assert!(
-            matches!(unsealed, Err(BatchRefused::Denied { .. })),
-            "{unsealed:?}"
-        );
     }
 }

@@ -13,7 +13,6 @@ use crate::{GcReport, Store, StoredFrames};
 pub mod bases;
 pub mod batch;
 pub mod capabilities;
-pub mod delegations;
 pub mod dirs;
 pub mod dist;
 pub(crate) mod durable;
@@ -124,8 +123,6 @@ pub struct Artifacts {
     pending: Mutex<Pending>,
     /// Held while a staging or completion marker is renewed ([`Artifacts::mark`]).
     renewing: Mutex<()>,
-    /// The delegation files read lately.
-    delegations: delegations::Cache,
     /// The records of spaces that received a share and are known to be durable.
     receipts: shares::Durable,
     /// The locks held while a pipeline shares files or receives a share.
@@ -342,7 +339,6 @@ impl Artifacts {
             bases: bases::BaseCache::default(),
             pending: Mutex::default(),
             renewing: Mutex::default(),
-            delegations: delegations::Cache::default(),
             receipts: shares::Durable::default(),
             sharing: shares::Turns::default(),
             quota: quota::Tracker::new(spec.quota),
@@ -386,7 +382,6 @@ impl Artifacts {
             bases: bases::BaseCache::default(),
             pending: Mutex::default(),
             renewing: Mutex::default(),
-            delegations: delegations::Cache::default(),
             receipts: shares::Durable::default(),
             sharing: shares::Turns::default(),
             quota: quota::Tracker::default(),
@@ -670,7 +665,7 @@ impl Artifacts {
         self.writes.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
     }
 
-    /// Compact the publication histories and drop the expired delegations and handles, then
+    /// Compact the publication histories and drop the expired handles, then
     /// collect the store as the image store's gc does, with no prefix window: every artifact
     /// tag carries `keep` or `expires`. Then count what is left. A dry run compacts and drops
     /// nothing.
@@ -678,10 +673,10 @@ impl Artifacts {
         if !dry_run {
             self.compact_histories(vk_peer::now_secs())?;
         }
-        let swept = dry_run || self.swept_delegations(false);
+        let swept = dry_run || self.sweep_expired(false);
         let report = self.store.gc(retention, grace, dry_run)?;
         if !swept {
-            self.swept_delegations(true);
+            self.sweep_expired(true);
         }
         if !dry_run {
             stamp_gc(&self.store);
@@ -690,15 +685,14 @@ impl Artifacts {
         Ok(report)
     }
 
-    /// Drop the expired delegations and handles, and say whether all that could go did. Nothing the
+    /// Drop the expired handles, and return whether this worked for every kind. Nothing the
     /// collection of blobs keeps hangs on them, so a failure, as of a store too full to
     /// rewrite a file, is logged and leaves the collection to free the room: `again` is the
     /// try after it.
-    fn swept_delegations(&self, again: bool) -> bool {
+    fn sweep_expired(&self, again: bool) -> bool {
         let now = vk_peer::now_secs();
         // Each on its own: one kind's failure keeps no other's expired handles.
         let swept = [
-            ("delegations", self.sweep_delegations(now)),
             ("capabilities", self.sweep_capabilities(now)),
             ("shares", self.sweep_shares(now)),
         ];
@@ -955,10 +949,10 @@ pub(crate) fn gc_store(
     } else {
         let a = Artifacts::of_store(store)?;
         a.compact_histories(vk_peer::now_secs())?;
-        let swept = a.swept_delegations(false);
+        let swept = a.sweep_expired(false);
         let r = a.store.gc(retention, grace, dry_run)?;
         if !swept {
-            a.swept_delegations(true);
+            a.sweep_expired(true);
         }
         stamp_gc(&a.store);
         r
@@ -1158,7 +1152,7 @@ mod tests {
     /// goes, and the rows of the one put in its place stay as they are.
     #[test]
     fn a_sweep_reads_and_removes_in_one_directory() {
-        for kind in ["capabilities", "delegations"] {
+        for kind in ["capabilities", "shares"] {
             let (dir, spec, hooks, a) = hooked(&format!("swept-{kind}"));
             let project = spec.root.join(kind).join("ab".repeat(16)).join("42");
             let aside = dir.join("aside");
@@ -1175,7 +1169,7 @@ mod tests {
             let later = vk_peer::now_secs() * 2;
             match kind {
                 "capabilities" => a.sweep_capabilities(later).unwrap(),
-                _ => a.sweep_delegations(later).unwrap(),
+                _ => a.sweep_shares(later).unwrap(),
             };
             assert!(!aside.join("7.json").exists(), "{kind}");
             assert_eq!(std::fs::read(&live).unwrap(), b"[]", "{kind}");
@@ -1186,7 +1180,7 @@ mod tests {
     /// before it fails.
     #[test]
     fn a_sweep_goes_past_a_symlink_among_its_directories() {
-        for kind in ["capabilities", "delegations"] {
+        for kind in ["capabilities", "shares"] {
             let (dir, spec, _, a) = hooked(&format!("swept-past-{kind}"));
             let kept = spec.root.join(kind);
             let instance = |n: u8| kept.join(format!("{n:02x}").repeat(16));
@@ -1207,7 +1201,7 @@ mod tests {
             let later = vk_peer::now_secs() * 2;
             let e = match kind {
                 "capabilities" => a.sweep_capabilities(later),
-                _ => a.sweep_delegations(later),
+                _ => a.sweep_shares(later),
             };
             assert!(format!("{:#}", e.unwrap_err()).contains("is a symlink"));
             for file in expired {
@@ -1227,7 +1221,7 @@ mod tests {
             return;
         }
         let (_dir, spec, _, a) = hooked("swept-many");
-        let instance = spec.root.join("delegations").join("ab".repeat(16));
+        let instance = spec.root.join("shares").join("ab".repeat(16));
         let expired: Vec<_> = (0..100)
             .map(|n| instance.join(n.to_string()).join("7.json"))
             .collect();
@@ -1241,7 +1235,7 @@ mod tests {
         };
         // SAFETY: setrlimit only reads the struct passed.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0);
-        a.sweep_delegations(vk_peer::now_secs() * 2).unwrap();
+        a.sweep_shares(vk_peer::now_secs() * 2).unwrap();
         for file in &expired {
             assert!(!file.exists(), "{}", file.display());
         }
@@ -1259,7 +1253,7 @@ mod tests {
             ("repos/completed", 0),
             ("repos/staging", 1),
             ("capabilities", 2),
-            ("delegations", 3),
+            ("shares", 3),
         ] {
             let project = spec.root.join(at).join(&gitlab).join("42");
             // A pipeline's directory of the first two, a project's of the others.
@@ -1274,7 +1268,7 @@ mod tests {
                 0 => a.revoke(&"0".repeat(64), "test").map(|_| ()),
                 1 => a.read_project(&(gitlab.clone(), 42), 1).map(|_| ()),
                 2 => a.sweep_capabilities(1).map(|_| ()),
-                _ => a.sweep_delegations(1).map(|_| ()),
+                _ => a.sweep_shares(1).map(|_| ()),
             };
             let e = format!("{:#}", e.unwrap_err());
             assert!(
@@ -1284,10 +1278,10 @@ mod tests {
             std::fs::remove_file(&link).unwrap();
         }
         // A sweep's own directory: a symlink is no absent one either.
-        let own = spec.root.join("delegations");
+        let own = spec.root.join("shares");
         std::fs::remove_dir_all(&own).unwrap();
         std::os::unix::fs::symlink(&outside, &own).unwrap();
-        assert!(a.sweep_delegations(1).is_err());
+        assert!(a.sweep_shares(1).is_err());
     }
 
     /// The directory of the locks is not followed through a symlink, and a lock taken in one

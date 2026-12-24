@@ -4910,12 +4910,10 @@ fn job_exclusions(
         }
         _ => crate::tokens::DirNeeds::default(),
     };
-    let granted = match (needs.delegations, needs.shares) {
+    let granted = match needs.shares {
         _ if !needs.any() => Granted::Nothing,
-        (false, false) => Granted::Dirs,
-        (true, false) => Granted::ForDelegations,
-        (false, true) => Granted::Shares,
-        (true, true) => Granted::SharesForDelegations,
+        false => Granted::Dirs,
+        true => Granted::Shares,
     };
     let mut dirs = HashSet::new();
     let mut sized = false;
@@ -4942,15 +4940,11 @@ fn job_exclusions(
 pub(super) enum Granted {
     #[default]
     Nothing,
-    /// Directories it writes itself.
+    /// Directories.
     Dirs,
-    /// Some held for delegations, which not every artifact registry, nor every node, takes.
-    ForDelegations,
     /// A right to share files, with or without directories. Not every artifact registry, nor
     /// every node, takes it.
     Shares,
-    /// Some directories held for delegations, and a right to share files.
-    SharesForDelegations,
     /// Directories or share claims too many for one token with this job's other grants,
     /// on some node that takes no second one: the nodes it may go to are its own, not those
     /// of every job granted directories.

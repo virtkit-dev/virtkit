@@ -101,8 +101,6 @@ pub fn inventory(cfg: &Config) -> Inventory {
         artifact_space: super::jobs::vars::lends_guest_job_token(cfg),
         // Those requests go to the registry the job's start names, when it is not the node's.
         artifact_registry: super::jobs::vars::lends_guest_job_token(cfg),
-        // The embedded agent creates delegations and takes `delegated:` paths.
-        artifact_delegations: super::jobs::vars::lends_guest_job_token(cfg),
         // The embedded agent shares files and receives shared files.
         artifact_shares: super::jobs::vars::lends_guest_job_token(cfg),
         // Each placed job's result carries its egress report.

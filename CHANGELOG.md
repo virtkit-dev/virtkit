@@ -47,7 +47,7 @@ All notable changes to virtkit will be documented in this file.
   `vk-agent cp product.iso pipeline/iso/` uploads an ISO. `cp` can download several sources, and
   refuses two files with the same name.
   **Existing jobs must change:** `vk-agent artifact put`, `get`, `ls` and `rm` are removed, and
-  `artifact seal`, `publish` and `delegate --write` now need `pipeline/<path>` for pipeline files.
+  `artifact seal` and `publish` now need `pipeline/<path>` for pipeline files.
   Nodes not yet upgraded do not support the new forms: upgrade all the nodes together, along with
   the CI files.
 - **`vk-agent build` names its images `pipeline/NAME`** instead of `pipeline/build/NAME`. The
@@ -72,7 +72,31 @@ All notable changes to virtkit will be documented in this file.
   upgraded, the earlier hub does not start the jobs named by these rules: they stay queued. The
   new hub does not start if `hub.toml` has a `handoff` rule. Add the `share` rules after
   upgrading the hub: an earlier hub does not start if `hub.toml` has a `share` rule.
-- **A publication root can be named `handoff`.** This name is no longer reserved.
+- **`vk-agent share --to child` replaces `vk-agent artifact delegate`.** A child pipeline finds
+  the shared files under `pipeline/`, so it no longer needs an export or `--read`. It writes to the
+  parent pipeline under `parent/PATH` instead of `delegated:PATH`. It publishes with its own
+  grants: it can no longer publish as the parent pipeline, as `--publish` allowed.
+  **Existing jobs must change:** `artifact delegate` and `delegated:` paths are removed, and the
+  `VK_ARTIFACT_DELEGATION` variable is ignored. A share has these limits:
+  - A pipeline can have 16 live shares, instead of 64 delegations. Several child pipelines can
+    receive the same share.
+  - A child pipeline can receive only one share. If it used delegations from several jobs, make
+    one share with a `--write` path that covers them all.
+  - Only a pipeline started by a trigger job can receive the share. Manual, scheduled and API
+    pipelines cannot.
+  - `--ttl`, `--revoke` and `--revoke-all` have no replacement: child pipelines can write to the
+    parent pipeline until the share expires, up to 3 days later.
+- **The hub no longer accepts grants with `via = "delegation"`.** Give child pipelines grants of
+  their own to publish, or let them write to the parent pipeline with `share --to child --write`.
+  **Before upgrading the artifact registry or the nodes, remove these grants completely** from
+  `hub.toml` and from the stored subjects. Do not remove only `via`: the job itself could then use
+  the grant. If you leave them, the earlier hub does not start the jobs that have them once the
+  registry or the nodes are upgraded: they stay queued. The new hub does not start if `hub.toml`
+  has such a grant, and ignores those in stored subjects.
+  Once the registry is upgraded, delegations already created stop working, and so do the URLs
+  created through them with `artifact url`. You can then delete the unused `delegations/`
+  directory below the artifact store's `root`.
+- **A publication root can be named `handoff` or `delegated`.** These names are no longer reserved.
 - **Checkouts made under umask 002 and 022 now share the build cache.** Git does not record the
   group and other write bits of a file, so they depend on the umask of the checkout. A build now
   hides these bits on the files of its context and of the contexts given with `--build-context`

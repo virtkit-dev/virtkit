@@ -70,11 +70,6 @@ pub struct Client {
     /// Sent as `Authorization: Bearer`: only where the client talks to a registry directly, as
     /// tests do. The guest's proxy adds the job's own.
     pub(crate) bearer: Option<String>,
-    /// A delegation's handle, sent with every request: what the client then writes to a
-    /// space goes to that of the pipeline that created it, and what it publishes is that
-    /// pipeline's in the roots the delegation names, its own job's elsewhere. What it uploads
-    /// stays its own job's pipeline's until a batch puts it there.
-    pub(crate) delegation: Option<String>,
     /// The share token, sent with every request. At the first request that carries it, the
     /// registry gives the shared files to the pipeline.
     pub(crate) share: Option<String>,
@@ -129,22 +124,9 @@ impl Client {
             authority: authority.to_string(),
             root: root.to_string(),
             bearer: None,
-            delegation: None,
             share: None,
             idle: Mutex::default(),
         })
-    }
-
-    /// A client of the same proxy that also sends `delegation` with every request.
-    pub(crate) fn presenting(&self, delegation: &str) -> Client {
-        Client {
-            authority: self.authority.clone(),
-            root: self.root.clone(),
-            bearer: self.bearer.clone(),
-            delegation: Some(delegation.to_string()),
-            share: self.share.clone(),
-            idle: Mutex::default(),
-        }
     }
 
     fn address(&self) -> String {
@@ -204,9 +186,6 @@ impl Client {
         }
         if let Some(record) = if_match {
             b = b.header(hyper::header::IF_MATCH, format!("\"{record}\""));
-        }
-        if let Some(handle) = &self.delegation {
-            b = b.header(super::DELEGATION_HEADER, handle);
         }
         if let Some(token) = &self.share {
             b = b.header(super::SHARE_HEADER, token);

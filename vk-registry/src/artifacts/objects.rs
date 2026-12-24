@@ -500,8 +500,8 @@ pub struct Provenance {
     /// The job that published; for imported content, the job an identity mapping names, or
     /// `None`. Never an owner or a stamp: [`Provenance::owner`] decides who may change it.
     pub published: Option<CiClaims>,
-    /// The pipeline owning what the batch added: the publisher's, or for a write through a
-    /// delegation, its parent's. `None` for imported content.
+    /// The pipeline that owns what the batch added: the publisher's own pipeline, or its parent
+    /// pipeline for a write to `parent/`. `None` for imported content.
     pub owner: Option<DirOwner>,
     /// Where each path the batch added came from, by its path in the directory.
     pub sources: BTreeMap<String, Source>,

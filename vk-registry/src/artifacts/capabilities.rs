@@ -2,9 +2,9 @@
 //!
 //! The handle names the tree the job could read at mint time. Links stay within that tree.
 //! Access lasts at most 24 hours, bounded by export expiry or publication history. Each
-//! read requires a live export or a published directory ([`Origin`]) and any delegation
-//! the job needed. The minting pipeline or a maintenance key can revoke the capability.
-//! Only the handle's hash is stored ([`super::handles`]).
+//! read requires a live export or a published directory ([`Origin`]). The minting pipeline or a
+//! maintenance key can revoke the capability. Only the handle's hash is stored
+//! ([`super::handles`]).
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -46,10 +46,8 @@ struct Row {
     media_type: String,
     /// What the job named, for the record.
     source: String,
-    /// Where the tree was read, and through whose delegation, if it took one.
+    /// Where the tree was read.
     origin: Origin,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    delegation: Option<Lent>,
     /// The job that minted it.
     job_id: u64,
     created: u64,
@@ -71,15 +69,6 @@ pub enum Origin {
         top: String,
         path: String,
     },
-}
-
-/// The delegation a capability's job needed to read its source: of pipeline `pipeline`, kept
-/// by `key`. Revoked or expired, the capability reads nothing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Lent {
-    pub pipeline: u64,
-    pub key: String,
 }
 
 /// A capability just minted.
@@ -130,14 +119,14 @@ pub fn well_formed(handle: &str) -> bool {
 
 impl Artifacts {
     /// Mint a capability of job `ci`'s pipeline reading `tree`, which the job named as
-    /// `source` and reads wholly at `origin`, through the delegation `lent` if it took one,
-    /// for `ttl` seconds ([`DEFAULT_TTL`] when not given, at most [`MAX_TTL`]) from `now`,
-    /// and no later than `until`, while its source keeps the tree.
+    /// `source` and reads wholly at `origin`, for `ttl` seconds ([`DEFAULT_TTL`] when not given,
+    /// at most [`MAX_TTL`]) from `now`, and no later than `until`, while its source keeps the
+    /// tree.
     pub fn mint_capability(
         &self,
         ci: &CiClaims,
         (tree, source): (&ObjectRef, &str),
-        (origin, lent): (Origin, Option<Lent>),
+        origin: Origin,
         ttl: Option<u64>,
         (now, until): (u64, u64),
     ) -> Result<std::result::Result<Minted, Refused>> {
@@ -176,7 +165,6 @@ impl Artifacts {
             media_type: tree.media_type.clone(),
             source: source.to_string(),
             origin,
-            delegation: lent,
             job_id: ci.job_id,
             created: now,
             expires,
@@ -186,7 +174,7 @@ impl Artifacts {
     }
 
     /// The tree the capability `handle` reads at `now`: none for one unknown, revoked or
-    /// expired, or whose source is no longer there ([`Origin`], [`Lent`]). The caller holds
+    /// expired, or whose source is no longer there ([`Origin`]). The caller holds
     /// the store lock shared.
     pub fn capability(&self, handle: &str, now: u64) -> Result<Option<ObjectRef>> {
         let Some((owner, _, row)) = self.handle_row::<Row>(&KIND, handle, now)? else {
@@ -216,17 +204,7 @@ impl Artifacts {
                 }
             }
         };
-        let lent = match &row.delegation {
-            Some(lent) => {
-                let parent = DirOwner {
-                    pipeline: lent.pipeline,
-                    ..owner
-                };
-                self.delegation_stands(&parent, &lent.key, now)?
-            }
-            None => true,
-        };
-        Ok((there && lent).then_some(ObjectRef {
+        Ok(there.then_some(ObjectRef {
             media_type: row.media_type,
             digest: row.tree,
             size: row.size,
@@ -375,7 +353,6 @@ pub fn logged(path: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::batch::tests::{add, grant, job, open, remove, run, spec_at, top, upload};
-    use super::super::delegations::Ask;
     use super::super::durable::log;
     use super::super::exports::tests::put;
     use super::*;
@@ -424,13 +401,7 @@ pub(crate) mod tests {
         let now = vk_peer::now_secs();
         let (tree, origin, _) = sealed(&a, &ci, Some(30 * 86_400));
         let mint_at = |ttl, (now, until)| {
-            a.mint_capability(
-                &ci,
-                (&tree, "export:x/"),
-                (origin.clone(), None),
-                ttl,
-                (now, until),
-            )
+            a.mint_capability(&ci, (&tree, "export:x/"), origin.clone(), ttl, (now, until))
         };
         let mint = |ttl, until| mint_at(ttl, (now, until));
         let far = now + 30 * 86_400;
@@ -495,7 +466,7 @@ pub(crate) mod tests {
         let of_other = a.mint_capability(
             &other,
             (&other_tree, "export:y/"),
-            (other_origin, None),
+            other_origin,
             None,
             (now, far),
         );
@@ -527,8 +498,8 @@ pub(crate) mod tests {
 
     /// A capability reads while its source is there: an export until it expires, whatever
     /// the capability's own expiry says; a publication path while it is a directory, though
-    /// what it holds changes, files removed, their blobs aged and collected elsewhere; what
-    /// its job read through a delegation, until that is revoked. And across a restart.
+    /// what it holds changes, files removed, their blobs aged and collected elsewhere. And
+    /// across a restart.
     #[test]
     fn a_capability_reads_while_its_source_is_there() {
         let a = open("capability-source");
@@ -540,7 +511,7 @@ pub(crate) mod tests {
         let short = a.mint_capability(
             &ci,
             (&short_tree, "export:x/"),
-            (short_origin, None),
+            short_origin,
             Some(3600),
             (now, far),
         );
@@ -566,45 +537,16 @@ pub(crate) mod tests {
         let published = a.mint_capability(
             &ci,
             (&tree, "release:scratch/build/"),
-            (origin.clone(), None),
+            origin.clone(),
             None,
             (now, far),
         );
         let published = published.unwrap().unwrap().handle;
-        // What a child read through a delegation of its parent.
-        let (export_tree, export_origin, _) = sealed(&a, &ci, None);
-        let Origin::Export { id, .. } = &export_origin else {
-            panic!("not an export");
-        };
-        let ask = Ask {
-            write: None,
-            publish: Vec::new(),
-            read: vec![format!("export:{id}")],
-            ttl: None,
-        };
-        let lent = a.delegate(&ci, &[], &ask).unwrap().unwrap();
-        let (child, parent_owner) = (job(205, "main", false), super::owner_of(&ci));
-        let delegation = a.delegation(&lent.handle, &child, now).unwrap().unwrap();
-        let through = a.mint_capability(
-            &child,
-            (&export_tree, "export:x/"),
-            (
-                export_origin,
-                Some(Lent {
-                    pipeline: parent_owner.pipeline,
-                    key: delegation.key().to_string(),
-                }),
-            ),
-            None,
-            (now, far),
-        );
-        let through = through.unwrap().unwrap().handle;
         let reads = |a: &Artifacts, handle: &str| {
             let _shared = a.store.lock_shared().unwrap();
             a.capability(handle, vk_peer::now_secs()).unwrap()
         };
         assert_eq!(reads(&a, &published), Some(tree.clone()));
-        assert_eq!(reads(&a, &through), Some(export_tree.clone()));
 
         // A file leaves the publication, which alone held its bytes: the capability reads
         // the tree it names all the same, every chunk of it, through a collection of what
@@ -647,17 +589,13 @@ pub(crate) mod tests {
             run(&a, &dir, "", &ci, &grants, &[remove("build")]).unwrap();
         }
         assert_eq!(reads(&a, &published), None);
-        // The delegation revoked, what was read through it is not.
-        assert_eq!(reads(&a, &through), Some(export_tree));
-        let all = super::super::delegations::Revoking::All;
-        a.undelegate(all, &ci).unwrap().unwrap();
-        assert_eq!(reads(&a, &through), None);
         // And the export expired.
         assert_eq!(a.capability(&short, expires).unwrap(), None);
     }
 
-    /// A capability's row holding a field this registry does not know reads nothing, and is
-    /// kept as it is through the pipeline's other mints and a sweep.
+    /// A stored capability with a field that this release does not know reads nothing. Releases
+    /// before 0.143 stored `delegation`, for example. Creating other capabilities and garbage
+    /// collection keep the row unchanged.
     #[test]
     fn a_capability_kept_in_another_shape_reads_nothing() {
         let a = open("capability-foreign");
@@ -668,34 +606,228 @@ pub(crate) mod tests {
             let made = a.mint_capability(
                 &ci,
                 (&tree, "export:x/"),
-                (origin.clone(), None),
+                origin.clone(),
                 None,
                 (now, until),
             );
             made.unwrap().unwrap().handle
         };
-        let newer = mint();
         let owner = super::owner_of(&ci);
-        let (_, key) = handles::parse(&KIND, &newer).unwrap();
-        let kept = {
-            let _lock = a.lock_handles(&KIND, &owner).unwrap();
-            let mut rows = a.read_handles(&KIND, &owner).unwrap();
-            rows[0]["only_from"] = serde_json::json!("10.0.0.0/8");
-            a.write_handles(&KIND, &owner, &rows).unwrap();
-            rows.remove(0)
+        for (field, value) in [
+            ("only_from", serde_json::json!("10.0.0.0/8")),
+            (
+                "delegation",
+                serde_json::json!({ "pipeline": 90, "key": "0".repeat(64) }),
+            ),
+        ] {
+            let newer = mint();
+            let (_, key) = handles::parse(&KIND, &newer).unwrap();
+            let kept = {
+                let _lock = a.lock_handles(&KIND, &owner).unwrap();
+                let mut rows = a.read_handles(&KIND, &owner).unwrap();
+                rows[0][field] = value;
+                a.write_handles(&KIND, &owner, &rows).unwrap();
+                rows.remove(0)
+            };
+            assert_eq!(handles::key_of(&kept), key);
+            assert_eq!(a.capability(&newer, now).unwrap(), None);
+            let other = mint();
+            assert_eq!(a.capability(&other, now).unwrap(), Some(tree.clone()));
+            assert_eq!(a.sweep_capabilities(now).unwrap(), 0);
+            let rows = a.read_handles(&KIND, &owner).unwrap();
+            assert!(rows.contains(&kept) && rows.len() == 2, "{rows:?}");
+            // Its pipeline revokes it by its handle all the same.
+            assert_eq!(
+                a.revoke_capabilities(Some(&newer), &ci, now).unwrap(),
+                Ok(1)
+            );
+            assert_eq!(a.revoke_capabilities(None, &ci, now).unwrap(), Ok(1));
+        }
+    }
+
+    /// Two writers using separate store handles lose no live capabilities and respect the
+    /// pipeline limit while a third handle sweeps expired rows.
+    #[test]
+    fn concurrent_mints_and_sweeps_lose_nothing() {
+        let first = open("capability-race");
+        let root = first.root().parent().unwrap().to_path_buf();
+        let again = || Artifacts::open(&spec_at(&root), &root.join("image")).unwrap();
+        let stores = [first, again(), again()];
+        let now = vk_peer::now_secs();
+        let sources: Vec<_> = [100, 200, 201]
+            .map(|pipeline| {
+                let ci = job(pipeline, "main", true);
+                let (tree, origin, until) = sealed(&stores[0], &ci, None);
+                (ci, tree, origin, until)
+            })
+            .into();
+        // One of pipeline `n` of `sources`, made at `at` for `ttl` seconds.
+        let mint = |a: &Artifacts, n: usize, at: u64, ttl: u64| {
+            let (ci, tree, origin, until) = &sources[n];
+            let what = (tree, "export:x/");
+            a.mint_capability(ci, what, origin.clone(), Some(ttl), (at, *until))
+                .unwrap()
         };
-        assert_eq!(handles::key_of(&kept), key);
-        assert_eq!(a.capability(&newer, now).unwrap(), None);
-        let other = mint();
-        assert_eq!(a.capability(&other, now).unwrap(), Some(tree.clone()));
-        assert_eq!(a.sweep_capabilities(now).unwrap(), 0);
-        let rows = a.read_handles(&KIND, &owner).unwrap();
-        assert!(rows.contains(&kept) && rows.len() == 2, "{rows:?}");
-        // Its pipeline revokes it by its handle all the same.
+        let made = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for (t, a) in stores[..2].iter().enumerate() {
+                let (made, mint) = (&made, &mint);
+                s.spawn(move || {
+                    for n in 0..MAX_PER_PIPELINE {
+                        // Pipeline 100 from both, and one of its own each.
+                        for source in [0, 1 + t] {
+                            // Every other capability was made an hour ago and has expired, so
+                            // that the sweep has rows to drop. Minting these can fail if the
+                            // pipeline is at its limit.
+                            let old = n % 2 == 0;
+                            let (at, ttl) = if old { (now - 3600, 60) } else { (now, 3600) };
+                            match mint(a, source, at, ttl) {
+                                Ok(c) if !old => made.lock().unwrap().push((source, c.handle)),
+                                Ok(_) => {}
+                                Err(Refused::TooMany) if old => {}
+                                Err(other) => panic!("{other:?}"),
+                            }
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                for _ in 0..40 {
+                    stores[2].sweep_capabilities(now).unwrap();
+                }
+            });
+        });
+        let made = made.into_inner().unwrap();
+        // Live ones: half the limit from each of two threads for pipeline 100, its limit exactly.
+        assert_eq!(made.len(), 4 * MAX_PER_PIPELINE / 2);
+        for (source, handle) in &made {
+            let tree = stores[2].capability(handle, now).unwrap();
+            assert_eq!(tree.as_ref(), Some(&sources[*source].1));
+        }
+        assert_eq!(mint(&stores[0], 0, now, 60), Err(Refused::TooMany));
+        stores[2].sweep_capabilities(now).unwrap();
         assert_eq!(
-            a.revoke_capabilities(Some(&newer), &ci, now).unwrap(),
-            Ok(1)
+            stores[2].sweep_capabilities(now + 3600).unwrap(),
+            made.len()
         );
+        for (ci, ..) in &sources {
+            let file = stores[2].handles_file(&KIND, &super::owner_of(ci));
+            assert!(!stores[2].root().join(file).exists());
+        }
+    }
+
+    /// A crash at any step leaves the pipeline's file intact, with or without the new
+    /// capability. Once the caller has the handle, the capability survives a power cut.
+    #[test]
+    fn a_crash_while_minting_leaves_the_capabilities_whole() {
+        use super::super::dirs::tests::Durability;
+        let ci = job(100, "main", true);
+        let now = vk_peer::now_secs();
+        for first in [true, false] {
+            // A store where the pipeline holds one already, unless this is the `first`, and
+            // how to mint another.
+            let fresh = |tag: String| {
+                let a = open(&format!("capability-crash-mint-{first}-{tag}"));
+                let (tree, origin, until) = sealed(&a, &ci, None);
+                let mint = move |a: &Artifacts| {
+                    let ci = job(100, "main", true);
+                    let what = (&tree, "export:x/");
+                    a.mint_capability(&ci, what, origin.clone(), None, (now, until))
+                };
+                let before = (!first).then(|| mint(&a).unwrap().unwrap().handle);
+                (a, mint, before)
+            };
+            let (a, mint, _) = fresh("whole".into());
+            log::start();
+            mint(&a).unwrap().unwrap();
+            let points = log::take().len();
+            assert!(points >= 3, "{points}");
+            // The simulated power cut deletes a file whose new name was not synced. A real one
+            // would bring back the old file, so try power cuts only if there was no file before.
+            for (n, power_cut) in (1..=points).flat_map(|n| [(n, false), (n, true)]) {
+                if power_cut && !first {
+                    continue;
+                }
+                let at = format!("{first} {n} {power_cut}");
+                let (a, mint, before) = fresh(format!("{n}-{power_cut}"));
+                log::start();
+                log::crash_after(n);
+                let made = mint(&a);
+                let events = log::take();
+                let made = match made {
+                    Ok(made) => Some(made.unwrap().handle),
+                    Err(e) => {
+                        assert!(format!("{e:#}").contains(log::CRASHED), "{at}: {e:#}");
+                        None
+                    }
+                };
+                let root = a.root().parent().unwrap().to_path_buf();
+                drop(a);
+                if power_cut {
+                    for p in (Durability { events }).lost() {
+                        if p.is_dir() {
+                            std::fs::remove_dir_all(&p).unwrap();
+                        } else {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+                let a = Artifacts::open(&spec_at(&root), &root.join("image")).unwrap();
+                let live = |h: &str| a.capability(h, now).unwrap().is_some();
+                assert!(before.iter().chain(&made).all(|h| live(h)), "{at}");
+                // And the next one is minted as if nothing had happened.
+                assert!(live(&mint(&a).unwrap().unwrap().handle), "{at}");
+            }
+        }
+    }
+
+    /// A gc that cannot rewrite a pipeline's capabilities still collects the store's blobs,
+    /// and drops the expired ones once it can.
+    #[test]
+    fn a_failed_sweep_does_not_stop_the_collection() {
+        use std::time::Duration;
+        let a = open("capability-gc");
+        let now = vk_peer::now_secs();
+        let ci = job(100, "main", true);
+        let (tree, origin, until) = sealed(&a, &ci, None);
+        let mint = |ttl, at: u64| {
+            let what = (&tree, "export:x/");
+            a.mint_capability(&ci, what, origin.clone(), Some(ttl), (at, until))
+                .unwrap()
+                .unwrap()
+                .handle
+        };
+        // The live one first: minting one drops those expired by its clock.
+        let live = mint(3600, now);
+        let expired = mint(60, now - 3600);
+        // A blob nothing reaches, idle past the grace.
+        let hex = crate::sha256_hex_raw(b"left behind");
+        let path = crate::path_of(a.store.blob_path(&hex));
+        {
+            let _shared = a.store.lock_shared().unwrap();
+            let mut held = a.reserve(a.allocation(11), false).unwrap();
+            a.put_blob(&hex, &a.store.blob_path(&hex), b"left behind", &mut held)
+                .unwrap();
+        }
+        let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(past).unwrap();
+        let rows = || {
+            let rows = a.read_handles(&KIND, &super::owner_of(&ci));
+            rows.unwrap().len()
+        };
+        // Every durable write fails, as on a store with no room left.
+        log::crash_after(0);
+        let report = a.gc(Duration::ZERO, Duration::from_secs(60), false);
+        log::take();
+        report.unwrap();
+        assert!(a.store.find_blob(&hex).is_none(), "collected all the same");
+        assert_eq!(rows(), 2, "the capabilities as they were");
+        a.gc(Duration::ZERO, Duration::from_secs(60), false)
+            .unwrap();
+        assert_eq!(rows(), 1);
+        assert!(a.capability(&live, now).unwrap().is_some());
+        assert_eq!(a.capability(&expired, now).unwrap(), None);
     }
 
     /// A revocation is durable before it is answered: one that failed between removing the
@@ -716,13 +848,7 @@ pub(crate) mod tests {
             let at = format!("restart {restart}, power cut {power_cut}, project {project}");
             let a = open(&format!("capability-crash-{restart}-{power_cut}-{project}"));
             let (tree, origin, until) = sealed(&a, &ci, None);
-            let made = a.mint_capability(
-                &ci,
-                (&tree, "export:x/"),
-                (origin, None),
-                None,
-                (now, until),
-            );
+            let made = a.mint_capability(&ci, (&tree, "export:x/"), origin, None, (now, until));
             let handle = made.unwrap().unwrap().handle;
             let file = a.root().join(a.handles_file(&KIND, &super::owner_of(&ci)));
             let before = std::fs::read(&file).unwrap();

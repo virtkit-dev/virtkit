@@ -416,10 +416,9 @@ elsewhere with `no artifact space on this node`. The node puts the embedded agen
 `/run/vk/bin/vk-agent`.
 
 `cp`, `ls` and `rm` need a node on 0.143 or later. There, `vk-agent artifact put`, `get`, `ls`
-and `rm` fail, and `seal`, `publish` and `delegate --write` need the `pipeline/` prefix, which
-earlier nodes take for a directory named `pipeline`: `delegate --write pipeline/qa/` succeeds
-there but delegates the wrong path. Upgrade all the nodes together, and change the CI files at
-the same time.
+and `rm` fail, and `seal` and `publish` need the `pipeline/` prefix, which earlier nodes take for a
+directory named `pipeline`. `vk-agent artifact delegate` fails too: use `share --to child` (below).
+Upgrade all the nodes together, and change the CI files at the same time.
 
 ```sh
 vk-agent cp out/product-1.0.iso pipeline/iso/          # pipeline/iso/product-1.0.iso
@@ -524,6 +523,10 @@ vk-agent rm -r pipeline/qa/
   pipeline were due to expire earlier when the job ran `share`. Once the share has expired, the
   commands that name `parent/` fail.
 
+  A pipeline can have up to 16 live shares. A share cannot be revoked: it counts until it expires.
+  If a trigger job with `parallel:matrix` starts several child pipelines that write in the parent
+  pipeline, make one share for all of them, with a `--write` path that covers everything they write.
+
   Up to 16 child pipelines can receive the same share: each retry of the trigger job starts another
   child pipeline, and so does each job of `parallel:matrix`. A child pipeline can receive only one
   share. It must run on the ref and commit of the parent pipeline, in the same project. GitLab does
@@ -559,13 +562,8 @@ vk-agent rm -r pipeline/qa/
 
   An immutable export records the sealing job and counts against its pipeline's quota
   until it expires. The default is 3 days. Set `--ttl` for a shorter lifetime, or up to
-  30 days on a protected ref. Jobs in the same pipeline can read the export. To let a
-  child pipeline read it, use `delegate --read export:$export`. Repeat `--read` for each
-  export, with or without `--write` and `--publish`. A read-only delegation defaults to
-  the last export's expiry, so a release pipeline can read a candidate days later.
-  Jobs present the delegation for `export:` reads. A `cp` to the job's own space omits
-  it even for `--base`, so the parent's export supplies no chunks. The job uploads
-  whatever its other bases lack.
+  30 days on a protected ref. Only jobs of the same pipeline can read the export. To give files to
+  a child pipeline, use `share --to child`.
 - **`publish`** updates a granted directory in one atomic batch. If a newer pipeline
   has already set an ordered path, the registry can skip changes. The command reports
   how many it skipped.
@@ -579,17 +577,12 @@ vk-agent rm -r pipeline/qa/
 
   The changes are `add NAME SOURCE` (a new name), `replace NAME SOURCE`, `link NAME TARGET`
   and `remove NAME`, names relative to the directory. A source is a file or directory of an
-  export, of the space (`pipeline/<path>`) or of a delegated path. Publishing from an export
+  export or of the pipeline's space (`pipeline/<path>`). Publishing from an export
   publishes the tree that was sealed and tested. A directory granted with
   `trust = ["protected"]` accepts only what a protected pipeline sealed or shared. With
   `trust = ["promoted"]`, it accepts only files that the job's pipeline received from another
-  pipeline through `share` (below). The root's policies decide
+  pipeline through `share --to BRANCH` (below). The root's policies decide
   the rest, as for any batch ([publication](../vk-registry/DESIGN.md#pipeline-artifacts)).
-  Every `publish` presents the job's delegation if it has one. In each root the
-  delegation names, the job publishes as its parent and only within the delegated
-  directories. For example, a delegation for `product:qa/` excludes the rest of `product`
-  regardless of the job's grants. In other roots the job uses its own grants and
-  pipeline order. A read-only delegation leaves all roots under the job's own grants.
 - **`url`** prints the path of a capability URL for a directory the job reads, an export or
   a publication directory, for a machine that holds no job token, such as a hypervisor
   fetching an ISO:
@@ -601,14 +594,13 @@ vk-agent rm -r pipeline/qa/
 
   Anyone with the URL can read files as they stood at mint time. Links stay within the
   directory. The default lifetime is one hour. `--ttl` allows up to 24 hours, capped by
-  the expiry of the export and any required delegation. Revoking that delegation or
-  removing the published directory blocks access. Removing a file leaves it readable
-  through the URL. Revoke the file or run `url --revoke <url>`. Operators can revoke any URL
-  with a maintenance key. `--origin`, or `VK_ARTIFACT_ORIGIN`, is the registry's address as
-  the machine reaches it. Without either, the command uses `[dist] url` if configured
-  or prints just `/c/<handle>/`. Both listeners support range requests so `curl -C -`
-  can resume a download. The [distribution listener](artifact-distribution.md) also
-  lists directories over HTTPS.
+  the expiry of the export. Removing the published directory blocks access. Removing
+  a file leaves it readable through the URL. Revoke the file or run `url --revoke <url>`.
+  Operators can revoke any URL with a maintenance key. `--origin`, or `VK_ARTIFACT_ORIGIN`, is
+  the registry's address as the machine reaches it. Without either, the command uses
+  `[dist] url` if configured or prints just `/c/<handle>/`. Both listeners support range
+  requests so `curl -C -` can resume a download. The [distribution listener](artifact-distribution.md)
+  also lists directories over HTTPS.
 
   The URL is a secret: capture it into a variable, as above, and keep it out of job logs.
   Its handle also names the GitLab instance's enrollment ID, the project and the pipeline,

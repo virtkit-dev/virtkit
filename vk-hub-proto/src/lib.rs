@@ -832,10 +832,6 @@ pub struct Inventory {
     /// reaches the hub's artifact registry only where it is the node's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub artifact_registry: bool,
-    /// Whether the node's guests have the artifact commands that create and present a
-    /// delegation: a job holding a directory grant for delegations waits for one that has.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub artifact_delegations: bool,
     /// Whether the node's guests have the artifact commands that share a pipeline's files and
     /// receive shared files. A job named by a share rule waits for such a node.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1887,7 +1883,6 @@ mod tests {
             dir_grants: false,
             artifact_space: false,
             artifact_registry: false,
-            artifact_delegations: false,
             artifact_shares: false,
             egress_reports: false,
             egress_rules: false,
@@ -2945,7 +2940,6 @@ mod tests {
         tokens["dir_grants"] = json!(true);
         tokens["artifact_space"] = json!(true);
         tokens["artifact_registry"] = json!(true);
-        tokens["artifact_delegations"] = json!(true);
         tokens["artifact_shares"] = json!(true);
         tokens["egress_reports"] = json!(true);
         tokens["egress_rules"] = json!(true);
@@ -2960,7 +2954,6 @@ mod tests {
                 dir_grants: true,
                 artifact_space: true,
                 artifact_registry: true,
-                artifact_delegations: true,
                 artifact_shares: true,
                 egress_reports: true,
                 egress_rules: true,
@@ -2968,6 +2961,13 @@ mod tests {
                 ..inventory()
             },
             tokens,
+        );
+        // A node before 0.143 sends a flag that this release no longer uses.
+        let mut earlier = serde_json::to_value(inventory()).unwrap();
+        earlier["artifact_delegations"] = json!(true);
+        assert_eq!(
+            serde_json::from_value::<Inventory>(earlier).unwrap(),
+            inventory()
         );
         let mut capped = serde_json::to_value(inventory()).unwrap();
         capped["egress_caps"] = json!({

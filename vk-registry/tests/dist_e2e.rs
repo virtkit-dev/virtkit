@@ -1963,7 +1963,7 @@ fn publish_as(
     let writer = Writer::Job {
         ci,
         grants: &grants,
-        delegation: None,
+        lent: None,
         receiving: None,
     };
     let dir = Directory::Publish {
@@ -2397,14 +2397,11 @@ fn capability(s: &Served, root: &str, top: &str) -> String {
     s.a.mint_capability(
         &job(100, "main"),
         (&tree, &format!("{root}:{top}/")),
-        (
-            Origin::Publish {
-                root: root.into(),
-                top: top.into(),
-                path: String::new(),
-            },
-            None,
-        ),
+        Origin::Publish {
+            root: root.into(),
+            top: top.into(),
+            path: String::new(),
+        },
         Some(3600),
         (now, u64::MAX),
     )

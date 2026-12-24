@@ -16,7 +16,7 @@
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::job::{CiJob, RefType, valid_pipeline_source};
 use vk_hub_proto::token::{
-    DirGrant, MAX_DIR_GRANTS, MAX_DIR_LEN, MAX_SHARE_REFS, RESERVED_ROOTS, Shares, Trust, Via,
+    DirGrant, MAX_DIR_GRANTS, MAX_DIR_LEN, MAX_SHARE_REFS, RESERVED_ROOTS, Shares, Trust,
     valid_root_name,
 };
 
@@ -252,13 +252,41 @@ pub enum ProjectSel {
 
 /// One of a [`DirSubject`]'s grants, its `dir` a template.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RuleInput")]
 pub struct DirRule {
     pub dir: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<Via>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trust: Vec<Trust>,
+}
+
+/// A [`DirRule`] as written in `hub.toml`, a stored subject or an admin API request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleInput {
+    dir: String,
+    /// Refused, whatever its value. Before 0.143, only a child pipeline could use a grant with
+    /// `via`: if it were ignored, the job itself could use the grant.
+    #[serde(default, rename = "via", deserialize_with = "refuse_via")]
+    _via: (),
+    #[serde(default)]
+    trust: Vec<Trust>,
+}
+
+impl From<RuleInput> for DirRule {
+    fn from(rule: RuleInput) -> DirRule {
+        DirRule {
+            dir: rule.dir,
+            trust: rule.trust,
+        }
+    }
+}
+
+fn refuse_via<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "grants with `via` are no longer supported: remove this grant. Child pipelines publish with \
+         their own grants, and `vk-agent share --to child --write` lets them write files of the \
+         parent pipeline",
+    ))
 }
 
 /// What a job is, as subjects select it.
@@ -497,7 +525,7 @@ impl DirSubject {
                 .replace("{branch}", "b")
                 .replace("{ref_}", "b"),
             owned: None,
-            via: rule.via,
+            via: None,
             trust,
         };
         if !sample.publishable() {
@@ -559,7 +587,7 @@ impl DirSubject {
                     dir_text(&DirGrant {
                         dir: r.dir.clone(),
                         owned: None,
-                        via: r.via,
+                        via: None,
                         trust: r.trust.clone(),
                     })
                 })
@@ -689,7 +717,7 @@ pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
                 let grant = DirGrant {
                     dir,
                     owned,
-                    via: rule.via,
+                    via: None,
                     trust: trust.clone(),
                 };
                 if grant.publishable() && !out.contains(&grant) {
@@ -790,11 +818,12 @@ fn fill(
     Some((dir, owned))
 }
 
-/// Show the directory and any delegation or trust conditions on the job page.
+/// Show the directory and any trust conditions on the job page. A job placed by a hub before 0.143
+/// can have a grant with `via`, which gives nothing.
 pub fn dir_text(d: &DirGrant) -> String {
     let mut s = d.dir.clone();
-    if let Some(Via::Delegation) = d.via {
-        s.push_str(" via delegation");
+    if d.via.is_some() {
+        s.push_str(" via delegation (no longer supported: gives no access)");
     }
     if !d.trust.is_empty() {
         let trust: Vec<&str> = (d.trust.iter())
@@ -862,7 +891,7 @@ mod tests {
             grant = [
               {{ dir = "{{product}}:ci-iso/others/" }},
               {{ dir = "{{product}}:ci-doc/others/{{ref_}}/" }},
-              {{ dir = "alpha:dists/*/others/{{ref_}}", via = "delegation" }},
+              {{ dir = "alpha:dists/*/others/{{ref_}}" }},
             ]
 
             [[subject]]
@@ -894,7 +923,6 @@ mod tests {
         let delivery = granted.last().unwrap();
         assert_eq!(delivery.dir, "alpha:delivery/main/");
         assert_eq!(delivery.trust, [Trust::Protected, Trust::Promoted]);
-        assert_eq!(granted[4].via, Some(Via::Delegation));
     }
 
     /// A layout with one route per kind of pipeline: integration branches publish nothing,
@@ -1289,8 +1317,8 @@ mod tests {
               {{ dir = "{{product}}:ci-doc/scheduled/{{ref_}}/" }},
               {{ dir = "{{product}}:ci-sbom/others/{{ref_}}/" }},
               {{ dir = "{{product}}:ci-sbom/scheduled/{{ref_}}/" }},
-              {{ dir = "{{product}}:ci-report/others/{{ref_}}/", via = "delegation" }},
-              {{ dir = "{{product}}:ci-report/scheduled/{{ref_}}/", via = "delegation" }},
+              {{ dir = "{{product}}:ci-report/others/{{ref_}}/" }},
+              {{ dir = "{{product}}:ci-report/scheduled/{{ref_}}/" }},
               {{ dir = "{{product}}:ci-disks/others/{{ref_}}/" }},
               {{ dir = "{{product}}:ci-disks/scheduled/{{ref_}}/" }},
               {{ dir = "alpha:ci-repo/pool/" }},
@@ -1312,7 +1340,7 @@ mod tests {
               {{ dir = "{{product}}:ci-doc/{{branch}}/" }},
               {{ dir = "{{product}}:ci-sbom/{{branch}}/" }},
               {{ dir = "{{product}}:ci-disks/{{branch}}/" }},
-              {{ dir = "{{product}}:ci-report/{{branch}}/", via = "delegation" }},
+              {{ dir = "{{product}}:ci-report/{{branch}}/" }},
               {{ dir = "alpha:ci-repo/dists-snapshots/*/{{branch}}/" }},
               {{ dir = "alpha:ci-repo/dists/*/{{branch}}" }},
             ]
@@ -1405,7 +1433,6 @@ mod tests {
             ("", r#"{ dir = "alpha:{project}/" }"#),
             ("", r#"{ dir = "alpha:../x" }"#),
             ("", r#"{ dir = "Alpha:x" }"#),
-            ("", r#"{ dir = "alpha:x", via = "anyone" }"#),
             ("", r#"{ dir = "alpha:x", trust = ["anything"] }"#),
             ("", r#"{ dir = "alpha:x", write = true }"#),
             ("products = [\"Bad\"]", r#"{ dir = "{product}:x" }"#),
@@ -1415,7 +1442,6 @@ mod tests {
             ("", r#"{ dir = "alpha:manifests/" }"#),
             // Reserved prefixes before `:`, literal or supplied by a product.
             ("", r#"{ dir = "space:x/" }"#),
-            ("", r#"{ dir = "delegated:x/" }"#),
             ("products = [\"export\"]", r#"{ dir = "{product}:x" }"#),
             (
                 "products = [\"alpha\", \"file\"]",
@@ -1436,6 +1462,16 @@ mod tests {
             check(base(extra, grant)).unwrap_or_else(|e| panic!("{extra} {grant}: {e}"));
         }
         assert!(check(base("", "")).is_err(), "no grant");
+        // The job itself cannot use a grant with `via`: the configuration is refused.
+        for via in ["delegation", "anyone"] {
+            let grant = format!(r#"{{ dir = "alpha:x/", via = "{via}" }}"#);
+            let refused = check(base("", &grant)).unwrap_err();
+            assert!(
+                refused.contains("remove this grant")
+                    && refused.contains("share --to child --write"),
+                "{refused}"
+            );
+        }
         let bad_id = "[[subject]]\ngitlab = \"gl\"\nproject = 1\ngrant = [{ dir = \"a:b\" }]\n";
         assert!(check(bad_id.to_string()).is_err());
     }
@@ -1443,12 +1479,17 @@ mod tests {
     #[test]
     fn a_job_s_page_names_each_dir() {
         let granted = resolve(&config(), &job("main", true, "deliver"));
-        let text: Vec<String> = granted[4..].iter().map(dir_text).collect();
+        let mut text: Vec<String> = granted[4..].iter().map(dir_text).collect();
+        text.push(dir_text(&DirGrant {
+            via: Some(vk_hub_proto::token::Via::Delegation),
+            ..granted[4].clone()
+        }));
         assert_eq!(
             text,
             [
-                "alpha:dists/*/others/main via delegation",
-                "alpha:delivery/main/ trusting protected or promoted"
+                "alpha:dists/*/others/main",
+                "alpha:delivery/main/ trusting protected or promoted",
+                "alpha:dists/*/others/main via delegation (no longer supported: gives no access)",
             ]
         );
     }

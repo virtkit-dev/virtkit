@@ -88,8 +88,9 @@ pub(super) fn rows_in<T: ReadableTable<&'static str, &'static [u8]>>(
 }
 
 /// Decode a stored subject. Hubs before 0.143 stored `handoff` rules, which `share` rules
-/// replace. Ignore a `handoff` rule and keep the subject's grants. Any other unknown field is an
-/// error.
+/// replace, and grants with `via = "delegation"`, which only a child pipeline could use. Ignore a
+/// `handoff` rule. Drop a grant with `via` completely: without its `via`, the job itself could use
+/// it. Keep the other grants. Any other unknown field is an error.
 fn row_of(bytes: &[u8]) -> Result<SubjectRow> {
     let refused = match decode::<SubjectRow>(bytes) {
         Ok(row) => return Ok(row),
@@ -100,18 +101,30 @@ fn row_of(bytes: &[u8]) -> Result<SubjectRow> {
     };
     let mut dropped = false;
     if let Some(subject) = row.get_mut("subject").and_then(|s| s.as_object_mut()) {
-        dropped |= subject.remove("handoff").is_some();
+        dropped |= drop_retired(subject);
         for route in (subject.get_mut("route").and_then(|r| r.as_array_mut()))
             .into_iter()
             .flatten()
         {
-            dropped |= (route.as_object_mut()).is_some_and(|r| r.remove("handoff").is_some());
+            dropped |= route.as_object_mut().is_some_and(drop_retired);
         }
     }
     match dropped {
         true => serde_json::from_value(row).context("reading a stored subject"),
         false => Err(refused),
     }
+}
+
+/// Remove from `part`, a stored subject or one of its routes, what [`row_of`] ignores. Return
+/// whether there was any.
+fn drop_retired(part: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    let mut dropped = part.remove("handoff").is_some();
+    if let Some(grant) = part.get_mut("grant").and_then(|g| g.as_array_mut()) {
+        let held = grant.len();
+        grant.retain(|rule| rule.get("via").is_none());
+        dropped |= grant.len() < held;
+    }
+    dropped
 }
 
 /// The stored subjects and their generation, from the read `txn`.
@@ -341,13 +354,73 @@ mod tests {
         big.grant = (0..vk_hub_proto::token::MAX_DIR_GRANTS)
             .map(|n| crate::dirs::DirRule {
                 dir: format!("bastion:{}{n}/", "d".repeat(200)),
-                via: None,
                 trust: Vec::new(),
             })
             .collect();
         assert!(big.check().is_ok());
         let refused = db.put_dir_subject("big", &big, None, "uid 1", 4);
         assert!(refused.unwrap_err().to_string().contains("past the 16384"));
+    }
+
+    /// Rewrite the stored subject `name` with `edit`, as another release would have stored it.
+    fn rewrite(db: &Db, name: &str, edit: &dyn Fn(&mut serde_json::Value)) {
+        let (_, rows) = db.stored_dir_subjects().unwrap();
+        let row = rows.iter().find(|r| r.name == name).unwrap();
+        let mut row = serde_json::to_value(row).unwrap();
+        edit(&mut row["subject"]);
+        let txn = db.db.begin_write().unwrap();
+        let bytes = serde_json::to_vec(&row).unwrap();
+        (txn.open_table(DIR_SUBJECTS).unwrap())
+            .insert(name, bytes.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// A stored grant with `via` gives nothing, in a subject or in a route, and the other grants
+    /// remain. A route that loses all its grants still matches, so that no later route applies.
+    #[test]
+    fn a_stored_grant_held_for_delegations_gives_nothing() {
+        let db = Db::open_memory().unwrap();
+        db.put_dir_subject("a", &subject("product:a/"), None, "uid 1", 1)
+            .unwrap();
+        db.put_dir_subject("b", &subject("product:b/"), None, "uid 1", 2)
+            .unwrap();
+        let job = crate::dirs::DirJob {
+            gitlab: GL.into(),
+            project_id: 4242,
+            ref_type: Some(vk_hub_proto::job::RefType::Branch),
+            git_ref: "main".into(),
+            ..Default::default()
+        };
+        let granted = || -> Vec<String> {
+            let rows = db.mint_snapshot().unwrap().subjects;
+            let subjects: Vec<DirSubject> = rows.into_iter().map(|r| r.subject).collect();
+            (crate::dirs::resolve(&subjects, &job).into_iter())
+                .map(|g| g.dir)
+                .collect()
+        };
+        assert_eq!(granted(), ["product:a/", "product:b/"]);
+        let held = serde_json::json!({"dir": "product:held/", "via": "delegation"});
+        rewrite(&db, "a", &|s| {
+            s["grant"].as_array_mut().unwrap().insert(0, held.clone());
+        });
+        assert_eq!(granted(), ["product:a/", "product:b/"]);
+        rewrite(&db, "a", &|s| s["grant"] = serde_json::json!([held]));
+        assert_eq!(granted(), ["product:b/"]);
+        rewrite(&db, "a", &|s| {
+            let s = s.as_object_mut().unwrap();
+            s.remove("grant");
+            let others = serde_json::json!({"dir": "product:others/"});
+            let routes = serde_json::json!([
+                {"refs": ["main"], "grant": [held]},
+                {"grant": [held, others]},
+            ]);
+            s.insert("route".into(), routes);
+        });
+        assert_eq!(granted(), ["product:b/"], "the first route still matches");
+        let (_, rows) = db.stored_dir_subjects().unwrap();
+        let routes = &rows[0].subject.route;
+        assert_eq!((routes[0].grant.len(), routes[1].grant.len()), (0, 1));
     }
 
     /// A subject stored with the `handoff` rule of an earlier release keeps its grants. Any other
@@ -357,17 +430,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let kept = subject("product:a/");
         db.put_dir_subject("a", &kept, None, "uid 1", 1).unwrap();
-        let store = |edit: &dyn Fn(&mut serde_json::Value)| {
-            let (_, rows) = db.stored_dir_subjects().unwrap();
-            let mut row = serde_json::to_value(&rows[0]).unwrap();
-            edit(&mut row["subject"]);
-            let txn = db.db.begin_write().unwrap();
-            let bytes = serde_json::to_vec(&row).unwrap();
-            (txn.open_table(DIR_SUBJECTS).unwrap())
-                .insert("a", bytes.as_slice())
-                .unwrap();
-            txn.commit().unwrap();
-        };
+        let store = |edit: &dyn Fn(&mut serde_json::Value)| rewrite(&db, "a", edit);
         store(&|s| {
             s["handoff"] = serde_json::json!({"from": "x/*", "issuer": "j", "publishers": ["p"]});
         });

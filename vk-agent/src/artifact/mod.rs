@@ -5,8 +5,9 @@
 //! class chosen by its length), asks which chunks the pipeline's staging and the bases it
 //! names lack, uploads only those, in packs where the registry takes them, completes the file
 //! and adds it to the space in a batch; `get` streams a file, or a
-//! directory's files, out; `ls` lists; `rm` removes through a batch. `delegate` hands the
-//! pipelines this one triggers a path of its space, which they name `delegated:<path>`.
+//! directory's files, out. `ls` lists entries and `rm` removes them in a batch.
+//! `share` shares files and images with another pipeline, and can let child pipelines write a path
+//! of this pipeline, which they call `parent/<path>`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
@@ -34,12 +35,6 @@ pub use vk_core::cdc::Class;
 /// The variable naming the job's space: set only where the node routes `/artifacts/` for it.
 pub const SPACE_VAR: &str = "VK_ARTIFACTS";
 
-/// The parent pipeline's handle for `delegated:<path>` requests.
-pub const DELEGATION_VAR: &str = "VK_ARTIFACT_DELEGATION";
-
-/// The request header a delegation's handle goes in.
-const DELEGATION_HEADER: &str = "x-vk-delegation";
-
 /// The variable that holds the token of the share this pipeline receives. The push that started
 /// the pipeline set it (`git push -o ci.variable=VK_SHARE_TOKEN=…`), or the trigger job did in its
 /// `variables:`.
@@ -48,9 +43,8 @@ pub const SHARE_VAR: &str = "VK_SHARE_TOKEN";
 /// The request header that carries the share token.
 const SHARE_HEADER: &str = "x-vk-share";
 
-/// The directory of the API a job's own space is, and the one a delegation's path is in.
+/// API directory for the job's own pipeline space.
 const SPACE: &str = "space";
-const DELEGATED: &str = "delegated";
 
 /// The first name of the path that the share in [`SHARE_VAR`] lets this pipeline write in its
 /// parent pipeline, on the command line and in the API.
@@ -100,11 +94,10 @@ const DEFAULT_REGISTRY: &str = "http://registry.vk";
 
 /// A path of the artifact store, as the API names it: `space/<path>` in the job's space,
 /// `parent/<path>` in the space of the parent pipeline, which shared with this child pipeline,
-/// `delegated/<path>` in that of the pipeline that handed this one a delegation,
 /// `export:<id>/<path>` in an export, or `<root>:<top>/<path>` in a publication root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// `space`, `parent`, `delegated`, `export:<id>` or `<root>:<top>`.
+    /// `space`, `parent`, `export:<id>` or `<root>:<top>`.
     dir: String,
     /// The names below it.
     names: Vec<String>,
@@ -119,28 +112,24 @@ impl Target {
     }
 
     /// `arg` as the command line gives it: `pipeline/<path>` for a path of the job's pipeline,
-    /// `parent/<path>` for a path of the parent pipeline,
-    /// `delegated:<path>` for a path a delegation reaches, else `export:<id>/<path>` or
+    /// `parent/<path>` for a path of the parent pipeline, else `export:<id>/<path>` or
     /// `<root>:<top>/<path>`.
     pub fn parse(arg: &str) -> Result<Target> {
         if !Target::named(arg) {
             bail!("{arg:?}: name a file of the pipeline {PIPELINE}/<path>");
         }
-        let (dir, path) = match arg.strip_prefix("delegated:") {
-            Some(path) => (DELEGATED, path),
-            None => match arg.split_once('/').unwrap_or((arg, "")) {
-                (PIPELINE, path) => (SPACE, path),
-                (PARENT, path) => (PARENT, path),
-                (dir, path) => {
-                    if dir
-                        .split_once(':')
-                        .is_none_or(|(r, t)| r.is_empty() || t.is_empty())
-                    {
-                        bail!("{arg:?}: want <root>:<top>/<path>");
-                    }
-                    (dir, path)
+        let (dir, path) = match arg.split_once('/').unwrap_or((arg, "")) {
+            (PIPELINE, path) => (SPACE, path),
+            (PARENT, path) => (PARENT, path),
+            (dir, path) => {
+                if dir
+                    .split_once(':')
+                    .is_none_or(|(r, t)| r.is_empty() || t.is_empty())
+                {
+                    bail!("{arg:?}: want <root>:<top>/<path>");
                 }
-            },
+                (dir, path)
+            }
         };
         let names = path.split('/').filter(|n| !n.is_empty() && *n != ".");
         let names: Vec<String> = names.map(str::to_string).collect();
@@ -157,11 +146,6 @@ impl Target {
         self.dir == SPACE
     }
 
-    /// Whether it is a path a delegation reaches, in its parent pipeline's space.
-    pub fn delegated(&self) -> bool {
-        self.dir == DELEGATED
-    }
-
     /// Whether it is a path of the parent pipeline, which a share lets this pipeline write.
     pub fn parent(&self) -> bool {
         self.dir == PARENT
@@ -172,19 +156,18 @@ impl Target {
         self.dir.starts_with("export:")
     }
 
-    /// As a batch names it for a source: `space:<path>`, `delegated:<path>` or
-    /// `export:<id>/<path>`. `None` for a publication path or a path of the parent pipeline: a
-    /// batch cannot use them as a source.
+    /// As a batch names it for a source: `space:<path>` or `export:<id>/<path>`. `None` for a
+    /// publication path or a path of the parent pipeline: a batch cannot use them as a source.
     fn source(&self) -> Option<String> {
         let path = self.space_path();
         match &self.dir {
-            d if d == SPACE || d == DELEGATED => Some(format!("{d}:{path}")),
+            d if d == SPACE => Some(format!("{d}:{path}")),
             d if self.exported() => Some(format!("{d}/{path}")),
             _ => None,
         }
     }
 
-    /// The path below the space, `/`-joined: what a batch on `space/` or `delegated/` names.
+    /// The path below the space, `/`-joined: what a batch on `space/` or `parent/` names.
     fn space_path(&self) -> String {
         self.names.join("/")
     }
@@ -233,10 +216,9 @@ impl Target {
 
 impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (self.in_space(), self.delegated()) {
-            (true, _) => write!(f, "{PIPELINE}/{}", self.space_path()),
-            (_, true) => write!(f, "{}:{}", self.dir, self.space_path()),
-            _ => write!(f, "{}", self.api()),
+        match self.in_space() {
+            true => write!(f, "{PIPELINE}/{}", self.space_path()),
+            false => write!(f, "{}", self.api()),
         }
     }
 }
@@ -705,41 +687,13 @@ impl Hooks {
 /// The job's artifact space through its registry proxy.
 pub struct Artifacts {
     client: Arc<Client>,
-    /// The delegation the job was handed ([`DELEGATION_VAR`]), which a view presents
-    /// ([`Artifacts::through`]).
-    delegation: Option<String>,
-    /// Whether this is such a view already.
-    view: bool,
-    /// The directory its batches change: [`SPACE`], or [`PARENT`] or [`DELEGATED`] for the view
-    /// [`Artifacts::through`] gives of `parent/` or `delegated:` paths.
+    /// The directory its batches change: [`SPACE`], or [`PARENT`] for the view
+    /// [`Artifacts::through`] gives of `parent/` paths.
     writes: &'static str,
     /// [`UNASKED`], [`OBJECTS`] or [`BYTES`].
     any_cut: AtomicU8,
     packs: Packs,
     hooks: Hooks,
-}
-
-/// What a command names that the job reaches only by presenting something.
-#[derive(Clone, Copy, Default)]
-struct Needs {
-    /// A `parent/` path: only through the share.
-    parent: bool,
-    /// A `delegated:` path: through the delegation, or not at all.
-    delegated: bool,
-    /// An `export:` path: the parent pipeline's through a delegation, when the job has one.
-    export: bool,
-}
-
-impl Needs {
-    fn of<'t>(targets: impl IntoIterator<Item = &'t Target>) -> Needs {
-        let mut needs = Needs::default();
-        for t in targets {
-            needs.parent |= t.parent();
-            needs.delegated |= t.delegated();
-            needs.export |= t.exported();
-        }
-        needs
-    }
 }
 
 /// A job's capability path, `/c/<handle>/`, and the full URL if `[dist] url` is set.
@@ -769,7 +723,7 @@ fn shared_paths(paths: &[Target]) -> Result<Vec<String>> {
     Ok(paths.iter().map(Target::space_path).collect())
 }
 
-/// How long a delegation lasts, from `<n>`, `<n>s`, `<n>m`, `<n>h` or `<n>d`, in seconds.
+/// How long an export or a URL lasts, from `<n>`, `<n>s`, `<n>m`, `<n>h` or `<n>d`, in seconds.
 pub fn parse_ttl(s: &str) -> Result<u64> {
     let (digits, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
         Some((i, _)) => s.split_at(i),
@@ -803,9 +757,6 @@ impl Artifacts {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_REGISTRY.to_string());
         let mut artifacts = Artifacts::new(&base)?;
-        if let Some(handle) = std::env::var(DELEGATION_VAR).ok().filter(|v| !v.is_empty()) {
-            artifacts = artifacts.with_delegation(&handle)?;
-        }
         if let Some(token) = std::env::var(SHARE_VAR).ok().filter(|v| !v.is_empty()) {
             artifacts = artifacts.with_share(&token)?;
         }
@@ -816,22 +767,11 @@ impl Artifacts {
     pub fn new(base: &str) -> Result<Artifacts> {
         Ok(Artifacts {
             client: Arc::new(Client::new(base)?),
-            delegation: None,
-            view: false,
             writes: SPACE,
             any_cut: AtomicU8::new(UNASKED),
             packs: Packs::default(),
             hooks: Hooks::default(),
         })
-    }
-
-    /// With the delegation `handle`, presented for `delegated:` and `export:` paths.
-    pub fn with_delegation(mut self, handle: &str) -> Result<Artifacts> {
-        if handle.bytes().any(|b| !b.is_ascii_graphic()) {
-            bail!("{DELEGATION_VAR} does not hold a delegation");
-        }
-        self.delegation = Some(handle.to_string());
-        Ok(self)
     }
 
     /// Send the share token `token` with every request. At the first request, the registry
@@ -845,56 +785,22 @@ impl Artifacts {
         Ok(self)
     }
 
-    /// Select a view for `targets`. A `delegated:` path requires a delegation and directs
-    /// space writes to the parent pipeline. An `export:` path uses a delegation if present.
+    /// If one of `targets` is a path of the parent pipeline, a view whose batches write in the
+    /// parent pipeline's space. This needs a share token.
     fn through<'t>(&self, targets: impl IntoIterator<Item = &'t Target>) -> Result<Option<Self>> {
-        self.presenting(Needs::of(targets))
-    }
-
-    /// [`Artifacts::through`], for what a command `needs`.
-    fn presenting(&self, needs: Needs) -> Result<Option<Self>> {
-        if self.view {
+        if self.writes == PARENT || !targets.into_iter().any(Target::parent) {
             return Ok(None);
         }
-        if needs.parent {
-            if needs.delegated {
-                bail!("use separate commands for parent/ paths and delegated: paths");
-            }
-            if self.client.share.is_none() {
-                bail!(
-                    "a parent/ path needs a share token in {SHARE_VAR}: a job of the parent \
-                     pipeline must run `vk-agent share --to child --write pipeline/<path>`, and \
-                     the trigger job must pass the token"
-                );
-            }
-            return Ok(Some(Artifacts {
-                client: Arc::clone(&self.client),
-                delegation: None,
-                view: true,
-                writes: PARENT,
-                any_cut: AtomicU8::new(self.any_cut.load(Ordering::Relaxed)),
-                packs: self.packs.copy(),
-                hooks: self.hooks.clone(),
-            }));
+        if self.client.share.is_none() {
+            bail!(
+                "a parent/ path needs a share token in {SHARE_VAR}: a job of the parent pipeline \
+                 must run `vk-agent share --to child --write pipeline/<path>`, and the trigger job \
+                 must pass the token"
+            );
         }
-        let delegation = match &self.delegation {
-            None if needs.delegated => bail!(
-                "a delegated: path needs the delegation its pipeline was handed, in {DELEGATION_VAR}"
-            ),
-            Some(handle) if needs.delegated || needs.export => Some(handle.as_str()),
-            _ => None,
-        };
-        let Some(delegation) = delegation else {
-            return Ok(None);
-        };
         Ok(Some(Artifacts {
-            client: Arc::new(self.client.presenting(delegation)),
-            delegation: None,
-            view: true,
-            writes: match needs.delegated {
-                true => DELEGATED,
-                false => SPACE,
-            },
+            client: Arc::clone(&self.client),
+            writes: PARENT,
             any_cut: AtomicU8::new(self.any_cut.load(Ordering::Relaxed)),
             packs: self.packs.copy(),
             hooks: self.hooks.clone(),
@@ -904,84 +810,6 @@ impl Artifacts {
     /// `/artifacts/dir/…/` for the directory batches change.
     fn batch_route(&self) -> String {
         format!("/artifacts/dir/{}/", self.writes)
-    }
-
-    /// For delegations allowing writes or publication, the space's expiry at creation
-    /// caps the delegation's lifetime even if later writes extend the space.
-    /// Hand the pipelines this one triggers `write`, a path of its space (a trailing `/` for
-    /// a directory and all below it), `publish`, publication directories within the job's
-    /// own grants, and `read`, exports of this pipeline (`export:<id>`), for `ttl` seconds or
-    /// as long as the space lasts, or the exports when it only reads. The handle to pass
-    /// them, as [`DELEGATION_VAR`].
-    pub async fn delegate(
-        &self,
-        write: Option<&str>,
-        (publish, read): (&[String], &[String]),
-        ttl: Option<u64>,
-    ) -> Result<String> {
-        let write = match write {
-            Some(arg) => {
-                let t = Target::parse(arg)?;
-                if !t.in_space() || t.names.is_empty() {
-                    bail!("{arg:?}: --write takes a path below pipeline/");
-                }
-                let below = if arg.ends_with('/') { "/" } else { "" };
-                Some(format!("{}{below}", t.space_path()))
-            }
-            None => None,
-        };
-        if write.is_none() && publish.is_empty() && read.is_empty() {
-            bail!("a delegation allows --write, --publish or --read");
-        }
-        let mut ask = serde_json::json!({ "publish": publish });
-        if !read.is_empty() {
-            // Omit an empty `read` field for older registries.
-            ask["read"] = read.into();
-        }
-        if let Some(write) = write {
-            ask["write"] = write.into();
-        }
-        if let Some(ttl) = ttl {
-            ask["ttl"] = ttl.into();
-        }
-        let a = self
-            .client
-            .post_json("/artifacts/delegations", &ask, Retry::Refused)
-            .await?;
-        if a.status != StatusCode::CREATED {
-            return Err(refused("creating a delegation", &a));
-        }
-        match a.json()["delegation"].as_str() {
-            Some(handle) => Ok(handle.to_string()),
-            None => bail!("the registry's answer names no delegation"),
-        }
-    }
-
-    /// Revoke `handle` or, for `None`, all delegations this pipeline created.
-    /// Return the number still active when revoked.
-    pub async fn undelegate(&self, handle: Option<&str>) -> Result<u64> {
-        let body = match handle {
-            Some(handle) => serde_json::json!({ "delegation": handle }),
-            None => serde_json::json!({ "all": true }),
-        };
-        // Revoking one handle twice is harmless. Retrying a successful bulk revocation
-        // after losing its reply could revoke delegations created since.
-        let retry = match handle {
-            Some(_) => Retry::Always,
-            None => Retry::Refused,
-        };
-        let a = self
-            .client
-            .post_json("/artifacts/delegations/revoke", &body, retry)
-            .await?;
-        if a.status != StatusCode::OK {
-            return Err(refused("revoking the delegation", &a));
-        }
-        // A registry predating the count says whether the one named was there.
-        let revoked = &a.json()["revoked"];
-        Ok(revoked
-            .as_u64()
-            .unwrap_or_else(|| u64::from(revoked.as_bool() == Some(true))))
     }
 
     /// Seal `path`, a directory of the pipeline's space, as an export lasting `ttl` seconds,
@@ -1012,32 +840,22 @@ impl Artifacts {
     }
 
     /// Publish readable sources to the granted directory `dir` in one batch. The registry
-    /// can skip changes if a newer pipeline set an ordered path. A child presents its
-    /// delegation to read the parent's exports and publish as the parent where delegated.
+    /// can skip changes if a newer pipeline set an ordered path.
     pub async fn publish(&self, dir: &str, changes: &[Change]) -> Result<Published> {
         let to = Target::parse(dir)?;
-        if to.in_space() || to.parent() || to.delegated() || to.exported() {
+        if to.in_space() || to.parent() || to.exported() {
             bail!("{dir:?}: publish takes a publication directory, <root>:<top>/<path>");
         }
-        let mut needs = Needs {
-            export: true,
-            ..Needs::default()
-        };
         let mut ops = Vec::with_capacity(changes.len());
         for change in changes {
             let source = |arg: &str| -> Result<String> {
                 let t = Target::parse(arg)?;
                 (t.source()).with_context(|| {
-                    format!(
-                        "{arg:?}: a source is pipeline/<path>, export:<id>/<path> or \
-                         delegated:<path>"
-                    )
+                    format!("{arg:?}: a source is pipeline/<path> or export:<id>/<path>")
                 })
             };
             ops.push(match change {
                 Change::Add { path, from } | Change::Replace { path, from } => {
-                    let t = Target::parse(from)?;
-                    needs.delegated |= t.delegated();
                     let op = match change {
                         Change::Add { .. } => "add",
                         _ => "replace",
@@ -1051,11 +869,8 @@ impl Artifacts {
             });
         }
         fits_one_batch(&ops, MAX_OPS, MAX_BATCH_BODY)?;
-        // A `delegated:` source alone has the view write as the parent; a publication batch
-        // names its directory itself.
-        let view = self.presenting(needs)?;
-        let client = &view.as_ref().unwrap_or(self).client;
-        let a = client
+        let a = self
+            .client
             .post_json(
                 &to.route(),
                 &serde_json::json!({ "ops": ops }),
@@ -1089,14 +904,11 @@ impl Artifacts {
     /// address.
     pub async fn url(&self, source: &str, ttl: Option<u64>) -> Result<CapabilityUrl> {
         let t = Target::parse(source)?;
-        if t.in_space() || t.parent() || t.delegated() {
+        if t.in_space() || t.parent() {
             bail!(
                 "{source:?}: a URL reads an export or a publication directory: seal the space's \
                  path first"
             );
-        }
-        if let Some(view) = self.through([&t])? {
-            return Box::pin(view.url(source, ttl)).await;
         }
         let mut ask = serde_json::json!({ "source": t.api() });
         if let Some(ttl) = ttl {
@@ -1209,8 +1021,6 @@ impl Artifacts {
         client.bearer = Some(token.to_string());
         Ok(Artifacts {
             client: Arc::new(client),
-            delegation: None,
-            view: false,
             writes: SPACE,
             any_cut: AtomicU8::new(UNASKED),
             packs: Packs::default(),
@@ -1228,26 +1038,16 @@ impl Artifacts {
     /// the pipeline's staging and `bases`.
     pub async fn put(&self, sources: &[PathBuf], dest: &str, bases: &[Target]) -> Result<Sent> {
         let to = Target::parse(dest)?;
-        if !to.in_space() && !to.parent() && !to.delegated() {
+        if !to.in_space() && !to.parent() {
             bail!(
-                "{dest:?}: cp writes only to pipeline/, parent/ and delegated: paths. To write to a \
-                 publication directory, use `vk-agent artifact publish`"
+                "{dest:?}: cp writes only to pipeline/ and parent/ paths. To write to a publication \
+                 directory, use `vk-agent artifact publish`"
             );
         }
         if bases.iter().any(Target::parent) {
             bail!("--base does not take a parent/ path");
         }
-        if !to.delegated() && bases.iter().any(Target::delegated) {
-            bail!("a delegated: base goes with a delegated: destination");
-        }
-        // The delegation goes with a delegated: destination only: presented, it would have
-        // the job's own space refuse the put.
-        let needs = Needs {
-            parent: to.parent(),
-            delegated: to.delegated(),
-            export: false,
-        };
-        if let Some(view) = self.presenting(needs)? {
+        if let Some(view) = self.through([&to])? {
             return Box::pin(view.put(sources, dest, bases)).await;
         }
         if bases.len() > MAX_BASES {
@@ -2275,14 +2075,13 @@ impl Artifacts {
         for t in paths {
             if t.dir != self.writes {
                 bail!(
-                    "{t}: use separate rm commands for pipeline/, parent/ and delegated: paths. rm \
-                     removes nothing elsewhere"
+                    "{t}: use separate rm commands for pipeline/ and parent/ paths. rm removes \
+                     nothing elsewhere"
                 );
             }
             if t.names.is_empty() {
                 bail!(
-                    "rm takes a path below pipeline/, parent/ or delegated:, not pipeline/, parent/ \
-                     or delegated: itself"
+                    "rm takes a path below pipeline/ or parent/, not pipeline/ or parent/ itself"
                 );
             }
             if recursive && self.kind(t, &mut pinned).await?.as_deref() == Some("dir") {
@@ -2322,8 +2121,7 @@ impl Artifacts {
             return Ok(Some("dir".into()));
         };
         let found = match self.find(&parent, pinned).await {
-            // If the share or the delegation does not cover the directory above the path, stat the
-            // path itself.
+            // If the share does not cover the directory above the path, stat the path itself.
             // A link to a directory reads as a directory, but batches refuse removals
             // below a link. Use `rm` without `-r` to remove the link itself.
             Err(e)

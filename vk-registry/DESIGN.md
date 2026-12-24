@@ -1348,10 +1348,6 @@ read-only registry refuses their writes as it refuses the image store's.
 | `GET`/`HEAD /c/<handle>/<path>` | The handle grants access to a file in its tree. `GET` supports a single byte range |
 | `POST /artifacts/shares` | `{"paths", "target"}` → 201 `{"token", "target", "expires"}`: share paths of the job's pipeline's space with a pipeline of the branch `target`, below. With `{"paths", "children": true, "write"}`, share them with the child pipelines instead: `target` is null in the answer |
 | `GET`/`HEAD`/`POST /artifacts/dir/parent/<path>` | with `x-vk-share`, the path of the parent pipeline's space that the share lets the child pipelines write |
-| `POST /artifacts/delegations` | `{"write", "publish", "read", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
-| `POST /artifacts/delegations/revoke` | `{"delegation"}` or `{"all": true}` → `{"revoked": <count>}` |
-| `GET`/`HEAD`/`POST /artifacts/dir/delegated/<path>` | with `x-vk-delegation`, the delegated path of the parent pipeline's space |
-| `GET`/`HEAD /artifacts/dir/export:<id>/<path>` | with `x-vk-delegation`, an export of the parent pipeline the delegation reads |
 
 Probe and file lists hold at most 262,144 chunks, in a body of at most 24 MiB, and a batch
 body is at most 16 MiB whatever its operation count; past either, 413.
@@ -1421,15 +1417,14 @@ different file objects, which compare equal (above). An agent that does not see 
 cuts every file at the 4 MiB class.
 
 **Bases.** A probe or completion may name up to 16 bases (`bases`, else 400), each a path
-the job reads as `GET` would (`space/<path>`, `export:<id>/<path>`, `<root>:<top>/<path>`, or
-presenting a delegation `delegated/<path>`): one it may not read
-is 403, one naming nothing holds nothing. A base holds the chunks of every file below it, or
-of the file it names, excluding revoked files and blocked chunks. More than 1,048,576
-distinct chunks in one base returns 413: about 64 GiB of distinct content cut at 64 KiB, 4 TiB
-at 4 MiB, so a base names the earlier build itself rather than the directory of every build. The registry caches sets in memory by tree or
-file digest and revocation generation. It evicts the oldest sets first to stay within
-about four million chunks and 1,024 sets. Concurrent requests share the computation
-for each cached set.
+the job reads as `GET` would (`space/<path>`, `export:<id>/<path>`, `<root>:<top>/<path>`): one
+it may not read is 403, one naming nothing holds nothing. A base holds the chunks of every
+file below it, or of the file it names, excluding revoked files and blocked chunks. More than
+1,048,576 distinct chunks in one base returns 413: about 64 GiB of distinct content cut at
+64 KiB, 4 TiB at 4 MiB, so a base names the earlier build itself rather than the directory of
+every build. The registry caches sets in memory by tree or file digest and revocation
+generation. It evicts the oldest sets first to stay within about four million chunks and 1,024
+sets. Concurrent requests share the computation for each cached set.
 
 **Completion.** Each chunk must be staged for the caller or available from a named
 base at completion time. Before staging or reading any chunks, the registry reserves
@@ -1477,10 +1472,9 @@ A source is `file:<digest>`, a file with a current completion in the job's pipel
 complete), every chunk of
 which is still staged (else 409 `{"missing": [...]}`), or `space:<path>`, read from one
 reading of the job's space, a subtree only if none of its links leads out of it, or
-`export:<id>/<path>`, a file or subtree of a live [export](#exports) of the job's pipeline,
-or of its parent's that a delegation presented with the batch reads (else 409), each export
-read once, or `delegated:<path>`, what such a delegation reaches in its parent's space
-(below). A file that is revoked, or holds a chunk a revocation blocked, is 409. Operations
+`export:<id>/<path>`, a file or subtree of a live [export](#exports) of the job's pipeline
+(else 409), each export read once. A file that is revoked, or holds a chunk a revocation blocked,
+is 409. Operations
 never follow links in their paths; missing directories are created. `If-Match: "<record>"`
 accepts one digest from `x-vk-record`, quoted or bare (otherwise 400). A mismatch returns
 412 `{"record"}`. Without `If-Match`, the registry applies the batch to the current record.
@@ -1497,13 +1491,14 @@ resets the seven-day lifetime. Unchanged batches leave it alone. Expired spaces 
 immediately (above). Spaces keep no history.
 
 **Publication directories.** Every path must lie within one of the token's own directory
-grants; one held for delegations (`via = "delegation"`) counts only in a batch presenting a
-delegation (below). A grant naming an entry (no trailing `/`) covers a file or link
+grants. A grant with `via`, from a hub before 0.143, gives no access. A grant naming an entry (no
+trailing `/`) covers a file or link
 there, never a subtree added there nor anything below it. A grant with `trust` accepts
 no `file:` source and no link. It accepts only an export or a path the pipeline received as a
 [share](#shares), named by its place in the space (`space:<path>`). With `protected`, a job
 of a protected ref must have sealed or shared it. With `promoted`, it must have been received
-as a share. If a grant without `trust` also covers the path, that grant accepts any source.
+as a share with the pipeline that a push started. If a grant without `trust` also covers the path,
+that grant accepts any source.
 Within that:
 
 - An entry is its pipeline's: a file or link outside the root's `mutable` paths is replaced or
@@ -1553,85 +1548,6 @@ For example, a repository batch must name every pool file its indexes list, even
 unchanged files. A `replace` with identical bytes changes nothing. Omitting a file
 can leave another ref's replacement in the stamped tree.
 
-### Delegations
-
-A pipeline a job triggers, in its project or another's, is no part of the job's pipeline: its
-token names another pipeline, and the hub cannot tell which pipeline triggered it. A
-delegation is what the parent hands it instead. `POST /artifacts/delegations` creates one for
-the calling job's pipeline:
-
-- `write`: a path of the pipeline's space, with a trailing `/` a directory and all below it;
-- `publish`: up to 16 publication directories or entries, `<root>:<top>/<path>`, each within
-  one of the job's directory grants, held for delegations or not;
-- `read` accepts up to 16 entries of the form `export:<id>`. The registry returns 400
-  for too many entries or a malformed entry, and 403 for an ID that names no live
-  export of this pipeline.
-- `ttl`: seconds. It expires then, and no later than the space does as it stands (7 days from
-  now for an unwritten space). A delegation without `write` or `publish` needs no space.
-  It expires with the last export unless `ttl` sets an earlier deadline. By default,
-  a child on day 8 can still read a protected parent's 30-day export.
-
-`write` cannot contain a `*` component, which matches any name in a grant. The job token
-must confirm the ref kind and commit. The registry returns the secret handle (`vkd_…`)
-once. It stores the handle's sha256, the pipeline's instance, project, ref kind, ref, commit
-and ID, and the creating job in one file per pipeline under `delegations/` in the artifact
-store's root. Each project keeps its directory. Each pipeline has its own lock, so updates
-to different pipelines can proceed independently. Readers reuse cached rows until file
-replacement or eviction. Writers reread the file and replace it durably under the lock.
-The lifetime starts when the lock is acquired. Each pipeline can hold 64 live delegations.
-
-A job in the parent pipeline can `POST /artifacts/delegations/revoke` with a handle to
-revoke one delegation or `{"all": true}` to revoke all, even at the limit. The response
-counts only live delegations revoked. gc removes expired delegations one file at a time.
-If a rewrite fails, gc logs the failure, collects blobs and retries. A second failure
-leaves the file for the next gc.
-
-An unrecognized row, for example from a later release, grants nothing. It counts against
-the limit until expiry or revocation, individually or with all other rows. A file
-that cannot be read or does not parse serves no handle of its pipeline and takes no new
-delegation. Revoking all delegations removes the file. GC removes it only when more
-than 30 days have passed since its last write, so all delegations have expired.
-
-A job presents the handle in `x-vk-delegation` on `/artifacts/` requests other than
-creation and revocation. A malformed handle returns 400. A well-formed handle returns
-403 unless the delegation is live and the job belongs to another pipeline with the same
-instance, project, ref kind, ref and commit. Any such pipeline qualifies, so a retried
-bridge's child can take over from the first. The parent's own jobs write their space
-directly. Accepting their own delegation would let them use grants reserved for children.
-
-- The chunks it uploads and the files it completes are staged for the job's own pipeline, as
-  without a delegation, and count against that pipeline's quota as any upload does, for a
-  day from when they were staged or completed, whether a batch added them or not: nothing a
-  child uploads can fill the parent's staging area, and it completes no file from chunks the
-  parent staged. `file:` sources are the job's own completions, `space:` sources
-  its own space. A delegation with no `write` takes no upload at all (403).
-- `dir/delegated/<path>` is the parent's space, for paths within `write` only: reads of
-  files and listings there, and batches, which change the space as the parent's own do, in
-  its quota and keeping it 7 days. Nothing else of the parent's space is read. `dir/space/`
-  takes no batch.
-- `dir/export:<id>/<path>` reads the parent's entire export for IDs in `read`.
-  Other IDs refer to the job's own pipeline. A batch can use either as a source.
-  `delegated:<path>` selects a file or subtree in the parent's space. The path and
-  every link followed to it must stay within `write`.
-- In a root listed in `publish`, writes require both a token grant and a matching
-  `publish` path. This includes grants reserved for delegations. Reads follow the
-  same rule and retain all access the token grants on its own.
-- In other roots the job writes as its own pipeline, in its own order, using only
-  grants available without a delegation. The delegation supplies only sources, so
-  a release job can publish its parent's export through its own grant.
-- What a batch written as the parent adds is the parent pipeline's: later replaced or removed by any job presenting
-  a delegation of that pipeline, or by the pipeline itself, and written with the parent's ID as
-  its order, so a child run late for an old build moves no ordered path back. Its provenance
-  records the job that wrote it, and the registry logs each such batch with the job, its
-  pipeline, and the delegation by the first 8 hex digits of its sha256 and the job that
-  created it.
-
-`via = "delegation"` keeps a job from publishing by accident what only a child should; it is
-no boundary against the job itself, whose own child pipeline, handed a delegation, publishes
-there with the same grant.
-
-A handle on a request without a job token's `ci`, as a maintenance key's, is ignored.
-
 ### Exports
 
 `POST /artifacts/exports` `{"path": "<directory>", "ttl": <seconds>}` seals a directory
@@ -1639,7 +1555,7 @@ in the job's pipeline space. Use `""` for the whole space. The export gets a ran
 and its own directory referencing the original tree without copying it. Later jobs can
 test and publish that tree even if the space changes. Batches cannot write an export
 (403). Sealing a file, a missing path or a subtree with a link leading outside it returns
-409. A job seals its own pipeline's space, so presenting a delegation returns 400.
+409.
 
 The default lifetime is 3 days. Any job can request less. Only jobs on protected refs
 can request longer (403 otherwise), up to 30 days (400 beyond that). gc keeps everything
@@ -1681,7 +1597,7 @@ job may share with. The job's token lists them in `share.to`.
   shares, not whether the tests passed: the pipeline must run that job after its tests. The
   job passes the token to the push (`git push -o ci.variable=VK_SHARE_TOKEN=…`).
 - **Receiving.** A job presents the token in `x-vk-share`, on any `/artifacts/` request. The
-  registry checks the job's own token and any delegation, then receives the share for the
+  registry checks the job's own token, then receives the share for the
   job's pipeline, then handles the request, even a read. A malformed share token is 400. The
   registry returns 403 unless the job belongs to the same GitLab instance and project and runs
   on the target branch, confirmed and protected, at the shared commit, in a pipeline whose
@@ -1746,8 +1662,16 @@ pipeline: `share.to` does not matter. It sends `{"paths": ["<path>"], "children"
 - **Writing to the parent.** `"write": "<path>"` names a path of the parent's space. A `/` at the end
   makes it a directory with everything below it. `paths` may then be empty. A job whose pipeline has
   received the share names this path `parent/<path>`, and presents the token in `x-vk-share`. It
-  reads and writes there as the parent pipeline, in its quota and order. The rest of the parent's
-  space is 403, and so is a change to what the parent itself received.
+  reads and writes there as the parent pipeline, in its quota. The rest of the parent's space is
+  403, even through a link, and so is a change to what the parent itself received.
+
+  The files that the job uploads to write there are staged for the job's own pipeline, and count
+  against its quota. A `file:` source names a file that the job's own pipeline completed. The job
+  cannot read, probe or complete what the parent staged. The entries it adds belong to the parent,
+  so any other child pipeline that received the share can replace them. Their provenance names the
+  job that wrote them. For each batch, the registry logs this job, its pipeline, the first 8 hex
+  digits of the share token's SHA-256 and the job that shared. Outside `parent/`, the job writes as
+  its own pipeline.
 
   A share with `write` expires no later than the parent's space was due to expire when the job
   shared: child pipelines cannot extend the life of the space after this time. Each request on
@@ -1832,20 +1756,20 @@ expires.
 A machine that holds no job token, such as a hypervisor fetching an ISO or an appliance under
 test, reads through a URL a job hands it. `POST /artifacts/capabilities`
 `{"source": "export:<id>/<path>" | "<root>:<top>/<path>", "ttl": <seconds>}` mints a
-capability for a directory the job reads wholly, as `GET` on `dir/` decides it, a delegation
-presented included (403 otherwise, 404 for a path naming nothing, 409 for a file). A space's
-path is 400: its trees are kept by nothing once replaced, so a job seals it first.
+capability for a directory the job reads wholly, as `GET` on `dir/` decides it (403 otherwise,
+404 for a path naming nothing, 409 for a file). A space's path is 400: its trees are kept by
+nothing once replaced, so a job seals it first.
 
 The capability names the tree at mint time. Later changes to the directory don't change
 that tree. `ttl` defaults to one hour and must be between 1 and 86,400 seconds (400
 otherwise). The registry caps the lifetime at the export's expiry or the 24 hours of
-publication history, and at the expiry of any delegation the job needed. The response
+publication history. The response
 includes the handle, `vkc_<gitlab>_<project>_<pipeline>_<64 hex digits>`, and `path`,
 `/c/<handle>/`. Append `path` to the registry URL the machine uses. With `[dist] url`,
 the response also includes `url`, the distribution listener's address followed by `path`.
 
-Each read requires a live export or a publication path that still resolves to a directory,
-and any required delegation must still be valid. Removing a published file leaves it
+Each read requires a live export or a publication path that still resolves to a directory.
+Removing a published file leaves it
 readable through the URL unless the file is [revoked](#revocation). Removing the directory
 blocks access, but recreating it can restore access to the original tree. Revoke the
 capability to withdraw access permanently.
@@ -1960,8 +1884,8 @@ quota = { iso = "2T", repo = "500G", qa = "1T", "qa/scratch" = "200G", "*" = "20
 
 Each pattern is a path from the root, its top directory first; `*` stands for any run of
 characters within a name and `**` for any number of names, none included. `atomic` lists top
-directories. A root cannot be named `file`, `space`, `export` or `delegated`: these names mean
-something else in a path written `<root>:<top>/…`.
+directories. A root cannot be named `file`, `space` or `export`: these names mean something else in
+a path written `<root>:<top>/…`.
 
 ### Quotas
 

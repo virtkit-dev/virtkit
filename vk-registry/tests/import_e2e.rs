@@ -323,7 +323,7 @@ fn publish(
     let w = Writer::Job {
         ci,
         grants,
-        delegation: None,
+        lent: None,
         receiving: None,
     };
     a.apply(dir, "", ops, &w, None)

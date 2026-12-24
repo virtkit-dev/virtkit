@@ -6639,30 +6639,17 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     ))
     .unwrap();
     subject.check().unwrap();
-    // And protected tags, reports through a delegation only.
-    let held: crate::dirs::DirSubject = toml::from_str(&format!(
-        r#"
-        gitlab = "{gl}"
-        project = 42
-        ref_type = "tag"
-        protected = true
-        grant = [{{ dir = "alpha:reports/", via = "delegation" }}]
-        "#
-    ))
-    .unwrap();
-    held.check().unwrap();
-    let db = Arc::new(db.with_dir_subjects(vec![subject, held]));
+    let db = Arc::new(db.with_dir_subjects(vec![subject]));
     let (addr, hub) = serve_hub(db, &dir, Duration::from_secs(60)).await;
     let key = jobs_key(&hub);
     approve(&hub, "42:group/project");
     let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
-    let announce_registry = |job_claims: bool, artifacts: bool, delegations: bool| {
+    let set_registry = |job_claims: bool, artifacts: bool| {
         let inventory = vk_hub_proto::registry::Inventory {
             hostname: "reg-1".into(),
             tokens: true,
             job_claims,
             artifacts,
-            delegations,
             ..vk_hub_proto::registry::Inventory::default()
         };
         let write = crate::store::RegistryWrite::Inventory(inventory);
@@ -6670,10 +6657,6 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
             .record_registry(&registry, write, now_secs())
             .unwrap();
         hub.touch();
-    };
-    // A registry predating delegations, until the end.
-    let set_registry = |job_claims: bool, artifacts: bool| {
-        announce_registry(job_claims, artifacts, false);
     };
     let mut node = ready_node(addr, &hub, 16384 * 8).await;
     let node_id = node.id.clone();
@@ -6816,52 +6799,6 @@ async fn a_job_granted_directories_waits_for_a_node_taking_them() {
     };
     assert_eq!(start.job, next);
     assert_eq!(start.registry.expect("a registry token").dirs, want);
-    // A grant held for delegations waits for an artifact registry taking them, and for a
-    // node whose guests have the commands for them, as those predating them do not; the
-    // space and the other jobs do not.
-    let through = {
-        let mut body = bound_body(5, 42, "group/project", 600);
-        body["spec"]["sources"]["ref"] = json!("v1");
-        body["spec"]["sources"]["ref_type"] = json!("tag");
-        body["spec"]["sources"]["ref_type_unknown"] = json!(false);
-        body["spec"]["sources"]["protected"] = json!(true);
-        let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
-        assert_eq!(resp.status, 201, "{resp:?}");
-        resp.json::<JobView>().id
-    };
-    node.quiet(Duration::from_millis(1500)).await;
-    assert_eq!(
-        crate::jobs::testing::job_blocked(&hub, &through),
-        Some("a node taking its artifact grants")
-    );
-    announce_registry(true, true, true);
-    node.quiet(Duration::from_millis(1500)).await;
-    assert_eq!(
-        crate::jobs::testing::job_blocked(&hub, &through),
-        Some("a node taking its artifact grants")
-    );
-    // A job granted directories of its own runs on that node meanwhile.
-    let own = submit(6, true, "branch").await;
-    let HubJobMsg::Start(start) = node.job().await else {
-        panic!("expected a start");
-    };
-    assert_eq!(start.job, own);
-    hub.db
-        .edit_node(&node_id, |row| {
-            row.inventory.as_mut().unwrap().artifact_delegations = true;
-        })
-        .unwrap();
-    hub.touch();
-    let HubJobMsg::Start(start) = node.job().await else {
-        panic!("expected a start");
-    };
-    assert_eq!(start.job, through);
-    let access = start.registry.expect("a registry token");
-    assert_eq!(access.dirs.len(), 1);
-    assert_eq!(
-        access.dirs[0].via,
-        Some(vk_hub_proto::token::Via::Delegation)
-    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -7819,7 +7756,6 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
             tokens: true,
             job_claims: true,
             artifacts: true,
-            delegations: true,
             shares,
             ..vk_hub_proto::registry::Inventory::default()
         };

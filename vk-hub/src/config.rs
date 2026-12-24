@@ -85,7 +85,7 @@
 //! products = ["alpha", "beta"]
 //! grant = [
 //!   { dir = "{product}:ci/others/{ref_}/" },
-//!   { dir = "alpha:reports/{ref_}/", via = "delegation" },
+//!   { dir = "alpha:reports/{ref_}/", trust = ["protected"] },
 //! ]
 //!
 //! # Registry ID (`vk-hub registries list`) for all pipeline spaces and publication

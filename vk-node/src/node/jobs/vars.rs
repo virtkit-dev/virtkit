@@ -475,8 +475,9 @@ fn registry_vars(registry: &JobRegistry) -> Vec<Variable> {
 }
 
 /// Encode publication grants for `VK_PUBLISH_DIRS` in the token's JSON format (`dir`
-/// and optional `owned`, `via`, `trust`). Filter out names the registry cannot store so
-/// scripts need no name checks. Return `[]` for no grants or a serialization error.
+/// and optional `owned`, `trust`). Leave out the grants that the registry ignores
+/// ([`publishable`](vk_hub_proto::token::DirGrant::publishable)), so that scripts need no checks.
+/// Return `[]` for no grants or a serialization error.
 fn publish_dirs(registry: &JobRegistry) -> String {
     let dirs: Vec<&vk_hub_proto::token::DirGrant> =
         (registry.dirs.iter()).filter(|d| d.publishable()).collect();
@@ -644,6 +645,12 @@ mod tests {
                 dir: "Bad:x".into(),
                 owned: None,
                 via: None,
+                trust: Vec::new(),
+            },
+            vk_hub_proto::token::DirGrant {
+                dir: "product:ci-report/".into(),
+                owned: None,
+                via: Some(vk_hub_proto::token::Via::Delegation),
                 trust: Vec::new(),
             },
         ];

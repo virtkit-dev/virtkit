@@ -35,7 +35,6 @@ use vk_hub_proto::job::RefType;
 use vk_hub_proto::token::{CiClaims, Shares, real_commit};
 
 use super::batch::{Op, Refused as BatchRefused, Writer};
-use super::delegations::Delegation;
 use super::dirs::{Directory, names};
 use super::exports::{self, Export, MAX_EXPORT_TTL};
 use super::handles::{self, Kind};
@@ -252,6 +251,39 @@ pub struct Handed {
     pub received: Received,
     /// When the share expires. The export can last longer.
     pub expires: u64,
+}
+
+/// The path of its parent's space that a share lets a child pipeline write
+/// ([`Artifacts::lent`]). The child writes there as the parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lent {
+    /// The parent pipeline: it owns what is written, which counts against its quota.
+    pub parent: DirOwner,
+    /// The names of the path.
+    pub names: Vec<String>,
+    /// Whether everything below the path is included.
+    pub below: bool,
+    /// When the share expires.
+    pub expires: u64,
+    /// What names the share in a log: the start of its token's sha256, and the job that shared.
+    pub share: String,
+}
+
+impl Lent {
+    /// The parent's space.
+    pub fn space(&self) -> Directory {
+        space_of(&self.parent)
+    }
+
+    /// Why a job cannot use `path` of the parent's space.
+    pub(super) fn outside(&self, path: &str) -> String {
+        format!(
+            "parent/{path}: the share lets this pipeline use only parent/{}{} in the parent \
+             pipeline",
+            self.names.join("/"),
+            if self.below { "/" } else { "" }
+        )
+    }
 }
 
 /// What a pipeline has received, compared with the share whose token a job presents.
@@ -868,7 +900,7 @@ impl Artifacts {
         let writer = Writer::Job {
             ci,
             grants: &[],
-            delegation: None,
+            lent: None,
             receiving: Some(&handed),
         };
         let applied = self.apply(&space, "", &ops, &writer, None)?;
@@ -1135,7 +1167,7 @@ impl Artifacts {
         token: &str,
         ci: &CiClaims,
         now: u64,
-    ) -> Result<std::result::Result<Delegation, Refused>> {
+    ) -> Result<std::result::Result<Lent, Refused>> {
         let no_write = || {
             denied(
                 "this share does not let the pipeline write in parent/. To allow it, the job that \
@@ -1161,12 +1193,13 @@ impl Artifacts {
         let Some(write) = row.write else {
             return no_write();
         };
-        Ok(Ok(Delegation::of_share(
-            (owner, key),
-            (row.ref_type, row.git_ref, row.sha),
-            write,
-            (row.job_id, row.created, row.expires),
-        )))
+        Ok(Ok(Lent {
+            names: names(&write)?,
+            below: write.ends_with('/'),
+            expires: row.expires,
+            share: format!("{} of job {}", key.get(..8).unwrap_or(&key), row.job_id),
+            parent: owner,
+        }))
     }
 
     /// Read the export of `handed` again, once the receiving space is locked. Return `None` if
