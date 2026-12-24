@@ -3,9 +3,11 @@
 //! which runs the engine. Each call works on one file and may be stopped at any point. What a
 //! stopped call has stored is reused by the next call, or freed by a gc.
 
+pub mod run;
+
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,9 +28,13 @@ use super::rebuild::{self, sound_blob};
 use super::{Artifacts, durable};
 use crate::digest_hex;
 
+/// The size class at which leaves are cut. The class does not depend on the length of the file, so
+/// that two versions on either side of a class boundary still share their blobs.
+const LEAVES: cdc::Class = cdc::CLASSES[0];
+
 /// The largest file that is folded, in bytes. The child process that takes a file apart holds the
 /// whole file and its decompressed content in memory, which [`TAKING_APART`] limits.
-pub const WRITER_MAX: u64 = 512 << 20;
+pub const WRITER_MAX: u64 = 256 << 20;
 
 /// What the child that takes a file apart may use.
 const TAKING_APART: Limits = Limits {
@@ -180,6 +186,26 @@ impl Planned {
     }
 }
 
+/// The lengths of the pieces that are cut into blobs separately. Each leaf at least as long as the
+/// smallest blob is a piece, and so are the smaller leaves between two such leaves, taken together.
+/// So an archive shares its members with a version that has them in another order or among other
+/// members, and a small member does not make a blob of its own.
+fn pieces(leaves: &[u64]) -> Vec<u64> {
+    let mut pieces = Vec::new();
+    let mut small = 0u64;
+    for &leaf in leaves {
+        if leaf < LEAVES.min as u64 {
+            small = small.saturating_add(leaf);
+            continue;
+        }
+        pieces.extend((small > 0).then_some(small));
+        pieces.push(leaf);
+        small = 0;
+    }
+    pieces.extend((small > 0).then_some(small));
+    pieces
+}
+
 /// Plan a fold that makes the whole file `info` from a single span. Returns that span and the blobs
 /// it needs, each listed once.
 fn plan(apart: &Apart, info: &FileInfo) -> Result<(Span, Vec<Planned>)> {
@@ -195,23 +221,26 @@ fn plan(apart: &Apart, info: &FileInfo) -> Result<(Span, Vec<Planned>)> {
         chunk: recipe.clone(),
         at: 0,
     }];
+    let (lengths, _) = fold::split_recipe(&blob).map_err(unfit)?;
     let mut from = &apart.file;
-    from.seek(SeekFrom::Start(apart.sizes.recipe))?;
+    let mut at = apart.sizes.recipe;
+    from.seek(SeekFrom::Start(at))?;
     let mut leaves = Vec::new();
-    // The leaves are cut at the same chunk size class whatever their total length. Two versions of
-    // a file whose lengths fall on either side of a class boundary then still share blobs.
-    cdc::cut(from, cdc::CLASSES[0], |c| {
-        let chunk = Chunk {
-            digest: c.digest,
-            size: c.data.len() as u64,
-        };
-        leaves.push(chunk.clone());
-        blobs.push(Planned {
-            chunk,
-            at: apart.sizes.recipe + c.offset,
-        });
-        Ok(())
-    })?;
+    for length in pieces(&lengths) {
+        cdc::cut(from.take(length), LEAVES, |c| {
+            let chunk = Chunk {
+                digest: c.digest,
+                size: c.data.len() as u64,
+            };
+            leaves.push(chunk.clone());
+            blobs.push(Planned {
+                chunk,
+                at: at + c.offset,
+            });
+            Ok(())
+        })?;
+        at = at.saturating_add(length);
+    }
     fold::parse_recipe(&blob, &leaves).map_err(unfit)?;
     let mut seen = HashSet::new();
     blobs.retain(|b| seen.insert(b.chunk.digest.clone()));
@@ -812,6 +841,28 @@ mod tests {
         assert_eq!(unfold_it(&a, &absent), Ok(None));
     }
 
+    /// Two versions of an archive that have the same members in another order share them all.
+    #[test]
+    fn members_in_another_order_are_shared() {
+        let a = open("folding-order");
+        let members: Vec<Vec<u8>> = (0..40)
+            .map(|n| words(n + 1, 20_000 + 999 * n as usize))
+            .collect();
+        // Each member is there twice, to make folding worth it.
+        let members = members.iter().chain(&members);
+        let mut members: Vec<(&str, &[u8])> = members.map(|m| ("m", &m[..])).collect();
+        let (_, one) = store_cut(&a, &zip(&members), CHUNK);
+        members.reverse();
+        let (_, two) = store_cut(&a, &zip(&members), CHUNK);
+        fold_it(&a, &one.digest).unwrap();
+        let kept: HashSet<String> = blobs_of_fold(&a, &one.digest).into_iter().collect();
+        fold_it(&a, &two.digest).unwrap();
+        let new = blobs_of_fold(&a, &two.digest);
+        let new = new.iter().filter(|b| !kept.contains(*b)).count();
+        // The only new blobs are the recipe and the blob that holds the headers.
+        assert!(new <= 2, "{new} blobs of its own");
+    }
+
     /// Two files that hold the same content share what their folds store. A plan stores nothing and
     /// gives the same figures as the fold that follows. It counts as stored what the files planned
     /// earlier would have added.
@@ -819,9 +870,10 @@ mod tests {
     fn files_that_share_content_share_their_folds() {
         let a = open("folding-shared");
         let content = words(7, 300_000);
-        let more = [&content.repeat(4)[..], &words(8, 1000)].concat();
+        let more = words(8, 1000);
+        let more = [&more, &content, &content, &content, &content].map(|m| ("m", &m[..]));
         let one = published_as(&a, "one", &zip_of(&content), CHUNK);
-        let two = published_as(&a, "two", &gzip(&more), CHUNK);
+        let two = published_as(&a, "two", &zip(&more), CHUNK);
         let before = blobs(&a);
         let mut planned = HashSet::new();
         let mut plan = |file: &str| a.plan_fold(file, &patiently(), &mut planned).unwrap();

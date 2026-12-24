@@ -43,6 +43,7 @@ Repository names and tags are metadata over that shared blob pool.
 <root>/
   .layout                       "sharded-v1": the layout below (see "Store layout")
   .layout.lock                  held shared by every open store, exclusive to change the layout
+                                or to fold or unfold files with no registry running
   blobs/sha256/<hh>/<hex>       canonical bytes
   blobs/zstd/<hh>/<hex>         zstd frame of the canonical bytes
   repos/<name>/tags/<tag>       manifest digest referenced by the tag
@@ -1302,8 +1303,8 @@ A **fold** is a second form of a file: its decompressed content, and the recipe 
 back into the file. Trees, histories and exports go on naming the file object, which does not
 change. The fold is the tag `current` of a repository of its own,
 `folds/<hex of the file object>`; directories, staging areas and lists are under other
-top-level names. Nothing makes one yet. While a sound fold is tagged, gc
-frees the chunks that nothing else needs ([Folds and gc](#folds-and-gc)).
+top-level names. `vk-registry fold` makes the folds ([Folding](#folding)). While a sound fold is
+tagged, gc frees the chunks that nothing else needs ([Folds and gc](#folds-and-gc)).
 
 | Object | Shape |
 |---|---|
@@ -2176,6 +2177,77 @@ what that tree held that its successor does not.
 History recorded before these counts, or before a subquota was configured, counts as empty
 until it leaves the 24-hour window: for at most a day after an upgrade or a new subquota, a
 directory's retained history is understated.
+
+### Folding
+
+`vk-registry fold` and `unfold` ([docs/artifact-folding.md](../docs/artifact-folding.md)) connect to
+`<artifacts root>/.fold.sock`, which every registry with an artifact store serves. This socket has
+the same mode, the same check of the peer and the same hand-over as the import socket. The registry
+does the work because the registry holds the count of the store's bytes and gives the rebuilds their
+turns. It does one run at a time. A client that disconnects stops its run: the file being processed
+is dropped, and the files already processed stay done.
+
+A socket that does not answer does not prove that no registry runs. In that case the command opens
+the store itself, and holds `.layout.lock` exclusive until the command ends. Every other handle on
+the store holds this lock shared. So the command is refused while a registry or a gc has the store
+open, and a registry or a gc is refused while the command runs.
+
+1. Leave the file as it is if its size, its first bytes, a revocation or an existing fold rules it
+   out.
+2. Lease what the file is made of, and have a child process take the file apart. The child is
+   confined like the child that [rebuilds files](#rebuilding-a-folded-file). The child receives the
+   file, which is checked against its SHA-256 on the way, and returns the recipe and the leaves.
+   These go to a file without a name, which is counted in the room of the rebuilt copies. Nothing
+   that the child returns is trusted. A compressed stream inside another one stays compressed.
+3. Cut the leaves into blobs, at the smallest class of the
+   [content-defined chunking](../vk-core/src/cdc.rs). Each leaf of 16 KiB or more is cut by itself.
+   The smaller leaves between two such leaves are put end to end and cut together. So a version of
+   an archive shares its members with a version that has them in another order. The class does not
+   depend on the size of the file, so two versions of different sizes are cut in the same way.
+4. Compare two amounts, in bytes allocated on disk: the blobs that the store lacks, and the chunks
+   of the file that the fold does not use, each counted once. If the first amount is over 80% of the
+   second, leave the file as it is: nothing was stored. Other files may use the same chunks, so the
+   second amount is the most that a gc frees. A dry run also stops here, and does not count again
+   the blobs that the files before this one would have added.
+5. Reserve room under the cap for all that is to be stored, without deducting what a gc will free.
+   Then store it.
+6. Rebuild the file from the store, within tighter limits than those of a reader's rebuild.
+7. Publish the fold, after waiting for any gc under way to end.
+
+To unfold a file that has no fold, nothing is read. Only the directory where the tag of the fold
+would be is synced, because an earlier run may have crashed right after it removed the fold.
+
+If all the chunks of a folded file are stored, its fold is removed, whatever state the fold is in.
+Otherwise the file is rebuilt as for a reader, even if the file is revoked, and cut at the sizes of
+its chunks. The missing chunks are stored, each checked against its digest. Then the fold is
+removed.
+
+`unfold --all` finds the folds by listing their tags, and fails if it cannot read an entry. It lists
+the tags again at the end, and succeeds only if no fold is left.
+
+Taking a file apart, rebuilding the file before its fold is published, and rebuilding the file to
+unfold it each wait for the same turn: all the work that no reader waits for shares this one turn. A
+run can stop at any point and leave every file whole: a file is read from its chunks until its fold
+is published, and from its chunks or its fold until the fold is removed.
+
+If the child runs out of time or of CPU time, the file is left as it is and the run does not ask to
+be run again, because another try would take as long. If something else kills the child, the run
+asks to be run again, because the file is not the cause.
+
+A gc of a release without folds removes a file that nothing names any more, but leaves the fold of
+that file. There is then no file left to unfold, and a gc of this release removes the fold.
+
+| | |
+|---|---|
+| size of a file that is folded | over 1 MiB, at most 256 MiB |
+| the child that takes a file apart | 4 GiB of address space, 10 minutes |
+| the rebuild before a fold is published | 3 GiB of address space, 5 minutes |
+| all the work on one file, waits included | 1 hour |
+
+The memory of the child that takes a file apart sets the largest size. A file of 256 MiB that holds
+488 MiB of content took 4.0 GiB of address space as one gzip stream, and 1.8 GiB as a ZIP of members
+of 8 MiB. A gzip file of 343 MiB exceeded the limit. In these measurements, the engine opened no
+single stream that holds over 512 MiB of content.
 
 ### Import
 

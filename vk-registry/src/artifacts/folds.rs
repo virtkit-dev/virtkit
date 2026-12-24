@@ -1195,7 +1195,7 @@ pub(crate) mod tests {
     }
     }
     /// Have the directory `top` name `entries` alone, with no history of what it named.
-    fn name(a: &Artifacts, top: &str, entries: impl FnOnce(&ObjectRef) -> Vec<Entry>) {
+    pub(crate) fn name(a: &Artifacts, top: &str, entries: impl FnOnce(&ObjectRef) -> Vec<Entry>) {
         let dir = publish(top);
         let txn = a.begin(&dir).unwrap();
         let set = set(&txn, &["f"]);
@@ -2675,7 +2675,7 @@ pub(crate) mod tests {
     }
     /// The last release that knows nothing of folds, and the sha256 its GitHub release
     /// publishes beside `vk-registry`.
-    const BEFORE_FOLDS: (&str, &str) = (
+    pub(crate) const BEFORE_FOLDS: (&str, &str) = (
         "0.142.0",
         "48bf02584c622cce0a963f13bb4158791d8c565a8104d84b5335a1d334de1896",
     );

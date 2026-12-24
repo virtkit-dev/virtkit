@@ -413,13 +413,15 @@ pub(crate) fn flock(root: &Dir, name: &str, access: Access, wait: bool) -> Resul
     }
 }
 
-/// [`LAYOUT_LOCK`] of the store at `root`, as `access` says, without waiting. Busy, the
-/// error says the layout is changing.
+/// [`LAYOUT_LOCK`] of the store at `root`, as `access` says, without waiting. If the lock is
+/// busy, the error says what may hold it.
 pub(crate) fn lock(root: &Dir, access: Access) -> Result<vk_fs::LockFile> {
     flock(root, LAYOUT_LOCK, access, false).map_err(|e| {
         if e.downcast_ref::<Busy>().is_some() {
             e.context(format!(
-                "{}: the store's layout is being changed; open it again once that is done",
+                "{}: another process has locked the store: perhaps the store's layout is being \
+                 changed, or its files are being folded or unfolded; open the store again once \
+                 that process is done",
                 root.shown().display()
             ))
         } else {

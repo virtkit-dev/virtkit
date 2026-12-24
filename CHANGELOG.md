@@ -4,6 +4,15 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`vk-registry fold` stores published ZIP and gzip files decompressed**, so that successive
+  versions of a file share the content they have in common. The next gc then frees the space.
+  Readers get exactly the same files as before. Nothing is folded until you run the command, and
+  `--dry-run` says how much space folding would save. **vk-registry 0.142 and older cannot read
+  folded files**: before you install an older release, run `vk-registry unfold --all`, which undoes
+  the folding, until it exits 0. See [docs/artifact-folding.md](docs/artifact-folding.md).
+
 ### Changed
 
 - **The registry keeps running when the kernel kills one of its child processes for lack of

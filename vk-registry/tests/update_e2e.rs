@@ -7,6 +7,7 @@
 //! hub, installed over the installed copy and the update reported done. While the old process
 //! finishes its transfers, it keeps none of the files that it rebuilt from their folds.
 
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -607,6 +608,8 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
     s.read_to_end(&mut read).await.unwrap();
     assert!(read == bytes);
     assert_eq!(unnamed_below(&artifacts, registry.id()), 1);
+    let folds = artifacts.join(vk_registry::fold_socket::SOCKET_NAME);
+    let folds_ino = std::fs::metadata(&folds).unwrap().ino();
 
     let stop = Arc::new(AtomicBool::new(false));
     let answered = Arc::new(AtomicUsize::new(0));
@@ -681,6 +684,14 @@ async fn an_update_under_a_service_manager_cuts_no_transfer_and_refuses_no_conne
         shown("not done")
     );
     assert_eq!(sha256(&std::fs::read(&installed).unwrap()), sha);
+    // The new release has the same fold socket as the old registry, and serves it.
+    assert_eq!(std::fs::metadata(&folds).unwrap().ino(), folds_ino);
+    let asked = tokio::process::Command::new(env!("CARGO_BIN_EXE_vk-registry"))
+        .args(["fold", "--all", "--socket"])
+        .arg(&folds)
+        .output();
+    let asked = wait!(30, "no answer on the fold socket", asked).unwrap();
+    assert!(asked.status.success(), "{}", shown(&format!("{asked:?}")));
     // What was uploaded across the update is served, by the release.
     let mut s = TcpStream::connect(&addr).await.unwrap();
     s.write_all(

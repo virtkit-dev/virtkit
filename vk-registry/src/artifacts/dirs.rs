@@ -267,7 +267,7 @@ impl Artifacts {
     }
 
     /// Publication directories found on disk. Check for a record under the directory lock.
-    fn publication_dirs(&self) -> Result<Vec<Directory>> {
+    pub(super) fn publication_dirs(&self) -> Result<Vec<Directory>> {
         let publish = self.store.root.at("repos/publish");
         let mut dirs = Vec::new();
         for root in subdirs(&publish)? {
