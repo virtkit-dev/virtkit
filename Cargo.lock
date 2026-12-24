@@ -914,18 +914,18 @@ dependencies = [
 
 [[package]]
 name = "etherparse"
-version = "0.20.4"
+version = "0.20.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73d959354dc058031f9944438972841ce014100e8692bbfe56d4ba7947fed59c"
+checksum = "01296357a6d42dfa69d1d919f2a37ec709c7d875165d7b7a9a3bc56a6e4c417a"
 dependencies = [
  "arrayvec",
 ]
 
 [[package]]
 name = "etherparse"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
+checksum = "26244ada7c3f66bddb519091de2284702c65b0d7c847e52e56d36bdc272014ed"
 dependencies = [
  "arrayvec",
 ]
@@ -1558,7 +1558,7 @@ name = "ipstack"
 version = "1.0.2-dev"
 dependencies = [
  "ahash",
- "etherparse 0.20.4",
+ "etherparse 0.20.5",
  "log",
  "rand",
  "serde_json",
@@ -4427,7 +4427,7 @@ name = "vk-switch"
 version = "0.142.1"
 dependencies = [
  "anyhow",
- "etherparse 0.21.1",
+ "etherparse 0.21.2",
  "ipstack",
  "libc",
  "log",
