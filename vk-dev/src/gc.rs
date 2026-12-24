@@ -461,7 +461,7 @@ fn build_cache(
         dir,
         repository: Some(vk_registry::BUILD_CACHE_REPO.into()),
         // A Windows layer's view outlives the build that pulled it, reading the store by path.
-        keep_prefixes: vec![crate::wincache::TAG_PREFIX.into()],
+        keep_prefixes: vec![crate::bundle::cache::TAG_PREFIX.into()],
     };
     collect_store(cfg, &swept, req, free_bytes, sum);
 }

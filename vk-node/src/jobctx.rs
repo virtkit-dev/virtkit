@@ -391,7 +391,7 @@ impl JobCtx {
         &self,
         approved: bool,
     ) -> Result<std::result::Result<crate::config::Registry, String>> {
-        crate::winiso::media_registry(
+        crate::bundle::media::media_registry(
             &self.cfg,
             self.job_registry.as_ref(),
             approved,
@@ -944,8 +944,8 @@ fn cache_dest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::media::media_registry;
     use crate::config::Executor;
-    use crate::winiso::media_registry;
     use std::path::Path;
 
     /// A placed job's driver gives its context an environment of its own, not this
@@ -1519,7 +1519,7 @@ mod tests {
                 Some(&job),
                 false,
                 1,
-                crate::winiso::NO_REGISTRY,
+                crate::bundle::media::NO_REGISTRY,
             ),
             (&configless, None, true, 1, "no media token"),
             (&configless, Some(&no_media), true, 1, "no media token"),
@@ -1537,7 +1537,7 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
             assert!(why.contains(want), "{why}");
-            assert!(why.starts_with(crate::winiso::NO_REGISTRY), "{why}");
+            assert!(why.starts_with(crate::bundle::media::NO_REGISTRY), "{why}");
         }
     }
 

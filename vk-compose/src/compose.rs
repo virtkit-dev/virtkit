@@ -210,7 +210,7 @@ pub enum Source {
         args: Vec<(String, String)>,
     },
     /// A UEFI bundle directory (`vm.json` + disks — what `vk build` makes of a Windows
-    /// Dockerfile), named by an `image:` path; booted by `winsvc`.
+    /// Dockerfile), named by an `image:` path; booted by `bundle::service`.
     Bundle {
         dir: PathBuf,
         /// the compose `command:` as a Windows command line (`CreateProcess`'s), which

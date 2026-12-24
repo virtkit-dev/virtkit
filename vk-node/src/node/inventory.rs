@@ -501,7 +501,7 @@ fn job_media(cfg: &Config) -> bool {
         && !cfg.executor.windows_media.is_empty()
         && cfg.registry.is_some()
         && matches!(
-            crate::winiso::windows_registry(None, false, &cfg.build),
+            crate::bundle::cache::windows_registry(None, false, &cfg.build),
             Ok(None)
         )
 }

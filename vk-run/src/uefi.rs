@@ -562,14 +562,14 @@ pub struct MachineFiles {
     pub locks: Vec<File>,
     /// The entries of the host's Windows cache the disks stand on, for as long as the machine
     /// runs, and the directories it reads their chunks from, at every boot.
-    pub entries: crate::wincache::HeldEntries,
+    pub entries: crate::bundle::cache::HeldEntries,
 }
 
 /// Prepare `bundle`'s disk overlays ([`overlays`]), or its own disks if it is persistent
 /// ([`persistent_disks`]), and variable store ([`seed_uefi_vars`]) in `work`. `fresh` discards
 /// old overlays, variables and TPM state before booting from the bundle with a new TPM or the
 /// snapshot's TPM state. Persistent bundles reject `fresh`. `dirs` as for
-/// [`crate::wincache::reference_disks`].
+/// [`crate::bundle::cache::reference_disks`].
 pub fn machine_files(
     work: &Path,
     bundle: &Bundle,
@@ -577,7 +577,7 @@ pub fn machine_files(
     dirs: &ChunkDirs,
 ) -> Result<MachineFiles> {
     let bundle_disks = bundle.disks()?;
-    let entries = crate::wincache::reference_disks(&bundle_disks, dirs)?;
+    let entries = crate::bundle::cache::reference_disks(&bundle_disks, dirs)?;
     if bundle.manifest.persistent {
         if fresh {
             bail!(
@@ -1189,7 +1189,7 @@ const _: () = {
     let backstop = crate::libkrun_sys::UEFI_POWER_BUTTON_GRACE.as_secs();
     let end = QUIT_GRACE.as_secs() + crate::shutdown::END_GRACE.as_secs();
     assert!(backstop > BUILD_STOP_GRACE.as_secs() + end);
-    assert!(backstop > crate::winsvc::STOP_GRACE.as_secs() + end);
+    assert!(backstop > crate::bundle::service::STOP_GRACE.as_secs() + end);
 };
 
 /// End the guest behind `ch`, with run directory `work`, now: ask its VMM over the control
@@ -1446,7 +1446,7 @@ pub async fn run(
 ) -> Result<()> {
     refuse_unsupported(args)?;
     crate::run::check_taps(cfg, args.tap.as_ref(), args.net, &[], None)?;
-    crate::winbuild::warn_evaluation(&bundle.dir, &bundle.dir.display().to_string());
+    crate::bundle::build::windows::warn_evaluation(&bundle.dir, &bundle.dir.display().to_string());
     let firmware = bundle.manifest.firmware.image()?;
     let restore = bundle.manifest.snapshot.is_some();
     let guest_ip = if args.net {
@@ -1615,11 +1615,11 @@ pub async fn run(
     let result = hold(&mut ch, &console, args).await;
     if ch.try_wait().ok().flatten().is_none() {
         // Stopped: the power button, then qemu-ga's shutdown; the VM ended ([`force_off`]) once
-        // `winsvc::STOP_GRACE` (the grace a Windows compose service gets) runs out or on a second
-        // Ctrl-C. Either way the VM still has QUIT_GRACE to flush its disks, which a third Ctrl-C
-        // does not shorten. A domain controller takes most of a minute to shut down.
+        // `bundle::service::STOP_GRACE` (the grace a Windows compose service gets) runs out or on a
+        // second Ctrl-C. Either way the VM still has QUIT_GRACE to flush its disks, which a third
+        // Ctrl-C does not shorten. A domain controller takes most of a minute to shut down.
         tokio::select! {
-            off = power_off(&mut ch, work, crate::winsvc::STOP_GRACE) => match off {
+            off = power_off(&mut ch, work, crate::bundle::service::STOP_GRACE) => match off {
                 Some(after) => {
                     crate::quiet::note!(
                         "virtkit: guest powered off ({after:.0?} after the power button)"
@@ -1627,7 +1627,7 @@ pub async fn run(
                 }
                 None => eprintln!(
                     "virtkit: guest still up {}s after the power button; ending the VM",
-                    crate::winsvc::STOP_GRACE.as_secs()
+                    crate::bundle::service::STOP_GRACE.as_secs()
                 ),
             },
             _ = tokio::signal::ctrl_c() => eprintln!("virtkit: Ctrl-C again; ending the VM"),
@@ -1714,7 +1714,7 @@ fn set_tap_address(
 ) -> Result<bool> {
     let socket = work.join(GUEST_AGENT_SOCKET);
     // Allow the full Windows startup timeout. The agent can answer before setup finishes.
-    match guest_is_windows(&socket, crate::winsvc::START_TIMEOUT, running) {
+    match guest_is_windows(&socket, crate::bundle::service::START_TIMEOUT, running) {
         Some(false) if tap.addr.is_some() => {
             bail!("it does not run Windows: set the address in the guest")
         }
@@ -1724,7 +1724,7 @@ fn set_tap_address(
     let mut ga = wait_started(
         &socket,
         &work.join(crate::run::CONSOLE_LOG),
-        crate::winsvc::START_TIMEOUT,
+        crate::bundle::service::START_TIMEOUT,
         label,
         running,
     )?;
@@ -2180,7 +2180,7 @@ mod tests {
         {
             std::fs::create_dir_all(&layer).unwrap();
             // Dated, as a sweep leaves an undated entry once.
-            drop(crate::wincache::reference(&layer).unwrap());
+            drop(crate::bundle::cache::reference(&layer).unwrap());
             let tmp = Scratch::new(&format!("machine-layers-{n}"));
             let raw = tmp.path().join("raw");
             std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();
@@ -2203,7 +2203,7 @@ mod tests {
             )
             .unwrap();
             let sweep = || {
-                crate::wincache::gc_all(
+                crate::bundle::cache::gc_all(
                     &crate::run::located_windows_cache().unwrap(),
                     Duration::ZERO,
                 )

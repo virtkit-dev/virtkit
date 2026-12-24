@@ -222,7 +222,7 @@ fn snapshot_state(snapshot: &Path) -> Result<serde_json::Value> {
 }
 
 /// Read a compose service's vCPU count and RAM (the sum of its RAM regions) from `snapshot`,
-/// and its address from runtime dir `dir` ([`crate::winsvc::ADDRESS`]).
+/// and its address from runtime dir `dir` ([`crate::bundle::service::ADDRESS`]).
 fn service_machine(snapshot: &Path, dir: &Path) -> Result<Machine> {
     let state = snapshot_state(snapshot)?;
     let cpus = state["cpu"]["vcpus"].as_array().map(|v| v.len() as u32);
@@ -232,7 +232,7 @@ fn service_machine(snapshot: &Path, dir: &Path) -> Result<Machine> {
         .iter()
         .filter_map(|region| region["len"].as_u64())
         .sum();
-    let path = dir.join(crate::winsvc::ADDRESS);
+    let path = dir.join(crate::bundle::service::ADDRESS);
     let addr = std::fs::read_to_string(&path)
         .with_context(|| format!("reading {}", path.display()))?
         .trim()
@@ -609,7 +609,7 @@ mod tests {
         )
         .unwrap();
         assert!(service_machine(&dir, &dir).is_err());
-        std::fs::write(dir.join(crate::winsvc::ADDRESS), "192.168.127.3").unwrap();
+        std::fs::write(dir.join(crate::bundle::service::ADDRESS), "192.168.127.3").unwrap();
         let machine = service_machine(&dir, &dir).unwrap();
         assert_eq!(machine.cpus, Some(2));
         assert_eq!(machine.mem.as_deref(), Some("3072M"));

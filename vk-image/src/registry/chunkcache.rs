@@ -200,8 +200,8 @@ impl ChunkCache {
     /// `layer`. If linking fails, the caller fetches the chunk unless another pull already
     /// published the file there.
     ///
-    /// Hits need no timestamp refresh. Windows callers hold `wincache::hold_chunks` through
-    /// view publication, excluding `wincache::sweep_chunks`. Linux pulls list live chunks in
+    /// Hits need no timestamp refresh. Windows callers hold `bundle::cache::hold_chunks` through
+    /// view publication, excluding `bundle::cache::sweep_chunks`. Linux pulls list live chunks in
     /// `chunks.list` before fetching them.
     pub(super) fn find(&self, hex: &str, layer: &OciDescriptor) -> Result<Option<(u8, Held)>> {
         let chunks = self

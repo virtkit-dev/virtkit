@@ -23,11 +23,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use vk_fs::{Dir, Held, Kind, LockFile, Named, Open};
-use vk_ro_img::ChunkDirs;
 
 use crate::config::Registry;
 use crate::registry::ChunkCache;
+use vk_fs::{Dir, Held, Kind, LockFile, Named, Open};
+use vk_ro_img::ChunkDirs;
 
 const CACHE_REPO: &str = vk_registry::BUILD_CACHE_REPO;
 /// The disk of a layer this host made: a qcow2 overlay over its parent's.
@@ -1175,7 +1175,7 @@ fn all_caches(root: &Dir) -> Result<Vec<Option<String>>> {
 
 /// The local scopes with a cache under the one open as `root`, by name.
 fn scope_names(root: &Dir) -> Result<Vec<String>> {
-    let Some(scopes) = part(root, crate::winbuild::SCOPES)? else {
+    let Some(scopes) = part(root, crate::bundle::build::SCOPES)? else {
         return Ok(Vec::new());
     };
     let listing = || format!("listing {}", scopes.shown().display());
@@ -1197,14 +1197,14 @@ fn open_cache(root: &Dir, scope: Option<&str>) -> Result<Option<Dir>> {
     let Some(name) = scope else {
         return Ok(Some(root.try_clone()?));
     };
-    match part(root, crate::winbuild::SCOPES)? {
+    match part(root, crate::bundle::build::SCOPES)? {
         Some(scopes) => step(&scopes, name),
         None => Ok(None),
     }
 }
 
 /// Reclaim what the Windows cache open as `root`, and every local scope's under it
-/// ([`crate::winbuild::scope_root`]), have not used for `idle`: entries nobody references
+/// ([`crate::bundle::build::scope_root`]), have not used for `idle`: entries nobody references
 /// ([`reference`]), never one a kept entry stands on, then the chunks no pulled layer still
 /// reads, what a process that is gone left unpublished, and the sidecars of references to
 /// entries never made. Entries made before this sweep existed are dated now. Each scope's
@@ -1958,6 +1958,36 @@ fn read_chunks(kind: &Dir, live: &mut std::collections::HashSet<String>) -> Resu
     Ok(())
 }
 
+/// Resolve a Windows build's shared registry: `--cache-registry` and `--cache-insecure`
+/// override `[build]`. Only registry servers can be shared across hosts. Reject a store on
+/// disk named on the command line; ignore one named in config. With nothing configured,
+/// use no registry and skip resolving the on-disk builtin store that Linux builds default to.
+pub fn windows_registry(
+    cli: Option<&str>,
+    insecure: bool,
+    b: &crate::config::Build,
+) -> Result<Option<crate::config::Registry>> {
+    let cache = crate::build::CacheOpts::resolve(cli, insecure, b);
+    let registry = if cache.registry.is_some() {
+        crate::build::shared_cache_registry(&cache)?
+    } else {
+        None
+    };
+    if let Some(named) = cli
+        && named != "none"
+        && registry.is_none()
+    {
+        bail!(
+            "--cache-registry {named}: a Windows build shares only through a registry server, \
+             not a store on disk"
+        );
+    }
+    if insecure && registry.is_none() {
+        bail!("--cache-insecure: this Windows build uses no registry server");
+    }
+    Ok(registry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2312,7 +2342,7 @@ mod tests {
     fn a_sweep_reaches_every_scope() {
         let root = std::env::temp_dir().join(format!("vk-wincache-scopes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let scoped = crate::winbuild::scope_root(&root, "ab12");
+        let scoped = crate::bundle::build::scope_root(&root, "ab12");
         let entries = [
             root.join("layers").join(key(1)),
             scoped.join("layers").join(key(2)),
@@ -2635,6 +2665,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
     /// Date the `.used` marker of the entry `dir` an hour back.
     fn age(dir: &Path) {
         set_old(&sidecars(dir).1);
@@ -2693,7 +2724,7 @@ mod tests {
     /// under `unshare`: skipped where it makes none.
     #[test]
     fn a_directory_mounted_again_is_not_the_one_held() {
-        const TEST: &str = "wincache::tests::a_directory_mounted_again_is_not_the_one_held";
+        const TEST: &str = "bundle::cache::tests::a_directory_mounted_again_is_not_the_one_held";
         const INSIDE: &str = "VK_RUN_TEST_NAMESPACE";
         let unshare = || {
             let mut cmd = std::process::Command::new("unshare");
@@ -2782,7 +2813,7 @@ mod tests {
     /// for what is used.
     #[test]
     fn a_sweep_takes_more_entries_than_descriptors() {
-        let test = "wincache::tests::a_sweep_takes_more_entries_than_descriptors";
+        let test = "bundle::cache::tests::a_sweep_takes_more_entries_than_descriptors";
         if vk_testchild::rerun_alone(test) {
             return;
         }
@@ -3162,8 +3193,8 @@ mod tests {
         let tmp = crate::testtmp::Scratch::dir("wincache-unlisted-root");
         let root = tmp.join("root");
         let (install, _) = install_and_step(&root);
-        let (scoped, _) = install_and_step(&crate::winbuild::scope_root(&root, "s"));
-        let unseen = crate::winbuild::scope_root(&root, "unseen");
+        let (scoped, _) = install_and_step(&crate::bundle::build::scope_root(&root, "s"));
+        let unseen = crate::bundle::build::scope_root(&root, "unseen");
         std::os::unix::fs::symlink(&unseen, &unseen).unwrap();
         let layers = root.join("layers");
         with_link(&layers, &layers, || gc_all(&root, IDLE));
@@ -3508,12 +3539,12 @@ mod tests {
         let tmp = crate::testtmp::Scratch::dir("wincache-shared-store");
         let root = tmp.join("root");
         // Its own view reads chunk 14; another scope's reads 15, which this one does not.
-        let one = crate::winbuild::scope_root(&root, "one");
+        let one = crate::bundle::build::scope_root(&root, "one");
         let [read, theirs] = read_and_unread(&one);
         let unread = theirs.with_file_name(format!("0f{}", &key(16)[2..]));
         std::fs::write(&unread, b"chunk").unwrap();
         set_old(&unread);
-        let two = crate::winbuild::scope_root(&root, "two");
+        let two = crate::bundle::build::scope_root(&root, "two");
         let pulled = two.join("winiso/settled").join(key(5));
         std::fs::create_dir_all(&pulled).unwrap();
         for (cache, link) in [(&one, &root), (&one, &two)] {
@@ -4114,5 +4145,53 @@ mod tests {
         std::fs::remove_dir_all(&step).unwrap();
         assert_eq!(discard(&root, &install, &used).unwrap(), Discarded::Gone);
         assert!(install.join(BUILT_DISK).exists() && sidecars(&install).1.exists());
+    }
+
+    #[test]
+    fn a_cache_entry_published_twice_keeps_the_first() {
+        let root = std::env::temp_dir().join(format!("vk-winiso-pub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("key");
+        for content in ["first", "second"] {
+            let tmp = Scratch::beside(&dir).unwrap();
+            std::fs::write(tmp.path().join("f"), content).unwrap();
+            tmp.publish().unwrap();
+            assert!(!tmp.path().exists());
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("f")).unwrap(), "first");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_windows_build_shares_only_through_a_registry_server() {
+        let none = crate::config::Build::default();
+        let on_disk = crate::config::Build {
+            cache_registry: Some("/var/cache/vk".to_string()),
+            ..Default::default()
+        };
+        assert!(windows_registry(None, false, &none).unwrap().is_none());
+        assert!(
+            windows_registry(Some("none"), false, &on_disk)
+                .unwrap()
+                .is_none()
+        );
+        // A store the config names is not shared, and not an error either.
+        assert!(windows_registry(None, false, &on_disk).unwrap().is_none());
+        let configured = crate::config::Build {
+            cache_registry: Some("127.0.0.1:5000".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            windows_registry(None, false, &configured)
+                .unwrap()
+                .is_some()
+        );
+        assert!(windows_registry(Some("/var/cache/vk"), false, &none).is_err());
+        assert!(windows_registry(None, true, &none).is_err());
+        assert!(windows_registry(Some("none"), true, &none).is_err());
+        let server = windows_registry(Some("127.0.0.1:5000"), true, &none)
+            .unwrap()
+            .unwrap();
+        assert!(server.local_root().is_none());
     }
 }

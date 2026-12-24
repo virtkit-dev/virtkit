@@ -34,9 +34,9 @@ use vk_node::{atop, cicheck, executor, guestbuild, jobctx, node, schedule, vm, w
 #[cfg(test)]
 use vk_run::manager;
 use vk_run::{
-    atop_attach, autogc, build, check, console, dockerhash, ensure, hostexec, mkoci, namematch,
-    names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units, vmlist, vms,
-    vmstate, winbuild, winiso,
+    atop_attach, autogc, build, bundle, check, console, dockerhash, ensure, hostexec, mkoci,
+    namematch, names, ova, publish, regen, run, rundirs, snapshot, sshclient, uefi, units, vmlist,
+    vms, vmstate,
 };
 // The compose model, reachable as `crate::compose`.
 use vk_compose::compose;
@@ -71,10 +71,10 @@ use clap::{Parser, Subcommand};
 use vk_core::addr::SocketAddr;
 use vk_peer::release_key;
 
+use crate::bundle::cache::windows_registry;
 use crate::compose::strip_env_quotes;
 use crate::config::Config;
 use crate::jobctx::JobCtx;
-use crate::winiso::windows_registry;
 
 /// What `vk --version` prints after `vk`: the release and the commit this binary was built from.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("VK_GIT_HASH"), ")");
@@ -5506,7 +5506,7 @@ async fn cli_main(cli: Cli) -> ExitCode {
                 let Ok(text) = std::fs::read_to_string(f) else {
                     continue;
                 };
-                match winbuild::is_windows(&text, &windows_context(context, f)) {
+                match bundle::build::is_windows(&text, &windows_context(context, f)) {
                     Ok(w) => windows |= w,
                     Err(e) => return fail(&e.context(format!("{}", f.display())), 2),
                 }
@@ -6890,7 +6890,7 @@ fn windows_context(context: &[PathBuf], dockerfile: &Path) -> PathBuf {
 }
 
 /// `vk build` of a Windows Dockerfile: a bundle of qcow2 layers made through qemu-ga
-/// ([`winbuild`]) instead of an ext4, refusing the flags only the Linux build reads.
+/// ([`bundle::build`]) instead of an ext4, refusing the flags only the Linux build reads.
 async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
     let Cmd::Build {
         file,
@@ -6979,8 +6979,8 @@ async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
             );
         }
     };
-    let (cpus, mem) = winbuild::default_size();
-    let opts = winbuild::Options {
+    let (cpus, mem) = bundle::build::default_size();
+    let opts = bundle::build::Options {
         dockerfile: dockerfile.clone(),
         context,
         target: target.first().cloned(),
@@ -6991,7 +6991,7 @@ async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
         reinstall: *reinstall,
         media_registry: registry
             .clone()
-            .ok_or_else(|| winiso::NO_REGISTRY.to_string()),
+            .ok_or_else(|| bundle::media::NO_REGISTRY.to_string()),
         registry,
         approved_media: None,
         scope: None,
@@ -6999,7 +6999,7 @@ async fn windows_build(cmd: &Cmd, cfg: &config::Config) -> ExitCode {
         pull_layers: true,
         ceiling: None,
     };
-    match tokio::task::spawn_blocking(move || winbuild::build(&opts)).await {
+    match tokio::task::spawn_blocking(move || bundle::build::build(&opts)).await {
         Ok(Ok(_refs)) => ExitCode::SUCCESS,
         Ok(Err(e)) => fail(&e, 1),
         Err(e) => fail(&anyhow::anyhow!("{e}"), 1),

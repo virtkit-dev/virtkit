@@ -14,7 +14,7 @@ agent instead of vk-agent.
 ```text
  Dockerfile ─► vk build ─► winiso install (cached) ─► RUN/COPY layers (qcow2, cached) ─► bundle
                                                                                           │
- compose file ─► vk run --compose ─► manager ─► winsvc: boot, wait, secrets, provisioning │
+ compose file ─► vk run --compose ─► manager ─► bundle::service: boot, wait, secrets, CMD │
                                        │                                                  ▼
                                        └──────────────► libkrun VMM (boot child) ◄── vm.json
                                                          ├ UEFI firmware (embedded)
@@ -78,13 +78,15 @@ its rationale and test. For Windows they add:
 | Module | Role |
 | --- | --- |
 | `winiso` | Builds the FAT32 install disk or BIOS answer CD in a Linux helper VM, runs unattended Setup and waits for first-boot servicing during the settle step. |
-| `winbuild` | Windows Dockerfile stages: the `RUN`/`COPY` layers through qemu-ga, sysprep, the bundle. |
-| `wincache` | Layers shared through the build cache registry, and the host's Windows cache sweep. |
+| `bundle::media` | Install media pinned by digest: from the build context or the registry. |
+| `bundle::install` | The base layers in the cache: an install, then the first boot that settles it. |
+| `bundle::build` | Windows Dockerfile stages: the `RUN`/`COPY` layers through qemu-ga, sysprep, the bundle. |
+| `bundle::cache` | Layers shared through the build cache registry, and the host's Windows cache sweep. |
 | `uefi` | Prepares the VM spec, firmware and run directory, boots Windows through UEFI or the paravirtual BIOS, waits for startup and stops the guest. |
 | `qga` | The qemu-ga client: one connection at a time, resynchronized after a guest reboot. |
 | `relay` | The boot child's sockets: qemu-ga shared among its clients, COM1's input. |
 | `winexec` | Commands through qemu-ga: a script staged in the guest, its output streamed back, its exit code; file copies. |
-| `winsvc` | A Windows compose service: secrets, provisioning with restarts, stop. |
+| `bundle::service` | A Windows compose service: secrets, provisioning with restarts, stop. |
 | `wintap` | A guest on a host tap: its static address and the run's names, set over qemu-ga. |
 | `wineval` | Online activation and the evaluation lifetime Windows reports for an image. |
 | `snapshot` | `vk snapshot` of a machine or a run, and the snapshot bundle. |
@@ -211,7 +213,7 @@ Remote Desktop).
 ## Sharing builds between hosts
 
 With a build cache registry server (`[build] cache_registry`, or `--cache-registry`), a Windows
-build shares its layers as Linux build steps do (`wincache`):
+build shares its layers as Linux build steps do (`bundle::cache`):
 
 - **Push.** The install, once settled, and each `RUN`/`COPY` layer go to
   `build-cache:win-<key>`, chunked by content (FastCDC, zstd), each chunk stored once registry

@@ -161,7 +161,7 @@ struct BundleConfig {
     )]
     run_config: Option<vk_core::runcfg::RunConfig>,
     /// Build-cache metadata: a Windows layer's Administrator password and licensing
-    /// (`winbuild`). Absent elsewhere.
+    /// (`bundle::build`). Absent elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     meta: Option<serde_json::Value>,
 }

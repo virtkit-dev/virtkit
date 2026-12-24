@@ -1,7 +1,7 @@
 //! The runs, builds and VM registry below `vk dev` and `vk node`: `vk run` and the compose
 //! services it boots (`run`, `units`, `services`, `manager`, `ensure`), image builds from a
-//! Dockerfile (`build`), Windows and UEFI guests (`uefi`, `winbuild`, `winiso`, `wincache`,
-//! `winsvc`, `snapshot`, `console`), the registry of running VMs and the names they go by
+//! Dockerfile (`build`), installed systems and UEFI guests (`uefi`, `bundle`,
+//! `winiso`, `snapshot`, `console`), the registry of running VMs and the names they go by
 //! (`vms`, `vmstate`, `vmlist`, `names`, `publish`), the processes a stop holds while it
 //! signals them and waits (`held`), the filters and columns `vk list` and
 //! `vk dev list` share (`namematch`, `columns`), what `vk dev` keeps of an environment that
@@ -12,6 +12,7 @@
 pub mod atop_attach;
 pub mod autogc;
 pub mod build;
+pub mod bundle;
 pub mod check;
 pub mod columns;
 pub mod console;
@@ -45,10 +46,7 @@ pub mod version;
 pub mod vmlist;
 pub mod vms;
 pub mod vmstate;
-pub mod winbuild;
-pub mod wincache;
 pub mod winiso;
-pub mod winsvc;
 
 // Reachable as `crate::config` and so on, as in vk-driver.
 use vk_accounting::{atop_view, numa, timing, usage};

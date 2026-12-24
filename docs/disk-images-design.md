@@ -24,9 +24,9 @@ lifetime (one pipeline, or every pipeline until gc).
 - **Installs from an ISO, as a Dockerfile.** `FROM winiso:` installs Windows from its ISO
   under vk (`winiso.rs`): an install medium built in a helper VM, Setup on virtio disks, a
   settle boot. Each `RUN`/`COPY` is a qcow2 layer over the previous one, cached by its parent
-  and the instruction (`winbuild.rs`), and shared through the build cache registry as
+  and the instruction (`bundle/build.rs`), and shared through the build cache registry as
   content-defined chunks, pushed as a diff over the parent's chunks and pulled lazily
-  (`wincache.rs`). A host building a layer holds the registry's build lock on its key; the
+  (`bundle/cache.rs`). A host building a layer holds the registry's build lock on its key; the
   others wait for its push, up to `LOCK_WAIT` (3 h), then build it themselves.
 - **Linux services** are OCI images on a single ext4 root, booted with vk's kernel or the
   image's (`kernel: image`), vk-agent as preinit (`fullvm.rs`). The writable root is a qcow2
@@ -108,7 +108,7 @@ The stage follows `winiso:`; only the medium and the install differ.
    medium's key and the disk size.
 3. **Layers.** `RUN` and `COPY` run through vk-agent (`/bin/sh -c`, as root), each a qcow2
    layer cached by its parent and the instruction (environment, working directory, copied
-   content), pushed and pulled as `wincache` does. `CMD` is the provisioning a compose
+   content), pushed and pulled as `bundle::cache` does. `CMD` is the provisioning a compose
    service runs at each start. `--network` behaves as on Windows steps.
 4. **Result.** A bundle (`vm.json` with `"agent": "vk-agent"`): `vk run`, a compose service's
    `image:`/`build:`, `FROM` in another Dockerfile, or `vk registry push` under a tag.

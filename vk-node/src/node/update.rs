@@ -399,7 +399,7 @@ fn host_stores_seen() -> bool {
 /// A missing scopes directory has none; one that cannot be listed, or a link that leads
 /// nowhere, is an error.
 fn windows_chunk_caches(root: &std::path::Path) -> anyhow::Result<Vec<LocalStore>> {
-    let dir = root.join(crate::winbuild::SCOPES);
+    let dir = root.join(crate::bundle::build::SCOPES);
     let mut roots = vec![root.to_path_buf()];
     match std::fs::read_dir(&dir) {
         Ok(entries) => {
@@ -1428,7 +1428,7 @@ mod tests {
 
         // A pulled-chunk cache holding shards, of a scope's Windows cache here.
         let win = dir.join("win");
-        let tier = crate::winbuild::scope_root(&win, "ab12").join("registry");
+        let tier = crate::bundle::build::scope_root(&win, "ab12").join("registry");
         let (cache, blobs) = (LocalStore::Chunks(tier.clone()), tier.join("chunks/blobs"));
         let caches = windows_chunk_caches(&win).unwrap();
         assert!(!caches.contains(&cache));
@@ -1446,7 +1446,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("blobs"), &blobs).unwrap();
         assert!(check_stores_at(&caches, "0.141.0", &sha).is_err());
         // So may what a link leads to once its disk is mounted: a tier, a scope.
-        let scopes = win.join(crate::winbuild::SCOPES);
+        let scopes = win.join(crate::bundle::build::SCOPES);
         let scope = tier.parent().unwrap();
         std::fs::remove_dir_all(&tier).unwrap();
         check_stores_at(&windows_chunk_caches(&win).unwrap(), "0.141.0", &sha).unwrap();

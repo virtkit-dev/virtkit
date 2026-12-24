@@ -71,7 +71,7 @@ pub struct Provisioned {
     /// Guest vCPUs / RAM (its compose `x-virtkit.cpus`/`.mem`, possibly overridden by
     /// the owner). The executor caps these values at the host's `[executor.vm] max_*`
     /// ceilings before provisioning. `None` uses [`DEFAULT_CPUS`]/[`DEFAULT_MEM`] for
-    /// containers. Bundles use `vm.json`, then the `winsvc` defaults.
+    /// containers. Bundles use `vm.json`, then the `bundle::service` defaults.
     pub cpus: Option<u32>,
     pub mem: Option<String>,
     /// How the guest trims idle file cache (its compose `x-virtkit.reclaim`, else the
@@ -346,7 +346,7 @@ pub fn provision(
                 crate::compose::merged_config(&RunConfig::default(), unit),
             )
         }
-        // A Windows unit: `ext4` is its bundle directory, which `winsvc` boots.
+        // A Windows unit: `ext4` is its bundle directory, which `bundle::service` boots.
         crate::compose::Source::Bundle { dir, .. } => (
             dir.clone(),
             crate::compose::merged_config(&RunConfig::default(), unit),

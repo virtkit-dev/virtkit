@@ -14,7 +14,7 @@
 //! `CMD` (kept in the bundle's `layer.json`), run through qemu-ga as SYSTEM with `VK_HOSTNAME`,
 //! `VK_IP`, `VK_PREFIX` and `VK_GATEWAY` ahead of the service's environment. It runs at every
 //! start, so it must be safe to run again; its exit code 3010 or 1641 restarts Windows and runs
-//! it once more, up to [`MAX_RESTARTS`] times.
+//! it once more, up to [`windows::MAX_RESTARTS`] times.
 //!
 //! A service started from its snapshot (`vk run --compose --from-snapshot`) resumes instead of
 //! booting, provisioned already: it is up once its qemu-ga answers, and its clock is then set.
@@ -23,16 +23,17 @@
 //! across starts like `vk run` with `--state-dir`. Persistent bundles use their own disks.
 //! The service skips provisioning and is up when its VMM starts.
 
-use std::io::Write;
+mod windows;
+
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use vk_ro_img::ChunkDirs;
 
 use crate::uefi::{Bundle, GUEST_AGENT_SOCKET};
+use vk_ro_img::ChunkDirs;
 
 /// How long Windows has to come up — a generalized image's first boot runs specialize and
 /// OOBE — at the start and after each restart its provisioning asks for. Generous: on a
@@ -47,11 +48,6 @@ const RESUME_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// How long a Windows service has to power off before it is ended: a domain controller can
 /// take minutes to shut down.
 pub const STOP_GRACE: Duration = Duration::from_secs(3 * 60);
-
-/// How many restarts one start's provisioning may ask for.
-const MAX_RESTARTS: u32 = 4;
-
-pub use crate::compose::SECRETS_DIR;
 
 /// The provisioning's output, in the unit's runtime dir.
 pub const PROVISION_LOG: &str = "provision.log";
@@ -135,7 +131,7 @@ pub struct Booted {
     /// Hold disk locks until the VMM exits. A new machine has none.
     pub locks: Vec<std::fs::File>,
     /// Hold what the disks stand on in the host's Windows cache until the VMM exits.
-    pub entries: crate::wincache::HeldEntries,
+    pub entries: crate::bundle::cache::HeldEntries,
     /// Memory assigned at boot.
     pub mem: String,
 }
@@ -209,7 +205,7 @@ fn boot_as(
         locks,
         entries,
     } = if machine {
-        crate::winbuild::warn_evaluation(&svc.ext4, &label);
+        crate::bundle::build::windows::warn_evaluation(&svc.ext4, &label);
         kept_machine(dir, &bundle, &svc.chunk_dirs).with_context(|| label.clone())?
     } else {
         new_machine(dir, &bundle, &svc.chunk_dirs)?
@@ -329,8 +325,8 @@ impl Provisioning {
         dir: &Path,
         gateway: Ipv4Addr,
     ) -> Result<Provisioning> {
-        let record = crate::winbuild::provisioning(&svc.ext4)?;
-        crate::winbuild::warn_evaluation(&svc.ext4, &format!("service {}", svc.name));
+        let record = crate::bundle::build::provisioning(&svc.ext4)?;
+        crate::bundle::build::windows::warn_evaluation(&svc.ext4, &format!("service {}", svc.name));
         let restored = matches!(
             unit.source,
             crate::compose::Source::Bundle { snapshot: true, .. }
@@ -378,7 +374,6 @@ impl Provisioning {
     /// it asks. `running` says whether the guest is still up.
     pub fn run(&self, running: &mut dyn FnMut() -> bool) -> Result<()> {
         let socket = self.dir.join(GUEST_AGENT_SOCKET);
-        let console = self.dir.join(crate::run::CONSOLE_LOG);
         let log_path = self.dir.join(PROVISION_LOG);
         let label = format!("service {}", self.name);
         let mut log = std::fs::File::create(&log_path)
@@ -404,102 +399,7 @@ impl Provisioning {
             self.name,
             log_path.display()
         );
-        let mut ga = crate::uefi::wait_started(&socket, &console, START_TIMEOUT, &label, running)?;
-        if let Some(tap) = &self.tap {
-            crate::wintap::configure(&mut ga, tap, &self.tap_hosts)
-                .with_context(|| format!("service {}", self.name))?;
-        }
-        self.put_secrets(&mut ga)?;
-        let Some(command) = &self.command else {
-            return Ok(());
-        };
-        let mut restarts = 0;
-        loop {
-            let code = crate::winexec::exec_command_line(
-                &mut ga,
-                command,
-                &self.env,
-                self.workdir.as_deref(),
-                false,
-                &mut log,
-            )?;
-            match code {
-                0 => return Ok(()),
-                3010 | crate::winexec::RESTART_INITIATED if restarts < MAX_RESTARTS => {
-                    restarts += 1;
-                    writeln!(log, "virtkit: exit {code}: restarting Windows")?;
-                    crate::winexec::restart(&mut ga, code, running)?;
-                    ga = crate::uefi::wait_started(
-                        &socket,
-                        &console,
-                        START_TIMEOUT,
-                        &label,
-                        running,
-                    )
-                    .context("Windows did not come back after the restart")?;
-                }
-                3010 | crate::winexec::RESTART_INITIATED => bail!(
-                    "service {}: its provisioning still asks for a restart after {MAX_RESTARTS}",
-                    self.name
-                ),
-                code => bail!(
-                    "service {}: its provisioning exited {code}\n{}",
-                    self.name,
-                    crate::run::tail(&log_path, 20)
-                ),
-            }
-        }
-    }
-
-    /// Copy the service's secrets into a fresh [`SECRETS_DIR`] that only SYSTEM and
-    /// administrators can read or own. `C:\ProgramData` lets every user create in it and read
-    /// what it holds, so whatever stands at that path (a directory a user made, or a junction
-    /// to one) is removed first, and the new directory drops its inherited entries before any
-    /// secret goes in; the files inherit the rest. Any step failing fails the start.
-    fn put_secrets(&self, ga: &mut crate::qga::Client) -> Result<()> {
-        use crate::winexec::{cmd, run_program};
-        if self.secrets.is_empty() {
-            return Ok(());
-        }
-        // `rd` may exit 0 having removed nothing; `mkdir` then fails on what is left.
-        let code = cmd(
-            ga,
-            &["if", "exist", SECRETS_DIR, "rd", "/s", "/q", SECRETS_DIR],
-        )?;
-        if code != 0 {
-            bail!("removing the old {SECRETS_DIR}: rd exited {code}");
-        }
-        let code = cmd(ga, &["mkdir", SECRETS_DIR])?;
-        if code != 0 {
-            bail!("mkdir {SECRETS_DIR} exited {code}");
-        }
-        // SIDs, not names, which Windows translates. `/setowner` is a form of its own.
-        let restrict: [&[&str]; 2] = [
-            &[
-                SECRETS_DIR,
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-                "/Q",
-            ],
-            &[SECRETS_DIR, "/setowner", "*S-1-5-32-544", "/Q"],
-        ];
-        for args in restrict {
-            let code = run_program(ga, "icacls.exe", args)?;
-            if code != 0 {
-                bail!(
-                    "restricting {SECRETS_DIR} to SYSTEM and administrators: icacls exited {code}"
-                );
-            }
-        }
-        for secret in &self.secrets {
-            let file = std::fs::File::open(&secret.file)
-                .with_context(|| format!("reading {}", secret.file.display()))?;
-            crate::winexec::write_from(ga, &format!(r"{SECRETS_DIR}\{}", secret.target), file)
-                .with_context(|| format!("copying the secret {} in", secret.target))?;
-        }
-        Ok(())
+        windows::provision(self, &mut log, &log_path, running)
     }
 }
 
@@ -672,104 +572,6 @@ mod tests {
         );
     }
 
-    /// Run [`Provisioning::put_secrets`] against an agent whose program exit codes come from
-    /// `exit(command_line)`; return the result, command lines run and guest files opened.
-    fn put_secrets_with(
-        exit: impl Fn(&str) -> i32 + Send + 'static,
-    ) -> (Result<()>, Vec<String>, Vec<String>) {
-        use crate::qga::testutil::{client, synced};
-        use std::sync::{Arc, Mutex};
-        let dir = crate::testtmp::Scratch::dir(format!(
-            "vk-winsvc-put-{}",
-            crate::scratch::random_nonce().unwrap()
-        ));
-        std::fs::write(dir.join("pw.txt"), "s3cret").unwrap();
-        let runs = Arc::new(Mutex::new(Vec::new()));
-        let opened = Arc::new(Mutex::new(Vec::new()));
-        let (seen_runs, seen_opened) = (runs.clone(), opened.clone());
-        let mut ga = client(move |request| {
-            let args = &request["arguments"];
-            let reply = match request["execute"].as_str() {
-                Some("guest-sync-delimited") => return synced(request),
-                Some("guest-exec") => {
-                    let mut line = vec![args["path"].as_str().unwrap().to_string()];
-                    line.extend(
-                        args["arg"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|a| a.as_str().unwrap().to_string()),
-                    );
-                    let mut runs = seen_runs.lock().unwrap();
-                    runs.push(line.join(" "));
-                    serde_json::json!({ "pid": runs.len() })
-                }
-                Some("guest-exec-status") => {
-                    let line =
-                        &seen_runs.lock().unwrap()[args["pid"].as_u64().unwrap() as usize - 1];
-                    serde_json::json!({ "exited": true, "exitcode": exit(line) })
-                }
-                Some("guest-file-open") => {
-                    let path = args["path"].as_str().unwrap().to_string();
-                    seen_opened.lock().unwrap().push(path);
-                    serde_json::json!(1)
-                }
-                Some("guest-file-write") => serde_json::json!({ "count": 6, "eof": false }),
-                _ => serde_json::json!({}),
-            };
-            format!("{}\n", serde_json::json!({ "return": reply })).into_bytes()
-        });
-        let p = Provisioning {
-            name: "dc".into(),
-            dir: dir.to_path_buf(),
-            command: None,
-            workdir: None,
-            env: Vec::new(),
-            secrets: vec![crate::compose::Secret {
-                target: "join".into(),
-                file: dir.join("pw.txt"),
-            }],
-            restored: false,
-            tap: None,
-            tap_hosts: Vec::new(),
-        };
-        let result = p.put_secrets(&mut ga);
-        drop(dir);
-        let runs = runs.lock().unwrap().clone();
-        let opened = opened.lock().unwrap().clone();
-        (result, runs, opened)
-    }
-
-    #[test]
-    fn secrets_go_into_a_fresh_directory_only_system_and_administrators_can_read() {
-        let (result, runs, opened) = put_secrets_with(|_| 0);
-        result.unwrap();
-        let dir = SECRETS_DIR;
-        assert_eq!(
-            runs,
-            [
-                format!("cmd.exe /d /v:off /c if exist {dir} rd /s /q {dir}"),
-                format!("cmd.exe /d /v:off /c mkdir {dir}"),
-                format!(
-                    "icacls.exe {dir} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F \
-                     *S-1-5-32-544:(OI)(CI)F /Q"
-                ),
-                format!("icacls.exe {dir} /setowner *S-1-5-32-544 /Q"),
-            ]
-        );
-        assert_eq!(opened, [format!(r"{dir}\join")]);
-    }
-
-    #[test]
-    fn no_secret_is_copied_unless_every_step_succeeds() {
-        for failing in [" rd ", "mkdir", "/grant:r", "/setowner"] {
-            let fail = move |line: &str| i32::from(line.contains(failing));
-            let (result, _, opened) = put_secrets_with(fail);
-            assert!(result.is_err(), "{failing}");
-            assert!(opened.is_empty(), "{failing}");
-        }
-    }
-
     #[test]
     fn a_machine_is_rebooted_by_its_agent_whatever_its_os() {
         use crate::qga::testutil::{TempDir, agent_socket, synced};
@@ -823,7 +625,7 @@ mod tests {
     fn a_machine_whose_first_start_failed_starts_again() {
         // A child another test forks meanwhile would hold a lock on.
         if crate::testutil::rerun_alone(
-            "winsvc::tests::a_machine_whose_first_start_failed_starts_again",
+            "bundle::service::tests::a_machine_whose_first_start_failed_starts_again",
         ) {
             return;
         }
@@ -858,8 +660,9 @@ mod tests {
     #[test]
     fn a_machine_follows_a_persistent_bundle_only() {
         // A child another test forks meanwhile would hold a lock on.
-        if crate::testutil::rerun_alone("winsvc::tests::a_machine_follows_a_persistent_bundle_only")
-        {
+        if crate::testutil::rerun_alone(
+            "bundle::service::tests::a_machine_follows_a_persistent_bundle_only",
+        ) {
             return;
         }
         for persistent in [false, true] {

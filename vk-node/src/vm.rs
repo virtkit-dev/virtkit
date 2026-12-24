@@ -1194,8 +1194,8 @@ struct WindowsBuild {
 }
 
 /// The Windows build of `unit`, if it is a `build:` unit one of whose Dockerfiles builds
-/// Windows. Its `FROM`s must stay inside its context ([`crate::winbuild::check_confined`]): the
-/// Dockerfile is the job's, and its paths must not reach another job's bundle or the host.
+/// Windows. Its `FROM`s must stay inside its context ([`crate::bundle::build::check_confined`]):
+/// the Dockerfile is the job's, and its paths must not reach another job's bundle or the host.
 fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     let crate::compose::Source::Build {
         dockerfiles,
@@ -1215,7 +1215,7 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
         };
         // By its text alone: a job may not build on a bundle (see `check_confined`), so the
         // filesystem is not probed for one.
-        if crate::winbuild::installs_windows(&text)
+        if crate::bundle::build::installs_windows(&text)
             .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?
         {
             windows = Some((dockerfile, text));
@@ -1225,7 +1225,7 @@ fn windows_build(unit: &crate::compose::Unit) -> Result<Option<WindowsBuild>> {
     let Some((dockerfile, text)) = windows else {
         return Ok(None);
     };
-    crate::winbuild::check_confined(&text, context)
+    crate::bundle::build::check_confined(&text, context)
         .with_context(|| format!("service {}: {}", unit.name, dockerfile.display()))?;
     // Before the build, which a first install makes long.
     refuse_handoff(unit, "a Windows guest")?;
@@ -1280,8 +1280,8 @@ fn prepared_windows(
     root: &Path,
     disk: &Path,
     dirs: &ChunkDirs,
-) -> Result<Option<crate::wincache::HeldEntries>> {
-    let refs = crate::wincache::Refs::with_dirs(dirs.clone());
+) -> Result<Option<crate::bundle::cache::HeldEntries>> {
+    let refs = crate::bundle::cache::Refs::with_dirs(dirs.clone());
     refs.reference_chain(root, disk)?;
     let held = refs.into_held();
     Ok((!held.guards.is_empty()).then_some(held))
@@ -1296,11 +1296,11 @@ fn build_windows_unit(
     unit: &crate::compose::Unit,
     build: &WindowsBuild,
     dirs: &ChunkDirs,
-) -> Result<(PathBuf, crate::wincache::HeldEntries)> {
+) -> Result<(PathBuf, crate::bundle::cache::HeldEntries)> {
     let out = windows_bundle_dir(ctx, &unit.name);
     let disk = out.join("disk.qcow2");
     if out.join(crate::uefi::MANIFEST).is_file()
-        && out.join(crate::winbuild::LAYER_RECORD).is_file()
+        && out.join(crate::bundle::build::LAYER_RECORD).is_file()
     {
         let root = job_windows_root(&ctx.cache_dest().local)?;
         if let Some(held) = prepared_windows(&root, &disk, dirs)? {
@@ -1345,13 +1345,13 @@ fn build_windows_unit(
     let media_registry = ctx.media_registry(approved)?;
     let registry = match &job_cache.dest {
         crate::build::CacheDest::Configured(_) => {
-            crate::winiso::windows_registry(None, false, &cfg.build)?
+            crate::bundle::cache::windows_registry(None, false, &cfg.build)?
         }
         crate::build::CacheDest::Scoped(rg) => Some(rg.clone()),
         crate::build::CacheDest::Off => None,
     };
-    let (cpus, mem) = crate::winbuild::default_size();
-    let opts = crate::winbuild::Options {
+    let (cpus, mem) = crate::bundle::build::default_size();
+    let opts = crate::bundle::build::Options {
         dockerfile: build.dockerfile.clone(),
         context: build.context.clone(),
         target: build.target.clone(),
@@ -1371,12 +1371,12 @@ fn build_windows_unit(
     };
     println!("virtkit: service {}: building its Windows image", unit.name);
     // A step's switch needs a runtime outside prepare's runtime.
-    let held = std::thread::spawn(move || crate::winbuild::build(&opts))
+    let held = std::thread::spawn(move || crate::bundle::build::build(&opts))
         .join()
         .map_err(|_| anyhow!("the Windows build panicked"))?
         .with_context(|| format!("service {}: building its Windows image", unit.name))?;
     // Bound what the host's Windows cache costs, holding this job's own chain.
-    crate::wincache::gc_all(&crate::run::windows_cache()?, cfg.windows_cache_idle());
+    crate::bundle::cache::gc_all(&crate::run::windows_cache()?, cfg.windows_cache_idle());
     Ok((out, held))
 }
 
@@ -1388,7 +1388,7 @@ fn job_windows_root(local: &crate::jobctx::LocalScope) -> Result<PathBuf> {
 /// [`job_windows_root`] under the unscoped cache `shared`.
 fn windows_root_in(shared: &Path, local: &crate::jobctx::LocalScope) -> PathBuf {
     match local.key() {
-        Some(scope) => crate::winbuild::scope_root(shared, scope),
+        Some(scope) => crate::bundle::build::scope_root(shared, scope),
         None => shared.to_path_buf(),
     }
 }
@@ -1433,7 +1433,7 @@ fn remove_windows_scope_with(root: &Path, mut trying: impl FnMut()) {
 const PROVISIONED: &str = "provisioned";
 const PROVISION_FAILED: &str = "provision-failed";
 /// How long prepare waits for a Windows service: a boot, then provisioning that may restart it.
-/// Shorter than what the supervisor allows (`winsvc::START_TIMEOUT` per boot, restarts
+/// Shorter than what the supervisor allows (`bundle::service::START_TIMEOUT` per boot, restarts
 /// included): a service still starting by then fails the job rather than hold prepare for hours.
 const WINDOWS_READY: Duration = Duration::from_secs(30 * 60);
 
@@ -1926,9 +1926,9 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
                 let dir = ctx.job_dir.join(format!("svc-{}", svc.name));
                 if let Some(provisioning) = windows.remove(&svc.name) {
                     // A new machine holds no disk locks, and the job its layers itself.
-                    let crate::winsvc::Booted {
+                    let crate::bundle::service::Booted {
                         child, firmware, ..
-                    } = crate::winsvc::boot(svc, &dir, cfg.net.net_port, gateway)
+                    } = crate::bundle::service::boot(svc, &dir, cfg.net.net_port, gateway)
                         .with_context(|| format!("booting service {}", svc.name))?;
                     firmwares.push(firmware);
                     println!("virtkit: service {} booting Windows ({})", svc.name, svc.ip);
@@ -2643,7 +2643,7 @@ fn plan_services(
     gateway: Ipv4Addr,
     prefix: u8,
     guards: &mut Vec<crate::cachelock::Guard>,
-    windows: &mut HashMap<String, crate::winsvc::Provisioning>,
+    windows: &mut HashMap<String, crate::bundle::service::Provisioning>,
     chunk_dirs: &ChunkDirs,
 ) -> Result<Vec<crate::units::Provisioned>> {
     let units = job_service_units(ctx)?;
@@ -2693,7 +2693,7 @@ fn plan_services(
             let dir = ctx.job_dir.join(format!("svc-{}", unit.name));
             windows.insert(
                 unit.name.clone(),
-                crate::winsvc::Provisioning::of(&prov, &unit, &dir, gateway)?,
+                crate::bundle::service::Provisioning::of(&prov, &unit, &dir, gateway)?,
             );
             out.push(prov);
             continue;
@@ -3839,7 +3839,8 @@ fn refuse_handoff(unit: &crate::compose::Unit, guest: &str) -> Result<()> {
     );
 }
 
-/// Refuse a Windows service with more than one NIC: winsvc attaches it to the job switch alone.
+/// Refuse a Windows service with more than one NIC: `bundle::service` attaches it to the job switch
+/// alone.
 fn refuse_windows_nics(unit: &crate::compose::Unit) -> Result<()> {
     if unit.nics > 1 {
         bail!(
@@ -3894,12 +3895,12 @@ fn size_windows_service(
     if let Some(mem) = &unit.mem
         && crate::run::parse_mem_mib(mem)
             .with_context(|| format!("service {}: invalid mem {mem:?}", unit.name))?
-            < crate::winbuild::WINDOWS_MIN_MIB
+            < crate::bundle::build::WINDOWS_MIN_MIB
     {
         bail!(
             "service {}: mem {mem}: less than the {}M Windows needs",
             unit.name,
-            crate::winbuild::WINDOWS_MIN_MIB
+            crate::bundle::build::WINDOWS_MIN_MIB
         );
     }
     Ok(())
@@ -4164,8 +4165,8 @@ fn services_size(ctx: &JobCtx) -> Result<(u32, u64)> {
         let mut sized = unit.clone();
         match windows_build(&unit)? {
             Some(build) => {
-                let (build_cpus, build_mem) = crate::winbuild::default_size();
-                let (win_cpus, mem) = crate::winbuild::target_size(
+                let (build_cpus, build_mem) = crate::bundle::build::default_size();
+                let (win_cpus, mem) = crate::bundle::build::target_size(
                     &build.dockerfile,
                     build.target.as_deref(),
                     (build_cpus, &build_mem),

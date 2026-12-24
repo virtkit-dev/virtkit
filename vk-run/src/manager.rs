@@ -38,7 +38,7 @@ struct UnitState {
     /// The locks on a machine unit's disks, held while its VMM runs.
     locks: Vec<std::fs::File>,
     /// What a bundle unit's disks stand on in the host's Windows cache, held as `locks` are.
-    entries: Option<crate::wincache::HeldEntries>,
+    entries: Option<crate::bundle::cache::HeldEntries>,
     /// Memory assigned at the last bundle boot. `vm.json` may change while the VMM runs.
     booted_mem: Option<String>,
     /// Bundle boot count: provisioning runs without the units lock and must not drive
@@ -52,7 +52,7 @@ struct UnitState {
 }
 
 impl UnitState {
-    fn booted_bundle(&mut self, booted: crate::winsvc::Booted) {
+    fn booted_bundle(&mut self, booted: crate::bundle::service::Booted) {
         self.child = Some(booted.child);
         self.exited = None;
         self.firmware = booted.firmware;
@@ -69,7 +69,9 @@ impl UnitState {
             return self.booted_mem.clone();
         }
         self.svc.mem.clone().or_else(|| match &self.unit.source {
-            crate::compose::Source::Bundle { .. } => crate::winsvc::bundle_mem(&self.svc.ext4),
+            crate::compose::Source::Bundle { .. } => {
+                crate::bundle::service::bundle_mem(&self.svc.ext4)
+            }
             _ => Some(crate::units::DEFAULT_MEM.into()),
         })
     }
@@ -95,7 +97,7 @@ pub struct ManagerDirs {
 /// The manager owns the declared service units. Because `units::boot_unit` is synchronous,
 /// the lock is held only during synchronous boot and stop operations, never across an await.
 /// Requests run off the runtime threads because a stop can hold the lock through
-/// `shutdown::STOP_GRACE` (`winsvc::STOP_GRACE` on Windows) and forced shutdown.
+/// `shutdown::STOP_GRACE` (`bundle::service::STOP_GRACE` on Windows) and forced shutdown.
 pub struct Manager {
     kernel: PathBuf,
     net_port: u32,
@@ -336,7 +338,7 @@ impl Manager {
         if let Err(e) = crate::compose::check_named_volumes(std::slice::from_ref(&unit), &[true]) {
             return Reply::err(format!("starting {name}: {e:#}"));
         }
-        if let Err(e) = crate::winsvc::check(&unit, self.dirs.run.as_deref()) {
+        if let Err(e) = crate::bundle::service::check(&unit, self.dirs.run.as_deref()) {
             return Reply::err(format!("starting {name}: {e:#}"));
         }
         // Wait for dependency health or completion without the lock so `list`/`status`
@@ -440,16 +442,20 @@ impl Manager {
 
     /// Boot the machine unit `st`, up once its VMM runs: nothing is provisioned in it.
     fn boot_machine(&self, st: &mut UnitState) -> Result<()> {
-        let booted = crate::winsvc::boot_machine(&st.svc, &st.dir, self.net_port, self.gateway)?;
+        let booted =
+            crate::bundle::service::boot_machine(&st.svc, &st.dir, self.net_port, self.gateway)?;
         st.booted_bundle(booted);
         Ok(())
     }
 
     /// Boot the Windows unit `st` and return its provisioning, with the boot it is for.
-    fn boot_windows(&self, st: &mut UnitState) -> Result<(crate::winsvc::Provisioning, u64)> {
+    fn boot_windows(
+        &self,
+        st: &mut UnitState,
+    ) -> Result<(crate::bundle::service::Provisioning, u64)> {
         let provisioning =
-            crate::winsvc::Provisioning::of(&st.svc, &st.unit, &st.dir, self.gateway)?;
-        let booted = crate::winsvc::boot(&st.svc, &st.dir, self.net_port, self.gateway)?;
+            crate::bundle::service::Provisioning::of(&st.svc, &st.unit, &st.dir, self.gateway)?;
+        let booted = crate::bundle::service::boot(&st.svc, &st.dir, self.net_port, self.gateway)?;
         st.booted_bundle(booted);
         Ok((provisioning, st.boots))
     }
@@ -460,7 +466,7 @@ impl Manager {
         &self,
         name: &str,
         ip: &str,
-        provisioning: &crate::winsvc::Provisioning,
+        provisioning: &crate::bundle::service::Provisioning,
         boot: u64,
     ) -> Reply {
         match provisioning.run(&mut || self.boot_running(name, boot)) {
@@ -673,8 +679,8 @@ impl Manager {
     }
 
     /// Power off a unit's guest, then kill and reap its VMM and helpers. Hold the units lock
-    /// for up to `shutdown::STOP_GRACE` (`winsvc::STOP_GRACE` for a Windows unit) so another
-    /// start cannot race the stopping guest for its overlay and sockets.
+    /// for up to `shutdown::STOP_GRACE` (`bundle::service::STOP_GRACE` for a Windows unit) so
+    /// another start cannot race the stopping guest for its overlay and sockets.
     pub fn stop(&self, name: &str) -> Reply {
         let mut u = self.units_guard();
         let Some(st) = u.get_mut(name) else {
@@ -688,7 +694,7 @@ impl Manager {
             // SIGTERM resumes a bundle unit before the power-button press.
             // The agent needs a running guest.
             if let crate::compose::Source::Bundle { .. } = &st.unit.source {
-                if !crate::winsvc::stop(name, &mut child, &st.dir) {
+                if !crate::bundle::service::stop(name, &mut child, &st.dir) {
                     killed = Some("the guest did not power off".to_string());
                 }
             } else {
@@ -737,7 +743,7 @@ impl Manager {
         crate::vmmctl::thaw(&crate::vmm::vm_control_socket(&st.dir));
         let asked = match st.unit.source {
             crate::compose::Source::Bundle { machine, .. } => {
-                crate::winsvc::reboot(&st.dir, machine)
+                crate::bundle::service::reboot(&st.dir, machine)
             }
             _ => crate::shutdown::request_reboot(&unit_addr(&st.dir)),
         };
@@ -750,7 +756,7 @@ impl Manager {
     }
 
     /// Block new starts and cancel pending builds. [`Self::finish_starts`] waits for them.
-    /// Power off guests concurrently within `shutdown::STOP_GRACE` (`winsvc::STOP_GRACE`
+    /// Power off guests concurrently within `shutdown::STOP_GRACE` (`bundle::service::STOP_GRACE`
     /// for Windows), then kill and reap remaining VMMs and helpers.
     pub fn stop_all(&self) {
         {
@@ -787,7 +793,7 @@ impl Manager {
         std::thread::scope(|scope| {
             for (name, dir, child) in windows {
                 scope.spawn(move || {
-                    if !crate::winsvc::stop(name, child, dir) {
+                    if !crate::bundle::service::stop(name, child, dir) {
                         eprintln!("virtkit: {name}: ended (the guest did not power off)");
                     }
                 });
@@ -1633,7 +1639,7 @@ mod tests {
         mgr.units_guard()
             .get_mut("cache")
             .unwrap()
-            .booted_bundle(crate::winsvc::Booted {
+            .booted_bundle(crate::bundle::service::Booted {
                 child,
                 firmware: None,
                 locks: Vec::new(),

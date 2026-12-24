@@ -848,8 +848,8 @@ fn sweep_caches(cfg: &Config, windows: Result<PathBuf>, leftovers: crate::image:
     crate::image::sweep_orphaned_staging(cfg.state_dir(), leftovers);
     crate::image::evict_idle_images(cfg.state_dir(), cfg.image_cache_idle());
     match windows {
-        Ok(root) => crate::wincache::gc_all(&root, cfg.windows_cache_idle()),
-        Err(e) => crate::wincache::warn(&format!("not swept: {e:#}")),
+        Ok(root) => crate::bundle::cache::gc_all(&root, cfg.windows_cache_idle()),
+        Err(e) => crate::bundle::cache::warn(&format!("not swept: {e:#}")),
     }
 }
 

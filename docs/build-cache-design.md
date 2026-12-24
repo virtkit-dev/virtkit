@@ -245,7 +245,7 @@ isolation does not hold, as for builds. sccache takes an area the same way.
 5. **Node, local scope.** The local scope of the build tier's entries; a job's own scope when
    its cache is off.
 6. **Node, Windows.** Media and layers split in `winiso::base`, `[executor] windows_media` for
-   hub-placed jobs; wincache at the job prefix; scoped local layers, bases and installs with their GC.
+   hub-placed jobs; `bundle::cache` at the job prefix; scoped local layers, bases and installs with their GC.
    Then the node announces `job_build_cache`, when its guest proxy never lends the node's
    credential.
 7. **End to end** (`tests/gitlab/scenarios.sh`): two branches of a project share a cache, in
@@ -287,7 +287,7 @@ content once, by digest, and each scope an index of keys to digests:
 
 - **Chunk store.** `<state>/cas/chunks/<hex>`, the stored blob as the registry served it
   (a zstd frame or raw bytes), named by its verified descriptor digest. All remote pulls
-  use it, including `pull_into`, eager and lazy `try_pull_ext4`, and `wincache::pull`.
+  use it, including `pull_into`, eager and lazy `try_pull_ext4`, and `bundle::cache::pull`.
   It replaces the per-entry and per-root chunk directories. Views use the store's path, so
   roots can use another filesystem. Temporary files are published by renaming a sibling
   of the destination.

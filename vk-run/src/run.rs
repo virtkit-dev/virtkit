@@ -4996,7 +4996,7 @@ fn enabled_siblings(
 }
 
 /// Refuse, before any build, a named volume the run's services and `--primary` could not mount,
-/// or a bundle service that could not start ([`crate::winsvc::check`]). `state`: the run's
+/// or a bundle service that could not start ([`crate::bundle::service::check`]). `state`: the run's
 /// state dir, if it outlives the run.
 pub fn check_services(
     units: &[crate::compose::Unit],
@@ -5012,7 +5012,7 @@ pub fn check_services(
         on[idx] = true;
     }
     for (unit, _) in units.iter().zip(&on).filter(|(_, on)| **on) {
-        crate::winsvc::check(unit, state)?;
+        crate::bundle::service::check(unit, state)?;
     }
     crate::compose::check_named_volumes(units, &on)
 }
