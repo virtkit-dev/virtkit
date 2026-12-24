@@ -2080,7 +2080,12 @@ ranges come from usage history.
 Fleet → *Dashboard* opens on *Compute*. Use the top toolbar to choose the view and time range.
 Use `view=storage`, `view=relays` or `view=hub` to
 select *Storage*, *Relays* or *Hub*. Switching views keeps the range. *Compute* (`/dashboard[?range=…&pool=…]`) updates live over
-`/events/dashboard` with the same query. For the fleet or one pool, it charts reporting coverage
+`/events/dashboard` with the same query. The menu beside *All nodes* and each pool lists its
+nodes, each leading to the node's *Usage* tab over the same range. A pool turns red when one of
+its nodes is unreachable or quarantined, or orange when one is draining, drained or full, and
+the menu says which. A node is full when it has under a tenth of its memory or vCPUs left for
+jobs or under a twentieth of its job storage, when it reached its job limit, or when jobs wait
+on it. A node being updated is marked in the menu only. For the fleet or one pool, it charts reporting coverage
 as a share of enrolled node-time. The CPU, memory, disk I/O, network throughput and node job
 charts also show coverage for the selected range. CPU utilization is the share of reported CPU time spent busy, so a node
 weighs as much as its CPUs. For the fleet or selected pool, the dashboard shows mean reserved

@@ -2201,12 +2201,8 @@ fn fit(
             .and_then(|free| free.checked_div(u64::from(env.cpus))),
         Short::Cpus,
     );
-    let disk_free = (heartbeat.storage.iter())
-        .filter(|f| f.role == StorageRole::Jobs)
-        .map(|f| f.free_bytes)
-        .max();
     limit(
-        disk_free.and_then(|free| {
+        job_storage_free(heartbeat).and_then(|free| {
             free.saturating_sub(pending.disk_bytes)
                 .checked_div(env.disk_bytes)
         }),
@@ -2217,6 +2213,45 @@ fn fit(
         Some(why) => Err(why),
         None => Ok(fits),
     }
+}
+
+/// The first resource node `row` runs short of with `placed` jobs of the hub's on it: under a
+/// tenth of its memory or vCPUs left for jobs, under a twentieth of its job storage, or its job
+/// limit reached. `None` while it has room, or has not said.
+pub(crate) fn nearly_full(row: &NodeRow, placed: u64) -> Option<Short> {
+    let under = |free: Option<u64>, whole: Option<u64>, share: u64| {
+        (free.zip(whole)).is_some_and(|(free, whole)| free.saturating_mul(share) < whole)
+    };
+    if let Some(heartbeat) = &row.heartbeat {
+        let admission = heartbeat.admission.as_ref();
+        let total_mib = (row.inventory.as_ref()).and_then(|i| i.hardware.mem_total_mib);
+        let budget_mib = admission.and_then(|a| a.budget_mib).or(total_mib);
+        if under(mem_room(heartbeat, total_mib), budget_mib, 10) {
+            return Some(Short::Memory);
+        }
+        let cpu_budget = admission.and_then(|a| a.cpu_budget).map(u64::from);
+        if under(cpu_room(heartbeat), cpu_budget, 10) {
+            return Some(Short::Cpus);
+        }
+        let size = (row.inventory.iter().flat_map(|i| &i.storage))
+            .filter(|f| f.role == StorageRole::Jobs)
+            .map(|f| f.size_bytes)
+            .max();
+        if under(job_storage_free(heartbeat), size, 20) {
+            return Some(Short::Disk);
+        }
+    }
+    placed_cap(row.desired.as_ref(), row.report.as_ref())
+        .is_some_and(|cap| placed >= u64::from(cap))
+        .then_some(Short::Jobs)
+}
+
+/// The most bytes free on a filesystem of the node's job storage at `heartbeat`.
+fn job_storage_free(heartbeat: &vk_hub_proto::Heartbeat) -> Option<u64> {
+    (heartbeat.storage.iter())
+        .filter(|f| f.role == StorageRole::Jobs)
+        .map(|f| f.free_bytes)
+        .max()
 }
 
 /// Guest memory available for placement in MiB at `heartbeat`: the smaller of uncommitted
@@ -2292,6 +2327,13 @@ pub fn set_awaiting_update(hub: &Hub, awaiting: HashSet<String>) {
 /// How much placed work `node` holds as the hub counts it against its ceiling.
 pub fn placed_on(hub: &Hub, node: &str) -> u64 {
     placed(&hub.dispatch.lock(), node)
+}
+
+/// [`placed_on`] of every node holding any, by ID.
+pub(crate) fn placed_by_node(hub: &Hub) -> HashMap<String, u64> {
+    (tallies(&hub.dispatch.lock()).into_iter())
+        .map(|(node, t)| (node.to_string(), t.placed))
+        .collect()
 }
 
 /// A client instance's reservations and jobs.

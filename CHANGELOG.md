@@ -4,6 +4,11 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **The Fleet dashboard lists each pool's nodes in a menu** leading to their usage. Pools turn
+  red when a node is unreachable or quarantined, and orange when one is drained or full.
+
 ## [0.142.1] - 2026-12-23
 
 ### Changed

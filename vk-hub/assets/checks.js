@@ -5,7 +5,8 @@
 // ticked, the fieldset's `data-runs-on` text; `no node`, in red, when neither gives one. A
 // `data-dismiss` button, such as a question's Cancel, empties `#flash`; every message swapped
 // into `#flash` gets one, as the flash stays pinned to the window until dismissed. An opened
-// `<details data-keep>` stays open across live updates. Listening on the document, it serves
+// `<details data-keep>` stays open across live updates. A `<details class="pick">` menu opens
+// within the window and closes on Escape or a click elsewhere. Listening on the document, it serves
 // what is swapped in later too. Without this script, boxes are checked individually,
 // messages stay until replaced and dashboard legends still appear on hover.
 // Loaded as a file: the policy allows no inline script, and nothing here evaluates code.
@@ -96,6 +97,9 @@
       if (key !== null) {
         kept[key] = e.target.open;
       }
+      if (e.target instanceof Element && e.target.matches("details.pick[open]")) {
+        place(e.target);
+      }
     },
     true
   );
@@ -105,9 +109,51 @@
       var key = all[i].getAttribute("data-keep");
       if (kept[key] === true && !all[i].open) {
         all[i].open = true;
+        if (all[i].matches("details.pick")) {
+          place(all[i]);
+          all[i].querySelector("ul").scrollTop = scrolled[key] || 0;
+        }
       }
     }
   }
+
+  // Keep an open menu within the window, and its scroll position across live updates.
+  var scrolled = {};
+  function place(menu) {
+    menu.classList.remove("end");
+    var right = menu.querySelector("ul").getBoundingClientRect().right;
+    menu.classList.toggle("end", right > document.documentElement.clientWidth);
+  }
+  document.addEventListener(
+    "scroll",
+    function (e) {
+      if (e.target instanceof Element && e.target.matches("details.pick > ul")) {
+        scrolled[e.target.parentElement.getAttribute("data-keep")] = e.target.scrollTop;
+      }
+    },
+    true
+  );
+  function closeMenus(except) {
+    var open = document.querySelectorAll("details.pick[open]");
+    for (var i = 0; i < open.length; i++) {
+      if (except === null || !open[i].contains(except)) {
+        open[i].open = false;
+      }
+    }
+    return open;
+  }
+  document.addEventListener("click", function (e) {
+    closeMenus(e.target);
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") {
+      return;
+    }
+    var closed = closeMenus(null);
+    if (closed.length > 0) {
+      closed[0].querySelector("summary").focus();
+    }
+  });
   document.addEventListener("htmx:afterSwap", reopen);
   document.addEventListener("htmx:afterSettle", reopen);
   document.addEventListener("htmx:sseMessage", reopen);
