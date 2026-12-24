@@ -17,6 +17,8 @@ use super::worker::{
     Limits, OverLimit, Stopped, TooLong, Until,
     tests::{patiently, program},
 };
+use crate::artifacts::capabilities::Origin;
+use crate::artifacts::dirs::Directory;
 use crate::artifacts::dirs::tests::job;
 use crate::artifacts::dist::DistSpec;
 use crate::artifacts::folds::tests::{
@@ -63,6 +65,7 @@ impl Fixture {
             maintenance_keys: Some(keys),
             dist: Some(DistSpec {
                 http_addr: Some("127.0.0.1:0".parse().unwrap()),
+                public: true,
                 ..Default::default()
             }),
             ..Default::default()
@@ -130,6 +133,24 @@ impl Fixture {
         let file = self.published(top, &bytes);
         self.fold(&file, &[b"", &bytes]);
         (file, bytes)
+    }
+
+    /// The handle of a capability to read the directory `top`.
+    fn capability(&self, top: &str) -> String {
+        let dir = Directory::Publish {
+            root: "release".into(),
+            top: top.into(),
+        };
+        let (_, record) = self.a.current(&dir).unwrap().unwrap();
+        let origin = Origin::Publish {
+            root: "release".into(),
+            top: top.into(),
+            path: String::new(),
+        };
+        let now = vk_peer::now_secs();
+        let read = (&record.current, "release/");
+        let made = (self.a).mint_capability(&job(), read, (origin, None), None, (now, now + 600));
+        made.unwrap().unwrap().handle
     }
 
     fn has(&self, digest: &str) -> bool {
@@ -356,8 +377,9 @@ in_both_layouts! {
 /// other holds a gzip file and a ZIP, with raw bytes around them. Every read must get the same
 /// answer as before the files were folded.
 ///
-/// Whole reads, ranges, conditional requests and HEAD are tested as anybody, on the distribution
-/// listener. Whole reads and HEAD are also tested with a maintenance key and with a job's token.
+/// Whole reads, ranges, conditional requests and HEAD are tested on the distribution listener, at
+/// `/public/` and at a capability URL. Whole reads and HEAD are also tested with a maintenance key
+/// and with a job's token.
 ///
 /// All these reads rebuild each file only once. An answer that carries none of the file's bytes
 /// (304, 416 or HEAD) does not rebuild the file.
@@ -380,30 +402,52 @@ fn a_folded_file_is_read_as_before() {
         "bytes=1500-7777".to_string(),
     ];
     let served = f.serve();
+    // GET requests for the file in `top`, without an `Authorization` header: on the distribution
+    // listener, at `/public/`, and at a capability URL.
+    let capabilities = files.map(|(top, _)| (top, f.capability(top)));
+    let anybody = |top: &str| {
+        let [dist, ..] = served.gets(top);
+        let (_, handle) = capabilities.iter().find(|(t, _)| *t == top).unwrap();
+        let on_registry = |path: String| {
+            let url = format!("http://{}{path}", served.registry);
+            served.http.get(url)
+        };
+        [
+            dist,
+            on_registry(format!("/public/release/{top}/f")),
+            on_registry(format!("/c/{handle}/f")),
+        ]
+    };
     let bodiless = async |top: &str, etag: &str| {
-        let [dist, key, job] = served.gets(top);
+        let [_, key, job] = served.gets(top);
         let head = |r: reqwest::RequestBuilder| {
             let (http, r) = r.build_split();
             let mut r = r.unwrap();
             *r.method_mut() = reqwest::Method::HEAD;
             reqwest::RequestBuilder::from_parts(http, r)
         };
-        let clone = dist.try_clone().unwrap();
-        [
-            answer(clone.header(IF_NONE_MATCH, etag)).await,
-            answer(dist.try_clone().unwrap().header(RANGE, "bytes=99999999-")).await,
-            answer(head(dist)).await,
-            answer(head(key)).await,
-            answer(head(job)).await,
-        ]
+        let mut answers = Vec::new();
+        for get in anybody(top) {
+            let get = || get.try_clone().unwrap();
+            answers.push(answer(get().header(IF_NONE_MATCH, etag)).await);
+            answers.push(answer(get().header(RANGE, "bytes=99999999-")).await);
+            answers.push(answer(head(get())).await);
+        }
+        answers.push(answer(head(key)).await);
+        answers.push(answer(head(job)).await);
+        answers
     };
     let bodies = async |top: &str| {
-        let gets = served.gets(top);
-        let ranges = ranges.iter().map(|r| gets[0].try_clone().unwrap().header(RANGE, r));
         let mut answers = Vec::new();
-        for r in ranges.collect::<Vec<_>>().into_iter().chain(gets) {
-            answers.push(answer(r).await);
+        for get in anybody(top) {
+            for range in &ranges {
+                answers.push(answer(get.try_clone().unwrap().header(RANGE, range)).await);
+            }
+            answers.push(answer(get).await);
         }
+        let [_, key, job] = served.gets(top);
+        answers.push(answer(key).await);
+        answers.push(answer(job).await);
         answers
     };
     runtime().block_on(async {
@@ -412,11 +456,13 @@ fn a_folded_file_is_read_as_before() {
             let etag = served.gets(top)[0].try_clone().unwrap().send().await.unwrap();
             let etag = etag.headers()[ETAG].to_str().unwrap().to_string();
             let without = bodiless(top, &etag).await;
-            assert_eq!(without.each_ref().map(|a| a.0), [304, 416, 200, 200, 200]);
+            let statuses: Vec<u16> = without.iter().map(|a| a.0).collect();
+            assert_eq!(statuses, [304, 416, 200, 304, 416, 200, 304, 416, 200, 200, 200]);
             let with = bodies(top).await;
             let statuses: Vec<u16> = with.iter().map(|a| a.0).collect();
-            assert_eq!(statuses, [206, 206, 206, 206, 206, 200, 200, 200]);
-            assert!(with[5..].iter().all(|a| a.2 == parts.concat()));
+            let each = [206, 206, 206, 206, 206, 200];
+            assert_eq!(statuses, [&each[..], &each, &each, &[200, 200]].concat());
+            assert!((with.iter()).all(|a| a.0 == 206 || a.2 == parts.concat()));
             before.push((etag, without, with));
         }
         for ((_, parts), object) in files.iter().zip(&objects) {
