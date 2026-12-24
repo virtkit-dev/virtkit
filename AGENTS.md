@@ -363,9 +363,12 @@ against the conventions in
 [`.agents/commit-message-guidelines.md`](.agents/commit-message-guidelines.md).
 A test that relies on timing, ordering or reuse it does not control
 ([Deterministic Tests](.agents/coding-guidelines.md#deterministic-tests)) is a defect to fix
-before merge, however rarely it fails.
+before merge, however rarely it fails. Unclear wording is also a
+defect to fix before merge, in an error message, help or UI text, a comment, the docs, the
+changelog or a commit message ([Plain Wording](.agents/coding-guidelines.md#plain-wording)).
 
 ## Coding Conventions
 
 See [`.agents/coding-guidelines.md`](.agents/coding-guidelines.md) for general
-conventions, formatting requirements, and per-language guidelines (Rust, Shell).
+conventions, plain wording, formatting requirements, and per-language guidelines (Rust,
+Shell).

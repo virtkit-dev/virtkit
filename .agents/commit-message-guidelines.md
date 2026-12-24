@@ -84,7 +84,8 @@ Body content rules:
   behavior and then argues its way to the fix is a post-mortem, and post-mortems
   belong in an issue, not the git log.
 
-When in doubt, ship the shorter message.
+When in doubt, ship the shorter message, as long as it stays clear at first reading
+([Plain Wording](coding-guidelines.md#plain-wording)). The same goes for the changelog.
 
 ## Changelog
 

@@ -30,6 +30,26 @@ laptop, alone or beside the whole suite. A flaky test is a bug: fix it, never re
 - To test a race, expose a synchronisation point in the code under test with a hook,
   a barrier or an injected clock.
 
+## Plain Wording
+
+Error messages, help, UI text, docs, comments, changelog entries and commit messages must be
+clear at first reading, to someone who has not seen the code. A sentence that needs a second
+reading is a defect: rewrite it, even if it gets longer.
+
+- **Name the thing.** When a reader could wonder what "it", "one", "such", "its own" or "the
+  whole of it" refers to, repeat the path, option, command or object instead.
+- **Use short, direct sentences,** in the usual word order, with one idea each. Do not drop
+  words to save space.
+- **Say what to do.** An error states what was refused or failed, then how to fix it when there
+  is a way.
+- **Shortening must not lose clarity.** If the existing wording is plainer, keep it.
+
+| Avoid | Write |
+|-------|-------|
+| `rm takes a path below pipeline/, not the whole of it` | `rm takes a path below pipeline/, not pipeline/ itself` |
+| `pipeline/: has no name of its own to copy it under beside other sources` | `pipeline/: copy pipeline/ with a separate command` |
+| An upload of several sources always does; a download needs such a DEST. | To copy several sources from the pipeline, DEST must be a directory or end in `/`. |
+
 ## Formatting Requirements
 
 Generated code **must** pass CI's formatting and lint checks. `.github/workflows/quality.yml`
