@@ -134,6 +134,7 @@ pub mod hubtoken;
 pub mod import_socket;
 pub(crate) mod keys;
 pub mod layout;
+pub(crate) mod local;
 pub use layout::shard_path;
 pub mod lock;
 pub mod migrate;
