@@ -22,8 +22,8 @@ const REQUEST: &str = ".virtkit-capture";
 const REFUSAL: &str = "refused";
 
 /// In the bundle's directory: its `vm.json` while the run directory may still hold the disks.
-/// Renaming it by hand recovers the disks of a capture that failed.
-const PENDING: &str = "vm.json.pending";
+/// Renaming it by hand recovers a capture or snapshot that failed.
+pub const PENDING: &str = "vm.json.pending";
 
 /// How long the run may take to stop its guest and answer: longer than it gives the guest.
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -118,14 +118,14 @@ fn capture_with(entry: &VmEntry, out: &Path, stop: impl FnOnce() -> Result<()>) 
 
 /// Whether `out` has a link to one of `disks`, the overlays in a run directory, that is no longer
 /// there.
-fn has_last_link(disks: &[PathBuf], out: &Path) -> bool {
+pub fn has_last_link(disks: &[PathBuf], out: &Path) -> bool {
     (disks.iter())
         .filter_map(|disk| Some((disk, out.join(disk.file_name()?))))
         .any(|(disk, link)| link.exists() && !same_file(disk, &link))
 }
 
 /// Say that `out` stays after a failure, and how to use it if its manifest is written.
-fn kept(work: &Path, out: &Path) -> String {
+pub fn kept(work: &Path, out: &Path) -> String {
     let mut said = format!(
         "{} is kept, as it may hold the only copy of the VM's disks",
         out.display()
@@ -133,7 +133,7 @@ fn kept(work: &Path, out: &Path) -> String {
     if out.join(PENDING).exists() {
         said += &format!(
             ". Once the run has ended, if {} has none of them, rename {PENDING} to {} in the kept \
-             directory to boot them as they are",
+             directory to run them as they are",
             work.display(),
             uefi::MANIFEST
         );

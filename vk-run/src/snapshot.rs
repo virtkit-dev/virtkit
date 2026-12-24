@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::capture::PENDING;
+
 /// How long a VM has to end after its snapshot's quit request.
-const END_TIMEOUT: Duration = Duration::from_secs(60);
+const END_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
 
 /// What a snapshot bundle's `vm.json` says beside its disks.
 pub struct Machine {
@@ -30,9 +32,9 @@ pub struct Machine {
 }
 
 /// Snapshot the VM behind the control socket `control`, whose run directory holds its disk
-/// overlays, into the new bundle `out`, and end it; `ended` says when it has. A failure removes
-/// `out` and, before the VM is asked to end, resumes it; `if_paused` tells the user what to do
-/// should it stay paused.
+/// overlays, into the new bundle `out`, and end it; `ended` says when it has. A failure before the
+/// VM is asked to end resumes it and removes `out`, unless that has the last link to a disk; a
+/// later one keeps `out`. `if_paused` tells the user what to do should the VM stay paused.
 pub fn snapshot_vm(
     control: &Path,
     out: &Path,
@@ -63,33 +65,31 @@ pub fn snapshot_vm(
     let vars = Some(work.join(crate::uefi::UEFI_VARS)).filter(|p| p.is_file());
     let _lock = lock(work)?;
     create_private_dir(out)?;
-    let result = save(
-        control,
-        &disks,
-        vars.as_deref(),
-        out,
-        machine,
-        ended,
-        if_paused,
-    );
-    if result.is_err() {
+    let vars = vars.as_deref();
+    let saved = save(control, &disks, vars, out, machine, if_paused);
+    let ending = saved.is_ok();
+    let taken = saved.and_then(|()| take_disks(work, &disks, vars, out, ended));
+    taken.map_err(|e| {
+        // Asked to end, the VM does so however late, and its run may then remove its directory.
+        if ending || crate::capture::has_last_link(&disks, out) {
+            return anyhow::anyhow!("{e:#}; {}", crate::capture::kept(work, out));
+        }
         let _ = std::fs::remove_dir_all(out);
-    }
-    result
+        e
+    })
 }
 
-/// [`snapshot_vm`] into the directory `out` it created.
+/// Save the VM into `out`, its manifest under the name [`PENDING`], and ask it to end; on failure
+/// resume it.
 fn save(
     control: &Path,
     disks: &[PathBuf],
     vars: Option<&Path>,
     out: &Path,
     machine: impl FnOnce(&Path) -> Result<Machine>,
-    ended: impl Fn() -> bool,
     if_paused: &str,
 ) -> Result<()> {
-    let manifest = out.join(crate::uefi::MANIFEST);
-    let manifest_tmp = manifest.with_extension("tmp");
+    let pending = out.join(PENDING);
     let prepare = || -> Result<()> {
         let out = std::fs::canonicalize(out)?;
         let names = link_disks(disks, &out)?;
@@ -138,37 +138,47 @@ fn save(
                 balloon_sizing: balloon && work.join(crate::uefi::BALLOON_SIZING).exists(),
             },
         });
-        std::fs::write(&manifest_tmp, serde_json::to_string_pretty(&manifest)?)
-            .with_context(|| format!("writing {}", manifest_tmp.display()))?;
+        std::fs::write(&pending, serde_json::to_string_pretty(&manifest)?)
+            .with_context(|| format!("writing {}", pending.display()))?;
         crate::vmmctl::quit(control)
     };
-    if let Err(e) = prepare() {
-        return Err(match crate::vmmctl::request(control, "resume") {
-            Ok(()) => e,
-            Err(re) => anyhow::anyhow!(
-                "{e:#}; resuming the VM failed too ({re:#}), so it is left paused: {if_paused}"
-            ),
-        });
-    }
+    prepare().map_err(|e| match crate::vmmctl::request(control, "resume") {
+        Ok(()) => e,
+        // The VM has ended.
+        Err(_) if !crate::vms::vm_answers(control) => e,
+        Err(re) => anyhow::anyhow!(
+            "{e:#}; resuming the VM failed too ({re:#}), so it is left paused: {if_paused}"
+        ),
+    })
+}
+
+/// Once the VM has ended, unlink its disks from its run directory `work` and make `out`, which has
+/// links to them, a bundle.
+fn take_disks(
+    work: &Path,
+    disks: &[PathBuf],
+    vars: Option<&Path>,
+    out: &Path,
+    ended: impl Fn() -> bool,
+) -> Result<()> {
     let deadline = Instant::now() + END_TIMEOUT;
     while !ended() {
         if Instant::now() > deadline {
             bail!(
-                "the VM did not end within {}s of its snapshot, which is dropped",
+                "the VM did not end within {}s of its snapshot",
                 END_TIMEOUT.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    for file in disks.iter().map(PathBuf::as_path).chain(vars) {
-        std::fs::remove_file(file)
-            .with_context(|| format!("unlinking {} from the run", file.display()))?;
-    }
+    // The run may have removed its directory as it ended.
+    let files = disks.iter().map(PathBuf::as_path).chain(vars);
+    crate::uefi::remove_files(work, files).context("unlinking the disks from the run")?;
     // The TPM moved into the snapshot; the run's next machine starts with a new one.
-    let work = control.parent().context("the VM's run directory")?;
     crate::uefi::remove_files(work, [crate::uefi::TPM_STATE])?;
     // Last: a bundle with its `vm.json` is whole.
-    std::fs::rename(&manifest_tmp, &manifest)
+    let manifest = out.join(crate::uefi::MANIFEST);
+    std::fs::rename(out.join(PENDING), &manifest)
         .with_context(|| format!("writing {}", manifest.display()))
 }
 
@@ -321,12 +331,15 @@ pub fn snapshot_run(run_dir: &Path, out: &Path) -> Result<String> {
     };
     let paused: Vec<&str> = services[ended.len()..]
         .iter()
-        .filter(|(_, control)| crate::vmmctl::request(control, "resume").is_err())
+        .filter(|(_, control)| {
+            crate::vmmctl::request(control, "resume").is_err() && crate::vms::vm_answers(control)
+        })
         .map(|(name, _)| name.as_str())
         .collect();
     let mut msg = format!("{e:#}");
     if ended.is_empty() {
-        let _ = std::fs::remove_dir_all(out);
+        // It stays if it has a service's snapshot that was kept.
+        let _ = std::fs::remove_dir(out);
     } else {
         msg += &format!(
             "; {} ended, snapshotted into {}",
@@ -418,6 +431,8 @@ mod tests {
             };
             let state = serde_json::json!({
                 "legacy": {"tpm": tpm},
+                "cpu": {"vcpus": [{}]},
+                "memory": [{"len": 1u64 << 30}],
                 "pci": [{"device_type": 5}],
                 "bios": self.bios,
             });
@@ -486,6 +501,22 @@ mod tests {
             self.asked.lock().unwrap().clone()
         }
 
+        /// Snapshot into `out` a VM whose end does `end` to its run directory.
+        fn snapshot_ending(&self, out: &Path, end: impl Fn(&Path)) -> Result<()> {
+            let machine = |_: &Path| {
+                Ok(Machine {
+                    cpus: None,
+                    mem: None,
+                    addr: None,
+                })
+            };
+            let ended = || {
+                end(&self.dir.join("run"));
+                true
+            };
+            snapshot_vm(&self.control, out, machine, ended, "resume it")
+        }
+
         fn has_disks(&self) -> bool {
             let work = self.dir.join("run");
             work.join("disk0.qcow2").exists() && work.join("disk1.qcow2").exists()
@@ -519,7 +550,7 @@ mod tests {
         for kept in [crate::uefi::UEFI_VARS, crate::uefi::TPM_STATE] {
             assert!(!run.dir.join("run").join(kept).exists());
         }
-        assert!(!out.join("vm.tmp").exists());
+        assert!(!out.join(PENDING).exists());
         let bundle = crate::uefi::Bundle::open(&out).unwrap();
         assert_eq!(
             bundle.manifest.uefi_vars.as_deref(),
@@ -621,6 +652,55 @@ mod tests {
         assert_eq!(run.asked(), ["snapshot", "resume"]);
         assert!(!out.exists());
         assert!(run.has_disks());
+    }
+
+    #[test]
+    fn a_snapshot_outlives_a_run_that_removes_its_directory() {
+        let run = Run::new("ephemeral", false);
+        let out = run.dir.join("out");
+        run.snapshot_ending(&out, |work| std::fs::remove_dir_all(work).unwrap())
+            .unwrap();
+        assert_eq!(std::fs::read(out.join("disk1.qcow2")).unwrap(), b"1");
+        crate::uefi::Bundle::open(&out).unwrap();
+    }
+
+    #[test]
+    fn a_failed_snapshot_keeps_the_last_links_to_the_disks() {
+        let run = Run::new("last-link", false);
+        let out = run.dir.join("out");
+        // The first disk moves; a directory under the second one's name cannot be unlinked.
+        let end = |work: &Path| {
+            std::fs::remove_file(work.join("disk1.qcow2")).unwrap();
+            std::fs::create_dir(work.join("disk1.qcow2")).unwrap();
+        };
+        let err = format!("{:#}", run.snapshot_ending(&out, end).unwrap_err());
+        assert!(err.contains("is kept") && err.contains(PENDING), "{err}");
+        assert_eq!(std::fs::read(out.join("disk0.qcow2")).unwrap(), b"0");
+        assert_eq!(std::fs::read(out.join("disk1.qcow2")).unwrap(), b"1");
+        std::fs::rename(out.join(PENDING), out.join(crate::uefi::MANIFEST)).unwrap();
+        crate::uefi::Bundle::open(&out).unwrap();
+    }
+
+    #[test]
+    fn a_failed_run_snapshot_keeps_that_of_a_service_still_ending() {
+        for fail in [true, false] {
+            let run = Run::new(&format!("service-{fail}"), fail);
+            let service = run.dir.join("svc-win");
+            std::fs::rename(run.dir.join("run"), &service).unwrap();
+            std::fs::write(service.join(crate::uefi::GUEST_AGENT_SOCKET), "").unwrap();
+            std::fs::write(
+                service.join(crate::bundle::service::ADDRESS),
+                "192.168.127.3",
+            )
+            .unwrap();
+            let out = run.dir.join("out");
+            // The fake VM answers on after `quit`.
+            let err = format!("{:#}", snapshot_run(&run.dir, &out).unwrap_err());
+            assert_eq!(err.contains("is kept"), !fail, "{err}");
+            assert_eq!(out.join("win").join(PENDING).exists(), !fail);
+            assert_eq!(out.join("win/disk1.qcow2").exists(), !fail);
+            assert_eq!(out.exists(), !fail);
+        }
     }
 
     #[test]

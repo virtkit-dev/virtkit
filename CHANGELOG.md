@@ -39,6 +39,9 @@ All notable changes to virtkit will be documented in this file.
   A guest sharing that directory could otherwise overwrite another host file.
 - **`vk cp` removes or flags partial copies from a guest.** It tries to remove new
   host files and reports any remaining partial file as incomplete.
+- **`vk snapshot` works on a VM run without `--name` or `--state-dir`.** It failed and
+  deleted the only copy of the VM's disks. A snapshot that fails once the VM is ending is
+  now kept.
 - **CI jobs now fail early when Windows services request settings they previously ignored**,
   such as `x-virtkit.reclaim` or `x-virtkit.nested`. Remove those settings.
 - Updated the packet parser behind VM networking for two flaws in functions vk does not call
