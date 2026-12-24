@@ -4136,6 +4136,30 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     ] {
         assert!(day.body.contains(want), "{want}: {}", day.body);
     }
+    // Each pool lists its nodes. Neither node is connected, and the links keep the range.
+    let item = |id: &str, name: &str| {
+        format!(
+            "<li><a href=\"/node/{id}?tab=usage&amp;range=24h\">{name} \
+             <span class=\"badge bad\">unreachable</span></a></li>"
+        )
+    };
+    for (link, nodes, count) in [
+        ("All nodes", vec![(&a, "ci-a"), (&b, "ci-b")], 2),
+        ("pool big", vec![(&b, "ci-b")], 1),
+        ("pool linux", vec![(&a, "ci-a"), (&b, "ci-b")], 2),
+    ] {
+        let items: String = nodes.iter().map(|(id, n)| item(id, n)).collect();
+        let (_, menu) = (day
+            .body
+            .split_once(&format!(">{link}</a><details class=\"pick\"")))
+        .unwrap_or_else(|| panic!("{link}: {}", day.body));
+        let (summary, menu) = menu.split_once("<ul>").unwrap();
+        assert!(
+            summary.contains(&format!("\">{count}</summary>")),
+            "{summary}"
+        );
+        assert!(menu.starts_with(&format!("{items}</ul>")), "{menu}");
+    }
     // The nodes ranked, busiest first, each leading to its own usage over the range.
     let row =
         |id: &str, name: &str, pools: &str, busy: &str, peak: &str, free: u32, cover: &str| {
@@ -4243,8 +4267,9 @@ async fn the_dashboard_charts_the_fleet_or_a_pool() {
     ] {
         assert!(linux.body.contains(want), "{want}: {}", linux.body);
     }
-    // `a` was never in it, nor `lint`'s jobs.
-    assert!(!big.body.contains("ci-a"), "{}", big.body);
+    // Neither `a` nor `lint`'s jobs were ever in pool big. The page names `a` only in the menus
+    // of *All nodes* and pool linux.
+    assert!(!big.body.contains(">ci-a</a></td>"), "{}", big.body);
     assert!(
         big.body.contains(test) && !big.body.contains("lint"),
         "{}",

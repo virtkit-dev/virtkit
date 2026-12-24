@@ -83,6 +83,7 @@ mod lanes;
 mod local;
 mod media;
 mod multipart;
+mod node_menu;
 mod oidc;
 mod operations;
 mod pages;

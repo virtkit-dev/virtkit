@@ -698,6 +698,56 @@ ul.access li + li { margin-top: var(--s1); }
 nav.ranges { display: flex; flex-wrap: wrap; gap: var(--s1); margin: 0 0 var(--s3); }
 nav.ranges a { padding: var(--s1) var(--s3); border: 1px solid var(--line); border-radius: 999px; color: var(--muted); }
 nav.ranges a[aria-current="page"] { color: var(--fg); font-weight: 600; border-color: var(--accent); }
+/* A pool and the menu of its nodes, in one pill. The node in the worst condition sets the pill's colour. */
+.pool { position: relative; display: inline-flex; }
+.pool:has(> details) > a { border-radius: 999px 0 0 999px; }
+.pool.warn > a, .pool.warn > details > summary { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+.pool.bad > a, .pool.bad > details > summary { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); }
+.pool.warn > a[aria-current="page"] { color: var(--warn); border-color: var(--accent); }
+.pool.bad > a[aria-current="page"] { color: var(--bad); border-color: var(--accent); }
+details.pick > summary {
+  height: 100%;
+  padding: var(--s1) var(--s3) var(--s1) var(--s2);
+  border: 1px solid var(--line);
+  border-left: none;
+  border-radius: 0 999px 999px 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-weight: 600;
+  list-style: none;
+}
+details.pick > summary::-webkit-details-marker { display: none; }
+details.pick > summary::after { content: " \25BE"; }
+details.pick > summary:hover, details.pick[open] > summary { background: var(--raised); }
+details.pick > ul {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + var(--s1));
+  left: 0;
+  width: max-content;
+  min-width: 100%;
+  max-width: 90vw;
+  max-height: 60vh;
+  margin: 0;
+  padding: var(--s1);
+  overflow-y: auto;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.18);
+}
+nav.ranges details.pick li a {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s4);
+  border: none;
+  border-radius: 6px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+nav.ranges details.pick li a:hover { background: var(--raised); text-decoration: none; }
 .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr)); gap: var(--s4); }
 /* One legend row per series keeps the height stable as values change. */
 figure.chart { position: relative; margin: 0; min-width: 0; padding: var(--s3); border: 1px solid var(--line); border-radius: var(--radius); }

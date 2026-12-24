@@ -40,6 +40,9 @@ All notable changes to virtkit will be documented in this file.
   `--write pipeline/PATH/`, their jobs can also write to this directory of the parent pipeline,
   under the name `parent/PATH/`. Upgrade the hub, the relays, the artifact registry and the nodes
   first.
+- **The Fleet dashboard lists each pool's nodes in a menu** that leads to their usage. A pool
+  turns red when one of its nodes is unreachable or quarantined, and orange when one is
+  draining, drained or full.
 
 ### Changed
 

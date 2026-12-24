@@ -19,6 +19,7 @@ use hyper::{Request, Response, StatusCode};
 
 use super::fleet::FleetSite;
 use super::html::Html;
+use super::node_menu::{self, Standing};
 use super::usage::{
     Chart, Line, Plot, Range, STALE, Scale, Unit, bytes_text, duration_text, significant,
     value_text,
@@ -29,7 +30,7 @@ use crate::history::sizing::{PEAKS, Sizes};
 use crate::history::store::{DAY, MINUTES};
 use crate::history::waits::{Kind, Kinds, Reason, WAITED};
 use crate::history::{Enrolled, MINUTE_MS, Queue, Sizing, minute_of};
-use crate::server::Hub;
+use crate::server::{Hub, Reach};
 use crate::store::Role;
 
 /// The page, and its stream's name under `/events/`.
@@ -291,6 +292,7 @@ struct Member {
     cpu_budget: Option<u32>,
     /// Whether it is in the pool shown now.
     in_pool: bool,
+    standing: Standing,
 }
 
 impl View {
@@ -402,6 +404,7 @@ impl View {
             true => Default::default(),
             false => super::lanes::labels(hub, ids)?,
         };
+        let placed = crate::jobs::placed_by_node(hub);
         let roster = (rows.iter())
             .map(|(id, r)| Member {
                 id: id.clone(),
@@ -412,6 +415,12 @@ impl View {
                     .and_then(|h| h.admission.as_ref())
                     .and_then(|a| a.cpu_budget),
                 in_pool: pool.is_none_or(|p| r.pools.iter().any(|q| q == p)),
+                standing: Standing::of(
+                    r,
+                    hub.reach(id) == Reach::Connected,
+                    placed.get(id).copied().unwrap_or(0),
+                    now_ms / 1000,
+                ),
             })
             .collect();
         Ok(View {
@@ -515,7 +524,7 @@ pub(super) fn live_render(
     })
 }
 
-/// Links to each pool, marking the current one.
+/// Links to each pool, marking the current one, beside a menu of its nodes.
 fn filters(h: &mut Html, view: &View) {
     let link = |h: &mut Html, q: Query, label: &str, here: bool| {
         h.raw("<a href=\"")
@@ -526,13 +535,26 @@ fn filters(h: &mut Html, view: &View) {
             .text(label)
             .raw("</a>");
     };
-    if !view.pools.is_empty() || view.query.pool.is_some() {
+    let nodes = |pool: Option<&str>| -> Vec<node_menu::Entry<'_>> {
+        (view.roster.iter())
+            .filter(|m| pool.is_none_or(|p| m.pools.iter().any(|q| q == p)))
+            .map(|m| node_menu::Entry {
+                id: &m.id,
+                hostname: &m.hostname,
+                standing: m.standing,
+            })
+            .collect()
+    };
+    let range = view.query.range;
+    if !view.roster.is_empty() || !view.pools.is_empty() || view.query.pool.is_some() {
         h.raw("<nav class=\"ranges\" aria-label=\"Pool\">");
         let all = Query {
             pool: None,
             ..view.query.clone()
         };
-        link(h, all, "All nodes", view.query.pool.is_none());
+        node_menu::beside(h, None, nodes(None), range, |h| {
+            link(h, all, "All nodes", view.query.pool.is_none());
+        });
         let mut pools = view.pools.clone();
         if let Some(p) = &view.query.pool
             && !pools.contains(p)
@@ -545,7 +567,9 @@ fn filters(h: &mut Html, view: &View) {
                 pool: Some(p.clone()),
                 ..view.query.clone()
             };
-            link(h, q, &format!("pool {p}"), here);
+            node_menu::beside(h, Some(&p), nodes(Some(&p)), range, |h| {
+                link(h, q, &format!("pool {p}"), here);
+            });
         }
         h.raw("</nav>");
     }
