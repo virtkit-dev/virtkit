@@ -228,6 +228,9 @@ pub(crate) async fn route(
             }
         }
     };
+    let in_parent = (path.strip_prefix("/artifacts/dir/"))
+        .and_then(path_decode)
+        .filter(|rest| below(PARENT, rest));
     // Receive the share once the delegation is checked, before the request is handled, even a
     // read.
     if let Some(v) = req.headers().get(shares::HEADER) {
@@ -246,9 +249,10 @@ pub(crate) async fn route(
         if let Err(r) = received {
             // Every request that presents the token is refused, even one that uses none of the
             // shared files, such as the removal of a file at a shared path: the message says how to
-            // run the command without the token. A request that only receives the share comes from
-            // a node, not from a `vk-agent` command, so its message leaves this out.
-            let hint = |why: String| match path == shares::RECEIVE_PATH {
+            // run the command without the token. The message leaves this out for a request that only
+            // receives the share, which comes from a node and not from a `vk-agent` command, and
+            // for a path below parent/, which needs the token.
+            let hint = |why: String| match path == shares::RECEIVE_PATH || in_parent.is_some() {
                 true => why,
                 false => format!(
                     "{why}. To run this command without the shared files, unset VK_SHARE_TOKEN"
@@ -263,6 +267,30 @@ pub(crate) async fn route(
             }));
         }
     }
+    // A path below parent/ needs a live share. Each request checks it, and a batch checks it again
+    // when it writes.
+    let delegation = match in_parent {
+        Some(_) => {
+            let Some(v) = req.headers().get(shares::HEADER) else {
+                return Ok(denied(&format!(
+                    "a path below parent/ needs the share token of the parent pipeline, in the {} \
+                     header",
+                    shares::HEADER
+                )));
+            };
+            let token = v.to_str().unwrap_or_default().to_string();
+            let job = ci.clone();
+            let lent = blocking(&artifacts, "reading a share", move |a| {
+                a.lent(&token, &job, vk_peer::now_secs())
+            })
+            .await?;
+            match lent {
+                Ok(d) => Some(d),
+                Err(r) => return Ok(share_refused(r)),
+            }
+        }
+        None => delegation,
+    };
     if path == shares::RECEIVE_PATH {
         if method != Method::POST {
             return Ok(not_allowed());
@@ -660,8 +688,8 @@ async fn batch(
         Who::Job { ci, delegation, .. } => (Some(ci), delegation.as_deref()),
         Who::Maintenance(_) => (None, None),
     };
-    let in_space = |name: &str| rest == name || rest.starts_with(&format!("{name}/"));
-    if ci.is_none() && (in_space("space") || in_space(DELEGATED)) {
+    let in_space = |name: &str| below(name, rest);
+    if ci.is_none() && (in_space("space") || in_space(DELEGATED) || in_space(PARENT)) {
         return Ok(denied(
             "a maintenance key reads and removes publication paths",
         ));
@@ -676,7 +704,7 @@ async fn batch(
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "NAME_INVALID",
-            "expected space/<path>, delegated/<path> or <root>:<top>/<path>",
+            "expected space/<path>, parent/<path>, delegated/<path> or <root>:<top>/<path>",
         ));
     };
     let if_match = match req.headers().get(hyper::header::IF_MATCH) {
@@ -826,11 +854,20 @@ fn record_condition(v: &str) -> Option<&str> {
 /// The first name of the paths a delegation reaches in its parent pipeline's space.
 const DELEGATED: &str = "delegated";
 
+/// The first name of the path that a share lets a child pipeline write in its parent's space.
+const PARENT: &str = "parent";
+
+/// Whether `rest` is the directory `name`, or a path below it.
+fn below(name: &str, rest: &str) -> bool {
+    (rest.strip_prefix(name)).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
 /// What an export's paths start with, its ID after it: `export:<id>/<path>`.
 const EXPORT: &str = "export";
 
 /// Resolve `rest` to a directory and relative path. Job paths use `space/<path>` for
-/// the job's own space and `delegated/<path>` for the parent's space with a delegation.
+/// the job's own space. `parent/<path>`, with a share, and `delegated/<path>`, with a delegation,
+/// are in the parent's space.
 /// `export:<id>/<path>` selects the parent's export if the delegation grants access,
 /// otherwise the job's own pipeline's export. `<root>:<top>/<path>` names a publication path.
 fn target_of(
@@ -838,10 +875,8 @@ fn target_of(
     delegation: Option<&Delegation>,
     rest: &str,
 ) -> Option<(Directory, String)> {
-    if let Some(inner) = rest
-        .strip_prefix("delegated/")
-        .or((rest == DELEGATED).then_some(""))
-    {
+    if let Some(name) = [PARENT, DELEGATED].iter().find(|name| below(name, rest)) {
+        let inner = rest[name.len()..].strip_prefix('/').unwrap_or_default();
         return Some((delegation?.space(), inner.to_string()));
     }
     if let Some(inner) = rest
@@ -1017,6 +1052,12 @@ struct ShareBody {
     /// The branch to share with. It may be left out if the job may share with one branch only.
     #[serde(default)]
     target: Option<String>,
+    /// Share with the child pipelines instead of a branch.
+    #[serde(default)]
+    children: bool,
+    /// The path of the space that the child pipelines can write.
+    #[serde(default)]
+    write: Option<String>,
 }
 
 fn share_refused(r: shares::Refused) -> Response<Body> {
@@ -1055,7 +1096,9 @@ fn images_of(claimed: &Option<(Arc<crate::Store>, String)>) -> Option<shares::Im
 
 /// `POST /artifacts/shares` `{"paths", "target"}` → 201 `{"token", "target", "expires"}`:
 /// share paths of the space of job `ci`'s pipeline. `claimed` comes from the job's token and
-/// lists the branches the job may share with.
+/// lists the branches the job may share with. With `{"paths", "children": true, "write"}`, share
+/// the paths with the child pipelines of this pipeline, and let them write the path `write`:
+/// `target` is then null in the answer.
 async fn share(
     artifacts: Arc<Artifacts>,
     ci: CiClaims,
@@ -1070,22 +1113,38 @@ async fn share(
         Received::TooLarge => return Ok(too_large("the body of the share request is too large")),
         Received::Broken => None,
     };
-    let Some(body) = body else {
+    let fits = |b: &ShareBody| match b.children {
+        true => b.target.is_none(),
+        false => b.write.is_none(),
+    };
+    let Some(body) = body.filter(fits) else {
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
-            "expected {\"paths\": [\"<path of the space>\"], \"target\": \"<branch>\"}. The \
-             target can be left out if the job may share with one branch only",
+            "expected {\"paths\": [\"<path of the space>\"], \"target\": \"<branch>\"}, or \
+             {\"paths\": [\"<path of the space>\"], \"children\": true, \"write\": \"<path of \
+             the space>\"}. \"target\" can be left out if the job may share with one branch only. \
+             \"write\" can be left out if the child pipelines do not write in the space",
         ));
     };
     let shared = blocking(&artifacts, "sharing paths", move |a| {
-        let what = (body.paths.as_slice(), body.target.as_deref());
-        let shared = a.share(&ci, claimed.as_ref(), what, images_of(&images))?;
+        let images = images_of(&images);
+        let shared = if body.children {
+            a.share_with_children(&ci, (&body.paths, body.write.as_deref()), images)?
+        } else {
+            let what = (body.paths.as_slice(), body.target.as_deref());
+            a.share(&ci, claimed.as_ref(), what, images)?
+        };
         if let Ok(s) = &shared {
+            let with = match (&s.target, &body.write) {
+                (Some(branch), _) => format!("{branch:?}"),
+                (None, None) => "its child pipelines".to_string(),
+                (None, Some(path)) => format!("its child pipelines, which can write {path:?}"),
+            };
             eprintln!(
                 "vk-registry: artifacts: job {} of pipeline {} (project {}, ref {:?}) shared \
-                 {:?} with {:?}, until {}",
-                ci.job_id, ci.pipeline, ci.project_id, ci.git_ref, body.paths, s.target, s.expires
+                 {:?} with {with}, until {}",
+                ci.job_id, ci.pipeline, ci.project_id, ci.git_ref, body.paths, s.expires
             );
         }
         Ok(shared)
@@ -1646,10 +1705,10 @@ fn well_formed(rest: &str) -> bool {
         && names(path).is_ok()
 }
 
-/// The directory `rest` (`space/<path>`, `delegated/<path>`, `export:<id>/<path>` or
-/// `<root>:<top>/<path>`) is in, and the path within it, if the job may read it: its own
-/// pipeline's space or exports; an export of its parent the delegation it presents reads; the
-/// path of its parent's space that delegation writes; or a publication path one of its own
+/// The directory `rest` (`space/<path>`, `parent/<path>`, `delegated/<path>`,
+/// `export:<id>/<path>` or `<root>:<top>/<path>`) is in, and the path within it, if the job may
+/// read it: its own pipeline's space or exports; an export of its parent the delegation it presents
+/// reads; the path of its parent's space that this delegation or a share lets it write; or a publication path one of its own
 /// grants covers, or, presenting a delegation, one a grant held for delegations covers within
 /// the directories the delegation names.
 fn directory_of(
@@ -1661,7 +1720,7 @@ fn directory_of(
     let (dir, path) = target_of(Some(ci), delegation, rest)?;
     let inner = names(&path).ok()?;
     let Directory::Publish { root, top } = &dir else {
-        let delegated = rest == DELEGATED || rest.starts_with("delegated/");
+        let delegated = below(DELEGATED, rest) || below(PARENT, rest);
         let within = Within {
             dir,
             path,

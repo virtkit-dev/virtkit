@@ -65,6 +65,6 @@ has shipped; C3 beside B4; C4 to C7 last.
 
 | Before | Check |
 |---|---|
-| A5 | what GitLab sends a child pipeline's jobs about their parent |
+| A5 | whether the jobs of a child pipeline need direct access to the caches and images of the parent pipeline: they already get images through `vk-agent share --to child`, and GitLab does not name the parent in what it sends for a job |
 | A6d | whether a pipeline's `variables:` override predefined ones such as `CI_PROJECT_PATH`, which decides whether gitlab-runner jobs can ever get per-project egress rules |
 | C5 | a pinned cosign version, tested against the DSSE and referrer formats |

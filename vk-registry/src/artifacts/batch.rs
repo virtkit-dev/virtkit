@@ -307,9 +307,23 @@ impl Artifacts {
         writer: &Writer<'_>,
         if_match: Option<&str>,
     ) -> Result<std::result::Result<Done, Refused>> {
-        let done = self.apply_once(dir, base, ops, writer, if_match)?;
+        self.apply_at(dir, base, ops, writer, if_match, &vk_peer::now_secs)
+    }
+
+    /// [`Artifacts::apply`], with the current time read from `clock` once the directory lock is
+    /// held.
+    pub(super) fn apply_at(
+        &self,
+        dir: &Directory,
+        base: &str,
+        ops: &[Op],
+        writer: &Writer<'_>,
+        if_match: Option<&str>,
+        clock: &dyn Fn() -> u64,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        let done = self.apply_once(dir, base, ops, writer, if_match, clock)?;
         if done == Err(Refused::Full) && self.recount_if_stale() {
-            return self.apply_once(dir, base, ops, writer, if_match);
+            return self.apply_once(dir, base, ops, writer, if_match, clock);
         }
         Ok(done)
     }
@@ -321,6 +335,7 @@ impl Artifacts {
         ops: &[Op],
         writer: &Writer<'_>,
         if_match: Option<&str>,
+        clock: &dyn Fn() -> u64,
     ) -> Result<std::result::Result<Done, Refused>> {
         let invalid = |op: Option<usize>, reason: String| Ok(Err(Refused::Invalid { op, reason }));
         if ops.is_empty() || ops.len() > MAX_OPS {
@@ -543,7 +558,17 @@ impl Artifacts {
         txn.defer();
         // Sampled once the directory lock is held; a clock gone back cannot disorder the
         // history, which counts such a time as its newest tree's.
-        let now = vk_peer::now_secs();
+        let now = clock();
+        // The share or the delegation was live when the request arrived. The body may have taken
+        // long to arrive since, or the lock long to get.
+        if delegation.is_some_and(|d| d.expires <= now) {
+            return Ok(Err(Refused::Denied {
+                op: 0,
+                reason: "the share or the delegation that this command writes through has \
+                         expired"
+                    .into(),
+            }));
+        }
         let current = txn.current()?;
         let current_digest = current.as_ref().map(|(d, _)| d.clone());
         if let Some(want) = if_match
@@ -579,10 +604,15 @@ impl Artifacts {
             }
             for (i, step) in steps.iter().enumerate() {
                 if let Some(path) = held.touched(&step.path) {
+                    // The name that the job gives to the space it writes.
+                    let space = match delegation {
+                        Some(_) => "parent",
+                        None => "pipeline",
+                    };
                     return Ok(Err(Refused::Denied {
                         op: i,
                         reason: format!(
-                            "pipeline/{path} is read-only: pipeline {} shared it",
+                            "{space}/{path} is read-only: pipeline {} shared it",
                             held.promotion.source_pipeline
                         ),
                     }));

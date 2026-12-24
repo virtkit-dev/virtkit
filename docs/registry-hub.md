@@ -879,7 +879,9 @@ though within them it can claim protection.
   A grant with `trust = ["protected"]` accepts only exports sealed by a job on a protected ref,
   and shared files when the job that shared them ran on a protected ref. A grant with
   `trust = ["promoted"]` accepts only files that the publishing pipeline received from a share.
-  The registry gives shared files only to a pipeline that a push started, at the shared commit.
+  What a child pipeline received from its parent (`vk-agent share --to child`) is not accepted.
+  When a job shares under a share rule, the registry gives the files and images only to a pipeline
+  that a push started, at the shared commit.
   The relay reads from GitLab's API what started the pipeline. If the relay cannot tell, the
   pipeline receives nothing.
   The push passes the share token as a pipeline variable. Restrict GitLab's *Minimum role
@@ -1505,9 +1507,10 @@ awaits being applied, or was replaced and is kept while its tokens may be live.
   thousands would rather have the registry ask the hub per unknown key and cache the answer.
 - **Several registries.** A pull-through cache per site would want the same management; does
   one hub token name several registries (`aud` a list), or one per registry as proposed?
-- **Child pipelines.** A child pipeline has its own pipeline ID, and a job's payload does not
-  name the parent, so a child cannot reach its parent's `ci-pipeline` namespace. Granting it
-  needs a parent claim; what GitLab sends a child pipeline's jobs is unchecked.
+- **Child pipelines.** A child pipeline receives images of its parent only from a share
+  (`vk-agent share --to child`). It has no direct access to its parent's `ci-pipeline` namespace:
+  GitLab does not say in a job's payload which pipeline is the parent, so the job's token cannot
+  name it.
 - **Locks on the hub.** Decided in principle, not designed: the build-once lock service moves to
   the hub after managed mode, which would let a lock span registries. The open part is how a
   lock outlives a hub restart.

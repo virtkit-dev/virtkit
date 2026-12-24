@@ -1346,7 +1346,8 @@ read-only registry refuses their writes as it refuses the image store's.
 | `POST /artifacts/capabilities` | `{"source", "ttl"}` → 201 `{"capability", "path", "expires"[, "url"]}`: a capability URL reading a directory the job reads, below |
 | `POST /artifacts/capabilities/revoke` | `{"capability"}` or `{"all": true}` → `{"revoked": <count>}`; a maintenance key's `{"capability"}` or `{"gitlab", "project", "pipeline"}`, below |
 | `GET`/`HEAD /c/<handle>/<path>` | The handle grants access to a file in its tree. `GET` supports a single byte range |
-| `POST /artifacts/shares` | `{"paths", "target"}` → 201 `{"token", "target", "expires"}`: share paths of the job's pipeline's space with a pipeline of the branch `target`, below |
+| `POST /artifacts/shares` | `{"paths", "target"}` → 201 `{"token", "target", "expires"}`: share paths of the job's pipeline's space with a pipeline of the branch `target`, below. With `{"paths", "children": true, "write"}`, share them with the child pipelines instead: `target` is null in the answer |
+| `GET`/`HEAD`/`POST /artifacts/dir/parent/<path>` | with `x-vk-share`, the path of the parent pipeline's space that the share lets the child pipelines write |
 | `POST /artifacts/delegations` | `{"write", "publish", "read", "ttl"}` → 201 `{"delegation", "expires"}`: a delegation of the job's pipeline, below |
 | `POST /artifacts/delegations/revoke` | `{"delegation"}` or `{"all": true}` → `{"revoked": <count>}` |
 | `GET`/`HEAD`/`POST /artifacts/dir/delegated/<path>` | with `x-vk-delegation`, the delegated path of the parent pipeline's space |
@@ -1660,7 +1661,7 @@ nothing under that ID.
 An integration pipeline builds and tests a commit, then pushes it to a protected branch.
 With a share, the pipeline that this push starts receives files and images of the integration
 pipeline. It finds the files at the same paths of its own space, and the images under the same
-names.
+names. A pipeline can also share with its [child pipelines](#shares-with-child-pipelines).
 
 The hub's [share rules](../docs/registry-hub.md) in `[[subject]]` decide which branches a
 job may share with. The job's token lists them in `share.to`.
@@ -1701,7 +1702,7 @@ job may share with. The job's token lists them in `share.to`.
   presents the token is 403. For a share that contains images, see [below](#shared-images). A
   read-only registry accepts the token of a share already received, and answers 503 for one still
   to be received. Any other pipeline that presents the token gets 403, including a child pipeline
-  that inherits the variable.
+  that inherits the variable: it needs a share made for child pipelines.
 
   If the space already holds other content at a shared path, receiving the share is 409 until
   a job removes that content. The removal must not present the token: it would get the same 409.
@@ -1725,6 +1726,40 @@ push of the integration pipeline's commit to the protected branch. The integrati
 must make sure that it tested the files it shares. The project must allow only users who can
 push to the branch to set the variable (GitLab's *Minimum role to use pipeline variables*).
 
+#### Shares with child pipelines
+
+Any job on a confirmed branch or tag at a known commit can share with the child pipelines of its
+pipeline: `share.to` does not matter. It sends `{"paths": ["<path>"], "children": true}`, without a
+`target`. Everything above applies, with these differences:
+
+- **Token.** It starts with `vksc_`, or with `vksci_` if the share contains images. The prefix tells
+  a node that only a pipeline started by a trigger job can receive the share.
+- **Receiving pipelines.** The registry returns 403 unless the job's pipeline has the source
+  `parent_pipeline` and runs on the ref and commit of the pipeline that shared, protected or not.
+  The source does not name the parent: any pipeline that meets these conditions and has the token
+  can receive the share. Up to 16 pipelines can, because each retry of a trigger job starts another
+  pipeline with the same variables. A 17th gets 403, but can still receive another share. The
+  pipeline that made the share cannot receive it.
+- **No promotion.** A grant that trusts only `promoted` refuses what a child pipeline publishes from
+  the received paths, even if the parent received them from a promoted share. A grant that trusts
+  `protected` accepts it if the job that shared ran on a protected ref.
+- **Writing to the parent.** `"write": "<path>"` names a path of the parent's space. A `/` at the end
+  makes it a directory with everything below it. `paths` may then be empty. A job whose pipeline has
+  received the share names this path `parent/<path>`, and presents the token in `x-vk-share`. It
+  reads and writes there as the parent pipeline, in its quota and order. The rest of the parent's
+  space is 403, and so is a change to what the parent itself received.
+
+  A share with `write` expires no later than the parent's space was due to expire when the job
+  shared: child pipelines cannot extend the life of the space after this time. Each request on
+  `parent/` needs a live share, even once the child pipeline has received the share. A batch checks
+  this again once it has the lock of the parent's space: a batch whose body arrives after the share
+  has expired is 403 and changes nothing.
+
+  If a share contains neither files nor images, nothing in the pipeline's space or in the image
+  store shows that the pipeline received it. The registry then records this in `receipts/`, as it
+  does for a share that contains images, and keeps the record for a year. The jobs of the pipeline
+  can present the token during that time, even after the share has expired.
+
 #### Shared images
 
 A path of a share can be the name of an image that the pipeline published: the name `box` stands
@@ -1747,9 +1782,10 @@ only for the registry that holds both the images and the files.
 
   `POST /artifacts/shares/receive`, with the share token in `x-vk-share`, receives a share and does
   nothing else. The response lists the images that the pipeline received:
-  200 `{"images": ["<name>"]}`. In a pipeline started by a push to a protected branch, a node sends
-  this request before it looks for an image of the pipeline, and before a job builds or captures an
-  image. The prefix `vksi_` tells the node that the share contains images.
+  200 `{"images": ["<name>"]}`. In a pipeline started by a push to a protected branch, or by a
+  trigger job for a share with child pipelines, a node sends this request before it looks for an
+  image of the pipeline, and before a job builds or captures an image. The prefix `vksi_` or
+  `vksci_` tells the node that the share contains images.
 - **Received images.** In the receiving pipeline, `<prefix>/images/<name>` has two tags: `current`,
   and the `job-<id>` of the job that built the image. A request that writes or deletes a manifest or
   a tag of this repository is 403, whoever sends it. The images last 7 days. When a request

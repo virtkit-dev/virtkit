@@ -434,10 +434,10 @@ vk-agent rm -r pipeline/qa/
 
 - **Paths.** `pipeline/<path>` names a file or directory in the pipeline's space,
   `<root>:<top>/<path>` a publication directory the job's grants let it read,
-  `export:<id>/<path>` a sealed export and `delegated:<path>` a path of the parent pipeline's
-  space (all below). `cp` takes any other path as local; write `./pipeline/x` or `./a:b` for a
-  local file so named. `cp` and `rm` write
-  the space, or a delegated path, only; `publish` writes publication directories.
+  `export:<id>/<path>` a sealed export. In a child pipeline, `parent/<path>` names a path of the
+  parent pipeline. `cp` takes any other path as local. For a local file with such a name, write
+  `./pipeline/x`, `./parent/x` or `./a:b`. `cp` and `rm` write only to `pipeline/` and `parent/`.
+  To write to a publication directory, use `publish`.
 - **Several sources.** `cp` takes several, in either direction, and copies each into the
   destination under its last name. It refuses two with the same name before copying anything,
   unless both are directories: those merge, and where both hold a file, the later source's
@@ -473,69 +473,81 @@ vk-agent rm -r pipeline/qa/
   they hold; a path already gone is no error. The batch holds at most 4096 operations,
   counting each entry a recursive removal removes. With `-r`, a change to the space while it
   is read refuses the removal.
-- **Child pipelines.** Each child pipeline has its own space. To let it write to the
-  parent's space, create a delegation before the bridge and pass the handle to the
-  child as `VK_ARTIFACT_DELEGATION`.
+- **Child pipelines.** Each child pipeline has its own files under `pipeline/`. A job of the
+  parent pipeline can share files and images with the child pipelines, and let them write to one
+  path of the parent pipeline:
 
   ```yaml
-  delegate:
+  share:
+    needs: [build]
     script:
-      # Keep this assignment separate so a refused delegation fails the job.
-      - handle=$(vk-agent artifact delegate --write pipeline/qa/reports/)
-      - echo "VK_ARTIFACT_DELEGATION=$handle" > bridge.env
+      # On a separate line, so that the job fails if `share` does.
+      - token=$(vk-agent share --to child --write pipeline/qa/reports/ pipeline/iso/ pipeline/appliance)
+      - echo "QA_SHARE_TOKEN=$token" > share.env
     artifacts:
+      access: developer
       reports:
-        dotenv: bridge.env
+        dotenv: share.env
 
   qa:
-    needs: [delegate]
+    needs: [share]
     variables:
-      VK_ARTIFACT_DELEGATION: $VK_ARTIFACT_DELEGATION
+      VK_SHARE_TOKEN: $QA_SHARE_TOKEN
     trigger:
       include: qa.yml
       strategy: depend
   ```
 
-  The child's jobs then name the delegated path `delegated:<path>`, a path of the parent's
-  space, in `cp`, `ls` and `rm`:
+  The jobs of the child pipeline find the files at the same paths, as they were when `share` ran,
+  and the images under the same names. They cannot change them. They write to the parent pipeline
+  under `parent/`:
 
   ```sh
-  vk-agent cp report.xml delegated:qa/reports/
+  vk-agent cp pipeline/iso/product.iso .
+  vk-agent cp report.xml parent/qa/reports/     # pipeline/qa/reports/report.xml for the parent
   ```
 
-  What they write there is the parent pipeline's, in its space and quota; what a child
-  uploads is charged to its own pipeline as well, as any upload is. `--write` takes one path
-  (a trailing `/` for a directory and all below it); `--publish <root>:<top>/<path>`,
-  repeatable, adds publication directories within the job's own grants, including those the
-  hub grants `via = "delegation"`, which are written only this way. A child job publishes
-  there only if its own token grants the directory too: the delegation narrows what the
-  child holds, and adds nothing to it. `cp` writes spaces only, and a delegation with no
-  `--write` takes no upload; a child job publishes with `publish` (below), which presents
-  the delegation it was handed.
+  `--write` takes one path. End the path of a directory with `/`: the child pipelines can then
+  write everything below it. You can use `--write` without sharing any file or image. Under
+  `parent/`, the child pipelines can read and write only this path:
 
-  A delegation allowing writes or publication expires at the space's deadline when
-  the delegation is created, or in 7 days for an unwritten space. Later writes extend
-  only the space's lifetime. `--ttl 2h` limits the delegation to 2 hours. A job in the
-  parent pipeline can revoke it immediately with `vk-agent artifact delegate --revoke <handle>`
-  or revoke all its delegations with `--revoke-all` without supplying handles.
-  A pipeline can have 64 at a time.
+  - what they write immediately becomes part of the parent pipeline's files, and counts against the
+    parent pipeline's quota. What they upload also counts against their own quota;
+  - they cannot change files that the parent pipeline itself received from a share;
+  - `cp` to the pipeline and `rm` take either `pipeline/` or `parent/` paths: use separate
+    commands. One `cp` can download from both;
+  - `rm -r` fails if the path given to `--write` is a link to a directory. Use `rm` to remove the
+    link.
 
-  Only another pipeline on the same project, ref and commit can use the handle.
-  Retrying the bridge lets the new child resume with the same handle. The parent's
-  own jobs write directly to their space. Keep the handle secret and out of job logs.
+  Any job can share with child pipelines, without a rule in the hub. A child pipeline must receive
+  the share within 3 days. With `--write`, the share expires earlier if the files of the parent
+  pipeline were due to expire earlier when the job ran `share`. Once the share has expired, the
+  commands that name `parent/` fail.
 
-  A delegation applies to a whole upload or `rm`: use separate commands for the job's
-  space and delegated paths. One `cp` can download from both. A `delegated:` base requires a
-  `delegated:` destination. The child can list the delegated path but cannot list its parent.
-  If the delegated path links to a directory, `rm -r` fails. Use `rm` to remove the link.
+  Up to 16 child pipelines can receive the same share: each retry of the trigger job starts another
+  child pipeline, and so does each job of `parallel:matrix`. A child pipeline can receive only one
+  share. It must run on the ref and commit of the parent pipeline, in the same project. GitLab does
+  not tell the registry which pipeline is the parent: any pipeline that a trigger job started on
+  this ref and commit can receive the share if it has the token. Keep the token secret:
 
-  These commands need a node, an artifact registry and a hub of this release or later: a
-  job granted a directory `via = "delegation"` waits for such a node and registry, but a
-  job using them with no such grant runs anywhere, and fails on an older node whose
-  `vk-agent` has no `delegate`. The same holds for `seal`, `publish` and `url`: no job
-  waits for a node or a registry that has them. `share` (below) needs a node and an artifact
-  registry on 0.143 or later. A job that a share rule names as `issuer` waits for them. The jobs
-  that receive the files and images do not wait: on an earlier node, they do not find them.
+  - in the parent pipeline, store it in a variable with another name than `VK_SHARE_TOKEN`.
+    Otherwise the later jobs of the parent pipeline send the token too, and their `vk-agent`
+    commands fail;
+  - the dotenv report that carries the token is an artifact. With `access: developer`, guests and
+    reporters of the project cannot download it.
+
+  Nothing that a child pipeline publishes from a share is promoted: a directory granted with
+  `trust = ["promoted"]` refuses it. A child pipeline cannot share again the images it received.
+
+  "Sharing with the pushed pipeline", below, also applies to child pipelines for these points: what
+  the images need, when a pipeline receives a share, how long the images last, and how to run a
+  command without the token.
+
+  Upgrade the hub, its relays, the artifact registry and the nodes to 0.143 or later before you use
+  `share`. A job that a share rule names as `issuer` waits for an upgraded node and registry. No
+  other job waits. On an earlier node, `vk-agent share` fails, and the jobs of a pipeline that
+  receives a share do not find the files and images. In the same way, no job waits for a node or a
+  registry that supports `seal`, `publish` and `url`.
 - **Exports.** A space changes as jobs write it. `seal` snapshots a directory of it, and
   later jobs take exactly that:
 
@@ -700,8 +712,9 @@ vk-agent rm -r pipeline/qa/
     share contains images, jobs that build or capture an image, or run an image named
     `pipeline/NAME`, also fail until the file is removed. So do jobs whose compose service
     installs from a shared file that the pipeline does not have. Then retry these jobs;
-  - another pipeline was given the variable, such as a child pipeline, or the pipeline of a tag
-    pushed together with the branch.
+  - another pipeline was given the variable, such as the pipeline of a tag pushed together with the
+    branch, or a child pipeline of the pushed pipeline. To share with a child pipeline, make another
+    share with `--to child`.
 
   Keep the token secret: store it in a variable, as above, and keep it out of job logs. The user
   who pushes needs at least the role that the project sets in GitLab as *Minimum role to use

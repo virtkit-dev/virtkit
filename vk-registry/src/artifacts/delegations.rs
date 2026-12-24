@@ -101,6 +101,31 @@ pub struct Delegation {
 }
 
 impl Delegation {
+    /// The right that a share of pipeline `parent` gives to its child pipelines: to write the path
+    /// `write` of its space. `key` is the sha256 of the share token.
+    pub(super) fn of_share(
+        (parent, key): (DirOwner, String),
+        (ref_type, git_ref, sha): (RefType, String, String),
+        write: String,
+        (job_id, created, expires): (u64, u64, u64),
+    ) -> Delegation {
+        Delegation {
+            key,
+            gitlab: parent.gitlab,
+            project_id: parent.project_id,
+            pipeline: parent.pipeline,
+            ref_type,
+            git_ref,
+            sha,
+            write: Some(write),
+            publish: Vec::new(),
+            read: Vec::new(),
+            job_id,
+            created,
+            expires,
+        }
+    }
+
     /// The parent pipeline, which owns what is written through it.
     pub fn parent(&self) -> DirOwner {
         DirOwner {

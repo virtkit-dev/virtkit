@@ -89,9 +89,10 @@ pub struct JobCtx {
     /// ([`JOB_START`]): the token its guest's registry proxy injects under
     /// `[registry] guest_credential = "job"`.
     pub job_registry: Option<vk_hub_proto::dispatch::JobRegistry>,
-    /// The share token in `VK_SHARE_TOKEN`, if a push to a protected branch started the job's
-    /// pipeline. No other pipeline can receive the share, but a child pipeline or the pipeline of a
-    /// tag can have the variable too.
+    /// The share token in `VK_SHARE_TOKEN`, if the job's pipeline may receive the share: a push to a
+    /// protected branch started the pipeline, or a trigger job did for a share with child
+    /// pipelines. Other pipelines can have the variable too: for example, a child pipeline can
+    /// inherit it, and so can the pipeline of a tag pushed with the branch.
     pub share: Option<String>,
     /// The hub's egress layer for a placed job, from the same start: what the rules that select
     /// it allow, enforced below the node's cap, and what its dry-run rules would. For any other
@@ -185,8 +186,7 @@ impl JobCtx {
     /// their names ([`crate::pipeline::receive`]). Call this before looking for an image of the
     /// pipeline.
     pub fn receive_images(&self) -> Result<Vec<String>> {
-        let images = (self.share.as_ref())
-            .filter(|t| t.starts_with(vk_hub_proto::token::IMAGES_SHARE_PREFIX));
+        let images = (self.share.as_ref()).filter(|t| vk_hub_proto::token::shares_images(t));
         match images {
             Some(token) => crate::pipeline::receive(&self.cfg, self.job_registry.as_ref(), token),
             None => Ok(Vec::new()),
@@ -288,11 +288,16 @@ impl JobCtx {
             }
             None => (None, None),
         };
-        let share = job_var("VK_SHARE_TOKEN")
-            .filter(|_| job_var("CI_PIPELINE_SOURCE").as_deref() == Some("push"))
-            .filter(|_| job_var("CI_COMMIT_REF_PROTECTED").as_deref() == Some("true"))
-            // A tag pushed together with the branch starts a pipeline with the same variables.
-            .filter(|_| job_var("CI_COMMIT_TAG").is_none_or(|tag| tag.is_empty()));
+        let is = |name: &str, value: &str| job_var(name).as_deref() == Some(value);
+        let share = job_var("VK_SHARE_TOKEN").filter(|token| {
+            if vk_hub_proto::token::shared_with_children(token) {
+                return is("CI_PIPELINE_SOURCE", "parent_pipeline");
+            }
+            is("CI_PIPELINE_SOURCE", "push")
+                && is("CI_COMMIT_REF_PROTECTED", "true")
+                // A tag pushed together with the branch starts a pipeline with the same variables.
+                && job_var("CI_COMMIT_TAG").is_none_or(|tag| tag.is_empty())
+        });
         let cfg = with_job_token(cfg, job_registry.as_ref());
         let egress_record = env(JOB_EGRESS)
             .filter(|_| hub_placed)
@@ -1328,7 +1333,8 @@ mod tests {
     }
 
     /// The node presents the token of a share only if a push to a protected branch started the
-    /// pipeline. In any other pipeline, the node ignores the variable.
+    /// pipeline, or a trigger job for a share with child pipelines. In any other pipeline, the node
+    /// ignores the variable.
     #[test]
     fn a_share_is_received_in_the_pushed_pipeline() {
         let share_at = |token: &str, source: &str, protected: &str, tag: Option<&str>| {
@@ -1354,6 +1360,13 @@ mod tests {
             None,
             "a tag"
         );
+        for (token, protected) in [("vksc_x", "true"), ("vksci_x", "false")] {
+            for tag in [None, Some("v1")] {
+                let received = share_at(token, "parent_pipeline", protected, tag);
+                assert_eq!(received.as_deref(), Some(token), "{tag:?}");
+            }
+            assert_eq!(share(token, "push", "true"), None);
+        }
         for (source, protected) in [
             ("parent_pipeline", "true"),
             ("api", "true"),

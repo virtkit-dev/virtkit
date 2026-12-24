@@ -124,11 +124,13 @@ tag's, or the job fails. The prefix comes from the job's start as the node recei
 never from the guest or the job's variables. Any reference written directly into the
 pipeline namespace's path on the host of a section whose credential the pull sends, by tag
 or by digest, is refused, so a job cannot name another pipeline's images. The exception is a
-[share](../vk-registry/DESIGN.md#shared-images): an integration pipeline can share images with the
-pipeline that its push to a protected branch starts. The registry adds them to the images of the
-receiving pipeline, where they resolve as `pipeline/<name>`. If a push to a protected branch started
-the pipeline and `VK_SHARE_TOKEN` holds the token of a share that contains images, the node asks the
-registry to receive the share before it resolves any `pipeline/` reference. The comparison is by
+[share](../vk-registry/DESIGN.md#shared-images): a pipeline can share images with its child
+pipelines, and an integration pipeline with the pipeline that its push to a protected branch starts.
+The registry adds them to the images of the receiving pipeline, where they resolve as
+`pipeline/<name>`. If `VK_SHARE_TOKEN` holds the token of a share that contains images, the node asks
+the registry to receive the share before it resolves any `pipeline/` reference. The node does this
+only if a push to a protected branch started the pipeline or, for a share with child pipelines, if a
+trigger job did. The comparison is by
 host name: another name for the registry's host is not refused, and pulls anonymously or through
 the relay under its origin's name. The
 node refuses everything under its `[registry] pipeline_root` (default `ci-pipeline`), which the operator sets to the root of
@@ -157,7 +159,8 @@ included, bypassing `vk-agent build`. That stays within the pipeline, whose jobs
 share its namespace with write (registry hub 4c): the images a pipeline makes are as trusted as
 its jobs, and no more. The images it received from a share are as trusted as the jobs of the
 pipeline that shared them, and these jobs may have run on an unprotected branch. The hub's share
-rules decide which job can share, and with which protected branch. The jobs of the receiving
+rules decide which job can share with the pipeline of a protected branch, and with which branch. Any
+job can share with the child pipelines on its own ref and commit. The jobs of the receiving
 pipeline cannot change a received image.
 
 A `pipeline/` pull uses the job's token, as its publication does, so the node's
