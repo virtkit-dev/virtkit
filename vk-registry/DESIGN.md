@@ -1352,7 +1352,9 @@ lock. They sync each new object before renaming it into place without replacemen
 sync its directory. They sync existing objects again in case a crash interrupted that step.
 Before publishing the record, writers check and touch everything the tree adds so gc gives
 it a fresh grace period. This covers sets and their provenance, files, parts, chunks, links,
-subtrees and shards.
+subtrees and shards. A file's chunks may be missing if the file has a [fold](#folds-and-gc) that
+can stand in for them. Otherwise the commit is refused, and the error names the first missing
+chunk.
 
 Writers stage and sync the tag in `uploads/` so a crash leaves no second tag in `tags/`.
 After renaming it, they sync both directories. A retry syncs the existing tag before

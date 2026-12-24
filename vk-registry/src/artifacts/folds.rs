@@ -617,12 +617,13 @@ fn hexes_of(objects: &[objects::Object]) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use super::super::dirs::Directory;
     use super::super::dirs::tests::{
         Durability, age, file, open, open_at, publish, released_binary, set, store_file,
     };
+    use super::super::dirs::{Directory, MissingObject};
     use super::super::durable::log::{self, Event};
     use super::super::objects::fold::Engine;
     use super::super::objects::{Entry, Kind, MANIFEST, ObjectRef, Retention};
@@ -1146,6 +1147,70 @@ pub(crate) mod tests {
         let config = objects::empty_config().digest;
         assert!(!blobs.iter().any(|b| *b != config && has(&a, b)));
         assert_eq!(forms(&a, &other), (true, false));
+    }
+    }
+
+    in_both_layouts! {
+    /// A file whose chunks a gc has freed can be published again under another name, as long as
+    /// its fold can stand in for the chunks. Otherwise the commit is refused, and the error names
+    /// the first missing chunk so that the writer can send that chunk again.
+    fn a_commit_takes_a_folded_file() {
+        let a = Arc::new(open("fold-commit"));
+        let file = published(&a, "first", BYTES);
+        fold(&a, &file, BYTES);
+        gc(&a);
+        let object = ObjectRef {
+            media_type: MANIFEST.into(),
+            digest: file.clone(),
+            size: 0,
+        };
+        let (info, _) = a.file(&object).unwrap();
+        let commit = |top: &str| {
+            let txn = a.begin(&publish(top)).unwrap();
+            let entry = Entry {
+                name: "f".into(),
+                kind: Kind::File(info.clone()),
+                object: object.clone(),
+                mode: 0o644,
+                mtime: 0,
+                set: set(&txn, &["f"]),
+                owner: None,
+                order: None,
+                origin: None,
+            };
+            let tree = txn.put_tree(&objects::tree(vec![entry]).unwrap()).unwrap();
+            txn.commit(&tree, Retention::Keep, None, false, vk_peer::now_secs())
+        };
+        commit("again").unwrap();
+        // Once the file is published only as `again`, a gc still keeps the file whole in its fold.
+        unpublish(&a, "first");
+        gc(&a);
+        assert_eq!(forms(&a, &file), (false, true));
+
+        let missing = chunks_of(&a, &file)[0].clone();
+        let refused = |top| MissingObject::of(&commit(top).unwrap_err()).map(|m| m.0.clone());
+        let leaf = &blobs_of_fold(&a, &file)[2];
+        let leaf = crate::path_of(a.store.find_blob(digest_hex(leaf).unwrap()).unwrap().0);
+        let aside = leaf.with_extension("aside");
+        std::fs::rename(&leaf, &aside).unwrap();
+        assert_eq!(refused("unfit"), Some(missing.clone()));
+        std::fs::rename(&aside, &leaf).unwrap();
+        let named = std::fs::read(tag(&a, &file)).unwrap();
+        std::fs::remove_file(tag(&a, &file)).unwrap();
+        assert_eq!(refused("unfolded"), Some(missing));
+
+        // The file is unfolded after the commit finds a chunk missing, but before the commit looks
+        // for the fold. The chunks are stored again by then, so the commit succeeds.
+        std::fs::write(tag(&a, &file), named).unwrap();
+        let (tag, unfolded) = (tag(&a, &file), Arc::clone(&a));
+        BEFORE_FOLD.set(Some(Box::new(move || {
+            for c in BYTES.chunks(4) {
+                unfolded.store.put_blob(c).unwrap();
+            }
+            std::fs::remove_file(tag).unwrap();
+        })));
+        commit("meanwhile").unwrap();
+        assert_eq!(forms(&a, &file), (true, false));
     }
     }
 
