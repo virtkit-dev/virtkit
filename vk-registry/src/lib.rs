@@ -5866,8 +5866,9 @@ impl RefusalLog {
 
 /// Raise the soft open-file limit to the hard one (at most `fs.nr_open`) and warn when it is
 /// still too low for `connections`. Each connection holds a descriptor, and a server out of
-/// them fails accepts and store reads alike. The `install-service` unit sets `LimitNOFILE` well
-/// above any cap; a server started by hand gets the shell's soft limit, commonly 1024.
+/// them fails accepts and store reads alike. The system unit from `install-service` sets
+/// `LimitNOFILE` well above any cap. The user unit does not, so the registry gets the limits of the
+/// user's systemd. A server started by hand gets the shell's soft limit, commonly 1024.
 fn raise_nofile_limit(connections: usize) {
     // Store files, the listener, upstream and admin sockets, the directories the artifact store
     // keeps open, beside the connections.

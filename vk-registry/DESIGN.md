@@ -1214,8 +1214,9 @@ Each connection holds a file descriptor, beside the store files being read and w
 when that is still below its connections, `max_connections` and the distribution
 listeners', plus 832: 256 for store files and sockets, and for the artifact store 64
 directories and the 512 blob shards it keeps open. It stops keeping shards open past a
-quarter of the limit, and syncs a shard's entry again at each use instead. The unit `install-service` writes sets
-`LimitNOFILE=1048576`; a server started by hand gets the shell's limits.
+quarter of the limit, and syncs a shard's entry again at each use instead. The system unit from
+`install-service` sets `LimitNOFILE=1048576`. The user unit does not set a limit, so the registry
+gets the limits of the user's systemd. A server started by hand gets the shell's limits.
 
 The user unit and the system unit from `install-service` both set `OOMPolicy=continue`. With this
 setting, the registry keeps running when memory runs out and the kernel kills a process that
