@@ -75,6 +75,19 @@ pub fn recipe_blob(leaves: &[u64], recipe: &[u8]) -> Result<Vec<u8>> {
 /// ([`recipe_blob`]), for a span of the leaf blobs `leaves`, whose bytes the lengths must add up
 /// to. Takes no more memory than `blob`.
 pub fn parse_recipe<'b>(blob: &'b [u8], leaves: &[Chunk]) -> Result<(Vec<u64>, &'b [u8])> {
+    let (lengths, recipe) = split_recipe(blob)?;
+    let sum = lengths.iter().try_fold(0u64, |t, l| t.checked_add(*l));
+    let held = total(leaves)?;
+    ensure!(
+        sum == Some(held),
+        "a recipe blob for other leaves than the {held} bytes of its span's"
+    );
+    Ok((lengths, recipe))
+}
+
+/// Like [`parse_recipe`], for a reader that does not know the span's leaf blobs, and so cannot
+/// check the lengths against them.
+pub(crate) fn split_recipe(blob: &[u8]) -> Result<(Vec<u64>, &[u8])> {
     ensure!(
         blob.len() as u64 <= MAX_RECIPE,
         "a recipe blob of {} bytes, over {MAX_RECIPE}",
@@ -89,13 +102,7 @@ pub fn parse_recipe<'b>(blob: &'b [u8], leaves: &[Chunk]) -> Result<(Vec<u64>, &
         .and_then(|n| rest.split_at_checked(n.checked_mul(8)?))
         .with_context(|| format!("a recipe blob too short for {count} leaves"))?;
     let (lengths, _) = lengths.as_chunks();
-    let lengths: Vec<u64> = lengths.iter().map(|l| u64::from_le_bytes(*l)).collect();
-    let sum = lengths.iter().try_fold(0u64, |t, l| t.checked_add(*l));
-    let held = total(leaves)?;
-    ensure!(
-        sum == Some(held),
-        "a recipe blob for other leaves than the {held} bytes of its span's"
-    );
+    let lengths = lengths.iter().map(|l| u64::from_le_bytes(*l)).collect();
     Ok((lengths, recipe))
 }
 
@@ -119,12 +126,17 @@ pub struct Engine {
     pub version: u32,
 }
 
+/// The recipe version this release writes and reads. The linked engine must have the same recipe
+/// version: an engine with another version could not rebuild the files folded so far.
+const RECIPE_VERSION: u32 = 5;
+const _: () = assert!(RECIPE_VERSION == vk_bitfold::recipe::VERSION);
+
 impl Engine {
     /// The engine and recipe version this release knows.
     pub fn current() -> Engine {
         Engine {
             name: "bitfold".to_string(),
-            version: 5,
+            version: RECIPE_VERSION,
         }
     }
 

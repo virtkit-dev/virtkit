@@ -1425,6 +1425,51 @@ The ignored test `the_release_before_folds_collects_around_them` checks this wit
 binary in `target/previous-release/`, in both layouts. Files whose chunks this release has
 already collected stay whole in their folds.
 
+### Rebuilding a folded file
+
+A file is always rebuilt whole. The registry reads every blob of the fold and checks its size and
+digest. It copies the raw spans, and the engine rebuilds the folded ones. The registry then checks
+the size and sha256 of each folded span, and of the whole file.
+
+The output is a file without a name on the store's filesystem, so nothing else can open it and
+nothing is left of it after a crash. If the filesystem does not support files without a name, the
+registry creates the file with a name and removes the name at once. A crash in between leaves an
+empty file, which gc removes.
+
+The output is synced before it is used. If the kernel failed to write some of the output, the sync
+reports the failure and the rebuild fails. Without the sync, later reads could return other bytes.
+
+On a damaged recipe, the engine may crash, take more memory than its limits allow, or never end. The
+engine therefore runs in a child process, one for each folded span. The child is the registry's own
+binary, run with a hidden subcommand that does not start the async runtime. The registry itself
+reads the store and writes the output. The child receives the recipe and the leaves through a
+socket, and sends the rebuilt bytes back through the same socket.
+
+| The child | |
+|---|---|
+| has open | only its socket, `/dev/null` and a pipe for its error messages, even while a hand-over makes other descriptors of the registry inheritable |
+| address space | 4 GiB |
+| CPU time | 10 minutes |
+| files it may write, core dumps | none |
+| environment | empty |
+| priority | a nice value 10 above the registry's, 19 at most |
+| when memory runs out | the first to be killed (`oom_score_adj` 1000) |
+
+The rebuild of a whole file may take 10 minutes, including the time each child takes to read what it
+is sent. The registry kills a child when that time is up, and when the rebuild is stopped or fails.
+
+The registry waits for the exit of each child by pid, never for the exit of any child. During a
+hand-over, the registry has another child, the new release, whose exit status must be left for the
+service manager to read.
+
+If the registry dies, the kernel kills the child. The kernel does so when the thread that started
+the child ends, even if the registry is still running. A single thread, which lasts as long as the
+registry's process, therefore starts every child.
+
+The engine is linked at a fixed commit. The build fails if the engine's recipe version is not the
+version that folds name: a release with another recipe version could not rebuild the files folded so
+far.
+
 ### Chunks, files and reads (`/artifacts/`)
 
 Only a placed job's [hub token](#hub-tokens) carrying its identity (`ci`) reaches these routes,

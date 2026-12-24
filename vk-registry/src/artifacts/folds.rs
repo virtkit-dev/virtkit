@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -12,6 +14,8 @@ use super::files::MAX_CHUNK;
 use super::import::sums::MAX_SUMS;
 use super::objects::fold::{self, Fold, Span};
 use super::objects::{self, Chunk, FileBody, FileInfo, MAX_OBJECT};
+use super::rebuild;
+use super::rebuild::worker::{Limits, Program, Until};
 use super::{Artifacts, WriteRefused, durable};
 use crate::{GC_LOCK, Hex, Lease, LockGuard, STORE_LOCK, Store, Wait, digest_hex};
 
@@ -371,9 +375,40 @@ impl FoldChange<'_> {
         }))
     }
 
+    /// Build the fold of `spans`, and its objects. Fails unless the spans cover the file exactly
+    /// and this release has the engine of every folded span.
+    fn fold_of_spans(&self, spans: Vec<Span>) -> Result<(Fold, Vec<objects::Object>)> {
+        let fold = Fold {
+            file: self.file.clone(),
+            info: self.info.clone(),
+            spans,
+        };
+        let built = fold.build()?;
+        fold.check_against(&self.info, &self.chunks)?;
+        if let Some(engine) = fold.unknown_engine() {
+            bail!("a fold for {engine}, unknown to this release");
+        }
+        Ok((fold, built))
+    }
+
+    /// Rebuild the file from `spans`, and check that the result is the file. The blobs come from
+    /// the store, and the limits are those of a read of the folded file. This takes a while, and
+    /// holds no store lock.
+    pub fn try_rebuild(&self, spans: &[Span]) -> Result<()> {
+        let (fold, _) = self.fold_of_spans(spans.to_vec())?;
+        let store = &self.artifacts.store;
+        let limits = Limits::default();
+        let until = Until {
+            deadline: Instant::now() + limits.wall,
+            stop: &AtomicBool::new(false),
+        };
+        let to = rebuild::private_file(store)?;
+        rebuild::rebuild(store, &fold, &to, &Program::default(), &limits, &until)
+    }
+
     /// Publish the fold of `spans`, in place of the one the file has, if any: its digest. The
-    /// caller must first have rebuilt the file from these very blobs, read back from the store,
-    /// and found its size and sha256: this checks the blobs' lengths and how they fit together,
+    /// caller must first have rebuilt the file from these same spans with
+    /// [`FoldChange::try_rebuild`]: `publish` checks the blobs' lengths and how they fit together,
     /// not what they rebuild. The blobs are durable before the tag names the fold, and the tag is
     /// before this returns. No gc, whichever release's, runs while the tag changes.
     pub fn publish(
@@ -388,17 +423,9 @@ impl FoldChange<'_> {
         if self.info.size <= small {
             return Ok(Err(FoldRefused::Small));
         }
-        let fold = Fold {
-            file: self.file.clone(),
-            info: self.info.clone(),
-            spans,
-        };
+        let (fold, built) = self.fold_of_spans(spans)?;
         let mut objects = vec![objects::empty_config()];
-        objects.extend(fold.build()?);
-        fold.check_against(&self.info, &self.chunks)?;
-        if let Some(engine) = fold.unknown_engine() {
-            bail!("a fold for {engine}, unknown to this release");
-        }
+        objects.extend(built);
         let digest = objects.last().context("a fold has a root")?.digest.clone();
         let mut seen = HashSet::new();
         let blobs: Vec<&Chunk> = fold.blobs().filter(|b| seen.insert(*b)).collect();
@@ -636,7 +663,11 @@ pub(crate) mod tests {
     }
 
     /// Store a file of `bytes` in chunks of `cut` bytes, named by nothing.
-    fn store_cut(a: &Artifacts, bytes: &[u8], cut: usize) -> (FileInfo, objects::ObjectRef) {
+    pub(crate) fn store_cut(
+        a: &Artifacts,
+        bytes: &[u8],
+        cut: usize,
+    ) -> (FileInfo, objects::ObjectRef) {
         let put = |c: &[u8]| Chunk {
             digest: a.store.put_blob(c).unwrap(),
             size: c.len() as u64,

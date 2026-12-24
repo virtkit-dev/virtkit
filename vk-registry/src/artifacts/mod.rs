@@ -29,6 +29,7 @@ pub mod objects;
 pub(crate) mod pack;
 pub mod policy;
 pub mod quota;
+pub mod rebuild;
 pub mod revoke;
 pub(crate) mod routes;
 pub(crate) mod uploads;

@@ -365,6 +365,9 @@ enum Cmd {
         #[arg(long)]
         all_roots: bool,
     },
+    /// Rebuild part of a file from its fold. The registry runs this command itself
+    #[command(name = vk_registry::artifacts::rebuild::worker::SUBCOMMAND, hide = true)]
+    RebuildSpan,
 }
 
 /// Which accounts a subcommand works on, and how it reaches them. The db is an explicit
@@ -719,12 +722,21 @@ fn resolve_root(root: Option<PathBuf>) -> Result<PathBuf> {
     root.map(Ok).unwrap_or_else(vk_registry::default_root)
 }
 
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // The registry runs this command as a child with limited memory. Handle it before the async
+    // runtime starts, because the runtime's threads would use some of that memory.
+    if let Cmd::RebuildSpan = cli.cmd {
+        return vk_registry::artifacts::rebuild::worker::serve();
+    }
+    start(cli)
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn start(cli: Cli) -> ExitCode {
     if vk_tls::install_default().is_err() {
         eprintln!("vk-registry: warning: using the previously installed TLS provider");
     }
-    let cli = Cli::parse();
     // `update` reads no store and owns its own exit codes, so it is handled before the
     // dispatch below rather than inside it.
     if let Cmd::Update {
@@ -1047,9 +1059,10 @@ async fn run(cli: Cli) -> Result<()> {
             let policy = (days(retention_days), days(grace_days), dry_run);
             vk_registry::gc_stores("vk-registry", stores, policy)
         }
-        // handled in `main`, before this dispatch
-        Cmd::Update { .. } => unreachable!("update is handled in main"),
-        Cmd::ArtifactImport { .. } => unreachable!("artifact-import is handled in main"),
+        // handled in `start` or `main`, before this dispatch
+        Cmd::Update { .. } => unreachable!("update is handled in start"),
+        Cmd::ArtifactImport { .. } => unreachable!("artifact-import is handled in start"),
+        Cmd::RebuildSpan => unreachable!("rebuild-span is handled in main"),
         Cmd::Accounts { store, cmd } => run_accounts(store, cmd),
         Cmd::MaintenanceKey { name } => {
             let (key, line) = vk_registry::artifacts::maintenance::new_key(&name)?;
