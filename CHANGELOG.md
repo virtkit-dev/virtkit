@@ -43,6 +43,7 @@ All notable changes to virtkit will be documented in this file.
   cannot store images under these names.
 - **`ADD <url>` sends a `User-Agent`, `virtkit/<version>`.** Without one, sites such as
   fedorapeople.org returned an HTML page instead of the file.
+- **`vk-agent ls` and `cp` report the registry's reason** alongside `403 Forbidden`.
 - **`vk exec` delivers the end of a command's output** when the client is slow or a signal
   killed the command. Guests need this release's agent.
 - **A VM whose disks fail their last flush exits with an error.** A guest powering off on a

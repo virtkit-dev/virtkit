@@ -1369,7 +1369,12 @@ async fn a_child_pipeline_writes_what_its_parent_delegated() {
         b"all passed"
     );
     // Nothing of the parent's outside the path, to read or to write.
-    assert!(first.ls(&t("delegated:iso")).await.is_err());
+    // The initial `HEAD` has no body, but the error still includes the registry's reason.
+    let outside = first.ls(&t("delegated:iso")).await.unwrap_err();
+    assert!(
+        format!("{outside:#}").contains("no grant covers"),
+        "{outside:#}"
+    );
     assert!(
         first
             .get(&t("delegated:iso/product.iso"), &back)
