@@ -378,7 +378,7 @@ impl<'a> FoldChange<'a> {
     }
 
     /// Lease `hexes`, under the store lock `shared` they were found or are written under.
-    fn hold<'h>(
+    pub(super) fn hold<'h>(
         &mut self,
         shared: &LockGuard,
         hexes: impl IntoIterator<Item = &'h String>,
@@ -444,7 +444,7 @@ impl<'a> FoldChange<'a> {
 
     /// Build the fold of `spans`, and its objects. Fails unless the spans cover the file exactly
     /// and this release has the engine of every folded span.
-    fn fold_of_spans(&self, spans: Vec<Span>) -> Result<(Fold, Vec<objects::Object>)> {
+    pub(super) fn fold_of_spans(&self, spans: Vec<Span>) -> Result<(Fold, Vec<objects::Object>)> {
         let fold = Fold {
             file: self.file.clone(),
             info: self.info.clone(),
@@ -490,10 +490,7 @@ impl<'a> FoldChange<'a> {
         patient: &dyn Fn() -> bool,
     ) -> Result<std::result::Result<String, FoldRefused>> {
         let a = self.artifacts;
-        let small = MAX_SUMS;
-        #[cfg(test)]
-        let small = if tests::FOLD_SMALL.get() { 0 } else { small };
-        if self.info.size <= small {
+        if self.info.size <= smallest() {
             return Ok(Err(FoldRefused::Small));
         }
         let (fold, built) = self.fold_of_spans(spans)?;
@@ -698,9 +695,19 @@ struct Locks<'a> {
     _gc: LockGuard,
 }
 
+/// Files of up to this many bytes get no fold: they may be read as checksum files, and keep their
+/// chunks for that.
+pub(super) fn smallest() -> u64 {
+    #[cfg(test)]
+    if tests::FOLD_SMALL.get() {
+        return 0;
+    }
+    MAX_SUMS
+}
+
 /// What the tag at `tag` holds, or `None` if there is no tag there. A tag that is there but cannot
 /// be read is an error.
-fn tag_at(tag: &vk_fs::At<'_>) -> Result<Option<String>> {
+pub(super) fn tag_at(tag: &vk_fs::At<'_>) -> Result<Option<String>> {
     match tag.read_to_string() {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -732,7 +739,7 @@ pub(crate) mod tests {
 
     std::thread_local! {
         /// Whether files of up to [`MAX_SUMS`] may be folded, as most of these tests do.
-        pub(super) static FOLD_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        pub(crate) static FOLD_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
         /// Whether publishing a fold may replace the one the file has. No release does this yet.
         pub(super) static REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Hooks that this thread runs once, after a read has found a chunk missing. `BEFORE_TAG`
@@ -2730,6 +2737,8 @@ pub(crate) mod tests {
         assert!(tag(&a, &folded).exists() && blobs.iter().all(|b| has(&a, b)));
 
         // Back on this release.
+        let why = a.unfold_file(&folded, &rebuild::worker::tests::patiently()).unwrap_err();
+        assert!(why.to_string().contains("run a gc"), "{why:#}");
         assert_eq!(gc(&a).folds_dropped, 1);
         gc(&a);
         assert!(!has(&a, &blobs[1]), "its first leaf");

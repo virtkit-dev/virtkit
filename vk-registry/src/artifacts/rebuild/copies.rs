@@ -297,6 +297,9 @@ struct State {
     begun: usize,
     #[cfg(test)]
     joined: usize,
+    /// Turns given to work that nobody waits for.
+    #[cfg(test)]
+    turns: usize,
 }
 
 impl State {
@@ -328,7 +331,9 @@ impl State {
 /// The copies of a store.
 pub(crate) struct Copies {
     bounds: Bounds,
-    program: Program,
+    pub(crate) program: Program,
+    /// The program that takes a file apart.
+    pub(crate) taker: Program,
     limits: Limits,
     /// When both `state` and `used` are locked, `state` is locked first.
     state: Mutex<State>,
@@ -390,6 +395,7 @@ impl Copies {
         Copies {
             bounds,
             program,
+            taker: Program::taker(),
             limits,
             state: Mutex::default(),
             used: Arc::default(),
@@ -716,6 +722,10 @@ impl Copies {
         let number = s.clock;
         s.running.insert(number, Turn::BY);
         s.maintaining = true;
+        #[cfg(test)]
+        {
+            s.turns += 1;
+        }
         Ok(Turn {
             copies: self,
             number,
@@ -932,6 +942,11 @@ impl Turn<'_> {
     pub(crate) fn program(&self) -> &Program {
         &self.copies.program
     }
+
+    /// The limits of a reader's rebuild.
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.copies.limits
+    }
 }
 
 impl Drop for Turn<'_> {
@@ -1105,9 +1120,14 @@ impl Job {
 #[cfg(test)]
 impl Copies {
     /// How many rebuilds were asked for, wait for their turn, and run.
-    pub(super) fn counts(&self) -> (usize, usize, usize) {
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
         let s = self.state();
         (s.begun, s.waiting.len(), s.running.len())
+    }
+
+    /// How many turns were given to work that nobody waits for.
+    pub(crate) fn turns(&self) -> usize {
+        self.state().turns
     }
 
     /// How many readers joined a rebuild asked for by another.
@@ -1124,7 +1144,7 @@ impl Copies {
     }
 
     /// The bytes and files the copies take, and the bytes of those being made.
-    pub(super) fn taken(&self) -> (u64, usize, u64) {
+    pub(crate) fn taken(&self) -> (u64, usize, u64) {
         let used = lock(&self.used);
         (used.all.bytes, used.all.files, used.making.bytes)
     }

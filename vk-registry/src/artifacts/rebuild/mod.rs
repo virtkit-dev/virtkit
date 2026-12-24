@@ -3,6 +3,7 @@
 
 pub(crate) mod body;
 pub(crate) mod copies;
+pub mod decompose;
 pub mod worker;
 
 use std::fs::File;

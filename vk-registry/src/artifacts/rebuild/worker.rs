@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use vk_bitfold::{RebuildLimits, Recipe};
 
+use super::decompose;
 use crate::artifacts::objects::fold::{MAX_FILE, MAX_LEAVES, MAX_RECIPE, split_recipe};
 
 /// The subcommand of `vk-registry` that runs [`serve`].
@@ -84,16 +85,34 @@ impl Default for Program {
     /// The binary this process is running, even if another file has replaced it at its path.
     #[cfg(not(test))]
     fn default() -> Self {
-        Program {
-            exe: "/proc/self/exe".into(),
-            args: vec![SUBCOMMAND.into()],
-            env: Vec::new(),
-        }
+        Program::of(SUBCOMMAND)
     }
 
     #[cfg(test)]
     fn default() -> Self {
         tests::program("rebuild")
+    }
+}
+
+impl Program {
+    #[cfg(not(test))]
+    fn of(subcommand: &str) -> Self {
+        Program {
+            exe: "/proc/self/exe".into(),
+            args: vec![subcommand.into()],
+            env: Vec::new(),
+        }
+    }
+
+    /// The program that takes a file apart ([`decompose::serve`]).
+    #[cfg(not(test))]
+    pub(crate) fn taker() -> Self {
+        Program::of(decompose::SUBCOMMAND)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn taker() -> Self {
+        tests::program("decompose")
     }
 }
 
@@ -136,11 +155,16 @@ impl std::error::Error for OverLimit {}
 
 /// The error of a child that did not answer as it should.
 #[derive(Debug)]
-pub(crate) struct Failed(String);
+pub(crate) struct Failed {
+    /// Whether something other than the registry killed the child. A machine short of memory may
+    /// kill any child, so the file may not be the cause.
+    pub(crate) killed: bool,
+    pub(crate) why: String,
+}
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
@@ -229,11 +253,11 @@ pub(crate) fn run(
 
 /// The [`Failed`] error that says `why`.
 pub(crate) fn unfit(why: String) -> anyhow::Error {
-    Failed(why).into()
+    Failed { killed: false, why }.into()
 }
 
 /// A child that has closed its socket.
-struct Ended {
+pub(super) struct Ended {
     worker: Worker,
     stderr: ChildStderr,
     said: Vec<u8>,
@@ -244,7 +268,7 @@ struct Ended {
 impl Ended {
     /// The error of this child, whose answer was too short. It says what the child `did`, how the
     /// child ended, and what the child wrote to its standard error.
-    fn failure(mut self, until: &Until<'_>, did: &str) -> Result<anyhow::Error> {
+    pub(super) fn failure(mut self, until: &Until<'_>, did: &str) -> Result<anyhow::Error> {
         let patience = Instant::now() + LAST_WORDS;
         while self.listening && Instant::now() < patience {
             let left = until.left()?;
@@ -253,13 +277,13 @@ impl Ended {
             }
         }
         // The child's socket closes a moment before the child exits.
-        let status = loop {
+        let (status, by_us) = loop {
             if let Some(status) = self.worker.0.try_wait().context("looking at the child")? {
-                break status;
+                break (status, false);
             }
             if Instant::now() >= patience {
                 let _ = self.worker.0.kill();
-                break self.worker.0.wait().context("waiting for the child")?;
+                break (self.worker.0.wait().context("waiting for the child")?, true);
             }
             std::thread::sleep(until.left()?.min(Duration::from_millis(5)));
         };
@@ -267,16 +291,17 @@ impl Ended {
             return Ok(OverLimit.into());
         }
         let said = String::from_utf8_lossy(&self.said);
-        Ok(unfit(format!(
-            "the child {did} ({status}): {}",
-            said.trim().escape_debug()
-        )))
+        let failed = Failed {
+            killed: !by_us && status.signal() == Some(libc::SIGKILL),
+            why: format!("the child {did} ({status}): {}", said.trim().escape_debug()),
+        };
+        Ok(failed.into())
     }
 }
 
 /// Start a child. Send it `head`, then everything `next` gives. Pass what the child answers to
 /// `out`, until the child closes its socket.
-fn converse(
+pub(super) fn converse(
     program: &Program,
     limits: &Limits,
     until: &Until<'_>,
@@ -600,6 +625,12 @@ fn spawn(cmd: Command, until: &Until<'_>) -> Result<Child> {
 /// The child's side. Reads a recipe and its leaves from standard input, which is a socket, writes
 /// the rebuilt bytes to the same socket, and returns the exit status.
 pub fn serve() -> ExitCode {
+    serve_with(answer)
+}
+
+/// Run `answer` on the child's socket, which is its standard input, and return the exit status of
+/// the child.
+pub(super) fn serve_with(answer: fn(std::fs::File) -> Result<()>) -> ExitCode {
     // SAFETY: descriptor 0 is this process's own, and nothing else here uses it.
     let socket = unsafe { std::fs::File::from_raw_fd(0) };
     match answer(socket) {
@@ -612,12 +643,7 @@ pub fn serve() -> ExitCode {
 }
 
 fn answer(mut socket: std::fs::File) -> Result<()> {
-    let mut long = || -> Result<u64> {
-        let mut b = [0u8; 8];
-        socket.read_exact(&mut b).context("reading a length")?;
-        Ok(u64::from_le_bytes(b))
-    };
-    let (size, recipe) = (long()?, long()?);
+    let (size, recipe) = (long(&mut socket)?, long(&mut socket)?);
     ensure!(
         size <= MAX_FILE,
         "an output of {size} bytes is over the limit of {MAX_FILE}"
@@ -654,8 +680,15 @@ fn answer(mut socket: std::fs::File) -> Result<()> {
     socket.write_all(&out).context("writing the output")
 }
 
+/// Read the next length from `from`: 64 bits, little endian.
+pub(super) fn long(from: &mut impl Read) -> Result<u64> {
+    let mut b = [0u8; 8];
+    from.read_exact(&mut b).context("reading a length")?;
+    Ok(u64::from_le_bytes(b))
+}
+
 /// The next `n` bytes of `from`.
-fn take(from: &mut impl Read, n: u64) -> Result<Vec<u8>> {
+pub(super) fn take(from: &mut impl Read, n: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(usize::try_from(n)?)?;
     from.take(n).read_to_end(&mut bytes)?;
@@ -713,6 +746,27 @@ pub(crate) mod tests {
                     false => 1,
                 });
             }
+            "decompose" => {
+                std::mem::forget(socket);
+                std::process::exit(match decompose::serve() == ExitCode::SUCCESS {
+                    true => 0,
+                    false => 1,
+                });
+            }
+            // Ignores the file it is given, and takes another file apart.
+            "another" => {
+                read();
+                let (ours, mut theirs) = UnixStream::pair().unwrap();
+                let bytes = crate::artifacts::rebuild::tests::gzip(
+                    &crate::artifacts::rebuild::tests::words(1, 20_000),
+                );
+                theirs
+                    .write_all(&(bytes.len() as u64).to_le_bytes())
+                    .unwrap();
+                theirs.write_all(&bytes).unwrap();
+                decompose::answer(std::fs::File::from(OwnedFd::from(ours))).unwrap();
+                std::io::copy(&mut theirs, &mut socket).unwrap();
+            }
             "kill" => {
                 read();
                 // SAFETY: takes no pointers, and ends this process.
@@ -763,6 +817,19 @@ pub(crate) mod tests {
                 loop {
                     std::thread::park();
                 }
+            }
+            // `says:RECIPE,LEAVES,WRITTEN` answers with the sizes RECIPE and LEAVES, then writes
+            // WRITTEN bytes. A size given as `-` is not sent.
+            mode if mode.starts_with("says:") => {
+                read();
+                let mut said = mode["says:".len()..].split(',').map(str::parse::<u64>);
+                let mut head = Vec::new();
+                for size in said.by_ref().take(2).flatten() {
+                    head.extend(size.to_le_bytes());
+                }
+                let written = said.next().unwrap().unwrap();
+                head.resize(head.len() + written as usize, 7);
+                let _ = socket.write_all(&head);
             }
             mode => panic!("no such mode: {mode}"),
         }
@@ -934,7 +1001,7 @@ pub(crate) mod tests {
             .unwrap_err()
         };
         assert!(ended("spin").is::<OverLimit>());
-        assert!(ended("kill").is::<Failed>());
+        assert!(ended("kill").downcast_ref::<Failed>().unwrap().killed);
     }
 
     /// A child that runs past its time is killed and reaped, whether it read everything it was sent

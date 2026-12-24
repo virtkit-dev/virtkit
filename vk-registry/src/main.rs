@@ -368,6 +368,9 @@ enum Cmd {
     /// Rebuild part of a file from its fold. The registry runs this command itself
     #[command(name = vk_registry::artifacts::rebuild::worker::SUBCOMMAND, hide = true)]
     RebuildSpan,
+    /// Take a file apart to fold it. `serve` runs this command in a child process
+    #[command(name = vk_registry::artifacts::rebuild::decompose::SUBCOMMAND, hide = true)]
+    DecomposeFile,
 }
 
 /// Which accounts a subcommand works on, and how it reaches them. The db is an explicit
@@ -724,12 +727,13 @@ fn resolve_root(root: Option<PathBuf>) -> Result<PathBuf> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    // The registry runs this command as a child with limited memory. Handle it before the async
-    // runtime starts, because the runtime's threads would use some of that memory.
-    if let Cmd::RebuildSpan = cli.cmd {
-        return vk_registry::artifacts::rebuild::worker::serve();
+    // The registry runs these two commands as child processes with limited resources. They start
+    // before the async runtime, whose threads would use part of these resources.
+    match cli.cmd {
+        Cmd::RebuildSpan => vk_registry::artifacts::rebuild::worker::serve(),
+        Cmd::DecomposeFile => vk_registry::artifacts::rebuild::decompose::serve(),
+        _ => start(cli),
     }
-    start(cli)
 }
 
 #[tokio::main]
@@ -1063,6 +1067,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Update { .. } => unreachable!("update is handled in start"),
         Cmd::ArtifactImport { .. } => unreachable!("artifact-import is handled in start"),
         Cmd::RebuildSpan => unreachable!("rebuild-span is handled in main"),
+        Cmd::DecomposeFile => unreachable!("decompose-file is handled in main"),
         Cmd::Accounts { store, cmd } => run_accounts(store, cmd),
         Cmd::MaintenanceKey { name } => {
             let (key, line) = vk_registry::artifacts::maintenance::new_key(&name)?;
