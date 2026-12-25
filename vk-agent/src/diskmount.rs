@@ -1551,6 +1551,25 @@ mod tests {
     }
 
     #[test]
+    fn copy_spec_of_the_context_copies_what_an_exclude_all_re_includes() {
+        let base = std::env::temp_dir().join(format!("dm-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (ctx, dst) = (base.join("ctx"), base.join("dst"));
+        std::fs::create_dir_all(&ctx).unwrap();
+        std::fs::write(ctx.join(".dockerignore"), "*\n!conf\n").unwrap();
+        std::fs::write(ctx.join("conf"), "c").unwrap();
+        std::fs::write(ctx.join("other"), "o").unwrap();
+        let ig = Ignore::load(&ctx).unwrap();
+        let to = dst.to_string_lossy();
+        copy_spec(&ctx, &[".".to_string()], &to, None, None, Some(&ig)).unwrap();
+        let copied: Vec<_> = (std::fs::read_dir(&dst).unwrap())
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(copied, ["conf"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn copy_spec_expands_wildcards() {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("dm-glob-{}", std::process::id()));

@@ -1094,11 +1094,11 @@ fn copy_sources(
             bail!("COPY {source}: not found in the build context");
         }
         let named = relative.components().filter(|c| *c != Component::CurDir);
-        if !keeps(ignored, &context, &context.join(named.collect::<PathBuf>())) {
+        if !keeps(ignored, &context.join(named.collect::<PathBuf>())) {
             continue;
         }
         let real = inside(&context, &path).with_context(|| format!("COPY {source}"))?;
-        if !keeps(ignored, &context, &real) {
+        if !keeps(ignored, &real) {
             bail!("COPY {source}: leads to what .dockerignore excludes");
         }
         if real.is_dir() {
@@ -1116,11 +1116,9 @@ fn copy_sources(
     Ok((files, has_dir))
 }
 
-/// Keep `context`, included paths and directories that may contain re-included files.
-fn keeps(ignored: Option<&Ignore>, context: &Path, path: &Path) -> bool {
-    ignored.is_none_or(|ignored| {
-        path == context || ignored.keeps_match(path, ignored.parent_excluded(path))
-    })
+/// Whether to keep `path`: it is included, or a directory that may contain re-included files.
+fn keeps(ignored: Option<&Ignore>, path: &Path) -> bool {
+    ignored.is_none_or(|ignored| ignored.keeps_match(path, ignored.parent_excluded(path)))
 }
 
 /// `path` past any symlink, refused unless it stays inside `context` (canonical).
@@ -1145,7 +1143,7 @@ fn walk(
 ) -> Result<()> {
     let excludes = |path: &Path, parent| ignored.is_some_and(|i| i.excluded(path, parent));
     let above = ignored.is_some_and(|i| i.parent_excluded(root));
-    let top = root != context && excludes(root, above);
+    let top = excludes(root, above);
     let mut stack = vec![(root.to_path_buf(), top)];
     while let Some((dir, parent)) = stack.pop() {
         for entry in std::fs::read_dir(&dir).with_context(|| format!("{}", dir.display()))? {
@@ -1174,7 +1172,7 @@ fn walk(
                 if real.is_dir() {
                     bail!("{rel}: a symlink to a directory, which such a build does not follow");
                 }
-                if !keeps(ignored, context, &real) {
+                if !keeps(ignored, &real) {
                     bail!("{rel}: a symlink to a file .dockerignore excludes");
                 }
                 files.push((rel, real));

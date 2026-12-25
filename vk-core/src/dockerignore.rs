@@ -58,9 +58,11 @@ impl Ignore {
     }
 
     /// Whether `path` is excluded, given its parent directory's exclude state: inherit
-    /// the parent, then let each pattern matching this path override it (last wins).
+    /// the parent, then let each pattern matching this path override it (last wins). Patterns
+    /// never exclude the context root: its relative path is empty, which `*` and `**` would
+    /// match.
     pub fn excluded(&self, path: &Path, parent: bool) -> bool {
-        let Some(rel) = self.rel(path) else {
+        let Some(rel) = self.rel(path).filter(|rel| !rel.is_empty()) else {
             return parent;
         };
         let mut ex = parent;
@@ -168,7 +170,8 @@ impl Ignore {
         let Some(rel) = self.rel(path) else {
             return false;
         };
-        let d: Vec<&str> = rel.split('/').collect();
+        // The context root's relative path is empty and has no components.
+        let d: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
         self.patterns
             .iter()
             .filter(|(neg, _)| *neg)
@@ -224,6 +227,7 @@ fn wildcard_match(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Ignore, glob_match};
+    use std::path::Path;
 
     #[test]
     fn an_unreadable_file_is_an_error_not_an_empty_one() {
@@ -277,6 +281,38 @@ mod tests {
         assert!(!ig.parent_excluded(&root.join("open/key")));
         assert!(!ig.parent_excluded(&root.join("secrets")));
         assert!(!ig.parent_excluded(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `*` and `**` exclude every entry of the context but not the context root, so the walk still
+    /// finds the entries that a `!` pattern re-includes.
+    #[test]
+    fn patterns_never_exclude_the_context_root() {
+        let root = std::env::temp_dir().join(format!("vk-ignore-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in ["conf", "other", "dir/keep", "dir/drop"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, f).unwrap();
+        }
+        for all in ["*", "**"] {
+            let entries = |rest: &str| {
+                std::fs::write(root.join(".dockerignore"), format!("{all}\n{rest}")).unwrap();
+                let ig = Ignore::load(&root).unwrap();
+                assert!(!ig.excluded(&root, false), "{all}");
+                assert_eq!(ig.could_reinclude_under(&root), !rest.is_empty(), "{all}");
+                (ig.included_entries(&root, false).into_iter())
+                    .map(|p| p.strip_prefix(&root).unwrap().to_path_buf())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(entries(""), Vec::<std::path::PathBuf>::new(), "{all}");
+            assert_eq!(entries("!conf\n"), [Path::new("conf")], "{all}");
+            assert_eq!(
+                entries("!dir/keep\n"),
+                [Path::new("dir"), Path::new("dir/keep")],
+                "{all}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

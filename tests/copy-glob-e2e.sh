@@ -2,7 +2,8 @@
 # Exercise wildcard COPY from the context and a stage, including --chmod, .dockerignore,
 # middle components and negated classes. Multiple matches make a directory without a
 # trailing slash. An empty match creates nothing (BuildKit's AllowEmptyWildcard).
-# Rebuild after editing a match to check cache invalidation.
+# Rebuild after editing a match to check cache invalidation. Also copy a whole context whose
+# .dockerignore excludes everything but one file.
 # Run: VK=./dist/vk bash tests/copy-glob-e2e.sh
 set -euo pipefail
 
@@ -68,4 +69,19 @@ expect "$out" rsa
 echo rsa2 >"$ctx/etc/ssh/ssh_host_rsa_key"
 out=$(build_and_list)
 expect "$out" rsa2
-echo "PASS: COPY expanded its wildcards from the context and from a stage, and rebuilt on an edit"
+
+# Copy a whole context whose .dockerignore excludes everything but one file. Then edit that
+# file and rebuild.
+only=$ctx/only
+mkdir "$only"
+printf '*\n!conf\n' >"$only/.dockerignore"
+echo no >"$only/other"
+printf 'FROM docker.io/library/alpine:3.21\nCOPY . /only/\n' >"$ctx/Dockerfile.only"
+for want in one two; do
+  echo "$want" >"$only/conf"
+  got=$(timeout -k 30 900 "$VK" run -q -f "$ctx/Dockerfile.only" --context "$only" -- \
+    sh -c 'ls -A /only && cat /only/conf') || got="$got (exit $?)"
+  [ "$got" = "conf
+$want" ] || { printf 'FAIL: COPY . with a .dockerignore that keeps only conf gave:\n%s\n' "$got"; exit 1; }
+done
+echo "PASS: COPY expanded its wildcards from the context and from a stage, and rebuilt on an edit; COPY . copied the file that .dockerignore re-includes"

@@ -27,6 +27,12 @@ All notable changes to virtkit will be documented in this file.
   time. Or add `OOMPolicy=continue` to the `[Service]` section of the unit, then run
   `systemctl daemon-reload` (`systemctl --user daemon-reload` for a user unit).
 
+### Fixed
+
+- **`COPY . /` copies the files that `.dockerignore` re-includes after `*`.** With `*`
+  followed by `!conf`, `COPY . /` copied nothing, and a change to `conf` did not trigger a
+  rebuild. Steps that bind-mount the whole context also missed changes to `conf`.
+
 ## [0.143.0] - 2026-12-24
 
 ### Added

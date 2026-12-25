@@ -6916,6 +6916,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// When `.dockerignore` excludes everything but some files, the cache key of a copy of the
+    /// whole context depends only on those files.
+    #[test]
+    fn copy_of_the_context_keys_on_what_an_exclude_all_re_includes() {
+        let ctx = tmpdir("ctx-exclude-all");
+        std::fs::write(ctx.join(".dockerignore"), "*\n!conf\n").unwrap();
+        std::fs::write(ctx.join("conf"), "a").unwrap();
+        std::fs::write(ctx.join("other"), "a").unwrap();
+        for src in [".", "./", "/"] {
+            let h = || copy_hash(&ctx, &[src.to_string()], SourceMeta::ALL);
+            let before = h();
+            std::fs::write(ctx.join("other"), "b").unwrap();
+            assert_eq!(before, h(), "{src}: an excluded file");
+            std::fs::write(ctx.join("conf"), "b").unwrap();
+            assert_ne!(before, h(), "{src}: a re-included file");
+            std::fs::write(ctx.join("conf"), "a").unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&ctx);
+    }
+
     /// Only the source is a pattern, never the context's own path; a match below an ignored
     /// directory is ignored; a prefix that is a file or missing matches nothing.
     #[test]
