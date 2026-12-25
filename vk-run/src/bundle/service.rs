@@ -566,6 +566,16 @@ pub fn reboot(dir: &Path, machine: bool) -> bool {
         .is_ok()
 }
 
+/// What answers once the guest in `dir` has rebooted. A `machine` may have no agent.
+pub fn rebooted_guest(dir: &Path, machine: bool) -> crate::reboot::Guest {
+    use crate::reboot::Guest;
+    match crate::diskagent::addr_if_any(dir) {
+        Some(addr) => Guest::VkAgent(addr),
+        None if machine => Guest::Silent,
+        None => Guest::GuestAgent(dir.join(GUEST_AGENT_SOCKET)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

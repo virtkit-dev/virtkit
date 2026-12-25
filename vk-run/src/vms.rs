@@ -2865,15 +2865,20 @@ enum Rebooted {
 
 /// Reboot the guest managed by `entry` in place. Unless `force`, ask its agent to reboot
 /// (over vsock); on `force` or an unreachable agent, SIGUSR1 the managing `vk run`, which
-/// hard-resets the VM through its keeper.
-fn reboot_one(entry: &VmEntry, force: bool) -> Rebooted {
+/// hard-resets the VM through its keeper. Also return the boot that the reboot ends. It is `None`
+/// if nothing was rebooted, or if an older `vk run` manages the VM: that `vk run` did not record
+/// the socket that identifies a boot.
+fn reboot_one(entry: &VmEntry, force: bool) -> (Rebooted, Option<crate::reboot::Boot>) {
     if !alive(entry) {
-        return Rebooted::NotRunning;
+        return (Rebooted::NotRunning, None);
     }
     // A services-only run has no SIGUSR1 handler. The default action would kill it.
     if entry.services_only() {
-        return Rebooted::NoGuest;
+        return (Rebooted::NoGuest, None);
     }
+    let current = || (entry.control.as_deref()).map(crate::reboot::Boot::current);
+    // Read before the request: the guest may restart as soon as it gets it.
+    let boot = current();
     // A paused guest cannot answer its agent. A hard reset needs no thaw.
     if !force && let Some(control) = &entry.control {
         crate::vmmctl::thaw(control);
@@ -2882,48 +2887,146 @@ fn reboot_one(entry: &VmEntry, force: bool) -> Rebooted {
         && let Ok(addr) = vk_core::addr::SocketAddr::from_str(&entry.exec_addr)
         && crate::shutdown::request_reboot(&addr)
     {
-        return Rebooted::Agent;
+        return (Rebooted::Agent, boot);
     }
+    // The VM may have restarted during the request: wait for the boot after the reset.
+    let boot = current();
     // Hard reset: the managing `vk run` forwards SIGUSR1 to the VMM keeper (see run.rs).
     if let Ok(pid) = i32::try_from(entry.pid) {
         // SAFETY: kill(2) with a plain signal number; worst case ESRCH if the pid is gone.
         unsafe { libc::kill(pid, libc::SIGUSR1) };
     }
-    Rebooted::HardReset
+    (Rebooted::HardReset, boot)
+}
+
+/// Wait for the guest of `entry` to leave `boot` and answer again.
+async fn wait_rebooted(
+    entry: &VmEntry,
+    boot: &crate::reboot::Boot,
+    deadline: Deadline,
+) -> Result<crate::reboot::Back> {
+    use crate::reboot::Guest;
+    // An empty address stands for a guest without vk-agent, and would parse as a socket path. No
+    // other agent is known to answer: a bundle's qemu-ga socket exists even if the guest does not
+    // run qemu-ga.
+    let guest = match vk_core::addr::SocketAddr::from_str(&entry.exec_addr) {
+        Ok(addr) if !entry.exec_addr.is_empty() => Guest::VkAgent(addr),
+        _ => Guest::Silent,
+    };
+    crate::reboot::wait(boot, &guest, deadline, || Ok(alive(entry))).await
 }
 
 /// Reboot VMs selected by `--all`, a pid or project directory, or the current directory by
-/// default. Return the summary and whether every selected VM rebooted. `--all` skips
-/// services-only projects because they have no primary.
-pub fn reboot_cmd(target: Option<Selector>, all: bool, force: bool) -> Result<(String, bool)> {
+/// default. Ask all the VMs at the same time, then wait for them together, for up to `limit`
+/// seconds, or without a limit if `limit` is `None`. Return the summary and whether every selected
+/// VM rebooted. A VM started by an older vk counts as rebooted once it was asked, because vk cannot
+/// wait for it. `--all` skips services-only projects because they have no primary.
+pub fn reboot_cmd(
+    target: Option<Selector>,
+    all: bool,
+    force: bool,
+    limit: Option<u64>,
+) -> Result<(String, bool)> {
     let selected = match select_vms(target, all)? {
         Selection::Matched(v) => v,
         Selection::Empty(out, ok) => return Ok((out, ok)),
     };
-    let mut out = String::new();
-    let mut ok = true;
-    for e in &selected {
-        match reboot_one(e, force) {
-            Rebooted::Agent => out.push_str(&format!("rebooting {} (pid {})\n", e.label, e.pid)),
-            Rebooted::HardReset => {
-                out.push_str(&format!("hard-resetting {} (pid {})\n", e.label, e.pid));
+    reboot_entries(selected, all, force, limit)
+}
+
+/// [`reboot_cmd`] for the VMs `selected`.
+fn reboot_entries(
+    selected: Vec<VmEntry>,
+    all: bool,
+    force: bool,
+    limit: Option<u64>,
+) -> Result<(String, bool)> {
+    // One thread per VM: a guest that does not answer holds none of the others back.
+    let asked = std::thread::scope(|s| {
+        let asks: Vec<_> = (selected.iter())
+            .map(|e| s.spawn(move || reboot_one(e, force)))
+            .collect();
+        (asks.into_iter())
+            .map(std::thread::ScopedJoinHandle::join)
+            .collect::<std::thread::Result<Vec<_>>>()
+    })
+    .map_err(|_| anyhow::anyhow!("asking a VM to reboot panicked"))?;
+    let asked: Vec<_> = (selected.into_iter().zip(asked))
+        .map(|(e, (how, boot))| {
+            if boot.is_some() {
+                crate::quiet::note!("virtkit: waiting for {} to reboot", e.label);
             }
-            Rebooted::NotRunning => {
-                out.push_str(&format!("{} (pid {}) is not running\n", e.label, e.pid));
-                ok = false;
-            }
-            Rebooted::NoGuest => {
-                out.push_str(&format!(
-                    "{} (pid {}) boots compose services only; restart them as {}/SERVICE\n",
-                    e.label,
-                    e.pid,
-                    display_name(e)
-                ));
-                ok &= all;
-            }
+            (e, how, boot)
+        })
+        .collect();
+    let deadline = limit.map_or(Deadline::NEVER, Deadline::in_secs);
+    let reports = crate::shutdown::on_own_runtime(move || async move {
+        let each = asked
+            .iter()
+            .map(|(e, how, boot)| reboot_report(e, how, boot.as_ref(), all, deadline));
+        Ok(futures::future::join_all(each).await)
+    })
+    .context("starting a thread")?
+    .join()
+    .map_err(|_| anyhow::anyhow!("the wait for the reboots panicked"))??;
+    let ok = reports.iter().all(|(_, ok)| *ok);
+    Ok((reports.into_iter().map(|(line, _)| line).collect(), ok))
+}
+
+/// Wait for `entry`, which was asked to reboot as `how` says, then return its line of the
+/// summary and whether it rebooted.
+async fn reboot_report(
+    entry: &VmEntry,
+    how: &Rebooted,
+    boot: Option<&crate::reboot::Boot>,
+    all: bool,
+    deadline: Deadline,
+) -> (String, bool) {
+    use crate::reboot::Back;
+    let vm = format!("{} (pid {})", entry.label, entry.pid);
+    let done = match how {
+        Rebooted::Agent => format!("rebooted {vm}"),
+        Rebooted::HardReset => format!("hard-reset {vm}"),
+        Rebooted::NotRunning => return (format!("{vm} is not running\n"), false),
+        Rebooted::NoGuest => {
+            let services = format!(
+                "{vm} boots compose services only; restart them as {}/SERVICE\n",
+                display_name(entry)
+            );
+            return (services, all);
         }
+    };
+    let Some(boot) = boot else {
+        let asked = match how {
+            Rebooted::HardReset => "was hard-reset",
+            _ => "was asked to reboot",
+        };
+        let line = format!("{vm} {asked}; vk cannot wait for it, because an older vk started it\n");
+        return (line, true);
+    };
+    match wait_rebooted(entry, boot, deadline).await {
+        Ok(Back::Answered) => (format!("{done}\n"), true),
+        Ok(Back::Restarted) => (format!("{done}; its guest may still be booting\n"), true),
+        Ok(Back::Ended) => (
+            format!("{vm} restarted, but its `vk run` then ended\n"),
+            false,
+        ),
+        Err(e) if alive(entry) => {
+            let name = display_name(entry);
+            let force = match how {
+                Rebooted::Agent => {
+                    format!(", and `vk reboot --force {name}` power-cycles the VM")
+                }
+                _ => String::new(),
+            };
+            let line = format!(
+                "rebooting {vm}: {e:#}. The reboot continues. `vk logs {name}` shows the \
+                 console{force}.\n"
+            );
+            (line, false)
+        }
+        Err(e) => (format!("rebooting {vm}: {e:#}\n"), false),
     }
-    Ok((out, ok))
 }
 
 /// What `vk pause` or `vk resume` asks of each VM's control socket.
@@ -4966,6 +5069,67 @@ PUBLISHED     -
         );
     }
 
+    /// The hard reset kills the stand-in for `vk run`, so its VM does not come back.
+    #[test]
+    fn a_reboot_reports_a_vm_that_does_not_come_back() {
+        let dir = tmpdir("reboot-lost");
+        let _homes = crate::testutil::Homes::new("reboot-lost");
+        let reboot = |control: Option<PathBuf>| {
+            let mut run = crate::testutil::StandIn::locking(&dir, false);
+            let mut e = run_entry(&dir, &run);
+            e.exec_addr = String::new();
+            e.control = control;
+            let done = reboot_entries(vec![e], false, true, Some(60)).unwrap();
+            run.kill();
+            done
+        };
+        let (out, ok) = reboot(Some(dir.join("vmm.sock")));
+        assert!(!ok, "{out}");
+        assert!(out.contains("ended instead of rebooting"), "{out}");
+        // Entries of an older `vk run` name no control socket to wait on.
+        let (out, ok) = reboot(None);
+        assert!(
+            ok && out.contains("was hard-reset; vk cannot wait"),
+            "{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The test binds the control socket again, as the VM's next boot does.
+    #[tokio::test]
+    async fn a_reboot_reports_a_vm_that_restarts() {
+        let dir = tmpdir("reboot-back");
+        let _homes = crate::testutil::Homes::new("reboot-back");
+        let mut run = crate::testutil::StandIn::locking(&dir, false);
+        let mut e = run_entry(&dir, &run);
+        let control = dir.join("vmm.sock");
+        // Both kept until the end: a bound socket keeps its inode number from being used again.
+        let _old = std::os::unix::net::UnixListener::bind(&control).unwrap();
+        let boot = crate::reboot::Boot::current(&control);
+        std::fs::remove_file(&control).unwrap();
+        let _next = std::os::unix::net::UnixListener::bind(&control).unwrap();
+        let report_of = async |e: &VmEntry, how, secs| {
+            let deadline = Deadline::in_secs(secs);
+            reboot_report(e, &how, Some(&boot), false, deadline).await
+        };
+        let report = async |e: &VmEntry, secs| report_of(e, Rebooted::Agent, secs).await;
+        // Without vk-agent, as in a Windows guest.
+        e.exec_addr = String::new();
+        let (out, ok) = report(&e, 60).await;
+        assert!(ok && out.contains("may still be booting"), "{out}");
+        e.exec_addr = dir.join("absent.sock").display().to_string();
+        let (out, ok) = report(&e, 0).await;
+        assert!(!ok && out.contains("does not answer yet"), "{out}");
+        assert!(out.contains("vk reboot --force"), "{out}");
+        let (out, ok) = report_of(&e, Rebooted::HardReset, 0).await;
+        assert!(!ok && out.contains("vk logs"), "{out}");
+        assert!(!out.contains("--force"), "{out}");
+        run.kill();
+        let (out, ok) = report(&e, 60).await;
+        assert!(!ok && out.contains("`vk run` then ended"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Without a primary, reboot must never send the fatal SIGUSR1. Pause targets only
     /// services, and commands that need a guest list the services to choose from.
     #[test]
@@ -4985,8 +5149,8 @@ PUBLISHED     -
             })
             .collect();
         assert!(e.services_only());
-        assert!(matches!(reboot_one(&e, false), Rebooted::NoGuest));
-        assert!(matches!(reboot_one(&e, true), Rebooted::NoGuest));
+        assert!(matches!(reboot_one(&e, false).0, Rebooted::NoGuest));
+        assert!(matches!(reboot_one(&e, true).0, Rebooted::NoGuest));
         assert!(run.alive(), "the run was signalled");
         assert_eq!(run_vms(&e, None).unwrap(), []);
         // Unnamed, it goes by its pid.

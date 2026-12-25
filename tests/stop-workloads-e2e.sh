@@ -94,7 +94,9 @@ echo "== leave a daemon in db, then reboot it =="
 "$VK" exec --service db "$WORK" -- \
   sh -c "setsid sh -c \"$(daemon /out/db-order --append)\" </dev/null >/dev/null 2>&1 &"
 wait_for 60 file_is "$OUT/db-order.up" up || fail "the daemon in db did not start"
-"$VK" exec "$WORK" -- vk service reboot db
+reply=$("$VK" exec "$WORK" -- vk service reboot db)
+[ "$reply" = "rebooted db" ] || fail "vk service reboot said: $reply"
+"$VK" exec --service db "$WORK" -- true || fail "db did not answer once its reboot returned"
 wait_for 60 boots_are 2 || fail "the service did not boot again after its reboot (boots: $(boots))"
 status=$("$VK" exec "$WORK" -- vk service status db)
 echo "$status"

@@ -788,10 +788,12 @@ pub async fn service(
     plan: &Plan,
     req: &vk_core::fleetctl::Request,
 ) -> Result<vk_core::fleetctl::Reply> {
-    // Starts may build indefinitely. Other requests get 120 seconds per socket operation.
+    // Starts may build indefinitely. The manager has its own time limit for a reboot, which can
+    // exceed 120 seconds. Other requests get 120 seconds per socket operation.
     let timeout = match req {
         vk_core::fleetctl::Request::Start { .. }
-        | vk_core::fleetctl::Request::StartCached { .. } => None,
+        | vk_core::fleetctl::Request::StartCached { .. }
+        | vk_core::fleetctl::Request::Reboot { .. } => None,
         _ => Some(std::time::Duration::from_secs(120)),
     };
     service_within(plan, req, timeout, None).await

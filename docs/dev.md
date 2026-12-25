@@ -530,9 +530,12 @@ running, so the freshness policy applies. It creates a new environment if needed
 the service on first use and returns once its agent answers. `start NAME` requires a prior
 environment boot and an already built service image. Stopping a sibling leaves its
 environment running. Stopping the primary stops the environment. `service reboot` restarts the
-guest in place without rebuilding its image. Other service commands do not boot
-the environment. Service `exec` and `shell` require a running service and wait if
-it is still booting. They do not inherit the primary's user, workspace directory
+guest in place without rebuilding its image, and returns once the guest's agent answers. It fails
+if the agent does not answer within 3 minutes, or within 48 minutes for a service that boots a
+bundle. For a machine (`x-virtkit.machine`) without vk-agent, it returns once the VM has
+restarted. Other service commands do not boot the environment. Service `exec` and `shell`
+require a running service and wait if it is still booting.
+They do not inherit the primary's user, workspace directory
 or `exec-env`; the shell runs as the service's default user, and `exec` takes
 `--user` and `--dir` when needed.
 

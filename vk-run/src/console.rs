@@ -113,9 +113,9 @@ enum Hangup {
 
 /// Which bind of the socket file this is: inode and ctime (seconds, nanoseconds). The inode
 /// alone does not tell: ext4 hands the one an unlink freed to the next bind.
-type SocketId = (u64, i64, i64);
+pub(crate) type SocketId = (u64, i64, i64);
 
-fn socket_id(socket: &Path) -> Option<SocketId> {
+pub(crate) fn socket_id(socket: &Path) -> Option<SocketId> {
     let m = std::fs::metadata(socket).ok()?;
     Some((m.ino(), m.ctime(), m.ctime_nsec()))
 }

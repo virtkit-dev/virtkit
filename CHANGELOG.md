@@ -26,6 +26,11 @@ All notable changes to virtkit will be documented in this file.
   With `--system`, the command only prints the unit: install the printed unit as you did the first
   time. Or add `OOMPolicy=continue` to the `[Service]` section of the unit, then run
   `systemctl daemon-reload` (`systemctl --user daemon-reload` for a user unit).
+- **`vk reboot`, `vk service reboot` and `vk dev service reboot` wait until the VM is back.** They
+  return once the guest's agent answers again, and fail if the agent does not answer in time. For a
+  guest without vk-agent, `vk reboot` returns once the VM has restarted. The service commands do the
+  same for a machine (`x-virtkit.machine`) without vk-agent. `vk reboot` waits for 180 seconds by
+  default; set another limit with `--timeout`.
 
 ### Fixed
 

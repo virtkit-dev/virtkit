@@ -252,7 +252,8 @@ impl Manager {
 
     /// Return a single reply. `Start`/`Restart` discard build progress and reply after spawning
     /// the VMM, without waiting for the agent. `handle_control` routes them to `stream_start`
-    /// instead, which streams build progress and waits for the agent.
+    /// instead, which streams build progress and waits for the agent. `Reboot` replies once the
+    /// guest was asked; `handle_control` routes it to `reboot_and_wait` instead.
     pub fn handle(&self, req: Request) -> Reply {
         match req {
             Request::List => self.list(),
@@ -264,7 +265,10 @@ impl Manager {
                 let _ = self.stop(&unit);
                 self.start(&unit)
             }
-            Request::Reboot { unit } => self.reboot(&unit),
+            Request::Reboot { unit } => match self.reboot(&unit) {
+                Ok(_) => Reply::ok(format!("rebooting {unit}")),
+                Err(refused) => refused,
+            },
             Request::Logs { unit, lines } => self.logs(&unit, lines),
             Request::Endpoints => self.endpoints(),
         }
@@ -737,30 +741,81 @@ impl Manager {
     /// Reboot a unit's guest in place: ask its agent to reboot (vk-agent over vsock, or a
     /// bundle's qemu-ga), else hard-reset through the VMM keeper (SIGUSR1). The VM process — and
     /// so the unit's pid — stays put; the guest comes back on the same disks. Unlike `Restart`,
-    /// no image rebuild.
-    fn reboot(&self, name: &str) -> Reply {
+    /// no image rebuild. [`Self::wait_rebooted`] then waits for the guest.
+    fn reboot(&self, name: &str) -> std::result::Result<Rebooting, Reply> {
         let mut u = self.units_guard();
         let Some(st) = u.get_mut(name) else {
-            return Reply::err(format!("no such unit {name:?}"));
+            return Err(Reply::err(format!("no such unit {name:?}")));
         };
         if state_of(st) != "running" {
-            return Reply::err(format!("{name} not running"));
+            return Err(Reply::err(format!("{name} not running")));
         }
         let Some(child) = st.child.as_ref() else {
-            return Reply::err(format!("{name} not running"));
+            return Err(Reply::err(format!("{name} not running")));
         };
-        crate::vmmctl::thaw(&crate::vmm::vm_control_socket(&st.dir));
+        let control = crate::vmm::vm_control_socket(&st.dir);
+        let mut boot = crate::reboot::Boot::current(&control);
+        crate::vmmctl::thaw(&control);
         let asked = match st.unit.source {
             crate::compose::Source::Bundle { machine, .. } => {
                 crate::bundle::service::reboot(&st.dir, machine)
             }
             _ => crate::shutdown::request_reboot(&unit_addr(&st.dir)),
         };
-        if asked {
-            Reply::ok(format!("rebooting {name}"))
-        } else {
+        if !asked {
+            // The VM may have restarted during the request: wait for the boot after the reset.
+            boot = crate::reboot::Boot::current(&control);
             crate::shutdown::hard_reset(child);
-            Reply::ok(format!("hard-resetting {name} (agent unreachable)"))
+        }
+        let (guest, limit) = match st.unit.source {
+            crate::compose::Source::Bundle { machine, .. } => (
+                crate::bundle::service::rebooted_guest(&st.dir, machine),
+                crate::bundle::service::STOP_GRACE + crate::bundle::service::START_TIMEOUT,
+            ),
+            _ => (
+                crate::reboot::Guest::VkAgent(unit_addr(&st.dir)),
+                crate::shutdown::STOP_GRACE + self.boot_timeout,
+            ),
+        };
+        Ok(Rebooting {
+            asked,
+            pid: child.id(),
+            console: st.dir.join(crate::run::CONSOLE_LOG),
+            boot,
+            guest,
+            limit,
+        })
+    }
+
+    /// Wait for the guest of `name` to come back from `rebooting`, then reply.
+    async fn wait_rebooted(&self, name: &str, rebooting: &Rebooting) -> Reply {
+        let same_vmm = || {
+            if let Some(u) = self.try_units_guard()
+                && let Some(child) = u.get(name).and_then(|st| st.child.as_ref())
+                && child.id() != rebooting.pid
+            {
+                anyhow::bail!("{name} was stopped and started again meanwhile");
+            }
+            Ok(())
+        };
+        let still_up = || {
+            same_vmm()?;
+            self.still_running(name, &rebooting.console)
+        };
+        let deadline = crate::vms::Deadline::in_secs(rebooting.limit.as_secs());
+        let done = match rebooting.asked {
+            true => format!("rebooted {name}"),
+            false => format!("hard-reset {name} (agent unreachable)"),
+        };
+        use crate::reboot::Back;
+        let back = crate::reboot::wait(&rebooting.boot, &rebooting.guest, deadline, still_up).await;
+        // Another VMM may have replaced this one since the wait last checked: its socket looks like
+        // a restart.
+        match back.and_then(|back| same_vmm().map(|()| back)) {
+            Ok(Back::Answered) => Reply::ok(done),
+            Ok(Back::Restarted) => Reply::ok(format!("{done}; its guest may still be booting")),
+            Ok(Back::Ended) => Reply::ok(format!("{done}; its guest then powered off")),
+            Err(e) => Reply::err(format!("rebooting {name}: {e:#}")),
         }
     }
 
@@ -937,6 +992,19 @@ fn unit_addr(dir: &Path) -> SocketAddr {
     )
 }
 
+/// A unit asked to reboot, for [`Manager::wait_rebooted`].
+struct Rebooting {
+    /// Its agent accepted the request. Otherwise its VMM was told to reset it.
+    asked: bool,
+    /// PID of the VMM. A reboot does not change it.
+    pid: u32,
+    console: PathBuf,
+    boot: crate::reboot::Boot,
+    guest: crate::reboot::Guest,
+    /// How long the guest has to shut down and boot again.
+    limit: std::time::Duration,
+}
+
 /// Reap an exited VMM before reporting its state and PID in `list` and `status` replies.
 fn unit_status(name: &str, st: &mut UnitState) -> UnitStatus {
     let state = state_of(st);
@@ -1074,6 +1142,10 @@ async fn handle_control(conn: tokio::net::UnixStream, mgr: Arc<Manager>) -> Resu
             Request::Start { unit } => stream_start(&mut wr, &mgr, unit, false, false).await?,
             Request::StartCached { unit } => stream_start(&mut wr, &mgr, unit, false, true).await?,
             Request::Restart { unit } => stream_start(&mut wr, &mgr, unit, true, false).await?,
+            Request::Reboot { unit } => {
+                let reply = reboot_and_wait(&mgr, unit).await;
+                vk_core::fleetctl::write_msg(&mut wr, &Frame::Done(reply)).await?;
+            }
             // Stop holds the units lock while the guest powers off. Run every other request
             // outside the runtime too, so a status waiting on that lock does not occupy a
             // runtime worker for the grace period.
@@ -1085,6 +1157,20 @@ async fn handle_control(conn: tokio::net::UnixStream, mgr: Arc<Manager>) -> Resu
                 vk_core::fleetctl::write_msg(&mut wr, &Frame::Done(reply)).await?;
             }
         }
+    }
+}
+
+/// Reboot `unit`, then wait for its guest. The request runs on a thread of its own
+/// ([`on_thread`]), as it blocks on the units lock and on the guest's agent.
+async fn reboot_and_wait(mgr: &Arc<Manager>, unit: String) -> Reply {
+    let asked = on_thread({
+        let (mgr, unit) = (Arc::clone(mgr), unit.clone());
+        move || mgr.reboot(&unit)
+    });
+    match asked.await {
+        Ok(Ok(rebooting)) => mgr.wait_rebooted(&unit, &rebooting).await,
+        Ok(Err(refused)) => refused,
+        Err(e) => Reply::err(format!("rebooting {unit}: {e:#}")),
     }
 }
 
@@ -1766,6 +1852,70 @@ mod tests {
         let _ = child.wait();
         assert!(err.contains("cache not ready after 0s"), "{err}");
         assert!(err.contains("still running"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_rebooted_unit_is_waited_for_until_it_is_back_or_replaced() {
+        let t = crate::testutil::scratch("mgr-rebooted");
+        let mgr = manager_over_two_units();
+        let line = crate::testchild::Lifeline::new();
+        let vmm = line
+            .join(std::process::Command::new("sleep").arg("600"))
+            .spawn()
+            .unwrap();
+        let pid = vmm.id();
+        mgr.units_guard().get_mut("cache").unwrap().child = Some(vmm);
+        let control = t.0.join("vmm.sock");
+        let rebooting = |pid, asked| Rebooting {
+            asked,
+            pid,
+            console: t.0.join("console.log"),
+            boot: crate::reboot::Boot::current(&control),
+            guest: crate::reboot::Guest::Silent,
+            limit: std::time::Duration::from_secs(60),
+        };
+        // Kept until the end: a bound socket keeps its inode number from being used again.
+        let mut binds = Vec::new();
+        let mut restart = || {
+            let _ = std::fs::remove_file(&control);
+            binds.push(std::os::unix::net::UnixListener::bind(&control).unwrap());
+        };
+        // Another VMM has replaced the one asked to reboot, before or after binding its socket.
+        for bound in [false, true] {
+            let rebooting = rebooting(pid + 1, true);
+            if bound {
+                restart();
+            }
+            let replaced = mgr.wait_rebooted("cache", &rebooting).await;
+            assert!(!replaced.ok);
+            assert!(
+                replaced.message.contains("stopped and started again"),
+                "{}",
+                replaced.message
+            );
+        }
+        for (asked, says) in [(true, "rebooted cache"), (false, "hard-reset cache")] {
+            let rebooting = rebooting(pid, asked);
+            restart();
+            let back = mgr.wait_rebooted("cache", &rebooting).await;
+            assert!(back.ok, "{}", back.message);
+            assert!(back.message.starts_with(says), "{}", back.message);
+        }
+        // Once the VMM is killed, the wait fails, whether the VM had restarted or not.
+        let before = rebooting(pid, true);
+        let after = Rebooting {
+            guest: crate::reboot::Guest::VkAgent(SocketAddr::Unix(t.0.join("absent.sock"))),
+            ..rebooting(pid, true)
+        };
+        (mgr.units_guard().get_mut("cache").unwrap().child.as_mut())
+            .unwrap()
+            .kill()
+            .unwrap();
+        let ended = mgr.wait_rebooted("cache", &before).await;
+        assert!(!ended.ok, "{}", ended.message);
+        restart();
+        let ended = mgr.wait_rebooted("cache", &after).await;
+        assert!(!ended.ok, "{}", ended.message);
     }
 
     #[tokio::test]

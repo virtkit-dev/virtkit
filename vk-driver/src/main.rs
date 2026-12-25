@@ -636,8 +636,11 @@ enum ServiceCmd {
     },
     /// Reboot a running service's guest in place (same VM, no image rebuild)
     ///
-    /// The guest comes back on the same disks, so even a throwaway root keeps its
-    /// changes across a reboot; only a stop or restart starts it over.
+    /// Returns once the guest's agent answers again. Fails if the agent does not answer in
+    /// time: within one minute plus the run's `--boot-timeout`, or within 48 minutes for a
+    /// service that boots a bundle. For a machine (`x-virtkit.machine`) without vk-agent,
+    /// returns once the VM has restarted. The guest comes back on the same disks, so even a
+    /// throwaway root keeps its changes across a reboot; only a stop or restart starts it over.
     Reboot {
         /// service name
         name: String,
@@ -3124,7 +3127,8 @@ enum Cmd {
     /// Reboot running vk VM(s) in place
     ///
     /// Asks the guest to reboot (`vk-agent reboot` over vsock); the VM comes back on the
-    /// same disks, keeping its pid. Selects the VM whose project is the current directory by
+    /// same disks, keeping its pid. Returns once vk-agent answers again, or, in a guest without
+    /// it, once the VM has restarted. Selects the VM whose project is the current directory by
     /// default; pass a name, a pid or a project directory, or `--all`. `--force` skips the
     /// agent and hard-resets through the VMM (for a hung or agent-less guest).
     #[command(display_order = 8)]
@@ -3138,9 +3142,15 @@ enum Cmd {
         /// reboot every running vk VM
         #[arg(long, conflicts_with = "target")]
         all: bool,
-        /// hard-reset without waiting for the guest agent (a power-cycle, not a clean reboot)
+        /// hard-reset without asking the guest agent (a power-cycle, not a clean reboot)
         #[arg(long)]
         force: bool,
+        /// seconds to wait for the VMs to come back; one limit for all the selected VMs
+        ///
+        /// Asking the guests to reboot can take about 12 seconds more. When the time is up, vk
+        /// exits 1 and the reboot continues. 0 waits indefinitely.
+        #[arg(long, default_value_t = 180, value_name = "SECS")]
+        timeout: u64,
     },
     /// Freeze a running VM's vCPUs, and its compose services'
     ///
@@ -4683,10 +4693,12 @@ async fn cli_main(cli: Cli) -> ExitCode {
         recursive,
         all,
         force,
+        timeout,
     } = &cli.cmd
     {
+        let limit = (*timeout != 0).then_some(*timeout);
         return act_on_vms(target.as_deref(), *recursive, |sel| {
-            vms::reboot_cmd(sel, *all, *force)
+            vms::reboot_cmd(sel, *all, *force, limit)
         });
     }
     if let Cmd::Snapshot {

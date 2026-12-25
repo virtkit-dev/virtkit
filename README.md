@@ -1671,7 +1671,7 @@ rebuilt byte-for-byte — see [Build from source](#build-from-source).
 | `vk rename` | Give a VM another name. |
 | `vk reset` | Remove a stopped dev environment's boot images or persistent data. |
 | `vk clean` | Pick, from one table of the host's VMs by size and its reclaimable caches, what to delete, reset or collect. `--stale` removes the stopped dev environments whose workspace is gone or that hold no record of an environment boot, such as a throwaway task's leftovers. `--regenerable [--older-than DUR]` removes runs at rest that the original command can recreate, including those with only vk-generated files in `--state-dir`. It keeps UEFI bundles' machines. |
-| `vk reboot` | Reboot a running VM in place through its guest, or power-cycle it with `--force`. |
+| `vk reboot` | Reboot a running VM in place through its guest, or power-cycle it with `--force`, and wait until it is back. |
 | `vk ping` (alias `vk status`) | Probe a guest agent. Add `--stale` to check the VM and its service images for changes. |
 | `vk logs` | Show a VM's console log, telling kernel, agent and guest output apart; `--level warn`, `--agent`, `--service NAME`, `-f`. |
 | `vk pause`, `vk resume` | Freeze or thaw the vCPUs of a registered VM and its running compose services. Use `NAME/SERVICE` for one service. |

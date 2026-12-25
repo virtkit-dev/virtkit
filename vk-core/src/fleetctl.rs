@@ -300,6 +300,8 @@ impl Client {
     /// build output this way. A dropped session (VMM forwarding hiccup, manager restart) is
     /// retried on a fresh connection; a retried streamed op replays its progress, which is
     /// harmless — the operation behind it (an idempotent build-then-boot) is safe to repeat.
+    /// `Reboot` is not safe to repeat: once the request may have been sent, a dropped session
+    /// is an error.
     pub async fn request_streamed(
         &mut self,
         req: &Request,
@@ -326,6 +328,11 @@ impl Client {
                 Ok(reply) => return Ok(reply),
                 Err(e) => {
                     self.conn = None;
+                    if let Request::Reboot { unit } = req {
+                        return Err(e.context(format!(
+                            "lost the connection to the service manager; {unit} may still reboot"
+                        )));
+                    }
                     last = Some(e);
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
