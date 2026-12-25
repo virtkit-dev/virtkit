@@ -217,6 +217,8 @@ pub struct Hub {
     pub(crate) own: crate::health::Own,
     /// When the hub started, in seconds since the epoch: the counters it keeps start then.
     pub(crate) started_at: u64,
+    /// The same moment on the monotonic clock, to measure how long the hub has run.
+    pub(crate) started: Instant,
 }
 
 /// One node's open session.
@@ -312,6 +314,7 @@ impl Hub {
             history: None,
             own: crate::health::Own::default(),
             started_at: crate::now_secs(),
+            started: Instant::now(),
         }
     }
 

@@ -4092,6 +4092,21 @@ async fn the_fleet_section_opens_on_its_dashboard() {
     }
 }
 
+/// The hub has just started, and has not heard from its nodes since.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dashboard_waits_for_the_nodes_after_the_hub_restarts() {
+    let (addr, hub, nodes, cookie) = utilization_hub().await;
+    for id in &nodes {
+        let seen = hub.started_at - 60;
+        (hub.db.record_session(id, "inc", 1, None, seen, || true)).unwrap();
+    }
+    let page = get(addr, "/dashboard", Some(&cookie)).await.body;
+    let badge = "<span class=\"badge busy\">reconnecting</span>";
+    // Each node is in the menu of *All nodes* and in the menu of each of its pools.
+    assert_eq!(page.matches(badge).count(), 5, "{page}");
+    assert!(!page.contains("pool bad"), "{page}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dashboard_charts_the_fleet_or_a_pool() {
     let (addr, hub, [a, b], cookie) = utilization_hub().await;

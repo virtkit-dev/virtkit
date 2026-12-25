@@ -32,6 +32,9 @@ All notable changes to virtkit will be documented in this file.
 - **`COPY . /` copies the files that `.dockerignore` re-includes after `*`.** With `*`
   followed by `!conf`, `COPY . /` copied nothing, and a change to `conf` did not trigger a
   rebuild. Steps that bind-mount the whole context also missed changes to `conf`.
+- **After a restart of the hub, the dashboard no longer shows every pool in red.** The menu of
+  nodes beside each pool shows a node as `reconnecting` for up to 2 minutes, then as `unreachable`
+  if the node has not reconnected.
 
 ## [0.143.0] - 2026-12-24
 

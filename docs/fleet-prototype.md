@@ -2089,8 +2089,11 @@ it has reached its job limit, or jobs on it are waiting for room. A node being u
 shows `draining` while its running jobs finish, and its pools are orange. It then shows
 `maintenance` or `validating`, and does not colour its pools. The update restarts the node, which
 disconnects it from the hub: a node disconnected in one of these two states shows as unreachable
-only after the hub has not heard from it for 10 minutes. Any other disconnected node shows as
-unreachable at once. For the fleet or one pool, *Compute* charts reporting coverage
+only after the hub has not heard from it for 10 minutes. After a restart of the hub, a node that
+has not reconnected shows `reconnecting` for up to 2 minutes, and does not colour its pools. If the
+node last reported that it was draining, drained, quarantined, in maintenance or validating, the
+menu shows that state instead, with its usual colour. In all other cases, a disconnected node shows
+as unreachable at once. For the fleet or one pool, *Compute* charts reporting coverage
 as a share of enrolled node-time. The CPU, memory, disk I/O, network throughput and node job
 charts also show coverage for the selected range. CPU utilization is the share of reported CPU time spent busy, so a node
 weighs as much as its CPUs. For the fleet or selected pool, the dashboard shows mean reserved

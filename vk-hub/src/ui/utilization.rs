@@ -419,6 +419,8 @@ impl View {
                     r,
                     hub.reach(id) == Reach::Connected,
                     placed.get(id).copied().unwrap_or(0),
+                    hub.started_at,
+                    hub.started.elapsed(),
                     now_ms / 1000,
                 ),
             })
