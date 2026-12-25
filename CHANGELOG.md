@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.144.0] - 2026-12-25
+
 ### Added
 
 - **`vk-registry fold` stores published ZIP and gzip files decompressed**, so that successive
@@ -7709,7 +7711,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.143.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.144.0...HEAD
+[0.144.0]: https://github.com/virtkit-dev/virtkit/compare/v0.143.0...v0.144.0
 [0.143.0]: https://github.com/virtkit-dev/virtkit/compare/v0.142.1...v0.143.0
 [0.142.1]: https://github.com/virtkit-dev/virtkit/compare/v0.142.0...v0.142.1
 [0.142.0]: https://github.com/virtkit-dev/virtkit/compare/v0.141.2...v0.142.0
