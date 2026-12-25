@@ -4529,6 +4529,14 @@ fn start_stop_worker() {
                 _ => return retire_stop_worker(wait),
             }
         }
+        // Record the reboot before terminating the workloads: when a command ends, the host asks
+        // the agent whether the guest is rebooting.
+        if REBOOT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+            && !POWEROFF_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+            && let Err(e) = crate::poweroff::note_reboot()
+        {
+            warn!("vk-agent init: recording the reboot: {e}");
+        }
         crate::poweroff::terminate_workloads(
             SERVICE_PID.load(std::sync::atomic::Ordering::Relaxed),
         );

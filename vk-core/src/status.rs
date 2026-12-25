@@ -22,6 +22,20 @@ pub(crate) fn current_handoff() -> Option<HandoffState> {
     HANDOFF.get().map(|source| source())
 }
 
+/// Whether this guest is shutting down for a reboot, for the exec server's status answers.
+static REBOOTING: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Report whether the guest is rebooting, as `source` says, in every status answer from now on.
+pub fn report_rebooting(source: fn() -> bool) {
+    if REBOOTING.set(source).is_err() {
+        log::warn!("the reboot state source is already set");
+    }
+}
+
+pub(crate) fn currently_rebooting() -> bool {
+    REBOOTING.get().is_some_and(|source| source())
+}
+
 pub async fn get_status(socket: &SocketAddr) -> Result<Status, Box<dyn std::error::Error>> {
     // bounded: the watchdog (and `vk-agent status`) must detect a stuck server,
     // not hang on it

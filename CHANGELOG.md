@@ -34,6 +34,10 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **`vk run` runs its command again after `vk reboot`.** When a clean reboot ended the command,
+  `vk run` stopped the VM as if the command had finished. `vk run` also runs the command again if
+  the command itself requested the reboot, except with `systemctl reboot`: use
+  `/run/vk/bin/vk-agent reboot` instead.
 - **`COPY . /` copies the files that `.dockerignore` re-includes after `*`.** With `*`
   followed by `!conf`, `COPY . /` copied nothing, and a change to `conf` did not trigger a
   rebuild. Steps that bind-mount the whole context also missed changes to `conf`.

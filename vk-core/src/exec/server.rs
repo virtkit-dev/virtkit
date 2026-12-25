@@ -601,7 +601,8 @@ async fn do_handle_conn(
         Message::CmdStatus => {
             let status = status
                 .clone()
-                .with_handoff(crate::status::current_handoff());
+                .with_handoff(crate::status::current_handoff())
+                .with_rebooting(crate::status::currently_rebooting());
             send_last(stream, sink, Message::RespStatus { status }).await?;
             Ok(true)
         }

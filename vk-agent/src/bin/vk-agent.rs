@@ -1171,6 +1171,7 @@ async fn async_main(socket: SocketAddr, command: Commands) {
             {
                 error!("serve: {e:#}");
             }
+            vk_core::status::report_rebooting(vk_agent::poweroff::rebooting);
             // run_server_routed reads a zero timeout as no timeout, so it needs no filtering here.
             let duration = inactivity_timeout.map(Duration::from_secs);
             if let Err(e) = run_server_routed(

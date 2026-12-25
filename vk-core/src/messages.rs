@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 /// structs as fixed-length arrays, so such changes can break compatibility
 /// across versions. A virtkit-agent predating this field decodes its `protocol` as 0.
 ///
+/// `Status::rebooting` is an exception: it did not change the version, because it is sent only
+/// while the guest reboots.
+///
 /// A version bump can advertise a wire-compatible option. Clients check the agent's
 /// status before requesting it, as with [`RAW_DATA_PROTOCOL`]. The job boot check
 /// still requires an exact match, capability bumps included.
@@ -362,6 +365,24 @@ mod tests {
                 .ends_with(", handoff:failed (prepare exited 1))")
         );
     }
+
+    /// A peer without the `rebooting` field can read every status, except that of a rebooting
+    /// guest.
+    #[test]
+    fn a_status_carries_a_reboot_only_while_there_is_one() {
+        type Before = (u32, u64, u32, String, u32, Option<HandoffState>);
+        let status = Status::default();
+        let bytes = rmp_serde::to_vec(&status).unwrap();
+        rmp_serde::from_slice::<Before>(&bytes).unwrap();
+        assert!(!rmp_serde::from_slice::<Status>(&bytes).unwrap().rebooting());
+        let rebooting = status.clone().with_rebooting(true);
+        let bytes = rmp_serde::to_vec(&rebooting).unwrap();
+        assert!(rmp_serde::from_slice::<Before>(&bytes).is_err());
+        let back: Status = rmp_serde::from_slice(&bytes).unwrap();
+        assert!(back.rebooting());
+        assert!(back.is_same_server(&status));
+        assert!(back.to_string().ends_with(", rebooting)"));
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Debug)]
@@ -403,6 +424,11 @@ pub struct Status {
     /// reason.
     #[serde(default)]
     handoff: Option<HandoffState>,
+    /// The guest has begun to shut down for a reboot. Omitted when false, so that a peer without
+    /// this field can still read the status. Keep this field last: a field added after it would be
+    /// read as `rebooting` whenever `rebooting` is omitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rebooting: bool,
 }
 
 /// Where the agent's handoff of PID 1 to the image's own init stands.
@@ -436,10 +462,20 @@ impl Status {
         Status { handoff, ..self }
     }
 
+    /// Whether the guest is shutting down for a reboot, which ends the commands it runs.
+    pub fn rebooting(&self) -> bool {
+        self.rebooting
+    }
+
+    pub fn with_rebooting(self, rebooting: bool) -> Self {
+        Status { rebooting, ..self }
+    }
+
     /// Whether `other` comes from the same server process as this: everything but the
-    /// handoff state, which moves while the server runs.
+    /// handoff state and the `rebooting` flag, which change while the server runs.
     pub fn is_same_server(&self, other: &Status) -> bool {
-        self.clone().with_handoff(None) == other.clone().with_handoff(None)
+        let fixed = |s: &Status| s.clone().with_handoff(None).with_rebooting(false);
+        fixed(self) == fixed(other)
     }
 }
 
@@ -456,6 +492,7 @@ impl Default for Status {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol: PROTOCOL_VERSION,
             handoff: None,
+            rebooting: false,
         }
     }
 }
@@ -472,6 +509,9 @@ impl fmt::Display for Status {
             Some(HandoffState::Pending) => write!(f, ", handoff:pending")?,
             Some(HandoffState::Done) => write!(f, ", handoff:done")?,
             Some(HandoffState::Failed(why)) => write!(f, ", handoff:failed ({why})")?,
+        }
+        if self.rebooting {
+            f.write_str(", rebooting")?;
         }
         f.write_str(")")
     }

@@ -4089,6 +4089,7 @@ async fn build_and_boot(
         let result = drive(
             &mut ch,
             &addr,
+            &control,
             ssh_probe.as_ref(),
             &console,
             args,
@@ -6343,6 +6344,7 @@ pub(crate) fn check_guest_env(env: &[(String, String)]) -> Result<()> {
 async fn drive(
     ch: &mut Child,
     addr: &SocketAddr,
+    control: &Path,
     ssh_probe: Option<&SocketAddr>,
     console: &Path,
     args: &RunArgs,
@@ -6362,10 +6364,11 @@ async fn drive(
     let workdir = guest_workdir(image_workdir, args.workdir.is_some());
     // A reboot-capable guest can reset mid-run: the keeper stays alive and brings it back on
     // the same disks. Each pass waits for the agent, re-applies the ssh config, and re-runs
-    // the workload; a keeper-alive transport error is a reboot. Ends when the command
-    // finishes without a reboot, the agent fails to start it, quick losses reach the
-    // limit, the VMM exits, or a stop begins before startup. Once `stopping` is cancelled,
-    // a lost session signals shutdown.
+    // the workload. A transport error while the keeper is alive is taken for a reboot. If the
+    // command ends without a transport error, [`ended_by_reboot`] checks whether a reboot ended
+    // it. The loop ends when the command finishes without a reboot, the agent fails to start it,
+    // quick losses reach the limit, the VMM exits, or a stop begins before startup. Once
+    // `stopping` is cancelled, a lost session signals shutdown.
     let mut quick_losses = QuickLosses::default();
     let mut first_pass = true;
     loop {
@@ -6428,14 +6431,24 @@ async fn drive(
         if first_pass && args.detach {
             crate::detach::signal_ready(args.detach_log.as_deref())?;
         }
+        let boot = crate::reboot::Boot::current(control);
         if args.shell {
             let t_shell = Instant::now();
-            match run_shell(addr).await {
+            let outcome = run_shell(addr).await;
+            // Read now: the wait for a reboot is not part of the shell's run time.
+            let ran = t_shell.elapsed();
+            match outcome {
+                Ok(()) if ended_by_reboot(ch, addr, &boot, stopping).await => {
+                    let pause = quick_losses.record(ran)?;
+                    pause_after_reboot(pause, "reconnecting", stopping).await;
+                    first_pass = false;
+                    continue;
+                }
                 Ok(()) => return Ok(()),
                 // Rebooting cannot supply a missing shell.
                 Err(e) if crate::guestexec::is_start_failure(&e) => return Err(e),
                 Err(e) if !stopping.is_cancelled() && ch.try_wait()?.is_none() => {
-                    let pause = match quick_losses.record(t_shell.elapsed()) {
+                    let pause = match quick_losses.record(ran) {
                         Ok(pause) => pause,
                         Err(gave_up) => return Err(e.context(gave_up)),
                     };
@@ -6461,7 +6474,15 @@ async fn drive(
             )
             .await
         };
+        // Read now: the wait for a reboot is not part of the command's run time.
+        let ran = t_exec.elapsed();
         let result = match outcome {
+            Ok(_) if ended_by_reboot(ch, addr, &boot, stopping).await => {
+                let pause = quick_losses.record(ran)?;
+                pause_after_reboot(pause, "re-running the command", stopping).await;
+                first_pass = false;
+                continue;
+            }
             Ok(result) => result,
             // Report the agent's error even if a stop has begun. It already names the
             // command, and rebooting cannot supply a missing program or working directory.
@@ -6470,7 +6491,7 @@ async fn drive(
             // vsock error looks the same and can repeat a non-idempotent command.
             // Consecutive quick losses cap these retries.
             Err(e) if !stopping.is_cancelled() && ch.try_wait()?.is_none() => {
-                let pause = match quick_losses.record(t_exec.elapsed()) {
+                let pause = match quick_losses.record(ran) {
                     Ok(pause) => pause,
                     Err(gave_up) => return Err(e.context(gave_up)),
                 };
@@ -6486,7 +6507,7 @@ async fn drive(
                 });
             }
         };
-        timings.record(Phase::Exec, "", t_exec.elapsed());
+        timings.record(Phase::Exec, "", ran);
         // Carry a signal as a typed failure, like a non-zero exit, so `vk run` and
         // `vk dev task` re-raise it as the attach path does instead of reporting success.
         guest_status(result)?;
@@ -6521,6 +6542,79 @@ async fn drive(
             }
         }
         return Ok(());
+    }
+}
+
+/// How long to wait for the guest's agent to say whether the guest is rebooting, once a command
+/// has ended. A guest that shuts down for a reboot may have stopped its agent already.
+const REBOOT_ANSWER_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether the command or shell ended because the guest is rebooting. If so, wait until the VM has
+/// restarted, because the agent of the old boot can still answer until then. Return `false` if the
+/// guest powers off instead, if a stop begins, or if the agent does not answer in time and the VM
+/// has not restarted. Once the agent has announced a reboot, the wait has no time limit: giving up
+/// would stop the VM while the guest shuts down.
+async fn ended_by_reboot(
+    ch: &mut Child,
+    addr: &SocketAddr,
+    boot: &crate::reboot::Boot,
+    stopping: &CancellationToken,
+) -> bool {
+    let answer = crate::vms::Deadline::in_secs(REBOOT_ANSWER_WAIT.as_secs());
+    tokio::select! {
+        biased;
+        () = stopping.cancelled() => false,
+        ended = restarted_after_end(ch, addr, boot, answer) => ended,
+    }
+}
+
+/// [`ended_by_reboot`] without the check for a stop. Wait until `answer` for the agent to answer.
+async fn restarted_after_end(
+    ch: &mut Child,
+    addr: &SocketAddr,
+    boot: &crate::reboot::Boot,
+    answer: crate::vms::Deadline,
+) -> bool {
+    use vk_core::status::{RAW_PROBE_BUDGET, get_status_within};
+    let mut told = false;
+    loop {
+        // The probe's error is not `Send`: keep only its text.
+        let status = (get_status_within(addr, RAW_PROBE_BUDGET).await).map_err(|e| e.to_string());
+        if boot.is_over() {
+            return true;
+        }
+        match status {
+            Ok(status) if status.rebooting() => break,
+            Ok(_) => return false,
+            Err(_) if !matches!(ch.try_wait(), Ok(None)) => return false,
+            Err(e) if answer.passed() => {
+                crate::quiet::enote!(
+                    "virtkit: the guest's agent does not answer ({e}), and the guest has not \
+                     rebooted: treating the command as finished"
+                );
+                return false;
+            }
+            Err(_) => {
+                if !std::mem::replace(&mut told, true) {
+                    crate::quiet::enote!(
+                        "virtkit: the guest's agent does not answer; waiting up to {}s to see \
+                         whether the guest reboots",
+                        answer.left().unwrap_or_default().as_secs()
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    crate::quiet::enote!("virtkit: the guest is rebooting; waiting for it to restart");
+    let still_up = || Ok(ch.try_wait()?.is_none());
+    let never = crate::vms::Deadline::NEVER;
+    match crate::reboot::wait(boot, &crate::reboot::Guest::Silent, never, still_up).await {
+        Ok(_) => true,
+        Err(e) => {
+            crate::quiet::enote!("virtkit: the guest announced a reboot, but {e:#}");
+            false
+        }
     }
 }
 
@@ -8490,6 +8584,110 @@ mod tests {
             assert_eq!(run_vm(false, stopped_by), RunVm::Up, "{stopped_by:?}");
         }
         assert_eq!(run_vm(true, Some(libc::SIGINT)), RunVm::Up);
+    }
+
+    /// A guest whose agent answers status requests on `socket`, and says each time whether the
+    /// guest is rebooting.
+    fn agent_that_reports(socket: &Path, rebooting: bool) -> tokio::task::JoinHandle<()> {
+        use futures::{SinkExt, StreamExt};
+        use vk_core::messages::{Message, Status};
+        let listener = vk_core::net::listen(&SocketAddr::Unix(socket.to_path_buf())).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, mut sink) = listener.accept().await.unwrap();
+                if let Some(Ok(Message::CmdStatus)) = stream.next().await {
+                    let status = Status::default().with_rebooting(rebooting);
+                    let _ = sink.send(Message::RespStatus { status }).await;
+                }
+            }
+        })
+    }
+
+    /// A VM whose command has just ended: its VMM, its control socket and its agent's socket.
+    struct EndedCommand {
+        dir: crate::testutil::TmpDir,
+        vmm: vk_testchild::Kept,
+        boot: crate::reboot::Boot,
+        /// Kept until the end: a bound socket keeps its inode number from being used again.
+        binds: Vec<std::os::unix::net::UnixListener>,
+    }
+
+    impl EndedCommand {
+        fn new(name: &str) -> Self {
+            let dir = crate::testutil::scratch(name);
+            let control = dir.0.join("vmm.sock");
+            let binds = vec![std::os::unix::net::UnixListener::bind(&control).unwrap()];
+            Self {
+                vmm: vk_testchild::Kept::spawn(std::process::Command::new("sleep").arg("600")),
+                boot: crate::reboot::Boot::current(&control),
+                dir,
+                binds,
+            }
+        }
+
+        fn agent(&self) -> PathBuf {
+            self.dir.0.join("exec.sock")
+        }
+
+        /// Bind the control socket again, as the next boot of the VM does.
+        fn restart(&mut self) {
+            let control = self.dir.0.join("vmm.sock");
+            std::fs::remove_file(&control).unwrap();
+            (self.binds).push(std::os::unix::net::UnixListener::bind(&control).unwrap());
+        }
+
+        /// Whether a reboot ended the command, with up to `answer` seconds for the agent to answer.
+        async fn by_reboot(&mut self, answer: u64) -> bool {
+            let addr = SocketAddr::Unix(self.agent());
+            let answer = crate::vms::Deadline::in_secs(answer);
+            restarted_after_end(&mut self.vmm, &addr, &self.boot, answer).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_that_finished_is_not_taken_for_a_reboot() {
+        let mut vm = EndedCommand::new("ended-finished");
+        let _agent = agent_that_reports(&vm.agent(), false);
+        assert!(!vm.by_reboot(60).await);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_a_reboot_ended_is_told_once_the_vm_restarts() {
+        let mut vm = EndedCommand::new("ended-reboot");
+        let _agent = agent_that_reports(&vm.agent(), true);
+        let early = tokio::time::timeout(Duration::from_millis(300), vm.by_reboot(60)).await;
+        assert!(early.is_err(), "the VM has not restarted");
+        vm.restart();
+        assert!(vm.by_reboot(60).await);
+    }
+
+    /// A guest that shuts down may have stopped its agent before the host asks.
+    #[tokio::test]
+    async fn an_agent_that_does_not_answer_may_be_rebooting() {
+        let mut vm = EndedCommand::new("ended-mute");
+        assert!(!vm.by_reboot(0).await, "neither an answer nor a restart");
+        vm.restart();
+        assert!(vm.by_reboot(60).await);
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_powers_off_is_not_rebooting() {
+        for rebooting in [None, Some(true)] {
+            let mut vm = EndedCommand::new("ended-off");
+            let _agent = rebooting.map(|r| agent_that_reports(&vm.agent(), r));
+            vm.vmm.kill().unwrap();
+            assert!(!vm.by_reboot(60).await, "{rebooting:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_a_reboot() {
+        let mut vm = EndedCommand::new("ended-stop");
+        let _agent = agent_that_reports(&vm.agent(), true);
+        let addr = SocketAddr::Unix(vm.agent());
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        assert!(!ended_by_reboot(&mut vm.vmm, &addr, &vm.boot, &stopping).await);
     }
 
     // A stop during the services' starts must fail the run with the signal's exit code — a

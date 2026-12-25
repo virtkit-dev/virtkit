@@ -67,6 +67,40 @@ pub(crate) fn end_machine(action: Action) -> ! {
     std::process::exit(1)
 }
 
+/// `vk-agent` writes this file when the guest begins to shut down for a reboot. The exec server, a
+/// separate process, reads it to report the reboot. The file holds the boot ID, so a file left in
+/// `/run` by an earlier boot is ignored.
+const REBOOTING: &str = "/run/vk-rebooting";
+
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+/// Record that the guest is shutting down for a reboot. If this fails, the host can take a command
+/// that the reboot ended for a command that finished.
+pub(crate) fn note_reboot() -> std::io::Result<()> {
+    std::fs::write(REBOOTING, std::fs::read(BOOT_ID)?)
+}
+
+/// Take back [`note_reboot`]: the guest does not reboot after all.
+fn forget_reboot() {
+    if let Err(e) = std::fs::remove_file(REBOOTING)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("shutdown: removing {REBOOTING}: {e}");
+    }
+}
+
+/// Whether the guest is shutting down for a reboot.
+pub fn rebooting() -> bool {
+    noted_for_this_boot(Path::new(REBOOTING))
+}
+
+fn noted_for_this_boot(note: &Path) -> bool {
+    match (std::fs::read(note), std::fs::read(BOOT_ID)) {
+        (Ok(noted), Ok(id)) => noted == id,
+        _ => false,
+    }
+}
+
 /// Grace period after SIGTERM for processes no init stops in order: every process without an
 /// init, the workloads before `vk-agent init` stops its service. Shorter than that service's
 /// 20 seconds, so the two together stay well inside the host's own stop grace.
@@ -87,6 +121,12 @@ pub fn main(action: Action, args: &[String]) -> i32 {
         eprintln!("shutdown: not root");
         return 1;
     }
+    if matches!(action, Action::Reboot) {
+        // No logger is installed for this subcommand.
+        if let Err(e) = note_reboot() {
+            eprintln!("shutdown: recording the reboot in {REBOOTING}: {e}");
+        }
+    }
     if pid1_is_systemd() || pid1_is_this_agent() {
         // SAFETY: plain kill(2).
         if unsafe { libc::kill(1, action.signal()) } != 0 {
@@ -94,6 +134,7 @@ pub fn main(action: Action, args: &[String]) -> i32 {
                 "shutdown: signalling PID 1: {}",
                 std::io::Error::last_os_error()
             );
+            forget_reboot();
             return 1;
         }
         return 0;
@@ -109,6 +150,7 @@ pub fn main(action: Action, args: &[String]) -> i32 {
     match unsafe { libc::fork() } {
         -1 => {
             eprintln!("shutdown: fork: {}", std::io::Error::last_os_error());
+            forget_reboot();
             1
         }
         0 => {
@@ -368,6 +410,17 @@ mod tests {
         }
         assert_eq!(main(Action::PowerOff, &[]), 1);
         assert_eq!(main(Action::Reboot, &[]), 1);
+    }
+
+    #[test]
+    fn a_reboot_is_noted_for_its_own_boot_only() {
+        let t = crate::testtmp::root().join(format!("rebooting-{}", std::process::id()));
+        assert!(!noted_for_this_boot(&t), "no note");
+        std::fs::write(&t, "another boot").unwrap();
+        assert!(!noted_for_this_boot(&t));
+        std::fs::copy(BOOT_ID, &t).unwrap();
+        assert!(noted_for_this_boot(&t));
+        std::fs::remove_file(&t).unwrap();
     }
 
     #[test]
