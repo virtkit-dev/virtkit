@@ -276,6 +276,12 @@ impl Handover {
         self.turns.read().await
     }
 
+    /// Wait for the placing pass that runs now, if any. The next one reads the database again.
+    #[cfg(test)]
+    pub async fn turns_ended(&self) {
+        drop(self.turns.write().await);
+    }
+
     /// [`Handover::turn`] now, or `None` while a hand-over holds or waits for them all.
     pub fn try_turn(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
         self.turns.try_read().ok()

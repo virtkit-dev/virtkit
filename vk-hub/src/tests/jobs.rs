@@ -7827,8 +7827,11 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
     let other = submit("integration/main/fix", false, "build-iso", None).await;
     let claims = claims_of(node.job().await, &other);
     assert_eq!((claims.share, claims.ci.is_some()), (None, true));
-    // And for a node whose guests have the commands, which an older node's have not.
+    // And for a node whose guests have the commands, which an older node's have not. A placing pass
+    // reads the nodes before the registries: a pass that is already running could read the node
+    // before this change and the registry after the next one. Wait for that pass to end.
     announce(true, false);
+    hub.handover.turns_ended().await;
     announce_registry(true);
     node.quiet(Duration::from_millis(1500)).await;
     waits(&issuer);
