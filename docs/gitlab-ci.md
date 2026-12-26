@@ -213,6 +213,9 @@ job's plain GitLab `image:` is read the same way):
   With `x-virtkit: { persist_root: true }`, a service keeps its root disk across restarts
   within the job (see the README's *Volumes and persistent state*). The node stores the disk
   in the job's directory, outside the checkout. The node removes the disk when the job ends.
+  With `x-virtkit: { smbios: true }`, the job VM or a service gets a system UUID and a serial
+  number. Each job gets new UUIDs, even with `persist_root`. To keep the same UUID across jobs, set
+  `smbios: { uuid: <UUID> }`.
   The executor rejects `overlay,persist` volumes along with other compose volumes.
   The job's script runs commands in its services with `vk-agent exec --service NAME [-b]
   [-t] [--user U] [--dir D] [--env K=V] [--clear-env] -- CMD…`, with `vk exec`'s flags:
@@ -2205,7 +2208,8 @@ ad-tests:
   `image:` path is refused. Only services can boot systems installed from an ISO.
 - Under `x-virtkit`, vk rejects `init_argv`, `prepare`, `login_env`, `tap`, nondefault `init`
   and `kernel`, and nonempty `kernel_args` and `usb`. It also rejects `root: ro`,
-  `persist_root: true`, `nested: true`, and `dax` or `reclaim` other than `off`.
+  `persist_root: true`, `nested: true`, `smbios` other than `false`, and `dax` or `reclaim` other
+  than `off`.
 
 ### Per-service networking
 

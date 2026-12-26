@@ -525,6 +525,13 @@ reports where that handoff stands: `pending` while the agent still holds PID 1, 
 `failed` and why. A boot is up once the guest answers and does not wait for the handoff, so a
 `prepare` can itself wait for something the host does after the boot. `persist_root` keeps the root
 filesystem across restarts (see [Volumes and persistent state](#volumes-and-persistent-state)).
+Set `smbios: true` for software that uses SMBIOS to identify the guest. The guest gets a random
+system UUID and uses the UUID as text for the serial number. With `persist_root`, vk keeps the
+UUID across restarts and image changes. Without `persist_root`, each start gets a new UUID.
+Use `smbios: { uuid: <UUID>, serial: <text> }` to set either value or both. Quote a serial number
+that YAML could read as a number. With `kernel: image`, look for `product_uuid` and
+`product_serial` in `/sys/class/dmi/id`. vk's own kernel has no such directory. Run `dmidecode`
+in the guest instead.
 `login_env` (`vk run --login-env`) accepts `all` or a list of variables to restore at login.
 The default is `all` with `vk-agent` as PID 1 and none with `init: image` or `entrypoint`.
 

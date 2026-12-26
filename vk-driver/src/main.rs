@@ -2449,8 +2449,9 @@ enum Cmd {
         /// Per-service `x-virtkit:` sets `cpus`, `mem`, `nested`, `nics`, `init`
         /// (default|image|entrypoint), `kernel` (default|image|<path>, or
         /// `{from: <image>, path: <file>}` for a kernel in the service image or another),
-        /// `kernel_args` (as --kernel-arg), `login_env` (all or a list, as --login-env) and
-        /// `persist_root` (keep `/` across restarts).
+        /// `kernel_args` (as --kernel-arg), `login_env` (all or a list, as --login-env),
+        /// `persist_root` (keep `/` across restarts) and `smbios` (true, or
+        /// `{uuid: <UUID>, serial: <text>}`: a system UUID and serial number for the guest).
         /// Volume modes:
         /// `ro`, `rw`, `overlay` (writes in RAM), `overlay,persist[,size=]` (writes kept on
         /// disk) and `disk[,size=]` (a private filesystem); `ro`/`overlay` take `,immutable`

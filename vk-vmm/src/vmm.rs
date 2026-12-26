@@ -962,10 +962,12 @@ pub struct VmSpec {
     /// new for a copy, so a Windows domain controller can tell a clone or a restore from a reboot.
     #[serde(default)]
     pub vm_generation_id: Option<[u8; 16]>,
-    /// The SMBIOS system UUID, RFC 4122 byte order (`VmmBuilder::system_uuid`): kept like the
-    /// generation ID across reboots. A restore keeps the UUID and changes the generation ID.
-    /// The UUID distinguishes machines made from the same image. On x86_64, a guest gets
-    /// SMBIOS tables if it has a system UUID, a serial number or `hyperv` enabled.
+    /// The SMBIOS system UUID in RFC 4122 byte order (`VmmBuilder::system_uuid`).
+    /// The UUID distinguishes machines made from the same image. A UEFI guest keeps
+    /// its system UUID and generation ID across reboots. Restoring a snapshot preserves
+    /// the system UUID and changes the generation ID. Compose services can set the UUID
+    /// with `x-virtkit.smbios`. SMBIOS tables require a system UUID, a serial number
+    /// or `hyperv`.
     #[serde(default)]
     pub system_uuid: Option<[u8; 16]>,
     /// The SMBIOS system serial number (`VmmBuilder::system_serial`).

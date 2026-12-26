@@ -12,6 +12,14 @@ All notable changes to virtkit will be documented in this file.
   node now stores the disks in the job's directory and removes them when the job ends. Upgrade the
   nodes.
 
+### Added
+
+- **A compose service can have a system UUID and a serial number.** On x86_64 hosts, set
+  `x-virtkit.smbios: true` for software that uses these values to identify the machine, such as
+  a license checker. With `persist_root`, the UUID stays the same across restarts. Without
+  `persist_root`, each start gets a new UUID. To set the values yourself, use
+  `smbios: { uuid: <UUID>, serial: <text> }`.
+
 ### Changed
 
 - **Build steps can no longer see files excluded by `.dockerignore`.** This also applies to

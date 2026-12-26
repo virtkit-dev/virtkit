@@ -129,6 +129,9 @@ pub struct Unit {
     /// directories. [`map_service`] sets the disk path. For CI jobs, [`Unit::keep_root_in`]
     /// changes the path to point inside the job's directory.
     pub persist_root_backing: Option<PathBuf>,
+    /// `x-virtkit.smbios` applies to both the primary VM and sibling services.
+    /// By default (`None`), vk requests no SMBIOS tables.
+    pub smbios: Option<Smbios>,
     /// eth0 on a host tap (compose `x-virtkit.tap`), applied identically primary or sibling:
     /// the guest holds an address on the tap's LAN, its switch ports follow as eth1 upward
     /// and the run's service names are pinned in its `/etc/hosts` (not in a `FROM iso:`
@@ -158,12 +161,53 @@ pub struct Unit {
 }
 
 impl Unit {
-    /// Set the persistent root path relative to `anchor`. Leave temporary roots unchanged.
+    /// Store the persistent root and its SMBIOS UUID file under `anchor` instead of
+    /// beside the compose file.
     pub fn keep_root_in(&mut self, anchor: &Path) {
         if let Some(backing) = &mut self.persist_root_backing {
             *backing = persist_root_path(anchor, &self.name);
+            if let Some(smbios) = &mut self.smbios {
+                smbios.uuid_file = Some(uuid_path(backing));
+            }
         }
     }
+}
+
+/// The identity in a guest's SMBIOS tables (compose `x-virtkit.smbios`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Smbios {
+    /// The system UUID in RFC 4122 byte order. `None` requests a random UUID.
+    pub uuid: Option<[u8; 16]>,
+    /// The system serial number. `None` = the UUID as text ([`uuid_text`]).
+    pub serial: Option<String>,
+    /// [`map_service`] puts the file for a generated UUID beside the persistent root.
+    /// [`Unit::keep_root_in`] moves both paths together. Without a file, each start
+    /// generates a new UUID unless `uuid` is set.
+    pub uuid_file: Option<PathBuf>,
+}
+
+/// `uuid` (RFC 4122 byte order) as text: `00112233-4455-6677-8899-aabbccddeeff`.
+pub fn uuid_text(uuid: &[u8; 16]) -> String {
+    let mut text = String::with_capacity(36);
+    for (i, byte) in uuid.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// Accept the format [`uuid_text`] writes, in either case. Reject UUIDs with all bits
+/// set or all bits clear because SMBIOS uses both values to indicate a missing UUID.
+fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    let digits = text.replace('-', "");
+    if digits.len() != 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let uuid = u128::from_str_radix(&digits, 16).ok()?.to_be_bytes();
+    let spelled = uuid_text(&uuid) == text.to_ascii_lowercase();
+    (spelled && uuid != [0; 16] && uuid != [0xff; 16]).then_some(uuid)
 }
 
 /// A compose `healthcheck`.
@@ -1678,6 +1722,7 @@ fn map_service(
         usb,
         nics,
         persist_root,
+        smbios,
         tap,
         handoff,
         login_env,
@@ -1696,6 +1741,7 @@ fn map_service(
             x.usb()?,
             x.nics()?,
             x.persist_root()?,
+            x.smbios()?,
             x.tap()?,
             x.handoff()?,
             x.login_env()?,
@@ -1715,6 +1761,7 @@ fn map_service(
             1,
             false,
             None,
+            None,
             vk_core::runcfg::Handoff::default(),
             None,
             crate::fullvm::RootMode::Rw,
@@ -1732,6 +1779,14 @@ fn map_service(
     // Key roots by service under the same anchor as overlays, so primary and sibling
     // use the same stable path.
     let persist_root_backing = persist_root.then(|| persist_root_path(&anchor, name));
+    if smbios.is_some() && !cfg!(target_arch = "x86_64") {
+        bail!("service {name:?}: x-virtkit.smbios works only on an x86_64 host: remove it");
+    }
+    // Keep the UUID in a separate file so it survives a root reset when the image changes.
+    let smbios = smbios.map(|smbios| Smbios {
+        uuid_file: persist_root_backing.as_deref().map(uuid_path),
+        ..smbios
+    });
     // Resolve host paths but leave them unread so callers can vet untrusted compose input
     // before calling `resolve_env_files`.
     let env_files: Vec<(PathBuf, bool)> = svc
@@ -1788,6 +1843,7 @@ fn map_service(
                 (nested, "x-virtkit.nested"),
                 (nics != 1, "x-virtkit.nics"),
                 (persist_root, "x-virtkit.persist_root"),
+                (smbios.is_some(), "x-virtkit.smbios"),
                 (login_env.is_some(), "x-virtkit.login_env"),
             ];
             if let Some((_, key)) = unsupported.iter().find(|(set, _)| *set) {
@@ -1838,6 +1894,7 @@ fn map_service(
         usb,
         nics,
         persist_root_backing,
+        smbios,
         tap,
         handoff,
         login_env,
@@ -2328,6 +2385,13 @@ fn short_hash(s: &str) -> String {
 /// Shares [`persist_backing_path`]'s anchor to survive restart and down/up.
 fn persist_root_path(anchor: &Path, service: &str) -> PathBuf {
     anchor.join("roots").join(format!("{service}.qcow2"))
+}
+
+/// Store the generated SMBIOS UUID beside the persistent root at `<backing>.uuid`.
+fn uuid_path(backing: &Path) -> PathBuf {
+    let mut s = backing.as_os_str().to_os_string();
+    s.push(".uuid");
+    PathBuf::from(s)
 }
 
 /// Fold a guest mount path to one filesystem-safe path component: every run of characters
@@ -2916,7 +2980,8 @@ struct ComposeService {
 /// idle page cache, `dax` sizes the shares' DAX window, `nested` enables nested
 /// virtualization, `usb` passes host USB devices through, `nics` sets the NIC count,
 /// `tap` attaches eth0 to a host tap, and `machine` makes a bundle service the bundle's machine.
-/// `persist_root` keeps the root across starts. With `init: image`, the guest runs `prepare`,
+/// `persist_root` keeps the root across starts, and `smbios` gives the guest SMBIOS tables with
+/// a system UUID and serial number. With `init: image`, the guest runs `prepare`,
 /// applies the `root` mount mode, then executes `init_argv` (default `/sbin/init`) as PID 1.
 /// `login_env` selects the variables login shells recover, by default all unless the image is
 /// PID 1.
@@ -2951,6 +3016,8 @@ struct XVirtkit {
     /// scalar, not bool, for the same reason as `nested`
     #[serde(default)]
     persist_root: Option<Scalar>,
+    #[serde(default)]
+    smbios: Option<XSmbios>,
     #[serde(default)]
     tap: Option<XTap>,
     /// the init `init: image` execs, with its arguments: a list, or a string split like
@@ -2995,6 +3062,51 @@ struct XTap {
     dns: Vec<String>,
 }
 
+/// `x-virtkit.smbios` accepts true, false or a `{uuid, serial}` map. Match the input
+/// shape as in [`XKernel`] so lists and unknown map keys get distinct errors.
+enum XSmbios {
+    Flag(Scalar),
+    Identity(XSmbiosIdentity),
+}
+
+/// Missing fields and fields left blank after interpolation use the defaults from
+/// `smbios: true`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XSmbiosIdentity {
+    #[serde(default)]
+    uuid: Option<Scalar>,
+    #[serde(default)]
+    serial: Option<Scalar>,
+}
+
+impl<'de> Deserialize<'de> for XSmbios {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let custom = <D::Error as serde::de::Error>::custom;
+        match serde_json::Value::deserialize(d)? {
+            // Derived deserialization would also accept a list in field order.
+            serde_json::Value::Object(map) => {
+                for (key, value) in &map {
+                    if value.is_array() || value.is_object() {
+                        return Err(custom(format!(
+                            "x-virtkit.smbios.{key}: expected text, got {value}"
+                        )));
+                    }
+                }
+                XSmbiosIdentity::deserialize(serde_json::Value::Object(map))
+                    .map(XSmbios::Identity)
+                    .map_err(|e| custom(format!("x-virtkit.smbios: {e}")))
+            }
+            list @ serde_json::Value::Array(_) => Err(custom(format!(
+                "x-virtkit.smbios: expected true, false or a {{uuid, serial}} map, got {list}"
+            ))),
+            flag => Scalar::deserialize(flag)
+                .map(XSmbios::Flag)
+                .map_err(|e| custom(format!("x-virtkit.smbios: {e}"))),
+        }
+    }
+}
+
 /// `x-virtkit.kernel` accepts `default`, `image`, a host path, or a `{from, path}` map.
 /// Dispatch by shape so an unknown map key gets its own error. An untagged enum
 /// would report only that no variant matched.
@@ -3028,6 +3140,9 @@ impl<'de> Deserialize<'de> for XKernel {
         }
     }
 }
+
+/// Limit `x-virtkit.smbios.serial` to the maximum string length SMBIOS allowed before 2.7.
+const MAX_SERIAL: usize = 64;
 
 impl XVirtkit {
     /// `init: default|image|entrypoint` → [`crate::fullvm::InitSource`] (absent = Default).
@@ -3243,6 +3358,59 @@ impl XVirtkit {
                 _ => bail!("x-virtkit.persist_root: expected true or false, got {s:?}"),
             },
         }
+    }
+
+    /// `smbios: true|false|{uuid: <UUID>, serial: <text>}` → [`Smbios`] (absent or false = no
+    /// tables). Same case folding as `nested`.
+    fn smbios(&self) -> Result<Option<Smbios>> {
+        let identity = match &self.smbios {
+            None => return Ok(None),
+            Some(XSmbios::Flag(flag)) => {
+                let flag = flag.clone().into_string();
+                return match flag.to_ascii_lowercase().as_str() {
+                    "true" => Ok(Some(Smbios::default())),
+                    "false" => Ok(None),
+                    _ => bail!(
+                        "x-virtkit.smbios: expected true, false or a {{uuid, serial}} map, got \
+                         {flag:?}"
+                    ),
+                };
+            }
+            Some(XSmbios::Identity(identity)) => identity,
+        };
+        let given = |value: &Option<Scalar>| {
+            value
+                .clone()
+                .map(Scalar::into_string)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let uuid = given(&identity.uuid)
+            .map(|text| {
+                parse_uuid(&text).with_context(|| {
+                    format!(
+                        "x-virtkit.smbios.uuid: expected a UUID such as \
+                         4c4c4544-0042-3510-8054-b7c04f4a3732, neither all zeros nor all ones, \
+                         got {text:?}"
+                    )
+                })
+            })
+            .transpose()?;
+        let serial = given(&identity.serial);
+        if let Some(serial) = &serial
+            && (serial.len() > MAX_SERIAL
+                || serial.trim() != serial
+                || !serial.bytes().all(|b| matches!(b, b' '..=b'~')))
+        {
+            bail!(
+                "x-virtkit.smbios.serial: expected 1 to {MAX_SERIAL} printable ASCII characters, \
+                 without a space at either end, got {serial:?}"
+            );
+        }
+        Ok(Some(Smbios {
+            uuid,
+            serial,
+            uuid_file: None,
+        }))
     }
 
     /// `machine: true` keeps the bundle's machine across starts. Defaults to false
@@ -3826,6 +3994,7 @@ mod tests {
         for (key, marker) in [
             ("x-virtkit.nics", "machine: true, nics: 2"),
             ("x-virtkit.nested", "machine: true, nested: true"),
+            ("x-virtkit.smbios", "machine: true, smbios: true"),
             (
                 "x-virtkit.persist_root",
                 "machine: true, persist_root: true",
@@ -3872,6 +4041,7 @@ mod tests {
             ("x-virtkit.reclaim", "    x-virtkit:\n      reclaim: auto\n"),
             ("x-virtkit.dax", "    x-virtkit:\n      dax: off\n"),
             ("x-virtkit.nested", "    x-virtkit:\n      nested: true\n"),
+            ("x-virtkit.smbios", "    x-virtkit:\n      smbios: true\n"),
             ("x-virtkit.nics", "    x-virtkit:\n      nics: 2\n"),
             (
                 "x-virtkit.persist_root",
@@ -5926,6 +6096,86 @@ mod tests {
     }
 
     #[test]
+    fn x_virtkit_smbios_gives_the_guest_an_identity() {
+        let smbios = |value: &str| {
+            parse(
+                &format!("services:\n  s:\n    image: x\n    x-virtkit: {{ {value} }}\n"),
+                Path::new("/base"),
+            )
+            .map(|mut units| units.pop().unwrap().smbios)
+        };
+        for off in ["cpus: 2", "smbios: false", "smbios: \"False\"", "smbios:"] {
+            assert_eq!(smbios(off).unwrap(), None, "{off}");
+        }
+        for generated in [
+            "smbios: true",
+            "smbios: \"True\"",
+            "smbios: {}",
+            "smbios: { uuid: \"\", serial: \" \" }",
+        ] {
+            assert_eq!(
+                smbios(generated).unwrap(),
+                Some(Smbios::default()),
+                "{generated}"
+            );
+        }
+        let text = "4c4c4544-0042-3510-8054-b7c04f4a3732";
+        let uuid = [
+            0x4c, 0x4c, 0x45, 0x44, 0x00, 0x42, 0x35, 0x10, 0x80, 0x54, 0xb7, 0xc0, 0x4f, 0x4a,
+            0x37, 0x32,
+        ];
+        for spelled in [text.to_string(), text.to_uppercase()] {
+            assert_eq!(
+                smbios(&format!("smbios: {{ uuid: {spelled}, serial: 0042 A }}")).unwrap(),
+                Some(Smbios {
+                    uuid: Some(uuid),
+                    serial: Some("0042 A".into()),
+                    uuid_file: None,
+                })
+            );
+        }
+        assert_eq!(uuid_text(&uuid), text);
+        // A persistent root keeps the generated UUID beside it.
+        assert_eq!(
+            smbios("smbios: true, persist_root: true").unwrap(),
+            Some(Smbios {
+                uuid_file: Some("/base/.virtkit/roots/s.qcow2.uuid".into()),
+                ..Default::default()
+            })
+        );
+        let long = "x".repeat(MAX_SERIAL + 1);
+        for (bad, named) in [
+            ("smbios: maybe".to_string(), "x-virtkit.smbios"),
+            ("smbios: [a]".into(), "expected true, false"),
+            ("smbios: { sku: a }".into(), "sku"),
+            ("smbios: { uuid: [a] }".into(), "smbios.uuid: expected text"),
+            (
+                "smbios: { serial: { a: b } }".into(),
+                "smbios.serial: expected text",
+            ),
+            ("smbios: { uuid: 42 }".into(), "smbios.uuid"),
+            (
+                format!("smbios: {{ uuid: {} }}", text.replace('-', "")),
+                "smbios.uuid",
+            ),
+            (
+                "smbios: { uuid: 00000000-0000-0000-0000-000000000000 }".into(),
+                "smbios.uuid",
+            ),
+            (
+                "smbios: { uuid: ffffffff-ffff-ffff-ffff-ffffffffffff }".into(),
+                "smbios.uuid",
+            ),
+            (format!("smbios: {{ serial: {long} }}"), "smbios.serial"),
+            ("smbios: { serial: \"é\" }".into(), "smbios.serial"),
+            ("smbios: { serial: \"a\\n\" }".into(), "smbios.serial"),
+        ] {
+            let err = format!("{:#}", smbios(&bad).unwrap_err());
+            assert!(err.contains(named), "{bad}: {err}");
+        }
+    }
+
+    #[test]
     fn x_virtkit_nested_opts_one_service_in() {
         // absent = off: an unmarked service keeps VMX/SVM masked
         assert!(!one("services:\n  s:\n    image: x\n").nested);
@@ -6244,6 +6494,7 @@ mod tests {
             app.persist_root_backing.as_deref(),
             Some(Path::new("/proj/.virtkit/roots/app.qcow2"))
         );
+        assert!(app.smbios.is_some());
         assert_eq!(app.depends_on, ["db", "cache"]);
         assert_eq!(app.mem.as_deref(), Some("4G"));
         // The optional bind's source is absent, so only the `ro` config bind remains.
