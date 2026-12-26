@@ -964,9 +964,13 @@ pub struct VmSpec {
     #[serde(default)]
     pub vm_generation_id: Option<[u8; 16]>,
     /// The SMBIOS system UUID, RFC 4122 byte order (`VmmBuilder::system_uuid`): kept like the
-    /// generation ID, so each machine made from one image is told apart by its UUID.
+    /// generation ID, so each machine made from one image is told apart by its UUID. A guest
+    /// gets SMBIOS tables only if it has a system UUID, a serial number or `hyperv`.
     #[serde(default)]
     pub system_uuid: Option<[u8; 16]>,
+    /// The SMBIOS system serial number (`VmmBuilder::system_serial`).
+    #[serde(default)]
+    pub system_serial: Option<String>,
     /// The file backing the UEFI variable store flash (`VmmBuilder::uefi_vars`), kept with
     /// the machine's disks.
     #[serde(default)]

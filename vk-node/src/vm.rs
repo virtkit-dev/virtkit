@@ -2378,6 +2378,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         hyperv: false,
         vm_generation_id: None,
         system_uuid: None,
+        system_serial: None,
         uefi_vars: None,
         tpm_state: None,
         usb: Vec::new(),

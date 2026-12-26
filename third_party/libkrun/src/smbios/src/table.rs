@@ -175,6 +175,12 @@ impl SystemInfo {
         self.uuid = encoded;
         self
     }
+
+    /// This system with string `serial_str_idx` as its serial number (local patch).
+    pub fn with_serial_number(mut self, serial_str_idx: u8) -> Self {
+        self.serial_number = serial_str_idx;
+        self
+    }
 }
 
 // OEM Strings (Type 11)

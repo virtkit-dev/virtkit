@@ -424,6 +424,12 @@ fn boot(
         Some(uuid) => builder.system_uuid(uuid),
         None => builder,
     };
+    let builder = match &spec.system_serial {
+        Some(serial) => builder
+            .system_serial(serial)
+            .map_err(krun("system serial number"))?,
+        None => builder,
+    };
     let builder = match &spec.uefi_vars {
         Some(path) => builder.uefi_vars(path.clone()),
         None => builder,

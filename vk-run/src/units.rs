@@ -989,6 +989,7 @@ pub fn boot_unit(
             hyperv: false,
             vm_generation_id: None,
             system_uuid: None,
+            system_serial: None,
             uefi_vars: None,
             tpm_state: None,
             usb,

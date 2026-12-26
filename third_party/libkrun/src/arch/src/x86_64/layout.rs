@@ -102,9 +102,10 @@ pub const RSDP_ADDR: u64 = 0x000e_0000;
 /// The pvpanic device's I/O port, QEMU's (local patch).
 pub const PVPANIC_PORT: u16 = 0x505;
 
-/// The SMBIOS 3.0 entry point and tables of the Windows platform, where edk2's CloudHv
-/// firmware looks for them (its SmbiosPlatformDxe reads them from this address, as
-/// cloud-hypervisor writes them) and installs them for the OS (local patch).
+/// The address of the SMBIOS 3.0 entry point, followed by the tables (local patch). edk2's
+/// CloudHv firmware reads them from this address (its SmbiosPlatformDxe, as cloud-hypervisor
+/// writes them) and installs them for the OS. Linux booted without EFI finds them by scanning
+/// from this address.
 pub const SMBIOS_START: u64 = 0x000f_0000;
 
 /// The UEFI variable store flash (local patch): where the firmware's flash driver looks for it
