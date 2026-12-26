@@ -19,6 +19,10 @@ All notable changes to virtkit will be documented in this file.
 
 - **`RUN --mount=type=bind,source=link` runs again when the file that `link` leads to changes.**
   The step reads that file, but only the path stored in the link counted for the build cache.
+- **`vk run` recognises `systemctl reboot`.** In a guest that runs systemd, `vk run` now waits for
+  the VM to restart, then runs the command again. It does so whether the command or another process
+  in the guest requested the reboot. Before, this worked only with `/run/vk/bin/vk-agent reboot` and
+  `vk reboot`: after `systemctl reboot`, `vk run` could stop the VM.
 - **`.dockerignore` patterns now work as in Docker.** After `**`, `!dir` re-includes `dir` and
   everything in it: before, the files in `dir` stayed excluded. Patterns are cleaned like paths, so
   `!./conf` means the same as `!conf`. `dir/**` excludes what `dir` contains, but not `dir`

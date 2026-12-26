@@ -1922,10 +1922,10 @@ enum Cmd {
     /// command's status, dying of its signal if it was killed; a run failure exits 1 and a
     /// `--require-cached` miss exits 3. A `--shell` session exits 0 whatever its status.
     ///
-    /// If the guest reboots while the command runs, `vk run` runs the command again, even if the
-    /// command itself requested the reboot. With `--init image` and systemd, request it with
-    /// `/run/vk/bin/vk-agent reboot`: `vk run` does not recognise `systemctl reboot`, and can stop
-    /// the VM instead.
+    /// If the guest reboots while the command runs, `vk run` runs the command again. The command
+    /// can request the reboot itself, with `/run/vk/bin/vk-agent reboot`, or with `systemctl
+    /// reboot` in a guest that runs systemd. A reboot scheduled for later, such as `shutdown -r
+    /// +10`, does not count once the command has ended.
     ///
     /// `--name`, `--state-dir` or `--detach` gives the primary a name that `vk list` keeps
     /// after shutdown. `vk start NAME` replays its saved command in the background unless the

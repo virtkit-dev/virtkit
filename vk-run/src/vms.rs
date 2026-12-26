@@ -1927,6 +1927,11 @@ impl Deadline {
         self.left().is_some_and(|left| left.is_zero())
     }
 
+    /// `d` later.
+    pub fn extend(self, d: Duration) -> Self {
+        Self(self.0.and_then(|end| end.checked_add(d)))
+    }
+
     /// `d`, or what is left of it when that is less.
     pub fn cap(self, d: Duration) -> Duration {
         self.left().map_or(d, |left| left.min(d))

@@ -89,9 +89,152 @@ fn forget_reboot() {
     }
 }
 
-/// Whether the guest is shutting down for a reboot.
+/// Whether the guest is shutting down for a reboot. A reboot that did not go through `vk-agent`,
+/// such as `systemctl reboot`, leaves no note: this function then returns `true` only at the very
+/// end of systemd's shutdown. [`pending_main`] recognises such a reboot earlier.
 pub fn rebooting() -> bool {
     noted_for_this_boot(Path::new(REBOOTING))
+        || std::fs::read("/proc/1/cmdline").is_ok_and(|cmdline| is_final_reboot(&cmdline))
+}
+
+/// Whether `cmdline`, of PID 1, is `systemd-shutdown reboot`: systemd executes it as the last step
+/// of a reboot.
+fn is_final_reboot(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|b| *b == 0);
+    args.next()
+        .is_some_and(|name| name.ends_with(b"systemd-shutdown"))
+        && args.next() == Some(b"reboot")
+}
+
+/// How long to wait for a shutdown that logind has accepted but that systemd has not started. A
+/// service can delay it for as long as logind's `InhibitDelayMaxSec`: 5 seconds by default, but
+/// some packages raise it to 30.
+const LOGIND_DELAY: Duration = Duration::from_secs(120);
+
+/// How long to ask systemd again after a question that it did not answer. It stops answering
+/// shortly before it executes `systemd-shutdown`, which [`rebooting`] recognises.
+const SYSTEMD_SILENCE: Duration = Duration::from_secs(5);
+
+/// CLI entry for `vk-agent reboot-pending`: exit with status 0 if the guest is about to reboot or
+/// already shutting down for it, else with 1. The host runs it when a command has ended, because
+/// `systemctl reboot` returns while the guest still runs.
+pub fn pending_main() -> i32 {
+    let start = Instant::now();
+    // Since the first failure, not the last answer: a question can take seconds to fail.
+    let mut silent_since = None;
+    loop {
+        if rebooting() {
+            return 0;
+        }
+        if !pid1_is_systemd() {
+            return 1;
+        }
+        // Before systemd: a delayed shutdown that begins between the two questions then shows in
+        // systemd's answer, even if it has already stopped D-Bus.
+        let preparing = logind_prepares_shutdown();
+        let shown = ask_systemd(&[
+            "systemctl",
+            "show",
+            "--property=Id,Job,ActiveState",
+            "reboot.target",
+            "shutdown.target",
+        ]);
+        match shown.as_deref().map(Shutdown::of) {
+            Some(Shutdown::Reboot) => return 0,
+            Some(Shutdown::Other) => return 1,
+            Some(Shutdown::None) => {
+                silent_since = None;
+                if !preparing || start.elapsed() >= LOGIND_DELAY {
+                    return 1;
+                }
+            }
+            None => {
+                if silent_since.get_or_insert_with(Instant::now).elapsed() >= SYSTEMD_SILENCE {
+                    return i32::from(!rebooting());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether logind has accepted a shutdown, of any kind, and has not passed it on to systemd yet.
+fn logind_prepares_shutdown() -> bool {
+    let answer = ask_systemd(&[
+        "busctl",
+        // Do not start logind only to ask it.
+        "--auto-start=no",
+        "call",
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        "ss",
+        "org.freedesktop.login1.Manager",
+        "PreparingForShutdown",
+    ]);
+    answer.is_some_and(|answer| answer.trim() == "v b true")
+}
+
+/// The shutdown that systemd has begun.
+#[derive(Debug, PartialEq)]
+enum Shutdown {
+    None,
+    Reboot,
+    /// A power-off, for example.
+    Other,
+}
+
+impl Shutdown {
+    /// Read the output of `systemctl show` for `reboot.target` and `shutdown.target`. Every kind of
+    /// shutdown starts `shutdown.target`, and a reboot starts both.
+    fn of(shown: &str) -> Self {
+        let begun = |id: &str| {
+            (shown.split("\n\n"))
+                .filter(|unit| {
+                    unit.lines()
+                        .any(|line| line.strip_prefix("Id=") == Some(id))
+                })
+                .flat_map(str::lines)
+                .any(|line| match line.split_once('=') {
+                    Some(("Job", job)) => job.parse().is_ok_and(|job: u32| job != 0),
+                    Some(("ActiveState", state)) => state == "active",
+                    _ => false,
+                })
+        };
+        if begun("reboot.target") {
+            Shutdown::Reboot
+        } else if begun("shutdown.target") {
+            Shutdown::Other
+        } else {
+            Shutdown::None
+        }
+    }
+}
+
+/// The output of the systemd tool `argv`, or `None` if it fails or does not answer in time.
+fn ask_systemd(argv: &[&str]) -> Option<String> {
+    const LIMIT: Duration = Duration::from_secs(5);
+    const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin";
+    let mut child = std::process::Command::new(argv[0])
+        .args(&argv[1..])
+        .env("PATH", PATH)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // The answer is a few lines, which the pipe holds until the tool has exited.
+    let deadline = Instant::now() + LIMIT;
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().ok()?;
+    (out.status.success()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn noted_for_this_boot(note: &Path) -> bool {
@@ -421,6 +564,30 @@ mod tests {
         std::fs::copy(BOOT_ID, &t).unwrap();
         assert!(noted_for_this_boot(&t));
         std::fs::remove_file(&t).unwrap();
+    }
+
+    #[test]
+    fn a_systemd_reboot_is_told_from_a_power_off() {
+        let shown = |reboot: &str, shutdown: &str| {
+            Shutdown::of(&format!(
+                "Id=reboot.target\n{reboot}\n\nId=shutdown.target\n{shutdown}\n"
+            ))
+        };
+        let (idle, queued) = ("ActiveState=inactive", "Job=412\nActiveState=inactive");
+        assert_eq!(shown(queued, queued), Shutdown::Reboot);
+        assert_eq!(shown("ActiveState=active", queued), Shutdown::Reboot);
+        assert_eq!(shown(idle, queued), Shutdown::Other);
+        assert_eq!(shown(idle, idle), Shutdown::None);
+        assert_eq!(shown("Job=0\nActiveState=inactive", idle), Shutdown::None);
+    }
+
+    #[test]
+    fn the_last_step_of_a_systemd_reboot_is_recognised() {
+        let is = |argv: &[&str]| is_final_reboot(argv.join("\0").as_bytes());
+        let shutdown = "/usr/lib/systemd/systemd-shutdown";
+        assert!(is(&[shutdown, "reboot", "--log-level", "6"]));
+        assert!(!is(&[shutdown, "poweroff"]));
+        assert!(!is(&["/sbin/init", "reboot"]));
     }
 
     #[test]

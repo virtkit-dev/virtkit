@@ -491,6 +491,11 @@ fn main() {
         let rest: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(vk_agent::poweroff::main(action, &rest));
     }
+    // Whether a reboot is under way or about to begin (no socket): the host asks when a command has
+    // ended.
+    if std::env::args().nth(1).as_deref() == Some("reboot-pending") {
+        std::process::exit(vk_agent::poweroff::pending_main());
+    }
     // Local free-block discard (no socket): the host runs `vk-agent fstrim <mountpoint>` in
     // the guest before a checkpoint so the snapshot's allocation map lists only live data.
     if std::env::args().nth(1).as_deref() == Some("fstrim") {

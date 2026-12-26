@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use vk_core::addr::SocketAddr;
 use vk_core::status::{BOOT_PROBE_BUDGET, get_status_within};
 
@@ -366,6 +366,11 @@ where
 /// Run `vk-agent <command>` over the guest's exec channel within `budget`.
 /// Return whether it exited with status 0.
 async fn agent_command(addr: &SocketAddr, command: &str, budget: Duration) -> Result<bool> {
+    Ok(agent_status(addr, command, budget).await? == Some(0))
+}
+
+/// [`agent_command`], returning the exit status, or `None` if a signal ended the command.
+async fn agent_status(addr: &SocketAddr, command: &str, budget: Duration) -> Result<Option<i32>> {
     let result = tokio::time::timeout(
         budget,
         crate::guestexec::exec_script(
@@ -383,7 +388,7 @@ async fn agent_command(addr: &SocketAddr, command: &str, budget: Duration) -> Re
         ),
     )
     .await??;
-    Ok(result.code == Some(0))
+    Ok(result.code)
 }
 
 /// Allow the keeper time to exit after it kills a stuck boot child at [`QUIT_BACKSTOP`].
@@ -609,6 +614,19 @@ pub fn request_reboot(addr: &SocketAddr) -> bool {
     let request =
         on_own_runtime(move || async move { agent_command(&addr, "reboot", REQUEST_BUDGET).await });
     matches!(request.map(JoinHandle::join), Ok(Ok(Ok(true))))
+}
+
+/// Ask the guest at `addr` whether it is about to reboot or already shutting down for a reboot.
+/// `systemctl reboot` returns while the guest still runs, so the agent's status does not show the
+/// reboot yet. Fails without an answer: a guest that shuts down can end the command that asks, or
+/// be unable to start it.
+pub async fn reboot_pending(addr: &SocketAddr) -> Result<bool> {
+    // Longer than the agent itself waits for systemd and logind.
+    const BUDGET: Duration = Duration::from_secs(150);
+    match agent_status(addr, "reboot-pending", BUDGET).await? {
+        Some(status) => Ok(status == 0),
+        None => bail!("a signal ended `vk-agent reboot-pending`"),
+    }
 }
 
 /// SIGTERM the VMM `child`: its libkrun boot child presses the guest's ACPI power button (an
