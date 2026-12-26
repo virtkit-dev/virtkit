@@ -708,7 +708,9 @@ though within them it can claim protection.
     `ci` with a commit;
   - `share`, optional, lists in `to` the branches the job may share its pipeline's files and
     images with. It requires `ci` with a commit on a relay-confirmed branch, and a registry
-    advertising `shares`;
+    advertising `shares`. The optional `any_protection` field lists targets in `to` that can
+    receive the share even if their protection differs from the source branch's protection.
+    The registry must advertise `shares_any_protection` to accept this field;
   - `images`, optional, gives the `ci-pipeline` image prefix of the job's pipeline. The hub
     adds it only when the namespace's path contains `{gitlab}`, `{project_id}` and
     `{pipeline_id}`, so that no other pipeline has the same prefix, and when the job can read
@@ -881,23 +883,51 @@ though within them it can claim protection.
   for a mismatch when the target pipeline requests the share. If the branches differ, the registry
   refuses the request.
 
+  Protecting a branch against deletion in GitLab also gives its pipelines access to protected
+  CI/CD variables. If you protect a target branch only against deletion, you can let unprotected
+  branches share with that target by setting `protection = "any"` in the share rule.
+
+  ```toml
+  [[subject]]
+  gitlab = "<enrollment ID>"
+  project = "group/product"
+  ref_type = "branch"
+  refs = ["dev-*"]
+  share = { from = "integration/{target}/*", issuer = "push-commits", protection = "any" }
+  ```
+
+  The exception applies only to targets that match the rule's `refs`. A stricter rule for the
+  same target does not override the exception. The hub rejects `protection = "any"` if the
+  subject or route sets `protected`.
+
+  Do not use this exception for branches that publish releases or share with release branches.
+  Anyone who can push to the source branch controls what its jobs build. A grant with
+  `trust = ["promoted"]` accepts files shared from an unprotected branch. A grant with
+  `trust = ["protected"]` rejects the received path. However, the grant accepts a new export
+  or share that a job on the protected target branch makes from those files.
+
+  Jobs that issue shares under this rule wait until the artifact registry supports
+  `protection = "any"`. If you remove the setting, existing shares keep the exception until
+  they expire three days after creation.
+
   Up to 0.144, the target branch had to be protected, and the source branch did not. To upgrade:
 
   1. Set `protected = true` on every subject or route that has a grant with `trust = ["promoted"]`,
      unless unprotected branches may publish there. Otherwise, as soon as the artifact registry is
      upgraded, an unprotected branch that matches `refs` can receive files from another unprotected
      branch, and publish them under this grant.
-  2. Protect the source branches of the protected targets. The pipelines of these targets no longer
-     receive files from unprotected branches.
+  2. For each protected target, protect the source branches unless you plan to set
+     `protection = "any"`. Until you enable the exception, the upgraded registry blocks shares
+     from unprotected branches to protected targets.
   3. Upgrade the hub first, then the artifact registry and the nodes. An older hub reports a
      branch as unprotected when GitLab omits its protection status. On an unprotected branch,
      an older node skips receiving the share when a job needs a shared image or a compose
      service installs from a shared file.
   4. To share between unprotected branches, remove `protected = true` from the subject or the route
-     that has the share rule. Do this only once the registry and the hub are upgraded. Keep
-     `protected = true` where step 1 needs it. An earlier hub refuses a subject that has a share rule
-     without `protected = true`. With such a rule, an earlier registry gives the files of an
-     unprotected branch to a protected one.
+     that has the share rule. Upgrade both the hub and the registry before you remove
+     `protected = true` or add `protection`. Keep `protected = true` wherever step 1 requires it.
+     An older hub rejects `protection` and requires `protected = true` for share rules.
+     An older registry lets unprotected branches share with protected targets.
 
   If you shared files or images with another branch before the upgrade and the target pipeline
   has yet to receive them, share them again. The upgraded registry rejects those pending shares.

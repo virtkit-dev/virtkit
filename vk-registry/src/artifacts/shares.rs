@@ -9,8 +9,9 @@
 //! presents it gives the share to the pipeline and adds the paths to the pipeline's space. The
 //! space records where the files came from ([`Received`]), and no job can change them.
 //! By default, both branches must have the same protection. Anyone who can push to an unprotected
-//! branch controls what its jobs build, and the commit does not show whether the files were built
-//! from it.
+//! branch controls what its jobs build. The commit alone cannot prove that the jobs built the
+//! files from that commit.
+//! The hub can exempt specific targets from the protection check ([`Shares::any_protection`]).
 //!
 //! A pipeline receives one share, and this share goes to one pipeline. The registry records the
 //! pipeline's choice first, then the share's recipient, before it adds any path. What is
@@ -194,11 +195,14 @@ struct Row {
     /// The branch the paths and the images are shared with. `None` for a share with child pipelines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
-    /// Whether the source branch was protected. The target must have the same status.
-    /// Child pipelines run on the same ref, so their shares omit this field. Older releases
-    /// also omitted this field for shares between branches.
+    /// Whether the source branch was protected when the pipeline shared. Unless `any_protection`
+    /// is set, `target` must have the same protection. Child pipelines run on the same ref, so
+    /// their shares store `None`. Older releases also omitted the source protection status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protected: Option<bool>,
+    /// Whether `target` can receive the share even if only one of the two branches is protected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    any_protection: bool,
     /// The path that the child pipelines can write, in the space of the pipeline that shared. A `/`
     /// at the end makes it a directory with everything below it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,8 +249,12 @@ pub struct Shared {
 
 /// The pipelines that a job shares with.
 enum With<'a> {
-    /// The pipeline that a push to this branch starts.
-    Pushed(&'a str),
+    /// The pipeline that a push to `branch` starts. With `any_protection`, `branch` can receive the
+    /// share even if only one of the two branches is protected.
+    Pushed {
+        branch: &'a str,
+        any_protection: bool,
+    },
     /// The child pipelines, and the path of the space they can write, if any.
     Children { write: Option<&'a str> },
 }
@@ -382,7 +390,7 @@ impl Row {
                         self.git_ref
                     ));
                 };
-                if protected != ci.protected {
+                if protected != ci.protected && !self.any_protection {
                     let level = |protected| match protected {
                         true => "protected",
                         false => "not protected",
@@ -390,7 +398,8 @@ impl Row {
                     return Err(format!(
                         "both branches must be protected in GitLab, or neither: the branch {:?}, \
                          which shared, is {}, and {branch:?} is {}. Give both branches the same \
-                         protection, then share the files again from a new pipeline",
+                         protection, or set `protection = \"any\"` in the hub's share rule. Then \
+                         share the files again from a new pipeline",
                         self.git_ref,
                         level(protected),
                         level(ci.protected)
@@ -530,7 +539,11 @@ impl Artifacts {
                  not confirm that the job runs on a branch",
             );
         }
-        self.share_with(ci, &With::Pushed(target), paths, images)
+        let with = With::Pushed {
+            branch: target,
+            any_protection: share.is_some_and(|s| s.any_protection.iter().any(|t| t == target)),
+        };
+        self.share_with(ci, &with, paths, images)
     }
 
     /// Share `paths` with the child pipelines of job `ci`'s pipeline, as [`Artifacts::share`] does.
@@ -573,9 +586,12 @@ impl Artifacts {
                  or did not report its commit",
             );
         };
-        let (target, write) = match with {
-            With::Pushed(target) => (Some(*target), None),
-            With::Children { write } => (None, *write),
+        let (target, any_protection, write) = match with {
+            With::Pushed {
+                branch,
+                any_protection,
+            } => (Some(*branch), *any_protection, None),
+            With::Children { write } => (None, false, *write),
         };
         let mut paths = match chosen(paths) {
             Some(paths) if paths.is_empty() && write.is_some() => paths,
@@ -667,6 +683,7 @@ impl Artifacts {
             job_name: ci.job_name.clone(),
             target: target.map(str::to_string),
             protected: target.map(|_| ci.protected),
+            any_protection,
             write: write.map(str::to_string),
             sha: sha.to_string(),
             export,

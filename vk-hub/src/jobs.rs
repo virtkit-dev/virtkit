@@ -4959,19 +4959,19 @@ fn job_exclusions(
         true => Granted::Shares,
     };
     let mut dirs = HashSet::new();
-    let mut sized = false;
+    let mut own = false;
     if granted != Granted::Nothing {
         for (id, row) in nodes.iter().filter(|(id, _)| !all.contains(id)) {
             if !mint.takes_dirs(row, needs) {
-                sized |= mint.takes_dirs(row, needs.of_any());
+                own |= mint.takes_dirs(row, needs.of_any());
                 dirs.insert(id.clone());
             }
         }
         all.extend(dirs.iter().cloned());
     }
-    // Nodes left out for the size of this job's token are no other job's exclusions.
-    let granted = match sized {
-        true => Granted::Sized,
+    // Other jobs can still use nodes excluded by this job's token size or share rules.
+    let granted = match own {
+        true => Granted::Own,
         false => granted,
     };
     Exclusions { all, dirs, granted }
@@ -4988,10 +4988,11 @@ pub(super) enum Granted {
     /// A right to share files, with or without directories. Not every artifact registry, nor
     /// every node, takes it.
     Shares,
-    /// Directories or share claims too many for one token with this job's other grants,
-    /// on some node that takes no second one: the nodes it may go to are its own, not those
-    /// of every job granted directories.
-    Sized,
+    /// Some nodes are excluded for this job only. Either the job's directory and share claims do
+    /// not fit in one token with its other grants, and the node accepts only one token. Or the job
+    /// needs `any_protection`, and the artifact registry does not support that field. Other jobs
+    /// with directory grants may still run on these nodes.
+    Own,
 }
 
 /// Nodes a job may not go to: those its lane may not use ([`lane_exclusions`]) and, when the

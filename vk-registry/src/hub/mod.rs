@@ -1594,6 +1594,7 @@ impl Link {
             shares_images: self.state.store.artifacts().is_some(),
             artifacts: self.state.store.artifacts().is_some(),
             shares: self.state.store.artifacts().is_some(),
+            shares_any_protection: self.state.store.artifacts().is_some(),
             files_put: true,
             s3: self.ctx.s3,
             flat: true,

@@ -343,16 +343,20 @@ enum ArtifactRoute<'a> {
 pub struct DirNeeds<'a> {
     /// A share rule names the job ([`MintCtx::job_shares`]).
     pub shares: bool,
+    /// Whether the job matches a rule with `protection = "any"`. Some registries support
+    /// sharing but reject tokens with [`Shares::any_protection`].
+    any_protection: bool,
     /// The grants and the right to share, and the job they are for, by its instance's name
     /// and its spec: what a node that takes one token only must get in that one.
     job: Option<(&'a str, &'a JobSpec, &'a [DirGrant], Option<&'a Shares>)>,
 }
 
 impl<'a> DirNeeds<'a> {
-    /// The same of any job: whatever the size of this one's token.
+    /// Ignore this job's token size and `any_protection` requirement when checking other jobs.
     pub fn of_any(self) -> DirNeeds<'static> {
         DirNeeds {
             shares: self.shares,
+            any_protection: false,
             job: None,
         }
     }
@@ -367,6 +371,7 @@ impl<'a> DirNeeds<'a> {
     ) -> DirNeeds<'a> {
         DirNeeds {
             shares: share.is_some(),
+            any_protection: share.is_some_and(|s| !s.any_protection.is_empty()),
             job: Some((gitlab, spec, dirs, share)),
         }
     }
@@ -530,14 +535,17 @@ impl MintCtx {
     /// Node `row` must reach the artifact registry ([`MintCtx::artifact_route`]).
     /// A right to share requires a node whose guests have `vk-agent share`
     /// (`Inventory::artifact_shares`) and a registry that shares files. Older registries reject
-    /// the entire token.
+    /// the entire token. Registries that support sharing but lack `any_protection` support
+    /// also reject the entire token if it contains that field.
     /// If the artifact claims and the node's other grants exceed one token, the
     /// node must accept a second token (`Inventory::artifact_registry`).
     pub fn takes_dirs(&self, row: &NodeRow, needs: DirNeeds<'_>) -> bool {
         let shares = || {
             let registry = self.artifact_registry().is_some_and(|(_, reg, _)| {
                 reg.inventory_session == reg.session
-                    && reg.inventory.as_ref().is_some_and(|i| i.shares)
+                    && (reg.inventory.as_ref()).is_some_and(|i| {
+                        i.shares && (i.shares_any_protection || !needs.any_protection)
+                    })
             });
             let node = row.inventory_session == row.session
                 && (row.inventory.as_ref()).is_some_and(|i| i.artifact_shares);

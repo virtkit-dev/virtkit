@@ -3928,7 +3928,13 @@ fn explained_text(out: &dir_subjects::Explained) -> String {
 /// The branches a job may share files with, as `vk-hub subjects explain` prints them.
 fn shares_text(h: &vk_hub_proto::token::Shares) -> String {
     (h.to.iter())
-        .map(|target| format!("  shares  files with {target}\n"))
+        .map(|target| {
+            let any = match h.any_protection.contains(target) {
+                true => dirs::ANY_PROTECTION,
+                false => "",
+            };
+            format!("  shares  files with {target}{any}\n")
+        })
         .collect()
 }
 

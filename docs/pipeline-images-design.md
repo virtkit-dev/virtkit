@@ -162,7 +162,8 @@ its jobs, and no more. The images it received from a share are as trusted as the
 pipeline that shared them. The hub's share rules specify which jobs can share images and which
 branches can receive them. By default, the registry requires both branches to have the
 same protection.
-An unprotected branch cannot send an image to a protected branch. Any job can share with the
+A share rule with `protection = "any"` lets an unprotected branch share an image with a
+protected branch and vice versa. Any job can share with the
 child pipelines on its own ref and commit. Jobs in the receiving pipeline cannot change a
 shared image.
 

@@ -12,7 +12,9 @@ All notable changes to virtkit will be documented in this file.
   require `protected = true`. Before you upgrade:
   - Set `protected = true` on every subject or route that has a grant with `trust = ["promoted"]`,
     unless unprotected branches may publish there.
-  - Protect the branches that share with a protected one, such as `integration/main/*`.
+  - If a target branch is protected, protect its source branches too (for example,
+    `integration/main/*`). Skip this step if you plan to set `protection = "any"` as described
+    below.
 
   Upgrade the hub first, then the artifact registry and the nodes. If a target branch has yet to
   receive files or images shared before the upgrade, share them again. The upgraded registry
@@ -26,6 +28,11 @@ All notable changes to virtkit will be documented in this file.
 
 ### Added
 
+- **A share rule can allow sharing between protected and unprotected branches.** Protecting a
+  branch against deletion in GitLab also gives its pipelines access to protected CI/CD variables.
+  If you protect a branch only against deletion, set `protection = "any"` in the share rule to
+  receive files and images from an unprotected branch. Upgrade the hub and the artifact registry
+  first. See [docs/registry-hub.md](docs/registry-hub.md#tokens).
 - **A compose service can have a system UUID and a serial number.** On x86_64 hosts, set
   `x-virtkit.smbios: true` for software that uses these values to identify the machine, such as
   a license checker. With `persist_root`, the UUID stays the same across restarts. Without

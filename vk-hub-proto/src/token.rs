@@ -139,16 +139,23 @@ pub const MAX_SHARE_REFS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct Shares {
     pub to: Vec<String>,
+    /// Targets in `to` whose protection may differ from the source branch's protection.
+    /// All other targets must match the source. The hub sends this field only to registries
+    /// that advertise [`crate::registry::Inventory::shares_any_protection`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any_protection: Vec<String>,
 }
 
 impl Shares {
     /// Between 1 and [`MAX_SHARE_REFS`] branches, each nonempty, at most [`MAX_DIR_LEN`] bytes
-    /// and free of control characters.
+    /// and free of control characters. `any_protection` is a subset of `to` with no duplicates.
     pub fn well_formed(&self) -> bool {
         (1..=MAX_SHARE_REFS).contains(&self.to.len())
             && (self.to.iter()).all(|s| {
                 !s.is_empty() && s.len() <= MAX_DIR_LEN && !s.chars().any(char::is_control)
             })
+            && (self.any_protection.iter().enumerate())
+                .all(|(i, s)| self.to.contains(s) && !self.any_protection[..i].contains(s))
     }
 }
 
@@ -1363,6 +1370,7 @@ mod tests {
         };
         let issue = |refs: &[&str]| Shares {
             to: refs.iter().map(|r| r.to_string()).collect(),
+            ..Shares::default()
         };
         let branch = CiClaims {
             ref_type: Some(crate::job::RefType::Branch),
@@ -1372,7 +1380,16 @@ mod tests {
         assert!(ok.well_formed());
         let json = serde_json::to_value(&ok).unwrap();
         assert_eq!(json["share"]["to"][0], "main");
+        assert!(json["share"].get("any_protection").is_none());
         assert_eq!(serde_json::from_value::<Claims>(json).unwrap(), ok);
+        let any = |to: &[&str], any: &[&str]| Shares {
+            any_protection: any.iter().map(|r| r.to_string()).collect(),
+            ..issue(to)
+        };
+        let some = with(any(&["main", "dev"], &["dev"]), branch.clone());
+        assert!(some.well_formed());
+        let json = serde_json::to_value(&some).unwrap();
+        assert_eq!(serde_json::from_value::<Claims>(json).unwrap(), some);
         assert!(
             serde_json::to_value(claims())
                 .unwrap()
@@ -1386,6 +1403,8 @@ mod tests {
             with(issue(&[""]), branch.clone()),
             with(issue(&["a\nb"]), branch.clone()),
             with(issue(&many), branch.clone()),
+            with(any(&["main"], &["release"]), branch.clone()),
+            with(any(&["main"], &["main", "main"]), branch.clone()),
             with(
                 issue(&["main"]),
                 CiClaims {

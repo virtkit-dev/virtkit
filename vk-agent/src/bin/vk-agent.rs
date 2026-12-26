@@ -224,8 +224,9 @@ enum Commands {
     ///
     /// To share with the pipeline that a push starts, push this pipeline's commit to the target
     /// branch and pass the token to the push: `git push -o ci.variable=VK_SHARE_TOKEN=<token>`. No
-    /// other pipeline can receive the share. Both branches must be protected in GitLab, or neither.
-    /// The hub needs a share rule that names this job as `issuer` and accepts its branch.
+    /// other pipeline can receive the share. Both branches must be protected in GitLab, or neither,
+    /// unless the hub's share rule sets `protection = "any"`. The hub needs a share rule that names
+    /// this job as `issuer` and accepts its branch.
     ///
     /// To share with child pipelines, use `--to child` and pass the token as `VK_SHARE_TOKEN` in
     /// the `variables:` of the trigger job. Any job can do this, without a rule in the hub. Up to

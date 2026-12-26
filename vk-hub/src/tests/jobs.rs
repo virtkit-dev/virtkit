@@ -7725,14 +7725,14 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
         grant = [{{ dir = "alpha:ci-iso/{{branch}}/", trust = ["promoted"] }}]
         "#
     ));
-    // A rule that does not set `protected` is for protected and unprotected branches.
+    // Allow an unprotected branch to share with `dev`, protected only against deletion.
     let loose = subject(format!(
         r#"
         gitlab = "{gl}"
         project = 42
         ref_type = "branch"
         refs = ["dev"]
-        share = {{ from = "integration/{{target}}/*", issuer = "push-commits" }}
+        share = {{ from = "integration/{{target}}/*", issuer = "push-commits", protection = "any" }}
         "#
     ));
     // The job `push-wide` can share with nine branches: one more than a token can list.
@@ -7760,13 +7760,14 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
     let key = jobs_key(&hub);
     approve(&hub, "42:group/project");
     let registry = super::tokens::token_registry(&hub, super::tokens::REGISTRY_URL, "cc");
-    let announce_registry = |shares: bool| {
+    let announce_registry = |shares: bool, shares_any_protection: bool| {
         let inventory = vk_hub_proto::registry::Inventory {
             hostname: "reg-1".into(),
             tokens: true,
             job_claims: true,
             artifacts: true,
             shares,
+            shares_any_protection,
             ..vk_hub_proto::registry::Inventory::default()
         };
         let write = crate::store::RegistryWrite::Inventory(inventory);
@@ -7775,7 +7776,7 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
             .unwrap();
         hub.touch();
     };
-    announce_registry(false);
+    announce_registry(false, false);
     super::tokens::apply(&hub, &registry);
     let mut node = ready_node(addr, &hub, 16384 * 8).await;
     let node_id = node.id.clone();
@@ -7844,7 +7845,7 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
     // new registry inventory.
     announce(true, false);
     hub.handover.turns_ended().await;
-    announce_registry(true);
+    announce_registry(true, false);
     node.quiet(Duration::from_millis(1500)).await;
     waits(&issuer);
     announce(true, true);
@@ -7883,9 +7884,19 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
         assert_eq!(node.job().await, HubJobMsg::Recorded { job: id.clone() });
         view_until(addr, &key, &id, |v| v.state == JobState::Finished).await;
     }
+    // Until the registry supports `any_protection`, only the job that needs the field waits.
     let loose = submit("integration/dev/fix", Some(false), "push-commits", None).await;
+    node.quiet(Duration::from_millis(1500)).await;
+    waits(&loose);
+    let strict = submit("integration/main/fix", Some(true), "push-commits", None).await;
+    let share = claims_of(node.job().await, &strict).share.unwrap();
+    assert_eq!((share.to.len(), share.any_protection.len()), (1, 0));
+    announce_registry(true, true);
     let share = claims_of(node.job().await, &loose).share.unwrap();
-    assert_eq!(share.to, ["dev"]);
+    assert_eq!(
+        (&share.to, &share.any_protection),
+        (&vec!["dev".into()], &share.to)
+    );
     // The rules let this job share with more branches than a token can list. The job fails with
     // that reason, even though no node takes directory grants or a right to share.
     announce(false, false);

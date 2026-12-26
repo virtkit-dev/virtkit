@@ -12218,7 +12218,13 @@ async fn directory_subjects_explain_grants_overlaps_and_shares() {
          {{ dir = \"reports:daily/\", trust = [\"promoted\"] }}]\n"
     ))
     .unwrap();
-    let db = db.with_dir_subjects(vec![release]);
+    let loose = parse(&format!(
+        "gitlab = \"{gl}\"\nproject = 42\nref_type = \"branch\"\nrefs = [\"dev\"]\n\
+         share = {{ from = \"integration/{{target}}/*\", issuer = \"<push>\", \
+         protection = \"any\" }}\n"
+    ))
+    .unwrap();
+    let db = db.with_dir_subjects(vec![release, loose]);
     db.put_dir_subject("daily", &other, None, "<actor>", 2)
         .unwrap();
     let (addr, hub, _) = start_fleet_db(db, "http", None).await;
@@ -12282,6 +12288,11 @@ async fn directory_subjects_explain_grants_overlaps_and_shares() {
         "{body}"
     );
     assert!(!body.contains("<push>"), "{body}");
+    let body = get(addr, &issue.replace("main", "dev"), Some(&viewer))
+        .await
+        .body;
+    let any = "<li><code>dev</code>, even if only one of the two branches is protected</li>";
+    assert!(body.contains(any), "{body}");
     for kind in ["tag", ""] {
         let query =
             format!("{test}&project=wab%2Fapi&ref=main&ref_type={kind}&job=%22%3E%3Cscript%3E");

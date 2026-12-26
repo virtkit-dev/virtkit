@@ -616,8 +616,8 @@ impl Found {
         let at = self.at(hub, state, nodes, placement);
         let rooms = self.0.get_mut(at)?;
         let key = (lane.clone(), granted);
-        // What a job's own token size excludes is no other job's shortage.
-        let shared = granted != super::Granted::Sized;
+        // A shortage caused by this job's token may not affect other jobs in the lane.
+        let shared = granted != super::Granted::Own;
         if let Some((_, short)) = rooms.lanes.iter().find(|(k, _)| shared && *k == key) {
             return *short;
         }

@@ -182,8 +182,9 @@ pub struct Applied<'a> {
 
 /// A [`DirSubject`]'s share rule selects the jobs that may share files with its target branches.
 /// A push of the job's commit starts the target pipeline. The registry delivers the files
-/// only if both branches have the same protection. If the subject or route sets `protected`,
-/// the source branch must match that setting.
+/// when both branches have the same protection. A rule with `protection = "any"` also allows
+/// delivery when their protection differs. If the subject or route sets `protected`, the job's
+/// branch must match that setting too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShareRule {
@@ -192,12 +193,37 @@ pub struct ShareRule {
     pub from: String,
     /// A glob of the name of the job that may share files. The job's ref must match `from`.
     pub issuer: String,
+    /// Whether the source and target branches must have the same protection in GitLab.
+    #[serde(default, skip_serializing_if = "Protection::is_same")]
+    pub protection: Protection,
+}
+
+/// Shown after a share rule or a target branch that `protection = "any"` applies to.
+pub const ANY_PROTECTION: &str = ", even if only one of the two branches is protected";
+
+/// Whether a [`ShareRule`] requires matching branch protection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protection {
+    /// Both branches must be protected or both must be unprotected.
+    #[default]
+    Same,
+    /// The branches may differ in protection. This allows sharing with branches protected only
+    /// against deletion. GitLab also gives those branches access to protected CI/CD variables.
+    Any,
+}
+
+impl Protection {
+    fn is_same(&self) -> bool {
+        *self == Protection::Same
+    }
 }
 
 const TARGET: &str = "{target}";
 
 impl ShareRule {
-    fn check(&self) -> Result<(), String> {
+    /// `protected` comes from the rule's subject or route.
+    fn check(&self, protected: Option<bool>) -> Result<(), String> {
         let from = &self.from;
         let literal = from.replacen(TARGET, "t", 1);
         if literal.contains(['{', '}']) {
@@ -216,7 +242,23 @@ impl ShareRule {
             ));
         }
         check_job_glob(&self.issuer).map_err(|e| format!("share: `issuer`: {e}"))?;
+        if self.protection == Protection::Any && protected.is_some() {
+            return Err(
+                "share: `protection = \"any\"` cannot be used where `protected` is set: remove \
+                 `protected`, or move the share rule to another subject that does not set \
+                 `protected`"
+                    .into(),
+            );
+        }
         Ok(())
+    }
+
+    /// Append [`ANY_PROTECTION`] to the rule description only for `protection = "any"`.
+    pub fn protection_text(&self) -> &'static str {
+        match self.protection {
+            Protection::Same => "",
+            Protection::Any => ANY_PROTECTION,
+        }
     }
 
     /// The branches matching `refs` that a job on the ref `source` may share with.
@@ -383,7 +425,7 @@ impl DirSubject {
                     "a subject with a share rule needs ref_type = \"branch\" and refs".to_string(),
                 );
             }
-            rule.check()?;
+            rule.check(self.protected)?;
         }
         if self.grant.len() > MAX_DIR_GRANTS {
             return Err(format!("a subject grants at most {MAX_DIR_GRANTS} dirs"));
@@ -451,7 +493,8 @@ impl DirSubject {
                          route or in its subject"
                     ));
                 }
-                rule.check().map_err(|e| format!("route {n}: {e}"))?;
+                rule.check(route.protected.or(self.protected))
+                    .map_err(|e| format!("route {n}: {e}"))?;
             }
         }
         Ok(())
@@ -585,8 +628,10 @@ impl DirSubject {
                 .collect();
             if let Some(rule) = share {
                 what.push(format!(
-                    "files shared by job {} of branch {}",
-                    rule.issuer, rule.from
+                    "files shared by job {} of branch {}{}",
+                    rule.issuer,
+                    rule.from,
+                    rule.protection_text()
                 ));
             }
             if what.is_empty() {
@@ -726,7 +771,8 @@ pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
 /// Collect the branches `job` can share with under the share rules for its project.
 /// If the subject or route sets `protected`, the source branch must match that setting.
 /// The registry compares the two branches' protection when the target pipeline tries to
-/// receive the files. Return `Err` for names the token cannot encode or more than
+/// receive the files. A rule with `protection = "any"` exempts its targets from this check
+/// ([`Shares::any_protection`]). Return `Err` for names the token cannot encode or more than
 /// [`MAX_SHARE_REFS`] branches.
 pub fn shares(subjects: &[DirSubject], job: &DirJob) -> Result<Option<Shares>, String> {
     if job.ref_type != Some(RefType::Branch) || job.git_ref.is_empty() || job.git_ref.contains('*')
@@ -746,7 +792,13 @@ pub fn shares(subjects: &[DirSubject], job: &DirJob) -> Result<Option<Shares>, S
                 // A route only narrows its subject: the branch must match the subject's refs too.
                 let within = subject.refs.is_empty()
                     || (subject.refs.iter()).any(|g| glob_match(g, &target));
-                if within && !out.to.contains(&target) {
+                if !within {
+                    continue;
+                }
+                if rule.protection == Protection::Any && !out.any_protection.contains(&target) {
+                    out.any_protection.push(target.clone());
+                }
+                if !out.to.contains(&target) {
                     out.to.push(target);
                 }
             }
@@ -1513,6 +1565,7 @@ mod tests {
         let issue = |targets: &[&str]| {
             Some(Shares {
                 to: targets.iter().map(|t| t.to_string()).collect(),
+                ..Shares::default()
             })
         };
         assert_eq!(
@@ -1588,6 +1641,63 @@ mod tests {
                 "subject of a route: {text}"
             );
             assert_eq!(allowed("", Some(text)), expected, "route: {text}");
+        }
+    }
+
+    /// Only targets of a rule with `protection = "any"` can differ in protection from the source.
+    /// A stricter rule for the same target does not override the exception.
+    #[test]
+    fn a_share_rule_lifts_the_condition_on_protection_for_its_targets() {
+        let subject = |refs: &str, more: &str| {
+            format!(
+                "[[subject]]\ngitlab = \"{GL}\"\nproject = 42\nref_type = \"branch\"\nrefs = [{refs}]\n\
+                 share = {{ from = \"integration/{{target}}/*\", issuer = \"push\"{more} }}\n"
+            )
+        };
+        let any = ", protection = \"any\"";
+        let (all, dev) = (subject("\"**\"", ""), subject("\"dev-*\"", any));
+        for text in [format!("{all}{dev}"), format!("{dev}{all}")] {
+            let s = subjects(&text);
+            for (git_ref, to, lifted) in [
+                ("integration/main/x", "main", false),
+                ("integration/dev-core/x", "dev-core", true),
+            ] {
+                let share = shares(&s, &job(git_ref, false, "push")).unwrap().unwrap();
+                assert_eq!(share.to, [to]);
+                assert_eq!(share.any_protection == [to], lifted, "{git_ref}");
+                assert!(share.well_formed());
+            }
+        }
+        // A target must match both the route's `refs` and the subject's `refs`.
+        let routed = subjects(&format!(
+            "[[subject]]\ngitlab = \"{GL}\"\nproject = 42\nref_type = \"branch\"\n\
+             refs = [\"dev-*\"]\n[[subject.route]]\nrefs = [\"dev-a*\", \"main\"]\n\
+             share = {{ from = \"integration/{{target}}/*\", issuer = \"push\"{any} }}\n"
+        ));
+        for (branch, expected) in [("dev-a1", true), ("dev-b1", false), ("main", false)] {
+            let job = job(&format!("integration/{branch}/x"), false, "push");
+            let share = shares(&routed, &job).unwrap();
+            assert_eq!(
+                share.is_some_and(|s| s.any_protection == [branch]),
+                expected,
+                "{branch}"
+            );
+        }
+        let same = subject("\"**\"", ", protection = \"same\"");
+        assert_eq!(subjects(&same), subjects(&all));
+        assert!(subjects(&dev)[0].summary().contains("only one of the two"));
+        // `protection = "any"` conflicts with `protected` on the subject or route.
+        let route = "[[route]]\nrefs = [\"main\"]\nshare = { from = \"i/{target}/*\", \
+                     issuer = \"p\", protection = \"any\" }\n";
+        let head = "gitlab = \"0123456789abcdef0123456789abcdef\"\nproject = 42\n\
+                    ref_type = \"branch\"\nprotected = true\n";
+        for text in [
+            dev.replace("[[subject]]\n", "protected = true\n"),
+            format!("{head}{route}"),
+        ] {
+            let subject: DirSubject = toml::from_str(&text).unwrap();
+            let why = subject.check().unwrap_err();
+            assert!(why.contains("cannot be used where `protected`"), "{why}");
         }
     }
 
