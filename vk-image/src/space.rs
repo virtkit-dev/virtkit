@@ -404,6 +404,7 @@ mod tests {
         };
         let to = Shares {
             to: vec!["main".into()],
+            ..Shares::default()
         };
         let paths = ["iso/".to_string()];
         let token = (a.share(&issuer, Some(&to), (&paths, None), None).unwrap())

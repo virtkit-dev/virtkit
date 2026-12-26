@@ -611,7 +611,8 @@ vk-agent rm -r pipeline/qa/
   that log as holding credentials until they expire.
 - **Sharing with the pushed pipeline.** An integration branch builds and tests a commit, then
   pushes it to another branch. That branch's pipeline can then publish the tested build instead
-  of building it again. The two branches must both be protected in GitLab, or neither. The hub needs
+  of building it again. By default, both branches must have the same protection in GitLab.
+  The hub's share rule can allow different settings with `protection = "any"`. The hub needs
   a [share rule](registry-hub.md#tokens) for the target branch. The job this rule names as
   `issuer` shares the files and passes the token to `git push`:
 
@@ -707,7 +708,7 @@ vk-agent rm -r pipeline/qa/
     share contains images, jobs that build or capture an image, or run an image named
     `pipeline/NAME`, also fail until the file is removed. So do jobs whose compose service
     installs from a shared file that the pipeline does not have. Then retry these jobs;
-  - one of the two branches is protected and the other is not;
+  - only one branch is protected and the hub's share rule omits `protection = "any"`;
   - another pipeline was given the variable, such as the pipeline of a tag pushed together with the
     branch, or a child pipeline of the pushed pipeline. To share with a child pipeline, make another
     share with `--to child`.

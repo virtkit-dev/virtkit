@@ -200,6 +200,12 @@ pub struct Inventory {
     /// [`Claims::share`]: crate::token::Claims::share
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shares: bool,
+    /// Whether the registry accepts tokens with [`Shares::any_protection`], which allows branches
+    /// with different protection settings to share. Older registries reject the entire token.
+    ///
+    /// [`Shares::any_protection`]: crate::token::Shares::any_protection
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shares_any_protection: bool,
     /// Whether the registry shares a pipeline's images with another pipeline, and accepts tokens
     /// with an image prefix ([`Claims::images`]). An older registry refuses such a token.
     ///
@@ -1100,6 +1106,7 @@ mod tests {
                 shares_images: false,
                 artifacts: false,
                 shares: false,
+                shares_any_protection: false,
                 files_put: false,
                 s3: false,
                 flat: false,

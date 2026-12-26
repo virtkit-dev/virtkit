@@ -3389,6 +3389,7 @@ async fn an_integration_branch_shares_its_build_with_the_target_s_pipeline() {
     }];
     let issues = Shares {
         to: vec!["main".into()],
+        ..Shares::default()
     };
     let integration = |name: &str, part: Option<&Shares>| {
         let ci = CiClaims {
@@ -3600,6 +3601,7 @@ async fn a_pushed_pipeline_receives_an_image_under_its_name() {
     let push = |images| {
         let part = Shares {
             to: vec!["main".into()],
+            ..Shares::default()
         };
         token(
             branch_ci(100, "integration/main/fix", true),

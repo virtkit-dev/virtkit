@@ -3365,6 +3365,19 @@ fn audit_times_are_utc() {
     assert_eq!(utc(1_790_755_279), "2026-09-30T08:01:19Z");
 }
 
+#[test]
+fn explain_names_the_branches_that_accept_any_protection() {
+    let share = vk_hub_proto::token::Shares {
+        to: vec!["main".into(), "dev".into()],
+        any_protection: vec!["dev".into()],
+    };
+    assert_eq!(
+        shares_text(&share),
+        "  shares  files with main\n  \
+         shares  files with dev, even if only one of the two branches is protected\n"
+    );
+}
+
 mod jobs;
 mod registries;
 mod relays;

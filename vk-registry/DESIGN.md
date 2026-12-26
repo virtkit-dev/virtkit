@@ -2122,15 +2122,21 @@ job may share with. The job's token lists them in `share.to`.
   at the shared commit on the confirmed target branch in a pipeline started by a push (`push`).
   The relay reads the pipeline source from GitLab's API, so pipeline variables cannot change it.
 
-  The registry returns 403 if the source and target branches have different protection levels.
+  If only one branch is protected, the registry returns 403 unless the issuing job's token
+  lists the target in `share.any_protection`. The hub lists targets of matching rules with
+  `protection = "any"` in this field. The hub sends the field only to registries that advertise
+  `shares_any_protection`. Older registries reject the entire token.
   The registry reads each branch's protection status from the corresponding job token.
   If GitLab omits the source branch's status, the hub denies permission to share. If the target's
   protection status is unknown, the hub omits `push` from the target job's token, and the pipeline
-  receives nothing. The registry stores the source branch's protection status with each share between
-  branches. Through 0.144, the registry required only the target to be protected and did not store
-  the source's status. The upgraded registry rejects pending shares between branches that lack
-  this field. After a rollback, older registries reject pending shares between branches that
-  include the new field.
+  receives nothing. For each share between branches, the registry records whether the source branch
+  was protected and whether `any_protection` listed the target. Later rule changes leave existing
+  shares intact.
+
+  Releases through 0.144 did not record source protection. They delivered shares between
+  branches only to protected targets, regardless of source protection. The upgraded registry
+  refuses pending shares between branches from those releases. After a rollback, the older
+  registry also refuses pending shares between branches from newer releases.
 
   Receiving takes up to five durable steps, one request at a time for each pipeline. The pipeline
   records which share it chose. The share records which pipeline receives it. If the share
@@ -2167,8 +2173,8 @@ job may share with. The job's token lists them in `share.to`.
 
 `promoted` means that the job named by the rule shared the files, and that GitLab accepted a
 push of the integration pipeline's commit to the target branch. The target may be unprotected if
-the integration branch is also unprotected. Set `protected = true` in the subject
-to grant the directory to
+the integration branch is unprotected too. With `protection = "any"`, the branches can also
+differ in protection. Set `protected = true` in the subject to grant the directory to
 protected branches only. The integration pipeline must test the files before sharing them.
 Use GitLab's *Minimum role to use pipeline variables* to restrict `VK_SHARE_TOKEN` to users
 who can push to the target branch.

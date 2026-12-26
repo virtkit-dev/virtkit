@@ -251,7 +251,8 @@ fn routes(h: &mut Html, subject: &DirSubject) {
                 .text(&rule.issuer)
                 .raw("</code> of branch <code>")
                 .text(&rule.from)
-                .raw("</code>");
+                .raw("</code>")
+                .text(rule.protection_text());
         } else if r.grant.is_empty() {
             h.raw("nothing");
         }
@@ -695,7 +696,11 @@ fn grants(h: &mut Html, dirs: &[DirGrant], share: Option<&Shares>) {
     if let Some(rule) = share {
         h.raw("<p>Can share files with the pipelines of these branches</p><ul>");
         for target in &rule.to {
-            h.raw("<li><code>").text(target).raw("</code></li>");
+            h.raw("<li><code>").text(target).raw("</code>");
+            if rule.any_protection.contains(target) {
+                h.text(crate::dirs::ANY_PROTECTION);
+            }
+            h.raw("</li>");
         }
         h.raw("</ul>");
     }

@@ -18,6 +18,7 @@ fn source(pipeline: u64) -> (CiClaims, Shares) {
     };
     let part = Shares {
         to: vec!["main".into()],
+        ..Shares::default()
     };
     (ci, part)
 }
@@ -168,6 +169,7 @@ fn the_rule_s_issuer_shares_paths_of_its_own_space() {
     // A job that may share with several branches must name one of them.
     let several = Shares {
         to: vec!["main".into(), "release".into()],
+        ..Shares::default()
     };
     let none = share(&ci, Some(&several), &["out"], None);
     assert!(matches!(none, Err(Refused::Invalid(_))), "{none:?}");
@@ -348,6 +350,48 @@ fn both_branches_have_the_same_protection() {
             receive(&a, &token, &pushed).unwrap();
         }
     }
+}
+
+/// Only targets listed in `any_protection` may differ in protection from the source branch.
+/// A grant that trusts only protected pipelines rejects a path shared by an unprotected branch.
+/// The grant accepts a new export that the protected target seals from the same path.
+#[test]
+fn a_rule_can_lift_the_condition_on_protection() {
+    let a = open("share-any-protection");
+    let part = Shares {
+        to: vec!["main".into(), "release".into()],
+        any_protection: vec!["main".into()],
+    };
+    let shared = |pipeline: u64, protected: bool, to: &str| {
+        let mut ci = source(pipeline).0;
+        ci.protected = protected;
+        put(&a, &ci, &[("notes", b"notes")]);
+        let what = paths(&["notes"]);
+        let made = a.share(&ci, Some(&part), (&what, Some(to)), None);
+        made.unwrap().unwrap().token
+    };
+    let pushed = |pipeline: u64, protected: bool, branch: &str| {
+        let mut ci = target(pipeline);
+        ci.protected = protected;
+        ci.git_ref = branch.into();
+        ci
+    };
+    receive(&a, &shared(101, true, "main"), &pushed(301, false, "main")).unwrap();
+    let to = pushed(302, true, "main");
+    receive(&a, &shared(102, false, "main"), &to).unwrap();
+    for (trust, accepted) in [(Trust::Protected, false), (Trust::Promoted, true)] {
+        let grants = [trusting("release:ci-iso/main/", &[trust])];
+        let ops = [add("main/notes", "space:notes")];
+        let done = batch(&a, &to, (&top("ci-iso"), &grants), &ops);
+        assert_eq!(done.is_ok(), accepted, "{trust:?}: {done:?}");
+    }
+    let sealed = a.seal(&to, "notes", None).unwrap().unwrap();
+    let grants = [trusting("release:ci-iso/main/", &[Trust::Protected])];
+    let ops = [add("main/sealed", &format!("export:{}", sealed.id))];
+    batch(&a, &to, (&top("ci-iso"), &grants), &ops).unwrap();
+    let token = shared(103, false, "release");
+    let why = denied(receive(&a, &token, &pushed(303, true, "release")));
+    assert!(why.contains("or neither"), "{why}");
 }
 
 /// Remove the source branch's protection status from the only share in `file`

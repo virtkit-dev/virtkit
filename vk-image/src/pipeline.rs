@@ -1319,6 +1319,7 @@ mod tests {
         };
         let to = Shares {
             to: vec!["main".into()],
+            ..Shares::default()
         };
         let paths = ["box".to_string()];
         let shared = artifacts
