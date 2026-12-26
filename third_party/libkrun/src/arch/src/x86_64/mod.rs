@@ -306,8 +306,11 @@ pub fn setup_mptable_for_tdshim(guest_mem: &GuestMemoryMmap, num_cpus: u8) -> su
 /// * `vm_generation_id` - The VM generation ID to declare in the DSDT, if any (local patch).
 /// * `windows_platform` - Shape the DSDT for Windows, see [`acpi::setup_acpi`], and write the
 ///   SMBIOS tables (local patch).
-/// * `system_uuid` - The SMBIOS system UUID of the Windows platform, if any (local patch).
-/// * `smbios_oem_strings` - The SMBIOS OEM strings of the Windows platform, if any (local patch).
+/// * `system_uuid` - The SMBIOS system UUID, if any. Any guest given one gets the SMBIOS tables
+///   (local patch).
+/// * `system_serial` - The SMBIOS system serial number, if any. Any guest given one gets the
+///   SMBIOS tables (local patch).
+/// * `smbios_oem_strings` - The OEM strings of the SMBIOS tables, if any (local patch).
 /// * `tpm` - Declare the TPM's CRB device in ACPI (local patch).
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub fn configure_system(
@@ -324,17 +327,20 @@ pub fn configure_system(
     vm_generation_id: Option<&[u8; 16]>,
     windows_platform: bool,
     system_uuid: Option<&[u8; 16]>,
+    system_serial: Option<&str>,
     smbios_oem_strings: &Option<Vec<String>>,
     tpm: bool,
 ) -> super::Result<()> {
     // The Windows platform gets SMBIOS tables, which Windows reads for the machine's identity
-    // and otherwise reports missing (local patch).
-    if windows_platform {
-        smbios::setup_smbios_with_uuid(
+    // and otherwise reports missing. So does any guest given a system UUID or serial number:
+    // Linux booted without EFI looks for the tables from this address up (local patch).
+    if windows_platform || system_uuid.is_some() || system_serial.is_some() {
+        smbios::setup_smbios_with_system(
             guest_mem,
             layout::SMBIOS_START,
             smbios_oem_strings,
             system_uuid,
+            system_serial,
         )
         .map_err(Error::SmbiosSetup)?;
     }
@@ -702,6 +708,7 @@ mod tests {
             None,
             false,
             None,
+            None,
             &None,
             false,
         );
@@ -731,6 +738,7 @@ mod tests {
             None,
             false,
             None,
+            None,
             &None,
             false,
         )
@@ -754,6 +762,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             &None,
             false,
@@ -779,6 +788,7 @@ mod tests {
             None,
             false,
             None,
+            None,
             &None,
             false,
         )
@@ -786,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_platform_gets_smbios_tables_below_the_vm_generation_id() {
+    fn smbios_tables_are_written_for_windows_or_a_system_identity() {
         // 00112233-4455-6677-8899-aabbccddeeff
         const UUID: [u8; 16] = [
             0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
@@ -802,7 +812,7 @@ mod tests {
             anchor
         };
         let oem_strings = Some(vec!["vk-oem".to_string()]);
-        let configure = |windows_platform| {
+        let configure = |windows_platform, uuid, serial| {
             configure_system(
                 &gm,
                 &arch_mem_info,
@@ -816,17 +826,27 @@ mod tests {
                 None,
                 Some(&[7; 16]),
                 windows_platform,
-                Some(&UUID),
+                uuid,
+                serial,
                 &oem_strings,
                 false,
             )
             .unwrap()
         };
 
-        configure(false);
+        configure(false, None, None);
         assert_eq!(&anchor(&gm), &[0; 5]);
-        configure(true);
-        assert_eq!(&anchor(&gm), b"_SM3_");
+        for (windows_platform, uuid, serial) in [
+            (true, None, None),
+            (false, Some(&UUID), None),
+            (false, None, Some("SN-42")),
+            (false, Some(&UUID), Some("SN-42")),
+        ] {
+            gm.write_slice(&[0; 5], GuestAddress(layout::SMBIOS_START))
+                .unwrap();
+            configure(windows_platform, uuid, serial);
+            assert_eq!(&anchor(&gm), b"_SM3_");
+        }
         // The 3.0 entry point: the tables' size at offset 12, their address at 16.
         let table_max_size: u32 = gm
             .read_obj(GuestAddress(layout::SMBIOS_START + 12))
@@ -847,6 +867,15 @@ mod tests {
             0xee, 0xff,
         ];
         assert!(tables.windows(16).any(|w| w == encoded));
+        // The serial number is the system information's third string, which its byte 7 names.
+        let system = tables
+            .windows(4)
+            .position(|w| w == [1, 27, 0x00, 0x01])
+            .unwrap();
+        assert_eq!(tables[system + 7], 3);
+        let strings: Vec<&[u8]> = tables[system + 27..].split(|b| *b == 0).collect();
+        assert_eq!(strings[2], b"SN-42");
+        assert_eq!(strings[3], b"");
         assert!(tables.windows(7).any(|w| w == b"vk-oem\0"));
         let mut id = [0u8; 16];
         gm.read_slice(&mut id, GuestAddress(layout::VMGENID_ADDR))

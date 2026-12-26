@@ -1255,9 +1255,12 @@ that address. Windows reports a vendor and model (`Libkrun`, `libkrun Virtual Ma
 it too. `krun-smbios` becomes an unconditional dependency of `krun-arch` (it was non-Windows
 only), and `smbios::Error` derives `PartialEq` for the arch error type.
 `VmmBuilder::system_uuid` gives the system information a UUID (RFC 4122 byte order in, SMBIOS's
-little-endian first three fields out: `smbios::setup_smbios_with_uuid`,
+little-endian first three fields out: `smbios::setup_smbios_with_system`,
 `SystemInfo::with_uuid`), nil otherwise; Windows reports it as
-`Win32_ComputerSystemProduct.UUID`. Covered by a configuration test.
+`Win32_ComputerSystemProduct.UUID`. `VmmBuilder::system_serial` gives it a serial number
+(`SystemInfo::with_serial_number`). A guest given either one gets the tables without the Windows
+platform too: x86 Linux booted without EFI finds them by scanning 0xF0000–0xFFFFF. Covered by
+`smbios_tables_are_written_for_windows_or_a_system_identity`.
 
 `src/devices/src/legacy/x86_64/flash.rs` + `src/libkrun/src/vmm/{builder.rs,resources.rs,
 snapshot.rs}` + `src/libkrun/src/api/vmm_builder.rs` + `src/arch/src/x86_64/layout.rs` — a UEFI

@@ -1627,6 +1627,7 @@ pub fn build_microvm(
         // The Windows platform: a guest with Hyper-V enlightenments is a Windows guest.
         vm_resources.hyperv_enabled,
         vm_resources.system_uuid.as_ref(),
+        vm_resources.system_serial.as_deref(),
         vm_resources.tpm_state.is_some(),
     )
     .map_err(StartMicrovmError::Internal)?;

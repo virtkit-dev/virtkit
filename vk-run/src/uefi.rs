@@ -1088,6 +1088,7 @@ pub fn guest_spec(
         hyperv: true,
         vm_generation_id: Some(vm_generation_id),
         system_uuid: Some(system_uuid),
+        system_serial: None,
         uefi_vars,
         // A TPM only for a machine that asks for one ([`tpm_state`]).
         tpm_state: None,
@@ -1502,6 +1503,8 @@ impl Guest {
         spec.pass_fds = kernel.pass_fds;
         spec.reboot = false;
         spec.hyperv = false;
+        // The installed machine gets its SMBIOS tables; the installer runs without any.
+        spec.system_uuid = None;
         spec.guest_agent = None;
         Guest::spawn(work, &spec, None)
     }

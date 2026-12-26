@@ -711,6 +711,7 @@ impl Vmm {
         _vm_generation_id: Option<&[u8; 16]>,
         _windows_platform: bool,
         _system_uuid: Option<&[u8; 16]>,
+        _system_serial: Option<&str>,
         _tpm: bool,
     ) -> Result<()> {
         #[cfg(target_arch = "x86_64")]
@@ -749,6 +750,7 @@ impl Vmm {
                 _vm_generation_id,
                 _windows_platform,
                 _system_uuid,
+                _system_serial,
                 _smbios_oem_strings,
                 _tpm,
             )

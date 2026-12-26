@@ -38,6 +38,7 @@ pub struct VmmBuilder<'a> {
     hyperv: bool,
     vm_generation_id: Option<[u8; 16]>,
     system_uuid: Option<[u8; 16]>,
+    system_serial: Option<String>,
     uefi_vars: Option<std::path::PathBuf>,
     tpm_state: Option<std::path::PathBuf>,
     restore_from: Option<std::path::PathBuf>,
@@ -151,13 +152,25 @@ impl<'a> VmmBuilder<'a> {
     }
 
     /// Give the system the UUID `uuid`, in RFC 4122 byte order (local patch, see VENDOR.md):
-    /// the SMBIOS system information of the Windows platform (Hyper-V enlightenments on)
-    /// carries it, a nil UUID otherwise. Windows and management tools identify the machine by
+    /// the SMBIOS system information carries it. A guest gets SMBIOS tables if it has a system
+    /// UUID, a [`VmmBuilder::system_serial`] or Hyper-V enlightenments; without a UUID, the
+    /// tables carry a nil one. The guest's OS and management tools identify the machine by
     /// it, so keep it across the boots of one disk, and across a restore, and change it for a
     /// copy that boots fresh. x86_64 only.
     pub fn system_uuid(mut self, uuid: [u8; 16]) -> Self {
         self.system_uuid = Some(uuid);
         self
+    }
+
+    /// Give the system the serial number `serial` (local patch, see VENDOR.md), carried by the
+    /// SMBIOS system information beside [`VmmBuilder::system_uuid`]. It must not be empty or
+    /// contain a NUL. x86_64 only.
+    pub fn system_serial(mut self, serial: &str) -> Result<Self, VmmError> {
+        if serial.is_empty() || serial.contains('\0') {
+            return Err(VmmError::InvalidParam());
+        }
+        self.system_serial = Some(serial.to_string());
+        Ok(self)
     }
 
     /// Back the UEFI variable store with `path` (local patch, see VENDOR.md): a flash device
@@ -592,6 +605,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
     vm_resources.hyperv_enabled = builder_cfg.hyperv;
     vm_resources.vm_generation_id = builder_cfg.vm_generation_id;
     vm_resources.system_uuid = builder_cfg.system_uuid;
+    vm_resources.system_serial = builder_cfg.system_serial;
     vm_resources.uefi_vars = builder_cfg.uefi_vars;
     vm_resources.tpm_state = builder_cfg.tpm_state;
     vm_resources.restore_from = builder_cfg.restore_from;

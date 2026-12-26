@@ -46,16 +46,18 @@ pub fn setup_smbios(
     start_addr: u64,
     oem_strings: &Option<Vec<String>>,
 ) -> Result<u64> {
-    setup_smbios_with_uuid(mem, start_addr, oem_strings, None)
+    setup_smbios_with_system(mem, start_addr, oem_strings, None, None)
 }
 
-/// [`setup_smbios`], the system information carrying `uuid` (RFC 4122 byte order) when given,
-/// a nil UUID otherwise (local patch).
-pub fn setup_smbios_with_uuid(
+/// [`setup_smbios`], with `uuid` (RFC 4122 byte order) and `serial` in the system information:
+/// a nil UUID and no serial number when they are `None` (local patch). `serial` must not be
+/// empty or contain a NUL, which ends a string in the tables.
+pub fn setup_smbios_with_system(
     mem: &GuestMemoryMmap,
     start_addr: u64,
     oem_strings: &Option<Vec<String>>,
     uuid: Option<&[u8; 16]>,
+    serial: Option<&str>,
 ) -> Result<u64> {
     let start_addr = GuestAddress(start_addr);
     let table_starting_addr = start_addr
@@ -69,7 +71,7 @@ pub fn setup_smbios_with_uuid(
     next_write_addr = write_type_0_table(mem, next_write_addr)?;
 
     // System Information (Type 1)
-    next_write_addr = write_type_1_table(mem, next_write_addr, uuid)?;
+    next_write_addr = write_type_1_table(mem, next_write_addr, uuid, serial)?;
 
     // OEM Strings (Type 11)
     next_write_addr = write_type_11_table(mem, next_write_addr, oem_strings)?;
@@ -120,6 +122,7 @@ fn write_type_1_table(
     mem: &GuestMemoryMmap,
     mut current: GuestAddress,
     uuid: Option<&[u8; 16]>,
+    serial: Option<&str>,
 ) -> Result<GuestAddress> {
     // Manufacturer and Product Name strings are non-null. One and only one structure
     // is present in the structure-table.
@@ -127,10 +130,16 @@ fn write_type_1_table(
     if let Some(uuid) = uuid {
         sysinfo = sysinfo.with_uuid(uuid);
     }
+    if serial.is_some() {
+        sysinfo = sysinfo.with_serial_number(3);
+    }
 
     current = write_obj(mem, sysinfo, current)?;
     current = write_string(mem, "Libkrun", current)?;
     current = write_string(mem, "libkrun Virtual Machine", current)?;
+    if let Some(serial) = serial {
+        current = write_string(mem, serial, current)?;
+    }
 
     // the set of strings is terminated with an additional null (00h) byte
     current = write_obj(mem, 0u8, current)?;
