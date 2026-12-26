@@ -130,8 +130,10 @@ pub struct VmResources {
     pub pv_bios_legacy_isa: bool,
     /// The VM generation ID the DSDT declares, if any (local patch, see VENDOR.md).
     pub vm_generation_id: Option<[u8; 16]>,
-    /// The system UUID the Windows platform's SMBIOS tables carry, if any (local patch).
+    /// The system UUID the SMBIOS tables carry, if any (local patch).
     pub system_uuid: Option<[u8; 16]>,
+    /// The system serial number the SMBIOS tables carry, if any (local patch).
+    pub system_serial: Option<String>,
     /// The file backing the UEFI variable store flash, if any (local patch).
     pub uefi_vars: Option<std::path::PathBuf>,
     /// The file holding the guest TPM's permanent state, if it has a TPM (local patch).
@@ -300,6 +302,7 @@ mod tests {
             pv_bios_legacy_isa: false,
             vm_generation_id: None,
             system_uuid: None,
+            system_serial: None,
             uefi_vars: None,
             tpm_state: None,
             restore_from: None,
