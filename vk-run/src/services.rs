@@ -85,6 +85,7 @@ pub fn to_units(services: Vec<Service>) -> Vec<crate::compose::Unit> {
             usb: Vec::new(),
             nics: 1,
             persist_root_backing: None,
+            smbios: None,
             tap: None,
             handoff: vk_core::runcfg::Handoff::default(),
             login_env: None,

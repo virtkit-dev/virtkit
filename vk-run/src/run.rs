@@ -3735,6 +3735,7 @@ async fn build_and_boot(
     if boot_disk.is_none() && eff_kernel == KernelSource::Default {
         check_usb_kernel(&usb, &boot_kernel)?;
     }
+    let identity = crate::units::system_identity(primary_unit.and_then(|u| u.smbios.as_ref()))?;
     let spec = crate::vmm::VmSpec {
         kernel: boot_kernel,
         cmdline,
@@ -3772,8 +3773,8 @@ async fn build_and_boot(
         rng: true,
         hyperv: false,
         vm_generation_id: None,
-        system_uuid: None,
-        system_serial: None,
+        system_uuid: identity.uuid,
+        system_serial: identity.serial,
         uefi_vars: None,
         tpm_state: None,
         usb,

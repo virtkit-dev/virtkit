@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **A compose service can have a system UUID and a serial number.** Set `x-virtkit.smbios: true`
+  for software that identifies its machine by them, such as a license check. With `persist_root`,
+  the UUID stays the same across restarts. To choose the values, use
+  `smbios: { uuid: <UUID>, serial: <text> }`. x86_64 only.
+
 ## [0.144.0] - 2026-12-25
 
 ### Added

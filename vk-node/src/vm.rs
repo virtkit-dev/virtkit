@@ -49,6 +49,8 @@ struct BootPlan {
     /// The compose primary's own `x-virtkit.kernel_args`, which `MICROVM_KERNEL_ARGS` follows
     /// ([`job_kernel_args`]). Empty for every non-compose form.
     kernel_args: Vec<String>,
+    /// The compose primary's own `x-virtkit.smbios`. `None` for every non-compose form.
+    smbios: Option<crate::compose::Smbios>,
 }
 
 /// The virtio-fs tag of the host_checkout share. The cmdline helper and the FsShare
@@ -697,6 +699,7 @@ fn resolve_media(ctx: &JobCtx) -> Result<BootPlan> {
             // A plain image ref carries no compose marker; only `[executor.vm] nested` can grant it.
             nested: false,
             kernel_args: Vec::new(),
+            smbios: None,
         }),
     }
 }
@@ -715,6 +718,7 @@ fn resolve_dockerfile_form(ctx: &JobCtx, spec: &str) -> Result<BootPlan> {
         },
         nested: false,
         kernel_args: Vec::new(),
+        smbios: None,
     })
 }
 
@@ -1699,6 +1703,7 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
                 },
                 nested: unit.nested,
                 kernel_args: unit.kernel_args.clone(),
+                smbios: job_smbios(unit),
             })
         }
         crate::compose::Source::Image(image) => {
@@ -1719,9 +1724,19 @@ fn compose_unit_media(ctx: &JobCtx, unit: &crate::compose::Unit) -> Result<BootP
                 },
                 nested: unit.nested,
                 kernel_args: unit.kernel_args.clone(),
+                smbios: job_smbios(unit),
             })
         }
     }
+}
+
+/// The SMBIOS identity a compose primary asks for. A job VM's root is never persistent, so a
+/// generated UUID is not kept.
+fn job_smbios(unit: &crate::compose::Unit) -> Option<crate::compose::Smbios> {
+    unit.smbios.clone().map(|smbios| crate::compose::Smbios {
+        uuid_file: None,
+        ..smbios
+    })
 }
 
 /// Build a compose `build:` unit into the shared build tier (from the host checkout) and return
@@ -1808,6 +1823,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         mut media,
         nested: primary_nested,
         kernel_args: primary_kernel_args,
+        smbios: primary_smbios,
     } = resolve_media(ctx)?;
     let (cpus, mem) = vm_size(ctx)?;
     let kernel_args = job_kernel_args(ctx, primary_kernel_args)?;
@@ -2336,6 +2352,7 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         ));
     }
 
+    let identity = crate::units::system_identity(primary_smbios.as_ref())?;
     let spec = crate::vmm::VmSpec {
         kernel: kernel.path.clone(),
         cmdline,
@@ -2372,8 +2389,8 @@ pub async fn supervise(ctx: &JobCtx, job_dir_arg: &Path) -> Result<()> {
         rng: true,
         hyperv: false,
         vm_generation_id: None,
-        system_uuid: None,
-        system_serial: None,
+        system_uuid: identity.uuid,
+        system_serial: identity.serial,
         uefi_vars: None,
         tpm_state: None,
         usb: Vec::new(),
@@ -4131,6 +4148,7 @@ fn refuse_windows_boot(unit: &crate::compose::Unit) -> Result<()> {
         (unit.init != crate::run::InitSource::Default, "init"),
         (unit.persist_root_backing.is_some(), "persist_root"),
         (unit.nested, "nested"),
+        (unit.smbios.is_some(), "smbios"),
         (
             unit.dax.is_some_and(|dax| dax != crate::vmm::Dax::Off),
             "dax",
@@ -6043,6 +6061,7 @@ mod tests {
                 ("init: entrypoint", "init"),
                 ("persist_root: true", "persist_root"),
                 ("nested: true", "nested"),
+                ("smbios: true", "smbios"),
                 ("dax: 2G", "dax"),
                 ("reclaim: auto", "reclaim"),
                 ("reclaim: 1G", "reclaim"),

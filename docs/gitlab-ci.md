@@ -2203,7 +2203,7 @@ ad-tests:
   `image:` path is refused. Only services can boot systems installed from an ISO.
 - Under `x-virtkit`, vk rejects `init_argv`, `prepare`, `login_env`, `tap`, nondefault `init`
   and `kernel`, and nonempty `kernel_args` and `usb`. It also rejects `root: ro`,
-  `persist_root: true`, `nested: true`, and `dax` or `reclaim` other than `off`.
+  `persist_root: true`, `nested: true`, `smbios`, and `dax` or `reclaim` other than `off`.
 
 ### Per-service networking
 

@@ -941,6 +941,17 @@ fn system_uuid(work: &Path) -> Result<[u8; 16]> {
     read_or_create(&work.join(SYSTEM_UUID), random_uuid_v4)
 }
 
+/// The UUID in `path`, or a random one written there if `path` is missing. A symlink at
+/// `path` is replaced, not written through.
+pub(crate) fn kept_uuid(path: &Path) -> Result<[u8; 16]> {
+    if let Some(uuid) = read_id(path)? {
+        return Ok(uuid);
+    }
+    let uuid = random_uuid_v4()?;
+    vk_fs::write_atomic_durable(path, &uuid, 0o600)?;
+    Ok(uuid)
+}
+
 /// The system UUID in `snapshot`, kept by the restored guest and saved in `work` so later
 /// snapshots keep it too.
 fn restored_uuid(snapshot: &Path, work: &Path) -> Result<[u8; 16]> {
@@ -997,7 +1008,7 @@ fn random_id() -> Result<[u8; 16]> {
 }
 
 /// A random (version 4) UUID, in RFC 4122 byte order.
-fn random_uuid_v4() -> Result<[u8; 16]> {
+pub(crate) fn random_uuid_v4() -> Result<[u8; 16]> {
     let mut uuid = random_id()?;
     uuid[6] = uuid[6] & 0x0f | 0x40;
     uuid[8] = uuid[8] & 0x3f | 0x80;
