@@ -6576,19 +6576,32 @@ async fn restarted_after_end(
     ch: &mut Child,
     addr: &SocketAddr,
     boot: &crate::reboot::Boot,
-    answer: crate::vms::Deadline,
+    mut answer: crate::vms::Deadline,
 ) -> bool {
     use vk_core::status::{RAW_PROBE_BUDGET, get_status_within};
     let mut told = false;
     loop {
         // The probe's error is not `Send`: keep only its text.
         let status = (get_status_within(addr, RAW_PROBE_BUDGET).await).map_err(|e| e.to_string());
+        let rebooting = match status {
+            Ok(status) if status.rebooting() => Ok(true),
+            Ok(_) => {
+                let asked = Instant::now();
+                let pending = crate::shutdown::reboot_pending(addr).await;
+                // Exclude the time spent in `vk-agent reboot-pending` from the reply deadline.
+                // A service may delay shutdown long enough to exhaust the deadline, then
+                // shutdown may kill the probe before it replies.
+                answer = answer.extend(asked.elapsed());
+                pending.map_err(|e| format!("{e:#}"))
+            }
+            Err(e) => Err(e),
+        };
         if boot.is_over() {
             return true;
         }
-        match status {
-            Ok(status) if status.rebooting() => break,
-            Ok(_) => return false,
+        match rebooting {
+            Ok(true) => break,
+            Ok(false) => return false,
             Err(_) if !matches!(ch.try_wait(), Ok(None)) => return false,
             Err(e) if answer.passed() => {
                 crate::quiet::enote!(
@@ -8591,18 +8604,54 @@ mod tests {
         assert_eq!(run_vm(true, Some(libc::SIGINT)), RunVm::Up);
     }
 
-    /// A guest whose agent answers status requests on `socket`, and says each time whether the
-    /// guest is rebooting.
-    fn agent_that_reports(socket: &Path, rebooting: bool) -> tokio::task::JoinHandle<()> {
+    /// How the test agent responds to reboot checks.
+    #[derive(Clone, Copy, Debug)]
+    enum Reboot {
+        No,
+        /// Only `vk-agent reboot-pending` reports that systemd is about to reboot the guest.
+        Pending,
+        Begun,
+        /// The shutdown prevents `vk-agent reboot-pending` from starting.
+        NoStart,
+        /// The shutdown kills `vk-agent reboot-pending`.
+        Killed,
+    }
+
+    /// Serve the test agent's status and reboot checks on `socket`.
+    fn agent_that_reports(socket: &Path, reboot: Reboot) -> tokio::task::JoinHandle<()> {
         use futures::{SinkExt, StreamExt};
-        use vk_core::messages::{Message, Status};
+        use vk_core::messages::{CmdResult, Message, Status};
         let listener = vk_core::net::listen(&SocketAddr::Unix(socket.to_path_buf())).unwrap();
         tokio::spawn(async move {
             loop {
                 let (mut stream, mut sink) = listener.accept().await.unwrap();
-                if let Some(Ok(Message::CmdStatus)) = stream.next().await {
-                    let status = Status::default().with_rebooting(rebooting);
-                    let _ = sink.send(Message::RespStatus { status }).await;
+                match stream.next().await {
+                    Some(Ok(Message::CmdStatus)) => {
+                        let begun = matches!(reboot, Reboot::Begun);
+                        let status = Status::default().with_rebooting(begun);
+                        let _ = sink.send(Message::RespStatus { status }).await;
+                    }
+                    Some(Ok(Message::CmdExec(cmd))) => {
+                        assert_eq!(cmd.args, ["reboot-pending"]);
+                        if matches!(reboot, Reboot::NoStart) {
+                            let msg = "permission denied".to_string();
+                            let _ = sink.send(Message::StartErr { msg }).await;
+                            continue;
+                        }
+                        let done = match reboot {
+                            Reboot::Killed => CmdResult {
+                                code: None,
+                                signal: Some(libc::SIGTERM),
+                            },
+                            _ => CmdResult {
+                                code: Some(matches!(reboot, Reboot::No).into()),
+                                signal: None,
+                            },
+                        };
+                        let _ = sink.send(Message::StartOK).await;
+                        let _ = sink.send(Message::ExecDone(done)).await;
+                    }
+                    _ => {}
                 }
             }
         })
@@ -8652,18 +8701,25 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_finished_is_not_taken_for_a_reboot() {
         let mut vm = EndedCommand::new("ended-finished");
-        let _agent = agent_that_reports(&vm.agent(), false);
+        let _agent = agent_that_reports(&vm.agent(), Reboot::No);
         assert!(!vm.by_reboot(60).await);
     }
 
     #[tokio::test]
     async fn a_command_that_a_reboot_ended_is_told_once_the_vm_restarts() {
-        let mut vm = EndedCommand::new("ended-reboot");
-        let _agent = agent_that_reports(&vm.agent(), true);
-        let early = tokio::time::timeout(Duration::from_millis(300), vm.by_reboot(60)).await;
-        assert!(early.is_err(), "the VM has not restarted");
-        vm.restart();
-        assert!(vm.by_reboot(60).await);
+        for reboot in [
+            Reboot::Begun,
+            Reboot::Pending,
+            Reboot::NoStart,
+            Reboot::Killed,
+        ] {
+            let mut vm = EndedCommand::new("ended-reboot");
+            let _agent = agent_that_reports(&vm.agent(), reboot);
+            let early = tokio::time::timeout(Duration::from_millis(300), vm.by_reboot(60)).await;
+            assert!(early.is_err(), "the VM has not restarted ({reboot:?})");
+            vm.restart();
+            assert!(vm.by_reboot(60).await, "{reboot:?}");
+        }
     }
 
     /// A guest that shuts down may have stopped its agent before the host asks.
@@ -8677,18 +8733,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_guest_that_powers_off_is_not_rebooting() {
-        for rebooting in [None, Some(true)] {
+        for reboot in [None, Some(Reboot::Begun)] {
             let mut vm = EndedCommand::new("ended-off");
-            let _agent = rebooting.map(|r| agent_that_reports(&vm.agent(), r));
+            let _agent = reboot.map(|r| agent_that_reports(&vm.agent(), r));
             vm.vmm.kill().unwrap();
-            assert!(!vm.by_reboot(60).await, "{rebooting:?}");
+            assert!(!vm.by_reboot(60).await, "{reboot:?}");
         }
     }
 
     #[tokio::test]
     async fn a_stop_ends_the_wait_for_a_reboot() {
         let mut vm = EndedCommand::new("ended-stop");
-        let _agent = agent_that_reports(&vm.agent(), true);
+        let _agent = agent_that_reports(&vm.agent(), Reboot::Begun);
         let addr = SocketAddr::Unix(vm.agent());
         let stopping = CancellationToken::new();
         stopping.cancel();

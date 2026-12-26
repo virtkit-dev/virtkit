@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use vk_core::addr::SocketAddr;
 use vk_core::status::{BOOT_PROBE_BUDGET, get_status_within};
 
@@ -366,6 +366,11 @@ where
 /// Run `vk-agent <command>` over the guest's exec channel within `budget`.
 /// Return whether it exited with status 0.
 async fn agent_command(addr: &SocketAddr, command: &str, budget: Duration) -> Result<bool> {
+    Ok(agent_status(addr, command, budget).await? == Some(0))
+}
+
+/// Like [`agent_command`], but return the exit code or `None` if a signal ended the command.
+async fn agent_status(addr: &SocketAddr, command: &str, budget: Duration) -> Result<Option<i32>> {
     let result = tokio::time::timeout(
         budget,
         crate::guestexec::exec_script(
@@ -383,7 +388,7 @@ async fn agent_command(addr: &SocketAddr, command: &str, budget: Duration) -> Re
         ),
     )
     .await??;
-    Ok(result.code == Some(0))
+    Ok(result.code)
 }
 
 /// Allow the keeper time to exit after it kills a stuck boot child at [`QUIT_BACKSTOP`].
@@ -609,6 +614,18 @@ pub fn request_reboot(addr: &SocketAddr) -> bool {
     let request =
         on_own_runtime(move || async move { agent_command(&addr, "reboot", REQUEST_BUDGET).await });
     matches!(request.map(JoinHandle::join), Ok(Ok(Ok(true))))
+}
+
+/// Ask the guest at `addr` whether a reboot is pending or underway. `systemctl reboot`
+/// can return before the agent's status shows a reboot. Return an error if the check
+/// fails to start or shutdown kills the check before it replies.
+pub async fn reboot_pending(addr: &SocketAddr) -> Result<bool> {
+    // Longer than the agent itself waits for systemd and logind.
+    const BUDGET: Duration = Duration::from_secs(150);
+    match agent_status(addr, "reboot-pending", BUDGET).await? {
+        Some(status) => Ok(status == 0),
+        None => bail!("a signal ended `vk-agent reboot-pending`"),
+    }
 }
 
 /// SIGTERM the VMM `child`: its libkrun boot child presses the guest's ACPI power button (an
