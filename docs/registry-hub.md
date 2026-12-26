@@ -842,7 +842,7 @@ though within them it can claim protection.
   of a sample token with no other grants. Placement checks the actual job
   identity and token size. The registry still defines its own publication roots.
 - **Share rules.** A `[[subject]]` can let the pipelines of another branch share files with
-  the pipeline that their push to a protected branch starts
+  the pipeline that their push to this branch starts
   ([shares](../vk-registry/DESIGN.md#shares)).
 
   ```toml
@@ -856,19 +856,54 @@ though within them it can claim protection.
   grant = [{ dir = "product:ci-iso/{branch}/", trust = ["promoted"] }]
   ```
 
-  A subject with a share rule must set `ref_type = "branch"`, `protected = true` and
-  `refs`. A route can omit `protected` (see *Routes*).
-  Directory grants are optional. `from` matches source refs. It may contain `{target}`
-  once, with no `*` before it. The target must match `refs`. For example,
-  `integration/release-2/fix` shares with `release-2`. Without `{target}`, each
-  matching source can share with every other branch named literally in `refs`.
+  A subject with a share rule must set `ref_type = "branch"` and `refs`. Directory grants are
+  optional. `from` matches source refs. It may contain `{target}` once, with no `*` before
+  it. The target must match `refs`. For example, `integration/release-2/fix` shares with
+  `release-2`. Without `{target}`, each matching source can share with every other branch
+  named literally in `refs`.
 
   `issuer` matches the name of the job that shares the files. A matching job in the subject's
   project, on a relay-confirmed branch matching `from`, gets its target branches in
   `share.to`. A token can list at most 8 branches. Exceeding this limit or the token size limit
-  fails the job with a configuration error. The source branch may be unprotected. Anyone who can
-  push can choose branch and job names, but only the pipeline of the target branch at the pushed
-  commit can receive the files.
+  fails the job with a configuration error. Anyone who can push can choose branch and job names,
+  but only the pipeline of the target branch at the pushed commit can receive the files.
+
+  **The source and target branches must both be protected in GitLab, or neither.** Otherwise the
+  registry does not give the files to the target's pipeline. Anyone who can push to an unprotected
+  branch controls what its jobs build. The pushed commit does not show whether the shared files were
+  built from it, so a protected branch must not receive them. If `main` is protected, protect
+  `integration/main/*` too. A rule that sets `protected` is only for branches with this status: a
+  job on another branch cannot share under this rule. Without `protected`, one rule is for both
+  kinds of branches, and the job learns of a difference only when the target's pipeline receives the
+  files.
+
+  GitLab uses the same setting to prevent the deletion of a branch and to give its pipelines the
+  protected CI/CD variables. For a target branch that is protected only against deletion, a rule can
+  lift the condition with `protection = "any"`:
+
+  ```toml
+  [[subject]]
+  gitlab = "<enrollment ID>"
+  project = "group/product"
+  ref_type = "branch"
+  refs = ["dev-*"]
+  share = { from = "integration/{target}/*", issuer = "push-commits", protection = "any" }
+  ```
+
+  The exception is for the branches that match `refs` only, even if another rule also names them.
+  Do not use it for a branch whose pipelines publish releases: they would receive files built by jobs
+  that anyone who can push to the source branch controls. A grant with `trust = ["protected"]` still
+  refuses these files, but one with `trust = ["promoted"]` accepts them. `protection = "any"` is
+  refused where `protected` is set. The jobs that share under such a rule wait until the artifact
+  registry supports it.
+
+  Up to 0.144, the target branch had to be protected, and the source branch did not. To upgrade,
+  first protect the source branches of the protected targets, except of those that will get
+  `protection = "any"`. Then upgrade the artifact registry and the nodes, then the hub. Until the
+  rules have `protection = "any"`, the pipelines of these targets do not receive files from
+  unprotected branches. Remove `protected = true` from a share rule, or add `protection`, only once
+  the hub is upgraded: an earlier hub refuses such a rule. A share made by an earlier registry and
+  not received yet is refused: share the files again.
 
   Every job of the receiving pipeline can read the files. Any of its jobs with a grant on a
   directory can publish them there.

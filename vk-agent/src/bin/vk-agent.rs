@@ -222,10 +222,11 @@ enum Commands {
     /// service runs an image named `pipeline/NAME`, or when a job runs `vk-agent build` or
     /// `snapshot`. This must happen within 3 days of `vk-agent share`.
     ///
-    /// To share with the pipeline that a push starts, push this pipeline's commit to the protected
+    /// To share with the pipeline that a push starts, push this pipeline's commit to the target
     /// branch and pass the token to the push: `git push -o ci.variable=VK_SHARE_TOKEN=<token>`. No
-    /// other pipeline can receive the share. The hub needs a share rule that names this job as
-    /// `issuer` and accepts its branch.
+    /// other pipeline can receive the share. Both branches must be protected in GitLab, or neither,
+    /// unless the hub's rule allows any protection.
+    /// The hub needs a share rule that names this job as `issuer` and accepts its branch.
     ///
     /// To share with child pipelines, use `--to child` and pass the token as `VK_SHARE_TOKEN` in
     /// the `variables:` of the trigger job. Any job can do this, without a rule in the hub. Up to
@@ -241,7 +242,7 @@ enum Commands {
     /// commands fail. Run them with `env -u VK_SHARE_TOKEN` to do without the shared files.
     #[command(arg_required_else_help = true)]
     Share {
-        /// Protected branch to push to, or `child` [default: the only branch the hub allows]
+        /// Branch to push to, or `child` [default: the only branch the hub allows]
         #[arg(long, value_name = "BRANCH|child")]
         to: Option<String>,
         /// With `--to child`, a path that child pipelines can write, pipeline/<path>

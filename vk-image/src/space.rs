@@ -399,12 +399,12 @@ mod tests {
         // reading it again needs no share token.
         let issuer = CiClaims {
             git_ref: "integration/main/fix".into(),
-            protected: false,
             source: None,
             ..ci(1)
         };
         let to = Shares {
             to: vec!["main".into()],
+            ..Shares::default()
         };
         let paths = ["iso/".to_string()];
         let token = (a.share(&issuer, Some(&to), (&paths, None), None).unwrap())

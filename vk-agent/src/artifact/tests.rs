@@ -1572,6 +1572,7 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
     assert!(format!("{refused:#}").contains("issuer"), "{refused:#}");
     let issues = Shares {
         to: vec!["main".into()],
+        ..Shares::default()
     };
     let issuer = integration("push-commits", Some(issues));
     let elsewhere = issuer.share(&what, Some("release")).await;
@@ -1807,6 +1808,7 @@ async fn a_creation_whose_answer_is_lost_is_not_sent_again() {
         ci.git_ref = "integration/main/fix".into();
         claims.share = Some(Shares {
             to: vec!["main".into()],
+            ..Shares::default()
         });
     });
     let job = Artifacts::with_token(&url, &token).unwrap();

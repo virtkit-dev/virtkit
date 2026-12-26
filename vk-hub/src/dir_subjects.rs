@@ -404,9 +404,10 @@ mod tests {
             let refused = format!("{:#}", parse(&text).unwrap_err());
             assert!(refused.contains("share --to child --write"), "{refused}");
         }
-        // As in `hub.toml`, a subject-level share rule requires protected target branches.
-        let unprotected = keys.replace("protected = true", "protected = false");
-        assert!(parse(&unprotected).is_err());
+        // As in `hub.toml`, a subject-level share rule requires target branches.
+        let without_refs = keys.replace("refs = [\"master\"]\n", "");
+        assert_ne!(without_refs, keys);
+        assert!(parse(&without_refs).is_err());
     }
 
     #[test]

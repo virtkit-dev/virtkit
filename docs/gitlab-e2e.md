@@ -60,7 +60,8 @@ tests/gitlab-e2e.sh --stop-gitlab                 # stop a GitLab left up by --k
   A job of the parent pipeline reads the report. The scenario then retries the trigger job, which
   starts another child pipeline with the same token, and reads the report of that pipeline),
   `share` (an integration branch builds an ISO and an image. Its `push-commits` job shares both
-  and passes the token to the protected branch with `git push -o ci.variable=VK_SHARE_TOKEN=…`.
+  and passes the token to the target branch with `git push -o ci.variable=VK_SHARE_TOKEN=…`. The
+  scenario protects both branches.
   The pipeline this push starts finds the ISO at the same path and publishes it to a directory
   that accepts only promoted content. That pipeline cannot change the ISO, nor publish a copy of it
   to that directory. It runs a job in the image as `pipeline/runner`, and cannot build another

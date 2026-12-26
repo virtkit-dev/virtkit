@@ -4969,7 +4969,8 @@ fn job_exclusions(
         }
         all.extend(dirs.iter().cloned());
     }
-    // Nodes left out for the size of this job's token are no other job's exclusions.
+    // Nodes left out for the size of this job's token, or for the branches it can share with, are
+    // no other job's exclusions.
     let granted = match sized {
         true => Granted::Sized,
         false => granted,
@@ -4988,9 +4989,10 @@ pub(super) enum Granted {
     /// A right to share files, with or without directories. Not every artifact registry, nor
     /// every node, takes it.
     Shares,
-    /// Directories or share claims too many for one token with this job's other grants,
-    /// on some node that takes no second one: the nodes it may go to are its own, not those
-    /// of every job granted directories.
+    /// Directories or share claims too many for one token with this job's other grants, on some
+    /// node that takes no second one, or a right to share whatever the protection, which the
+    /// registry does not take: the nodes it may go to are its own, not those of every job granted
+    /// directories.
     Sized,
 }
 

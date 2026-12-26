@@ -4,6 +4,24 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **An unprotected branch can no longer share files or images with a protected one.** Until now,
+  the registry gave a share (`vk-agent share --to BRANCH`) to any protected target, even if the
+  branch that shared was not protected. Now both branches must be protected in GitLab, or neither.
+  An unprotected branch can therefore share with another unprotected branch, and share rules no
+  longer need `protected = true`. Before you upgrade, protect the branches that share with a
+  protected one, such as `integration/main/*`. Upgrade the artifact registry and the nodes, then
+  the hub. See [docs/registry-hub.md](docs/registry-hub.md#tokens).
+
+### Added
+
+- **A share rule can allow a branch to share with a branch of another protection.** GitLab uses the
+  same setting to prevent the deletion of a branch and to give it the protected CI/CD variables.
+  With `protection = "any"`, a branch that you protect only against deletion can receive files and
+  images from an unprotected one. Upgrade the artifact registry before you add it.
+  See [docs/registry-hub.md](docs/registry-hub.md#tokens).
+
 ## [0.144.0] - 2026-12-25
 
 ### Added

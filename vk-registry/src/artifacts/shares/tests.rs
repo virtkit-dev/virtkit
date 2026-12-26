@@ -14,10 +14,11 @@ use super::*;
 fn source(pipeline: u64) -> (CiClaims, Shares) {
     let ci = CiClaims {
         job_name: "push-commits".into(),
-        ..job(pipeline, "integration/main/fix", false)
+        ..job(pipeline, "integration/main/fix", true)
     };
     let part = Shares {
         to: vec!["main".into()],
+        ..Shares::default()
     };
     (ci, part)
 }
@@ -168,6 +169,7 @@ fn the_rule_s_issuer_shares_paths_of_its_own_space() {
     // A job that may share with several branches must name one of them.
     let several = Shares {
         to: vec!["main".into(), "release".into()],
+        ..Shares::default()
     };
     let none = share(&ci, Some(&several), &["out"], None);
     assert!(matches!(none, Err(Refused::Invalid(_))), "{none:?}");
@@ -259,9 +261,9 @@ fn the_pushed_pipeline_receives_what_was_shared() {
     };
     for (what, ci) in [
         ("another project", on(&|c| c.project_id = 8)),
-        ("protected branch", on(&|c| c.protected = false)),
-        ("protected branch", on(&|c| c.ref_type = Some(RefType::Tag))),
-        ("protected branch", on(&|c| c.git_ref = "release".into())),
+        ("is not protected", on(&|c| c.protected = false)),
+        ("of the branch", on(&|c| c.ref_type = Some(RefType::Tag))),
+        ("of the branch", on(&|c| c.git_ref = "release".into())),
         ("of commit", on(&|c| c.sha = Some("cd".repeat(20)))),
         ("of commit", on(&|c| c.sha = None)),
         ("\"schedule\"", on(&|c| c.source = Some("schedule".into()))),
@@ -316,6 +318,106 @@ fn the_pushed_pipeline_receives_what_was_shared() {
         (late.expires, true),
     );
     denied(expired.unwrap());
+}
+
+/// A share goes from a protected branch to a protected branch, or from an unprotected branch to an
+/// unprotected one.
+#[test]
+fn both_branches_have_the_same_protection() {
+    let a = open("share-protection");
+    let mut pipeline = 100;
+    for (from, to) in [(true, true), (true, false), (false, true), (false, false)] {
+        pipeline += 1;
+        let (mut ci, part) = source(pipeline);
+        ci.protected = from;
+        put(&a, &ci, &[("notes", b"notes")]);
+        let token = (a.share(&ci, Some(&part), (&paths(&["notes"]), None), None))
+            .unwrap()
+            .unwrap()
+            .token;
+        let mut pushed = target(pipeline + 200);
+        pushed.protected = to;
+        let received = receive(&a, &token, &pushed);
+        if from == to {
+            received.unwrap();
+            assert_eq!(content(&a, &space_of(&pushed), "notes"), sha(b"notes"));
+        } else {
+            let why = denied(received);
+            assert!(why.contains("or neither"), "{why}");
+            assert!(a.current(&space_of(&pushed)).unwrap().is_none());
+            // The refused pipeline did not use up the share.
+            pushed.pipeline += 1000;
+            pushed.protected = from;
+            receive(&a, &token, &pushed).unwrap();
+        }
+    }
+}
+
+/// The hub's rule can let a branch receive a share whatever its protection. The other branches of
+/// the token keep the condition, and a grant that trusts only protected pipelines still refuses the
+/// files of an unprotected one.
+#[test]
+fn a_rule_can_lift_the_condition_on_protection() {
+    let a = open("share-any-protection");
+    let part = Shares {
+        to: vec!["main".into(), "release".into()],
+        any_protection: vec!["main".into()],
+    };
+    let shared = |pipeline: u64, protected: bool, to: &str| {
+        let mut ci = source(pipeline).0;
+        ci.protected = protected;
+        put(&a, &ci, &[("notes", b"notes")]);
+        let what = paths(&["notes"]);
+        let made = a.share(&ci, Some(&part), (&what, Some(to)), None);
+        made.unwrap().unwrap().token
+    };
+    let pushed = |pipeline: u64, protected: bool, branch: &str| {
+        let mut ci = target(pipeline);
+        ci.protected = protected;
+        ci.git_ref = branch.into();
+        ci
+    };
+    receive(&a, &shared(101, true, "main"), &pushed(301, false, "main")).unwrap();
+    let to = pushed(302, true, "main");
+    receive(&a, &shared(102, false, "main"), &to).unwrap();
+    for (trust, accepted) in [(Trust::Protected, false), (Trust::Promoted, true)] {
+        let grants = [trusting("release:ci-iso/main/", &[trust])];
+        let ops = [add("main/notes", "space:notes")];
+        let done = batch(&a, &to, (&top("ci-iso"), &grants), &ops);
+        assert_eq!(done.is_ok(), accepted, "{trust:?}: {done:?}");
+    }
+    let token = shared(103, false, "release");
+    let why = denied(receive(&a, &token, &pushed(303, true, "release")));
+    assert!(why.contains("or neither"), "{why}");
+}
+
+/// An earlier release did not record whether the source branch was protected. No pipeline receives
+/// a share that it made.
+#[test]
+fn a_share_without_its_source_s_protection_is_refused() {
+    let a = open("share-protection-unknown");
+    let token = shared(&a, 100);
+    let file = shares_file(&a, &source(100).0);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+    fn strip(v: &mut serde_json::Value) -> usize {
+        match v {
+            serde_json::Value::Object(o) => {
+                usize::from(o.remove("protected").is_some())
+                    + o.values_mut().map(strip).sum::<usize>()
+            }
+            serde_json::Value::Array(a) => a.iter_mut().map(strip).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(strip(&mut rows), 1);
+    std::fs::write(&file, serde_json::to_string(&rows).unwrap()).unwrap();
+    for protected in [true, false] {
+        let mut to = target(300);
+        to.protected = protected;
+        let why = denied(receive(&a, &token, &to));
+        assert!(why.contains("share the files again"), "{why}");
+    }
 }
 
 /// The pipeline cannot change what it received, and can write other files beside it.
@@ -495,7 +597,7 @@ fn a_publication_from_what_was_received_is_promoted() {
             panic!("{path}: not from an export");
         };
         let sealer = (sealer.pipeline, sealer.protected);
-        assert_eq!(sealer, (100, false), "the sealer is the job that shared");
+        assert_eq!(sealer, (100, true), "the sealer is the job that shared");
         let promotion = promotion.unwrap();
         assert_eq!(
             (promotion.source_pipeline, promotion.redeeming_pipeline),
@@ -510,9 +612,23 @@ fn a_publication_from_what_was_received_is_promoted() {
             "{source}: {refused:?}"
         );
     };
-    // A grant that trusts only protected pipelines refuses it: the sealer was not protected.
+    // A grant that trusts only protected pipelines takes it: the sealer was protected. It refuses
+    // what an unprotected branch shared with another one.
     let protected = [trusting("release:ci-doc/main/", &[Trust::Protected])];
-    refused(&to, "ci-doc", &protected, "space:notes");
+    let doc = (&top("ci-doc"), &protected[..]);
+    batch(&a, &to, doc, &[add("main/notes", "space:notes")]).unwrap();
+    let (mut open_source, part) = source(150);
+    open_source.protected = false;
+    put(&a, &open_source, &[("notes", b"notes")]);
+    let token = a
+        .share(&open_source, Some(&part), (&paths(&["notes"]), None), None)
+        .unwrap()
+        .unwrap()
+        .token;
+    let mut open_target = target(350);
+    open_target.protected = false;
+    receive(&a, &token, &open_target).unwrap();
+    refused(&open_target, "ci-doc", &protected, "space:notes");
     // Neither a copy, nor a directory that also holds other files, nor a new export is promoted.
     let own = [
         add("copy", "space:notes"),

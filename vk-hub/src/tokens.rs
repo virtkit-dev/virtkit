@@ -343,16 +343,21 @@ enum ArtifactRoute<'a> {
 pub struct DirNeeds<'a> {
     /// A share rule names the job ([`MintCtx::job_shares`]).
     pub shares: bool,
+    /// The rule lets it share with a branch whatever its protection: not every registry that takes
+    /// a right to share takes this one ([`Shares::any_protection`]).
+    any_protection: bool,
     /// The grants and the right to share, and the job they are for, by its instance's name
     /// and its spec: what a node that takes one token only must get in that one.
     job: Option<(&'a str, &'a JobSpec, &'a [DirGrant], Option<&'a Shares>)>,
 }
 
 impl<'a> DirNeeds<'a> {
-    /// The same of any job: whatever the size of this one's token.
+    /// The same of any job: whatever the size of this one's token, and the branches it can share
+    /// with.
     pub fn of_any(self) -> DirNeeds<'static> {
         DirNeeds {
             shares: self.shares,
+            any_protection: false,
             job: None,
         }
     }
@@ -367,6 +372,7 @@ impl<'a> DirNeeds<'a> {
     ) -> DirNeeds<'a> {
         DirNeeds {
             shares: share.is_some(),
+            any_protection: share.is_some_and(|s| !s.any_protection.is_empty()),
             job: Some((gitlab, spec, dirs, share)),
         }
     }
@@ -526,14 +532,16 @@ impl MintCtx {
     /// Node `row` must reach the artifact registry ([`MintCtx::artifact_route`]).
     /// A right to share requires a node whose guests have `vk-agent share`
     /// (`Inventory::artifact_shares`) and a registry that shares files. Older registries reject
-    /// the entire token.
+    /// the entire token, and so does one that does not know `any_protection` if the token has it.
     /// If the artifact claims and the node's other grants exceed one token, the
     /// node must accept a second token (`Inventory::artifact_registry`).
     pub fn takes_dirs(&self, row: &NodeRow, needs: DirNeeds<'_>) -> bool {
         let shares = || {
             let registry = self.artifact_registry().is_some_and(|(_, reg, _)| {
                 reg.inventory_session == reg.session
-                    && reg.inventory.as_ref().is_some_and(|i| i.shares)
+                    && (reg.inventory.as_ref()).is_some_and(|i| {
+                        i.shares && (i.shares_any_protection || !needs.any_protection)
+                    })
             });
             let node = row.inventory_session == row.session
                 && (row.inventory.as_ref()).is_some_and(|i| i.artifact_shares);
@@ -1068,7 +1076,9 @@ fn mint_for_job(
 
 /// Identify the relay's job by GitLab enrollment ID and include only full commit hashes.
 /// Log and omit invalid job claims so the job can still receive a token.
-/// Include the pipeline source only when `sources` indicates registry support.
+/// Include the pipeline source only when `sources` indicates registry support. Omit the source
+/// `push` if GitLab did not say whether the ref is protected: the claims would say that it is not,
+/// and the pipeline could receive the share of an unprotected branch.
 pub(crate) fn ci_claims(
     gitlab: &str,
     ci: &vk_hub_proto::job::CiJob,
@@ -1087,7 +1097,8 @@ pub(crate) fn ci_claims(
         protected: ci.sources.protected == Some(true),
         pipeline: ci.job.pipeline_id,
         source: (ci.job.pipeline_source.clone())
-            .filter(|s| sources && vk_hub_proto::job::valid_pipeline_source(s)),
+            .filter(|s| sources && vk_hub_proto::job::valid_pipeline_source(s))
+            .filter(|s| s != "push" || ci.sources.protected.is_some()),
         job_id: ci.job.id,
         job_name: ci.job.name.clone(),
     };

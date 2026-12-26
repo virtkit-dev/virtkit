@@ -12270,8 +12270,9 @@ async fn directory_subjects_explain_grants_overlaps_and_shares() {
         assert!(!token.contains("Can share files with"), "{token}");
     }
     let (viewer, _) = sign_in(addr, &hub, Role::Viewer).await;
-    let issue =
-        format!("{test}&project_id=42&ref=integration%2Fmain%2Fx&ref_type=branch&job=%3Cpush%3E");
+    let issue = format!(
+        "{test}&project_id=42&ref=integration%2Fmain%2Fx&ref_type=branch&protected=1&job=%3Cpush%3E"
+    );
     let body = get(addr, &issue, Some(&viewer)).await.body;
     assert!(
         body.contains(

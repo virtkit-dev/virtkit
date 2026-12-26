@@ -607,9 +607,10 @@ vk-agent rm -r pipeline/qa/
   and a proxy in front of the registry writes it to its access log with every request: treat
   that log as holding credentials until they expire.
 - **Sharing with the pushed pipeline.** An integration branch builds and tests a commit, then
-  pushes it to a protected branch. The protected branch's pipeline can then publish the tested
-  build instead of building it again. The hub needs a
-  [share rule](registry-hub.md#tokens) for the protected branch. The job this rule names as
+  pushes it to another branch. That branch's pipeline can then publish the tested build instead
+  of building it again. The two branches must both be protected in GitLab, or neither, unless the
+  hub's rule sets `protection = "any"`. The hub needs
+  a [share rule](registry-hub.md#tokens) for the target branch. The job this rule names as
   `issuer` shares the files and passes the token to `git push`:
 
   ```sh
@@ -654,7 +655,7 @@ vk-agent rm -r pipeline/qa/
   name.
 
   Only one pipeline can receive the files: the one started by the push of the tested commit to
-  the protected branch. Pipelines started manually, by the API, by a schedule or by a trigger
+  the target branch. Pipelines started manually, by the API, by a schedule or by a trigger
   job cannot. The pipeline receives all the shared files and images together, when one of its
   jobs first sends the token:
 
@@ -710,9 +711,9 @@ vk-agent rm -r pipeline/qa/
 
   Keep the token secret: store it in a variable, as above, and keep it out of job logs. The user
   who pushes needs at least the role that the project sets in GitLab as *Minimum role to use
-  pipeline variables*. The job also needs a credential that can push to the protected branch: a
-  share gives no right to push. If the integration branch is not protected, pipelines of other
-  unprotected branches can read the CI/CD variable that holds this credential. Limit its
+  pipeline variables*. The job also needs a credential that can push to the target branch: a share
+  gives no right to push. If the integration branch is protected, protect the CI/CD variable that
+  holds this credential too: otherwise the pipelines of unprotected branches can read it. Limit its
   permissions to the push.
 - **Lifetime and quotas.** A space lives 7 days after its last change. Removing a file does
   not release staging or completion charges. They count against the pipeline's quota for

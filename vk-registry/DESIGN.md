@@ -2093,7 +2093,7 @@ nothing under that ID.
 
 ### Shares
 
-An integration pipeline builds and tests a commit, then pushes it to a protected branch.
+An integration pipeline builds and tests a commit, then pushes it to another branch.
 With a share, the pipeline that this push starts receives files and images of the integration
 pipeline. It finds the files at the same paths of its own space, and the images under the same
 names. A pipeline can also share with its [child pipelines](#shares-with-child-pipelines).
@@ -2119,9 +2119,19 @@ job may share with. The job's token lists them in `share.to`.
   registry checks the job's own token, then receives the share for the
   job's pipeline, then handles the request, even a read. A malformed share token is 400. The
   registry returns 403 unless the job belongs to the same GitLab instance and project and runs
-  on the target branch, confirmed and protected, at the shared commit, in a pipeline whose
-  source is `push`. The relay gets the source from GitLab's API, so pipeline variables cannot
-  change it.
+  on the target branch, confirmed, at the shared commit, in a pipeline whose source is `push`.
+  The relay gets the source from GitLab's API, so pipeline variables cannot change it.
+
+  The branch that shared and the target must also both be protected, or neither (403 otherwise),
+  unless `share.any_protection` in the token of the job that shared lists the target. The hub puts
+  there the targets of the share rules with `protection = "any"`, only for a registry that
+  announces `shares_any_protection`. An earlier registry refuses the whole token.
+  Each status is the one in the token of the job, that shared or that receives. If GitLab did not
+  say whether the branch of the receiving job is protected, the hub leaves the source `push` out
+  of the token, and the pipeline receives nothing. The registry records with each share whether the
+  source branch was protected. Releases up to 0.144 did not, and gave a share to a protected target
+  only, whatever the source. A share that they made is refused if no pipeline has received it yet.
+  They refuse the shares recorded with this status.
 
   Receiving takes up to five durable steps, one request at a time for each pipeline. The pipeline
   records which share it chose. The share records which pipeline receives it. If the share
@@ -2152,14 +2162,16 @@ job may share with. The job's token lists them in `share.to`.
 - **Publishing.** A batch names a received path as `space:<path>`. Each entry it adds from that
   path or from below it records the promotion, and the integration job that shared the files as
   the export's sealer. A grant trusting `promoted` accepts the entry. A grant trusting only
-  `protected` accepts it if the integration job ran on a protected ref. Three things are not
+  `protected` accepts it if the branch that shared is protected. Three things are not
   promoted: a copy elsewhere in the space, a directory that also holds other files, and a new
   export sealed by the receiving pipeline.
 
 `promoted` means that the job named by the rule shared the files, and that GitLab accepted a
-push of the integration pipeline's commit to the protected branch. The integration pipeline
-must make sure that it tested the files it shares. The project must allow only users who can
-push to the branch to set the variable (GitLab's *Minimum role to use pipeline variables*).
+push of the integration pipeline's commit to the target branch. The target may be unprotected if
+the integration branch is: set `protected = true` in the subject to grant the directory to
+protected branches only. The integration pipeline must make sure that it tested the files it
+shares. The project must allow only users who can push to the branch to set the variable
+(GitLab's *Minimum role to use pipeline variables*).
 
 #### Shares with child pipelines
 
@@ -2225,7 +2237,7 @@ only for the registry that holds both the images and the files.
 
   `POST /artifacts/shares/receive`, with the share token in `x-vk-share`, receives a share and does
   nothing else. The response lists the images that the pipeline received:
-  200 `{"images": ["<name>"]}`. In a pipeline started by a push to a protected branch, or by a
+  200 `{"images": ["<name>"]}`. In a pipeline started by a push to a branch, or by a
   trigger job for a share with child pipelines, a node sends this request before it looks for an
   image of the pipeline, and before a job builds or captures an image. The prefix `vksi_` or
   `vksci_` tells the node that the share contains images.
