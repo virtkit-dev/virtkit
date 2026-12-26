@@ -6,6 +6,18 @@ All notable changes to virtkit will be documented in this file.
 
 ### Security
 
+- **By default, an unprotected branch can no longer share files or images with a protected branch.**
+  Previously, `vk-agent share --to BRANCH` required only the target branch to be protected in
+  GitLab. Now both branches must be protected or both must be unprotected. Share rules no longer
+  require `protected = true`. Before you upgrade:
+  - Set `protected = true` on every subject or route that has a grant with `trust = ["promoted"]`,
+    unless unprotected branches may publish there.
+  - Protect the branches that share with a protected one, such as `integration/main/*`.
+
+  Upgrade the hub first, then the artifact registry and the nodes. If a target branch has yet to
+  receive files or images shared before the upgrade, share them again. The upgraded registry
+  rejects those pending shares. See
+  [docs/registry-hub.md](docs/registry-hub.md#tokens).
 - **CI jobs now store persistent service disks outside the checkout.** Previously, if a service
   used `persist_root`, a disk or symlink committed under `.virtkit/roots/` could make its VM read
   files outside the checkout. It could also make vk overwrite or delete files on the node. Each

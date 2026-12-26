@@ -701,7 +701,8 @@ though within them it can claim protection.
     unknown. `source` is what started the pipeline, e.g. `push` or `parent_pipeline`. The
     relay reads it from GitLab's API, so pipeline variables cannot change it. The hub omits
     `source` if the relay does not report one or the registry does not advertise
-    `pipeline_sources`.
+    `pipeline_sources`. The hub also omits `push` if GitLab does not report whether the ref is
+    protected.
   - `dirs`, optional, lists `<root>:<path>` publication grants, each with `owned`, the number
     of path names making the entry a ref placeholder resolved to, when one did. They require
     `ci` with a commit;
@@ -796,10 +797,11 @@ though within them it can claim protection.
   ```
 
   A route with a share rule needs `ref_type = "branch"` and `refs`, either on the route or
-  inherited from the subject. It can omit `protected`, but `protected = false` is refused. The
-  rule applies to every job of the project that matches its `from` and `issuer`. In the example,
-  the job `integration-push-commits` of `integration/master/fix` can share files with the
-  pipeline of `master`, even though the route of the integration branches grants no directories.
+  inherited from the subject. If the route or subject sets `protected`, both branches must match
+  that setting. The rule matches jobs by branch (`from`) and job name (`issuer`), regardless of
+  which route grants the job access to directories. In the example, `integration-push-commits` on
+  `integration/master/fix` can share files with the pipeline on `master` even though the route
+  for integration branches grants no directories.
 
   The node sets two variables that override job variables of the same name.
 
@@ -841,9 +843,9 @@ though within them it can claim protection.
   and branches to share with. Supply a project path, an ID or both. `explain` checks the size
   of a sample token with no other grants. Placement checks the actual job
   identity and token size. The registry still defines its own publication roots.
-- **Share rules.** A `[[subject]]` can let the pipelines of another branch share files with
-  the pipeline that their push to a protected branch starts
-  ([shares](../vk-registry/DESIGN.md#shares)).
+- **Share rules.** A `[[subject]]` can let the pipelines of other branches share files with the
+  branches listed in `refs`. When a job pushes its commit to a target branch, the pipeline
+  started by that push receives the [share](../vk-registry/DESIGN.md#shares).
 
   ```toml
   [[subject]]
@@ -856,19 +858,49 @@ though within them it can claim protection.
   grant = [{ dir = "product:ci-iso/{branch}/", trust = ["promoted"] }]
   ```
 
-  A subject with a share rule must set `ref_type = "branch"`, `protected = true` and
-  `refs`. A route can omit `protected` (see *Routes*).
-  Directory grants are optional. `from` matches source refs. It may contain `{target}`
-  once, with no `*` before it. The target must match `refs`. For example,
-  `integration/release-2/fix` shares with `release-2`. Without `{target}`, each
-  matching source can share with every other branch named literally in `refs`.
+  A subject with a share rule must set `ref_type = "branch"` and `refs`. Directory grants are
+  optional. `from` matches source refs. It may contain `{target}` once, with no `*` before
+  it. The target must match `refs`. For example, `integration/release-2/fix` shares with
+  `release-2`. Without `{target}`, each matching source can share with every other branch
+  named literally in `refs`.
 
   `issuer` matches the name of the job that shares the files. A matching job in the subject's
   project, on a relay-confirmed branch matching `from`, gets its target branches in
   `share.to`. A token can list at most 8 branches. Exceeding this limit or the token size limit
-  fails the job with a configuration error. The source branch may be unprotected. Anyone who can
-  push can choose branch and job names, but only the pipeline of the target branch at the pushed
-  commit can receive the files.
+  fails the job with a configuration error. The job cannot share with another branch if GitLab
+  does not report whether the source branch is protected. Anyone who can push can choose branch
+  and job names. Only the pipeline started by the push to the target branch can receive the files.
+
+  **By default, the source and target branches must have the same protection in GitLab.**
+  Anyone who can push to an unprotected branch controls what its jobs build. The pushed commit
+  does not prove that the jobs built the shared files from that commit. If `main` is protected,
+  protect `integration/main/*` too.
+
+  If the subject or route sets `protected`, the hub allows only source branches that match that
+  setting. Otherwise, the rule allows both protected and unprotected sources. The registry checks
+  for a mismatch when the target pipeline requests the share. If the branches differ, the registry
+  refuses the request.
+
+  Up to 0.144, the target branch had to be protected, and the source branch did not. To upgrade:
+
+  1. Set `protected = true` on every subject or route that has a grant with `trust = ["promoted"]`,
+     unless unprotected branches may publish there. Otherwise, as soon as the artifact registry is
+     upgraded, an unprotected branch that matches `refs` can receive files from another unprotected
+     branch, and publish them under this grant.
+  2. Protect the source branches of the protected targets. The pipelines of these targets no longer
+     receive files from unprotected branches.
+  3. Upgrade the hub first, then the artifact registry and the nodes. An older hub reports a
+     branch as unprotected when GitLab omits its protection status. On an unprotected branch,
+     an older node skips receiving the share when a job needs a shared image or a compose
+     service installs from a shared file.
+  4. To share between unprotected branches, remove `protected = true` from the subject or the route
+     that has the share rule. Do this only once the registry and the hub are upgraded. Keep
+     `protected = true` where step 1 needs it. An earlier hub refuses a subject that has a share rule
+     without `protected = true`. With such a rule, an earlier registry gives the files of an
+     unprotected branch to a protected one.
+
+  If you shared files or images with another branch before the upgrade and the target pipeline
+  has yet to receive them, share them again. The upgraded registry rejects those pending shares.
 
   Every job of the receiving pipeline can read the files. Any of its jobs with a grant on a
   directory can publish them there.
@@ -908,7 +940,7 @@ though within them it can claim protection.
   The relay reads from GitLab's API what started the pipeline. If the relay cannot tell, the
   pipeline receives nothing.
   The push passes the share token as a pipeline variable. Restrict GitLab's *Minimum role
-  to use pipeline variables* to users allowed to push to the protected branch.
+  to use pipeline variables* to users allowed to push to the target branch.
   This setting also applies to `git push -o ci.variable=…`.
 - **The artifact registry.** Every job's pipeline space and publication directories are in
   one registry, whichever registry its node uses for images, so the jobs of a pipeline meet in

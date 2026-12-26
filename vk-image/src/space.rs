@@ -399,7 +399,6 @@ mod tests {
         // reading it again needs no share token.
         let issuer = CiClaims {
             git_ref: "integration/main/fix".into(),
-            protected: false,
             source: None,
             ..ci(1)
         };

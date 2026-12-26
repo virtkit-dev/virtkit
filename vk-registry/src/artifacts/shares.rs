@@ -1,5 +1,5 @@
 //! Shares: a pipeline shares files of its space and images with its child pipelines, or with the
-//! pipeline that it starts by pushing its commit to a protected branch. The new pipeline finds the
+//! pipeline that it starts by pushing its commit to another branch. The new pipeline finds the
 //! files at the same paths in its space, and the images under the same names.
 //!
 //! **With a pushed pipeline.** A job that a share rule of the hub names as `issuer` shares paths
@@ -7,7 +7,10 @@
 //! export and gives the job a share token ([`super::handles`]). The push passes the share token as
 //! a pipeline variable, and each job of the new pipeline presents it. The first request that
 //! presents it gives the share to the pipeline and adds the paths to the pipeline's space. The
-//! space records where they came from ([`Received`]), and no job can change them.
+//! space records where the files came from ([`Received`]), and no job can change them.
+//! By default, both branches must have the same protection. Anyone who can push to an unprotected
+//! branch controls what its jobs build, and the commit does not show whether the files were built
+//! from it.
 //!
 //! A pipeline receives one share, and this share goes to one pipeline. The registry records the
 //! pipeline's choice first, then the share's recipient, before it adds any path. What is
@@ -191,6 +194,11 @@ struct Row {
     /// The branch the paths and the images are shared with. `None` for a share with child pipelines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
+    /// Whether the source branch was protected. The target must have the same status.
+    /// Child pipelines run on the same ref, so their shares omit this field. Older releases
+    /// also omitted this field for shares between branches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected: Option<bool>,
     /// The path that the child pipelines can write, in the space of the pipeline that shared. A `/`
     /// at the end makes it a directory with everything below it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,9 +370,30 @@ impl Row {
     fn admits(&self, ci: &CiClaims, source: Option<&str>) -> std::result::Result<(), String> {
         let (needed, who) = match &self.target {
             Some(branch) => {
-                if ci.ref_type != Some(RefType::Branch) || !ci.protected || ci.git_ref != *branch {
+                if ci.ref_type != Some(RefType::Branch) || ci.git_ref != *branch {
                     return Err(format!(
-                        "only a pipeline of the protected branch {branch:?} can receive this share"
+                        "only a pipeline of the branch {branch:?} can receive this share"
+                    ));
+                }
+                let Some(protected) = self.protected else {
+                    return Err(format!(
+                        "an earlier release of the registry made this share, without recording \
+                         whether the branch {:?} is protected: share the files again",
+                        self.git_ref
+                    ));
+                };
+                if protected != ci.protected {
+                    let level = |protected| match protected {
+                        true => "protected",
+                        false => "not protected",
+                    };
+                    return Err(format!(
+                        "both branches must be protected in GitLab, or neither: the branch {:?}, \
+                         which shared, is {}, and {branch:?} is {}. Give both branches the same \
+                         protection, then share the files again from a new pipeline",
+                        self.git_ref,
+                        level(protected),
+                        level(ci.protected)
                     ));
                 }
                 (
@@ -403,8 +432,8 @@ impl Row {
             )),
             None => Err(format!(
                 "only {who} can receive this share, and the registry was not told what started \
-                 this pipeline: the relay or the hub may be too old, or GitLab did not answer the \
-                 relay"
+                 this pipeline: the relay or the hub may be too old, or GitLab did not tell the \
+                 relay what started the pipeline or whether its branch is protected"
             )),
         }
     }
@@ -473,8 +502,11 @@ impl Artifacts {
         let targets = share.map(|h| h.to.as_slice()).unwrap_or_default();
         if targets.is_empty() {
             return denied(
-                "this job may not share files: the hub has no share rule whose `issuer` \
-                 matches the job's name and whose `from` matches its branch",
+                "this job may not share files: no share rule of the hub allows it. The rule's \
+                 `issuer` must match the job's name, and its `from` must match the job's branch. If \
+                 the rule's subject or route sets `protected`, the branch must have this status in \
+                 GitLab. The job cannot share either if GitLab did not say whether its branch is \
+                 protected",
             );
         }
         let target = match (target, targets) {
@@ -634,6 +666,7 @@ impl Artifacts {
             job_id: ci.job_id,
             job_name: ci.job_name.clone(),
             target: target.map(str::to_string),
+            protected: target.map(|_| ci.protected),
             write: write.map(str::to_string),
             sha: sha.to_string(),
             export,

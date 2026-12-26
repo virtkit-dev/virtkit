@@ -10,8 +10,8 @@
 //! and is expanded once, from the template, its value taken literally. An expansion naming a
 //! root or top directory the registry cannot store ([`DirGrant::publishable`]) grants nothing.
 //!
-//! A subject of protected branches may also have a share rule ([`ShareRule`]). The rule says
-//! which job of which source branches may share files with these protected branches ([`shares`]).
+//! A branch subject can have a [`ShareRule`]. The rule selects the jobs and source branches
+//! that may share files with the subject's target branches ([`shares`]).
 
 use serde::{Deserialize, Serialize};
 use vk_hub_proto::job::{CiJob, RefType, valid_pipeline_source};
@@ -54,7 +54,7 @@ pub struct DirSubject {
     pub products: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant: Vec<DirRule>,
-    /// Which job may share files with the subject's protected branches.
+    /// Which job may share files with the subject's branches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<ShareRule>,
     /// Ordered alternatives to `grant` and `share`. If no route matches, this subject
@@ -80,7 +80,7 @@ pub struct DirRoute {
     pub source: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant: Vec<DirRule>,
-    /// Which job may share files with the route's protected branches.
+    /// Which job may share files with the route's branches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<ShareRule>,
 }
@@ -180,8 +180,10 @@ pub struct Applied<'a> {
     pub grant: &'a [DirRule],
 }
 
-/// A [`DirSubject`]'s share rule: which job may share files with the subject's protected
-/// branches. The files go to the pipeline started by pushing the job's commit to such a branch.
+/// A [`DirSubject`]'s share rule selects the jobs that may share files with its target branches.
+/// A push of the job's commit starts the target pipeline. The registry delivers the files
+/// only if both branches have the same protection. If the subject or route sets `protected`,
+/// the source branch must match that setting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShareRule {
@@ -376,14 +378,9 @@ impl DirSubject {
             );
         }
         if let Some(rule) = &self.share {
-            if self.ref_type != Some(RefType::Branch)
-                || self.protected != Some(true)
-                || self.refs.is_empty()
-            {
+            if self.ref_type != Some(RefType::Branch) || self.refs.is_empty() {
                 return Err(
-                    "a subject with a share rule needs ref_type = \"branch\", protected = true \
-                     and refs"
-                        .to_string(),
+                    "a subject with a share rule needs ref_type = \"branch\" and refs".to_string(),
                 );
             }
             rule.check()?;
@@ -452,12 +449,6 @@ impl DirSubject {
                     return Err(format!(
                         "route {n}: a share rule needs ref_type = \"branch\" and refs, in the \
                          route or in its subject"
-                    ));
-                }
-                if route.protected.or(self.protected) == Some(false) {
-                    return Err(format!(
-                        "route {n}: a route with a share rule cannot have protected = false: only \
-                         the pipeline of a protected branch can receive shared files"
                     ));
                 }
                 rule.check().map_err(|e| format!("route {n}: {e}"))?;
@@ -671,11 +662,11 @@ impl DirSubject {
         })
     }
 
-    /// Each share rule, with the ref globs that select its target branches.
-    fn share_rules(&self) -> Vec<(&ShareRule, &[String])> {
-        let mut rules: Vec<(&ShareRule, &[String])> = Vec::new();
+    /// Each share rule with its target branch globs and effective `protected` setting.
+    fn share_rules(&self) -> Vec<(&ShareRule, &[String], Option<bool>)> {
+        let mut rules: Vec<(&ShareRule, &[String], Option<bool>)> = Vec::new();
         if let Some(rule) = &self.share {
-            rules.push((rule, &self.refs));
+            rules.push((rule, &self.refs, self.protected));
         }
         for r in &self.route {
             if let Some(rule) = &r.share {
@@ -684,7 +675,7 @@ impl DirSubject {
                 } else {
                     &r.refs
                 };
-                rules.push((rule, refs));
+                rules.push((rule, refs, r.protected.or(self.protected)));
             }
         }
         rules
@@ -733,9 +724,10 @@ pub fn resolve(subjects: &[DirSubject], job: &DirJob) -> Vec<DirGrant> {
 }
 
 /// Collect the branches `job` can share with under the share rules for its project.
-/// The source ref may be unprotected. Only the target branch's pipeline at the
-/// pushed commit can receive the files. Return `Err` for names the token cannot
-/// encode or more than [`MAX_SHARE_REFS`] branches.
+/// If the subject or route sets `protected`, the source branch must match that setting.
+/// The registry compares the two branches' protection when the target pipeline tries to
+/// receive the files. Return `Err` for names the token cannot encode or more than
+/// [`MAX_SHARE_REFS`] branches.
 pub fn shares(subjects: &[DirSubject], job: &DirJob) -> Result<Option<Shares>, String> {
     if job.ref_type != Some(RefType::Branch) || job.git_ref.is_empty() || job.git_ref.contains('*')
     {
@@ -744,8 +736,10 @@ pub fn shares(subjects: &[DirSubject], job: &DirJob) -> Result<Option<Shares>, S
     let mut out = Shares::default();
     // Check every share rule regardless of the issuer's own route.
     for subject in subjects.iter().filter(|s| s.of_project(job)) {
-        for (rule, refs) in subject.share_rules() {
-            if !glob_match(&rule.issuer, &job.job_name) {
+        for (rule, refs, protected) in subject.share_rules() {
+            if !glob_match(&rule.issuer, &job.job_name)
+                || protected.is_some_and(|p| p != job.protected)
+            {
                 continue;
             }
             for target in rule.targets(refs, &job.git_ref) {
@@ -1033,7 +1027,7 @@ mod tests {
             share = {{ from = "topic", issuer = "push-commits" }}
             "#
         ));
-        let issued = shares(&s, &job("topic", false, "push-commits")).unwrap();
+        let issued = shares(&s, &job("topic", true, "push-commits")).unwrap();
         assert_eq!(issued.unwrap().to, ["release-1"]);
     }
 
@@ -1501,7 +1495,6 @@ mod tests {
             gitlab = "{GL}"
             project = "group/project"
             ref_type = "branch"
-            protected = true
             refs = ["main", "release-*", "team/*"]
             share = {{ from = "integration/{{target}}/*", issuer = "push-commits" }}
             grant = [{{ dir = "alpha:ci-iso/{{branch}}/", trust = ["promoted"] }}]
@@ -1564,6 +1557,40 @@ mod tests {
         }
     }
 
+    /// A share rule uses the subject's or route's `protected` setting to filter source branches.
+    /// Without that setting, both protected and unprotected sources qualify.
+    #[test]
+    fn a_share_rule_s_protected_applies_to_the_source() {
+        let rule = r#"share = { from = "integration/{target}/*", issuer = "push" }"#;
+        let allowed = |subject: &str, route: Option<&str>| {
+            let own = match route {
+                Some(route) => format!("[[subject.route]]\n{route}\n{rule}"),
+                None => rule.to_string(),
+            };
+            let s = subjects(&format!(
+                "[[subject]]\ngitlab = \"{GL}\"\nproject = 42\nref_type = \"branch\"\n\
+                 refs = [\"main\"]\n{subject}\n{own}\n"
+            ));
+            [true, false].map(|protected| {
+                let job = job("integration/main/fix", protected, "push");
+                shares(&s, &job).unwrap().is_some()
+            })
+        };
+        for (text, expected) in [
+            ("", [true, true]),
+            ("protected = true", [true, false]),
+            ("protected = false", [false, true]),
+        ] {
+            assert_eq!(allowed(text, None), expected, "subject: {text}");
+            assert_eq!(
+                allowed(text, Some("")),
+                expected,
+                "subject of a route: {text}"
+            );
+            assert_eq!(allowed("", Some(text)), expected, "route: {text}");
+        }
+    }
+
     #[test]
     fn a_share_rule_without_a_target_is_for_the_branches_named() {
         let s = subjects(&format!(
@@ -1572,7 +1599,6 @@ mod tests {
             gitlab = "{GL}"
             project = 42
             ref_type = "branch"
-            protected = true
             refs = ["main", "release-*", "stable"]
             share = {{ from = "staging/**", issuer = "push" }}
             "#
@@ -1602,7 +1628,6 @@ mod tests {
                 gitlab = "{GL}"
                 project = 42
                 ref_type = "branch"
-                protected = true
                 refs = [{}]
                 share = {{ from = "staging/*", issuer = "push" }}
                 "#,
@@ -1616,7 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn a_share_rule_is_for_named_protected_branches() {
+    fn a_share_rule_is_for_named_branches() {
         let rule = r#"share = { from = "integration/{target}/*", issuer = "push" }"#;
         let check = |head: &str, rule: &str| {
             #[derive(Deserialize)]
@@ -1627,11 +1652,12 @@ mod tests {
             let file: File = toml::from_str(&text).map_err(|e| e.to_string())?;
             file.subject[0].check()
         };
-        let head = "ref_type = \"branch\"\nprotected = true\nrefs = [\"main\"]";
-        check(head, rule).unwrap();
+        let head = "ref_type = \"branch\"\nrefs = [\"main\"]";
+        for protected in ["", "\nprotected = true", "\nprotected = false"] {
+            check(&format!("{head}{protected}"), rule).unwrap();
+        }
         for bad in [
             "ref_type = \"branch\"\nprotected = true",
-            "ref_type = \"branch\"\nrefs = [\"main\"]",
             "ref_type = \"tag\"\nprotected = true\nrefs = [\"main\"]",
             "protected = true\nrefs = [\"main\"]",
         ] {
@@ -1649,17 +1675,5 @@ mod tests {
             assert!(check(head, bad).is_err(), "{bad}");
         }
         assert!(check(head, "").is_err(), "neither a grant nor a rule");
-        // A route's share rule is refused with `protected = false`, on the route or on the subject.
-        let route = |subject: &str, route: &str| {
-            let head = format!("ref_type = \"branch\"\n{subject}\n[[subject.route]]");
-            check(&head, &format!("refs = [\"main\"]\n{route}\n{rule}"))
-        };
-        for (subject, own) in [("", ""), ("", "protected = true"), ("protected = true", "")] {
-            route(subject, own).unwrap();
-        }
-        for (subject, own) in [("", "protected = false"), ("protected = false", "")] {
-            let why = route(subject, own).unwrap_err();
-            assert!(why.contains("protected"), "{why}");
-        }
     }
 }

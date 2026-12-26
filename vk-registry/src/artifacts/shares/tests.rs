@@ -14,7 +14,7 @@ use super::*;
 fn source(pipeline: u64) -> (CiClaims, Shares) {
     let ci = CiClaims {
         job_name: "push-commits".into(),
-        ..job(pipeline, "integration/main/fix", false)
+        ..job(pipeline, "integration/main/fix", true)
     };
     let part = Shares {
         to: vec!["main".into()],
@@ -259,9 +259,9 @@ fn the_pushed_pipeline_receives_what_was_shared() {
     };
     for (what, ci) in [
         ("another project", on(&|c| c.project_id = 8)),
-        ("protected branch", on(&|c| c.protected = false)),
-        ("protected branch", on(&|c| c.ref_type = Some(RefType::Tag))),
-        ("protected branch", on(&|c| c.git_ref = "release".into())),
+        ("is not protected", on(&|c| c.protected = false)),
+        ("of the branch", on(&|c| c.ref_type = Some(RefType::Tag))),
+        ("of the branch", on(&|c| c.git_ref = "release".into())),
         ("of commit", on(&|c| c.sha = Some("cd".repeat(20)))),
         ("of commit", on(&|c| c.sha = None)),
         ("\"schedule\"", on(&|c| c.source = Some("schedule".into()))),
@@ -316,6 +316,83 @@ fn the_pushed_pipeline_receives_what_was_shared() {
         (late.expires, true),
     );
     denied(expired.unwrap());
+}
+
+/// By default, sharing works between two protected branches or two unprotected branches.
+#[test]
+fn both_branches_have_the_same_protection() {
+    let a = open("share-protection");
+    let mut pipeline = 100;
+    for (from, to) in [(true, true), (true, false), (false, true), (false, false)] {
+        pipeline += 1;
+        let (mut ci, part) = source(pipeline);
+        ci.protected = from;
+        put(&a, &ci, &[("notes", b"notes")]);
+        let token = (a.share(&ci, Some(&part), (&paths(&["notes"]), None), None))
+            .unwrap()
+            .unwrap()
+            .token;
+        let mut pushed = target(pipeline + 200);
+        pushed.protected = to;
+        let received = receive(&a, &token, &pushed);
+        if from == to {
+            received.unwrap();
+            assert_eq!(content(&a, &space_of(&pushed), "notes"), sha(b"notes"));
+        } else {
+            let why = denied(received);
+            assert!(why.contains("or neither"), "{why}");
+            assert!(a.current(&space_of(&pushed)).unwrap().is_none());
+            // The refused pipeline did not use up the share.
+            pushed.pipeline += 1000;
+            pushed.protected = from;
+            receive(&a, &token, &pushed).unwrap();
+        }
+    }
+}
+
+/// Remove the source branch's protection status from the only share in `file`
+/// to mimic older releases.
+fn strip_protection(file: &std::path::Path) {
+    fn strip(v: &mut serde_json::Value) -> usize {
+        match v {
+            serde_json::Value::Object(o) => {
+                usize::from(o.remove("protected").is_some())
+                    + o.values_mut().map(strip).sum::<usize>()
+            }
+            serde_json::Value::Array(a) => a.iter_mut().map(strip).sum(),
+            _ => 0,
+        }
+    }
+    let text = std::fs::read_to_string(file).unwrap();
+    let mut rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(strip(&mut rows), 1);
+    std::fs::write(file, serde_json::to_string(&rows).unwrap()).unwrap();
+}
+
+/// The registry refuses a pending share between branches if an older release did not record
+/// the source branch's protection status.
+#[test]
+fn a_share_without_its_source_s_protection_is_refused() {
+    let a = open("share-protection-unknown");
+    let token = shared(&a, 100);
+    strip_protection(&shares_file(&a, &source(100).0));
+    for protected in [true, false] {
+        let mut to = target(300);
+        to.protected = protected;
+        let why = denied(receive(&a, &token, &to));
+        assert!(why.contains("share the files again"), "{why}");
+    }
+}
+
+/// What a pipeline received before the upgrade stays available to its later jobs.
+#[test]
+fn a_share_received_before_the_upgrade_still_works() {
+    let a = open("share-received-earlier");
+    let token = shared(&a, 100);
+    receive(&a, &token, &target(300)).unwrap();
+    strip_protection(&shares_file(&a, &source(100).0));
+    receive(&a, &token, &target(300)).unwrap();
+    assert_eq!(content(&a, &space_of(&target(300)), "notes"), sha(b"notes"));
 }
 
 /// The pipeline cannot change what it received, and can write other files beside it.
@@ -495,7 +572,7 @@ fn a_publication_from_what_was_received_is_promoted() {
             panic!("{path}: not from an export");
         };
         let sealer = (sealer.pipeline, sealer.protected);
-        assert_eq!(sealer, (100, false), "the sealer is the job that shared");
+        assert_eq!(sealer, (100, true), "the sealer is the job that shared");
         let promotion = promotion.unwrap();
         assert_eq!(
             (promotion.source_pipeline, promotion.redeeming_pipeline),
@@ -510,9 +587,23 @@ fn a_publication_from_what_was_received_is_promoted() {
             "{source}: {refused:?}"
         );
     };
-    // A grant that trusts only protected pipelines refuses it: the sealer was not protected.
+    // A protected-only grant accepts files sealed by the protected source job. It rejects
+    // files shared between two unprotected branches.
     let protected = [trusting("release:ci-doc/main/", &[Trust::Protected])];
-    refused(&to, "ci-doc", &protected, "space:notes");
+    let doc = (&top("ci-doc"), &protected[..]);
+    batch(&a, &to, doc, &[add("main/notes", "space:notes")]).unwrap();
+    let (mut open_source, part) = source(150);
+    open_source.protected = false;
+    put(&a, &open_source, &[("notes", b"notes")]);
+    let token = a
+        .share(&open_source, Some(&part), (&paths(&["notes"]), None), None)
+        .unwrap()
+        .unwrap()
+        .token;
+    let mut open_target = target(350);
+    open_target.protected = false;
+    receive(&a, &token, &open_target).unwrap();
+    refused(&open_target, "ci-doc", &protected, "space:notes");
     // Neither a copy, nor a directory that also holds other files, nor a new export is promoted.
     let own = [
         add("copy", "space:notes"),

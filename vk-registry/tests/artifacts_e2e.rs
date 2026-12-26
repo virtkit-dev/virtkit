@@ -3393,7 +3393,7 @@ async fn an_integration_branch_shares_its_build_with_the_target_s_pipeline() {
     let integration = |name: &str, part: Option<&Shares>| {
         let ci = CiClaims {
             job_name: name.into(),
-            ..branch_ci(100, "integration/main/fix", false)
+            ..branch_ci(100, "integration/main/fix", true)
         };
         token_with(&signer, "job:j1", Some(ci), promoted.clone(), part.cloned())
     };
@@ -3602,7 +3602,7 @@ async fn a_pushed_pipeline_receives_an_image_under_its_name() {
             to: vec!["main".into()],
         };
         token(
-            branch_ci(100, "integration/main/fix", false),
+            branch_ci(100, "integration/main/fix", true),
             Some(part),
             images,
         )
@@ -3640,6 +3640,21 @@ async fn a_pushed_pipeline_receives_an_image_under_its_name() {
     let presenting = |r: reqwest::RequestBuilder, images| {
         r.bearer_auth(pushed(images)).header("x-vk-share", share)
     };
+    // An unprotected target cannot receive an image from this protected branch.
+    let unprotected = CiClaims {
+        source: Some("push".into()),
+        ..branch_ci(301, "main", false)
+    };
+    let refused = (http
+        .post(&receive)
+        .bearer_auth(token(unprotected, None, true)))
+    .header("x-vk-share", share)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 403);
+    let why = refused.text().await.unwrap();
+    assert!(why.contains("or neither"), "{why}");
     let no_prefix = presenting(http.post(&receive), false).send().await.unwrap();
     assert_eq!(no_prefix.status(), 403);
     let received = presenting(http.post(&receive), true).send().await.unwrap();

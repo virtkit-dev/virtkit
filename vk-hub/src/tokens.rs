@@ -505,13 +505,17 @@ impl MintCtx {
     }
 
     /// Resolve share permissions for `spec` on the relay's `gitlab` instance.
-    /// Unknown instances get none. `Err` means the job's identity or permissions
-    /// cannot be represented in a token.
+    /// Grant no permissions for an unknown instance or a ref whose protection status GitLab
+    /// did not report. Otherwise, the registry would record an unknown status as unprotected.
+    /// Return `Err` if the job's identity or permissions cannot fit in a token.
     pub fn job_shares(&self, gitlab: &str, spec: &JobSpec) -> Result<Option<Shares>, String> {
         let JobSpec::GitlabCi(ci) = spec;
         let Some(id) = self.instance_ids.get(gitlab) else {
             return Ok(None);
         };
+        if ci.sources.protected.is_none() {
+            return Ok(None);
+        }
         let share = crate::dirs::shares(&self.subjects, &crate::dirs::DirJob::of(id, ci))?;
         if share.is_some() && !ci_claims(id, ci, false).is_some_and(|c| c.sha.is_some()) {
             return Err(
@@ -1068,7 +1072,9 @@ fn mint_for_job(
 
 /// Identify the relay's job by GitLab enrollment ID and include only full commit hashes.
 /// Log and omit invalid job claims so the job can still receive a token.
-/// Include the pipeline source only when `sources` indicates registry support.
+/// Include the pipeline source only when `sources` indicates registry support. If GitLab omits
+/// the ref's protection status, the token marks the ref as unprotected. Omit `push` in that case
+/// to prevent the pipeline from receiving a share from an unprotected branch.
 pub(crate) fn ci_claims(
     gitlab: &str,
     ci: &vk_hub_proto::job::CiJob,
@@ -1087,7 +1093,8 @@ pub(crate) fn ci_claims(
         protected: ci.sources.protected == Some(true),
         pipeline: ci.job.pipeline_id,
         source: (ci.job.pipeline_source.clone())
-            .filter(|s| sources && vk_hub_proto::job::valid_pipeline_source(s)),
+            .filter(|s| sources && vk_hub_proto::job::valid_pipeline_source(s))
+            .filter(|s| s != "push" || ci.sources.protected.is_some()),
         job_id: ci.job.id,
         job_name: ci.job.name.clone(),
     };

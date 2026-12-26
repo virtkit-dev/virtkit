@@ -6487,14 +6487,12 @@ async fn a_job_token_carries_job_claims_only_for_a_registry_taking_them() {
     // Omit the ref kind if the relay leaves it unconfirmed or reports it as unknown.
     let ci = token_of(body(3, None, None)).await.ci.unwrap();
     assert_eq!((ci.ref_type, ci.protected), (None, false));
-    assert_eq!(
-        token_of(body(4, None, Some(true)))
-            .await
-            .ci
-            .unwrap()
-            .ref_type,
-        None
-    );
+    // GitLab did not report the ref's protection status. Omitting `push` prevents this
+    // pipeline from receiving a share from an unprotected branch.
+    assert_eq!(ci.source, None);
+    let ci = token_of(body(4, Some(false), Some(true))).await.ci.unwrap();
+    assert_eq!((ci.ref_type, ci.protected), (None, false));
+    assert_eq!(ci.source.as_deref(), Some("push"));
     // A short hash omits only `sha`. A missing pipeline ID omits all of `ci`.
     let mut short = body(5, None, Some(false));
     short["spec"]["sources"]["sha"] = json!("0123abc");
@@ -6551,6 +6549,7 @@ async fn a_job_token_names_its_pipeline_s_source_only_for_a_registry_taking_it()
             .unwrap();
         let mut body = bound_body(n, 42, "group/project", 600);
         body["spec"]["job"]["pipeline_source"] = json!(said);
+        body["spec"]["sources"]["protected"] = json!(true);
         let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
         assert_eq!(resp.status, 201, "{resp:?}");
         let HubJobMsg::Start(start) = node.job().await else {
@@ -7290,6 +7289,7 @@ async fn directory_grants_too_large_for_one_token_go_in_a_second() {
         body["spec"]["sources"]["ref"] = json!("main");
         body["spec"]["sources"]["ref_type"] = json!(ref_type);
         body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+        body["spec"]["sources"]["protected"] = json!(true);
         let key = key.clone();
         async move {
             let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
@@ -7725,6 +7725,16 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
         grant = [{{ dir = "alpha:ci-iso/{{branch}}/", trust = ["promoted"] }}]
         "#
     ));
+    // A rule that does not set `protected` is for protected and unprotected branches.
+    let loose = subject(format!(
+        r#"
+        gitlab = "{gl}"
+        project = 42
+        ref_type = "branch"
+        refs = ["dev"]
+        share = {{ from = "integration/{{target}}/*", issuer = "push-commits" }}
+        "#
+    ));
     // The job `push-wide` can share with nine branches: one more than a token can list.
     let wide = subject(format!(
         r#"
@@ -7745,7 +7755,7 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
         grant = [{{ dir = "alpha:scratch/" }}]
         "#
     ));
-    let db = Arc::new(db.with_dir_subjects(vec![rule, wide, granted]));
+    let db = Arc::new(db.with_dir_subjects(vec![rule, loose, wide, granted]));
     let (addr, hub) = serve_hub(db, &dir, Duration::from_secs(60)).await;
     let key = jobs_key(&hub);
     approve(&hub, "42:group/project");
@@ -7787,24 +7797,25 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
         .token_keys
         .unwrap();
     let mut n = 0;
-    let mut submit = |git_ref: &str, protected: bool, name: &str, before: Option<String>| {
-        n += 1;
-        let mut body = bound_body(n, 42, "group/project", 600);
-        body["spec"]["sources"]["ref"] = json!(git_ref);
-        body["spec"]["sources"]["ref_type"] = json!("branch");
-        body["spec"]["sources"]["ref_type_unknown"] = json!(false);
-        body["spec"]["sources"]["protected"] = json!(protected);
-        body["spec"]["job"]["name"] = json!(name);
-        if let Some(before) = before {
-            body["spec"]["sources"]["before_sha"] = json!(before);
-        }
-        let key = key.clone();
-        async move {
-            let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
-            assert_eq!(resp.status, 201, "{resp:?}");
-            resp.json::<JobView>().id
-        }
-    };
+    let mut submit =
+        |git_ref: &str, protected: Option<bool>, name: &str, before: Option<String>| {
+            n += 1;
+            let mut body = bound_body(n, 42, "group/project", 600);
+            body["spec"]["sources"]["ref"] = json!(git_ref);
+            body["spec"]["sources"]["ref_type"] = json!("branch");
+            body["spec"]["sources"]["ref_type_unknown"] = json!(false);
+            body["spec"]["sources"]["protected"] = json!(protected);
+            body["spec"]["job"]["name"] = json!(name);
+            if let Some(before) = before {
+                body["spec"]["sources"]["before_sha"] = json!(before);
+            }
+            let key = key.clone();
+            async move {
+                let resp = api(addr, "POST", "/v1/jobs", Some(&key), Some(body)).await;
+                assert_eq!(resp.status, 201, "{resp:?}");
+                resp.json::<JobView>().id
+            }
+        };
     let claims_of = |start: HubJobMsg, id: &str| {
         let HubJobMsg::Start(start) = start else {
             panic!("expected a start");
@@ -7821,10 +7832,10 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
     };
     // The issuer waits for an artifact registry that takes its token, which an older one
     // would refuse whole; a job no rule names runs meanwhile.
-    let issuer = submit("integration/main/fix", false, "push-commits", None).await;
+    let issuer = submit("integration/main/fix", Some(true), "push-commits", None).await;
     node.quiet(Duration::from_millis(1500)).await;
     waits(&issuer);
-    let other = submit("integration/main/fix", false, "build-iso", None).await;
+    let other = submit("integration/main/fix", Some(false), "build-iso", None).await;
     let claims = claims_of(node.job().await, &other);
     assert_eq!((claims.share, claims.ci.is_some()), (None, true));
     // The issuer must wait if the node's guests lack the file sharing commands,
@@ -7840,27 +7851,45 @@ async fn a_share_rule_reaches_the_registry_in_its_jobs_tokens() {
     let share = claims_of(node.job().await, &issuer).share.unwrap();
     assert_eq!(share.to, ["main"]);
     // GitLab sends an all-zero previous hash for a pipeline started without a push.
-    let publisher = submit("main", true, "build-iso", Some("0".repeat(40))).await;
+    let publisher = submit("main", Some(true), "build-iso", Some("0".repeat(40))).await;
     let claims = claims_of(node.job().await, &publisher);
     assert_eq!(claims.share, None);
     assert_eq!(claims.dirs.len(), 2);
     let ci = claims.ci.unwrap();
     assert_eq!((ci.before_sha, ci.sha.is_some()), (None, true));
     for (git_ref, protected, name) in [
-        ("integration/other/fix", false, "push-commits"),
-        ("main", true, "test"),
-        ("main", false, "build-iso"),
+        ("integration/other/fix", Some(true), "push-commits"),
+        // This unprotected branch does not match the rule's `protected = true`.
+        ("integration/main/fix", Some(false), "push-commits"),
+        // GitLab did not say whether the branch is protected.
+        ("integration/dev/fix", None, "push-commits"),
+        ("main", Some(true), "test"),
+        ("main", Some(false), "build-iso"),
     ] {
         let before = "ab".repeat(20);
         let id = submit(git_ref, protected, name, Some(before.clone())).await;
         let claims = claims_of(node.job().await, &id);
         assert_eq!(claims.share, None, "{git_ref} {name}");
         assert_eq!(claims.ci.unwrap().before_sha, Some(before));
+        // Finish each job to stay below the hub's limit on unfinished jobs.
+        node.send(NodeJobMsg::Job {
+            job: id.clone(),
+            state: RunState::Accepted,
+        });
+        node.send(NodeJobMsg::Result {
+            job: id.clone(),
+            result: result(None, 0),
+        });
+        assert_eq!(node.job().await, HubJobMsg::Recorded { job: id.clone() });
+        view_until(addr, &key, &id, |v| v.state == JobState::Finished).await;
     }
+    let loose = submit("integration/dev/fix", Some(false), "push-commits", None).await;
+    let share = claims_of(node.job().await, &loose).share.unwrap();
+    assert_eq!(share.to, ["dev"]);
     // The rules let this job share with more branches than a token can list. The job fails with
     // that reason, even though no node takes directory grants or a right to share.
     announce(false, false);
-    let wide = submit("wide/x", false, "push-wide", None).await;
+    let wide = submit("wide/x", Some(true), "push-wide", None).await;
     wait_until(|| {
         crate::jobs::detail(&hub, &wide)
             .unwrap()

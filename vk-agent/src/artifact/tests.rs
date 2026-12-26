@@ -1557,6 +1557,7 @@ async fn a_pipeline_seals_publishes_and_hands_over_what_it_built() {
             let ci = claims.ci.as_mut().unwrap();
             ci.ref_type = Some(vk_hub_proto::job::RefType::Branch);
             ci.git_ref = "integration/main/fix".into();
+            ci.protected = true;
             ci.job_name = name.into();
             claims.share = part;
         });

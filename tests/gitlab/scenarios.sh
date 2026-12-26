@@ -416,11 +416,11 @@ pipeline_of_ref() {
 # The integration branch builds an ISO and an image. Only push-commits can share them, and only with
 # the target branch of the hub's rule. It passes the share token as a push variable. It pushes with a
 # temporary project access token, masked in the project and revoked after the scenario.
-# The push starts the protected branch's pipeline, which finds the ISO among its own files and
-# publishes it to a directory that accepts only promoted content. This pipeline can neither
-# change the ISO nor publish a copy of it there, even from an export. It runs a job in the image,
-# and cannot build another image with the same name. A pipeline started by the API on the same branch
-# receives neither the ISO nor the image.
+# Both branches are protected. The push starts the target branch's pipeline. That pipeline
+# publishes the shared ISO from its own space to a directory that accepts only promoted files.
+# It cannot change the ISO or publish a copy there, even from an export. It runs a job in the
+# shared image but cannot build another image under the same name. A pipeline started by the
+# API on the same branch receives neither the ISO nor the image.
 sc_share() {
   local token id rc=0
   token=$(api POST "/projects/$GL_PROJECT_ID/access_tokens" -d "name=vk-e2e-share-$RUN_ID" \
@@ -525,7 +525,14 @@ EOF
     bad "protecting $target failed"
     return 1
   }
-  # The integration branch: one commit on the protected branch's head.
+  # The integration branch must also be protected. It is one commit ahead of the target branch.
+  api DELETE "/projects/$GL_PROJECT_ID/protected_branches/integration%2F$target%2F%2A" \
+    >/dev/null 2>&1 || true
+  api POST "/projects/$GL_PROJECT_ID/protected_branches" --data-urlencode \
+    "name=integration/$target/*" -d push_access_level=40 -d merge_access_level=40 >/dev/null || {
+    bad "protecting the integration branches of $target failed"
+    return 1
+  }
   printf 'e2e-marker-share-%s\n' "$RUN_ID" >"$dir/e2e.txt"
   sha=$(gl_push "$from" "$dir") || {
     bad "git push of $from failed"

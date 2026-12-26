@@ -89,10 +89,9 @@ pub struct JobCtx {
     /// ([`JOB_START`]): the token its guest's registry proxy injects under
     /// `[registry] guest_credential = "job"`.
     pub job_registry: Option<vk_hub_proto::dispatch::JobRegistry>,
-    /// The share token in `VK_SHARE_TOKEN`, if the job's pipeline may receive the share: a push to a
-    /// protected branch started the pipeline, or a trigger job did for a share with child
-    /// pipelines. Other pipelines can have the variable too: for example, a child pipeline can
-    /// inherit it, and so can the pipeline of a tag pushed with the branch.
+    /// The token from `VK_SHARE_TOKEN` for a branch push or, for a child share, a trigger job.
+    /// The registry checks whether the pipeline may receive the share. Other pipelines can
+    /// inherit the variable, including child pipelines and pipelines for tags pushed with a branch.
     pub share: Option<String>,
     /// The hub's egress layer for a placed job, from the same start: what the rules that select
     /// it allow, enforced below the node's cap, and what its dry-run rules would. For any other
@@ -294,7 +293,6 @@ impl JobCtx {
                 return is("CI_PIPELINE_SOURCE", "parent_pipeline");
             }
             is("CI_PIPELINE_SOURCE", "push")
-                && is("CI_COMMIT_REF_PROTECTED", "true")
                 // A tag pushed together with the branch starts a pipeline with the same variables.
                 && job_var("CI_COMMIT_TAG").is_none_or(|tag| tag.is_empty())
         });
@@ -1332,9 +1330,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The node presents the token of a share only if a push to a protected branch started the
-    /// pipeline, or a trigger job for a share with child pipelines. In any other pipeline, the node
-    /// ignores the variable.
+    /// The node presents a share token for a push to a protected or unprotected branch.
+    /// For a child share, the node requires a trigger job. Otherwise it ignores the variable.
     #[test]
     fn a_share_is_received_in_the_pushed_pipeline() {
         let share_at = |token: &str, source: &str, protected: &str, tag: Option<&str>| {
@@ -1355,6 +1352,7 @@ mod tests {
             |token: &str, source: &str, protected: &str| share_at(token, source, protected, None);
         assert_eq!(share("vksi_x", "push", "true").as_deref(), Some("vksi_x"));
         assert_eq!(share("vks_x", "push", "true").as_deref(), Some("vks_x"));
+        assert_eq!(share("vksi_x", "push", "false").as_deref(), Some("vksi_x"));
         assert_eq!(
             share_at("vksi_x", "push", "true", Some("v1")),
             None,
@@ -1370,7 +1368,7 @@ mod tests {
         for (source, protected) in [
             ("parent_pipeline", "true"),
             ("api", "true"),
-            ("push", "false"),
+            ("api", "false"),
             ("", ""),
         ] {
             assert_eq!(

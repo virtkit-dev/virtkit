@@ -610,9 +610,9 @@ vk-agent rm -r pipeline/qa/
   and a proxy in front of the registry writes it to its access log with every request: treat
   that log as holding credentials until they expire.
 - **Sharing with the pushed pipeline.** An integration branch builds and tests a commit, then
-  pushes it to a protected branch. The protected branch's pipeline can then publish the tested
-  build instead of building it again. The hub needs a
-  [share rule](registry-hub.md#tokens) for the protected branch. The job this rule names as
+  pushes it to another branch. That branch's pipeline can then publish the tested build instead
+  of building it again. The two branches must both be protected in GitLab, or neither. The hub needs
+  a [share rule](registry-hub.md#tokens) for the target branch. The job this rule names as
   `issuer` shares the files and passes the token to `git push`:
 
   ```sh
@@ -657,7 +657,7 @@ vk-agent rm -r pipeline/qa/
   name.
 
   Only one pipeline can receive the files: the one started by the push of the tested commit to
-  the protected branch. Pipelines started manually, by the API, by a schedule or by a trigger
+  the target branch. Pipelines started manually, by the API, by a schedule or by a trigger
   job cannot. The pipeline receives all the shared files and images together, when one of its
   jobs first sends the token:
 
@@ -707,15 +707,16 @@ vk-agent rm -r pipeline/qa/
     share contains images, jobs that build or capture an image, or run an image named
     `pipeline/NAME`, also fail until the file is removed. So do jobs whose compose service
     installs from a shared file that the pipeline does not have. Then retry these jobs;
+  - one of the two branches is protected and the other is not;
   - another pipeline was given the variable, such as the pipeline of a tag pushed together with the
     branch, or a child pipeline of the pushed pipeline. To share with a child pipeline, make another
     share with `--to child`.
 
   Keep the token secret: store it in a variable, as above, and keep it out of job logs. The user
   who pushes needs at least the role that the project sets in GitLab as *Minimum role to use
-  pipeline variables*. The job also needs a credential that can push to the protected branch: a
-  share gives no right to push. If the integration branch is not protected, pipelines of other
-  unprotected branches can read the CI/CD variable that holds this credential. Limit its
+  pipeline variables*. Sharing does not grant permission to push. The job needs a credential
+  that can push to the target branch. If the integration branch is protected, protect the CI/CD
+  variable holding that credential too. Otherwise, unprotected branches can read it. Limit its
   permissions to the push.
 - **Lifetime and quotas.** A space lives 7 days after its last change. Removing a file does
   not release staging or completion charges. They count against the pipeline's quota for
