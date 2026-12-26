@@ -97,6 +97,9 @@ pub struct Provisioned {
     /// standalone qcow2 kept across restart and down/up, `None` = a throwaway CoW over `ext4`
     /// every start. Uniform with the primary path.
     pub persist_root_backing: Option<PathBuf>,
+    /// The SMBIOS tables the guest gets (its compose `x-virtkit.smbios`). Uniform with the
+    /// primary path.
+    pub smbios: Option<crate::compose::Smbios>,
     /// eth0 on a host tap (its compose `x-virtkit.tap`); the switch ports then follow as eth1
     /// upward. Uniform with the primary path.
     pub tap: Option<crate::net::TapNet>,
@@ -432,6 +435,7 @@ pub fn provisioned(
         usb: unit.usb.clone(),
         extra_ips,
         persist_root_backing: unit.persist_root_backing.clone(),
+        smbios: unit.smbios.clone(),
         tap: unit.tap.clone(),
         tap_hosts: Vec::new(),
     })
@@ -950,6 +954,8 @@ pub fn boot_unit(
             crate::run::check_usb_kernel(&usb, &boot_kernel)
                 .with_context(|| format!("service {}", svc.name))?;
         }
+        let identity = system_identity(svc.smbios.as_ref())
+            .with_context(|| format!("service {}", svc.name))?;
         let spec = crate::vmm::VmSpec {
             kernel: boot_kernel,
             cmdline,
@@ -988,8 +994,8 @@ pub fn boot_unit(
             rng: true,
             hyperv: false,
             vm_generation_id: None,
-            system_uuid: None,
-            system_serial: None,
+            system_uuid: identity.uuid,
+            system_serial: identity.serial,
             uefi_vars: None,
             tpm_state: None,
             usb,
@@ -1083,6 +1089,33 @@ pub(crate) fn lock_disk_volumes<'a>(
     Ok(locks)
 }
 
+/// The SMBIOS system UUID and serial number of a guest. A guest with neither gets no SMBIOS
+/// tables.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SystemIdentity {
+    pub uuid: Option<[u8; 16]>,
+    pub serial: Option<String>,
+}
+
+/// The system UUID and serial number for a guest that is about to start. Both are `None` if
+/// `smbios` is `None`. A random UUID is kept in `uuid_file`: the caller holds the lock on the
+/// persistent root beside that file, so two starts cannot each make one.
+pub fn system_identity(smbios: Option<&crate::compose::Smbios>) -> Result<SystemIdentity> {
+    let Some(smbios) = smbios else {
+        return Ok(SystemIdentity::default());
+    };
+    let uuid = match (&smbios.uuid, &smbios.uuid_file) {
+        (Some(uuid), _) => *uuid,
+        (None, Some(file)) => crate::uefi::kept_uuid(file)?,
+        (None, None) => crate::uefi::random_uuid_v4()?,
+    };
+    let serial = (smbios.serial.clone()).unwrap_or_else(|| crate::compose::uuid_text(&uuid));
+    Ok(SystemIdentity {
+        uuid: Some(uuid),
+        serial: Some(serial),
+    })
+}
+
 /// Lock the `persist_root` disk `backing` for one guest, as [`lock_disk_volumes`] does a volume,
 /// before [`crate::compose::ensure_persist_root`] may replace it.
 pub(crate) fn lock_persist_root(backing: &Path) -> Result<std::fs::File> {
@@ -1104,6 +1137,44 @@ fn in_use(what: &str, file: &std::fs::File) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guest_keeps_its_generated_uuid_only_beside_a_persistent_root() {
+        use crate::compose::{Smbios, uuid_text};
+        assert_eq!(system_identity(None).unwrap(), SystemIdentity::default());
+
+        let dir = crate::testtmp::Scratch::dir(format!("vk-smbios-{}", std::process::id()));
+        let kept = Smbios {
+            uuid_file: Some(dir.join("app.qcow2.uuid")),
+            ..Default::default()
+        };
+        let first = system_identity(Some(&kept)).unwrap();
+        assert_eq!(first.serial, first.uuid.as_ref().map(uuid_text));
+        assert_eq!(system_identity(Some(&kept)).unwrap(), first);
+        let fresh = system_identity(Some(&Smbios::default())).unwrap();
+        assert_ne!(fresh.uuid, first.uuid);
+
+        // Given values win, and a serial number does not replace the kept UUID.
+        let named = Smbios {
+            serial: Some("SN-42".into()),
+            ..kept.clone()
+        };
+        let named = system_identity(Some(&named)).unwrap();
+        assert_eq!(named.uuid, first.uuid);
+        assert_eq!(named.serial.as_deref(), Some("SN-42"));
+        let given = Smbios {
+            uuid: Some([7; 16]),
+            ..kept.clone()
+        };
+        assert_eq!(system_identity(Some(&given)).unwrap().uuid, Some([7; 16]));
+        assert_eq!(system_identity(Some(&kept)).unwrap(), first);
+
+        // A damaged file is an error: a new UUID would make the guest another machine.
+        std::fs::write(dir.join("app.qcow2.uuid"), b"short").unwrap();
+        let err = format!("{:#}", system_identity(Some(&kept)).unwrap_err());
+        assert!(err.contains("app.qcow2.uuid holds 5 bytes"), "{err}");
+        assert!(err.contains("delete it"), "{err}");
+    }
 
     /// Distinguish a duplicate declaration from another guest's lock. Run alone because
     /// a sibling test's fork could hold the lock until exec.
