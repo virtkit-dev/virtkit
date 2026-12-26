@@ -210,9 +210,9 @@ job's plain GitLab `image:` is read the same way):
   `x-virtkit: { kernel_args: [...] }` adds guest kernel arguments. Each token follows the
   `vk run --kernel-arg` rules. Compose skips blank entries after interpolation. The job VM
   takes its primary's arguments followed by `MICROVM_KERNEL_ARGS`.
-  With `x-virtkit: { persist_root: true }`, a service keeps its root under `.virtkit/`
-  beside the compose file (see the README's *Volumes and persistent state*). The
-  root survives service restarts within the job. The next job cleans the checkout.
+  With `x-virtkit: { persist_root: true }`, a service keeps its root across service restarts
+  within the job (see the README's *Volumes and persistent state*). The root is stored in the
+  job's directory on the node, outside the checkout, and is removed at the end of the job.
   The executor rejects `overlay,persist` volumes along with other compose volumes.
   The job's script runs commands in its services with `vk-agent exec --service NAME [-b]
   [-t] [--user U] [--dir D] [--env K=V] [--clear-env] -- CMD…`, with `vk exec`'s flags:

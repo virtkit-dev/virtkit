@@ -157,6 +157,15 @@ pub struct Unit {
     pub wait_for: Vec<(String, Condition)>,
 }
 
+impl Unit {
+    /// Keep the persistent root below `anchor` instead of beside the compose file.
+    pub fn keep_root_in(&mut self, anchor: &Path) {
+        if let Some(backing) = &mut self.persist_root_backing {
+            *backing = persist_root_path(anchor, &self.name);
+        }
+    }
+}
+
 /// A compose `healthcheck`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthCheck {
