@@ -4,6 +4,14 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **CI jobs now store persistent service disks outside the checkout.** Previously, if a service
+  used `persist_root`, a disk or symlink committed under `.virtkit/roots/` could make its VM read
+  files outside the checkout. It could also make vk overwrite or delete files on the node. Each
+  node now stores the disks in the job's directory and removes them when the job ends. Upgrade the
+  nodes.
+
 ### Changed
 
 - **Build steps can no longer see files excluded by `.dockerignore`.** This also applies to

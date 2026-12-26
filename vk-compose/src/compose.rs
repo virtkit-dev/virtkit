@@ -122,12 +122,12 @@ pub struct Unit {
     /// Whether, and where, this unit's `/` persists across restart and down/up (compose
     /// `x-virtkit.persist_root`), applied identically primary or sibling. `None` (the default)
     /// is today's throwaway CoW over the image, fresh every start. `Some` makes the root a
-    /// standalone persistent qcow2 at this path — auto-managed under the compose file's
-    /// `.virtkit/roots/`, keyed by service name — materialized from the image on first use and
+    /// standalone qcow2 at `roots/<service>.qcow2` under the run's state directory or the
+    /// compose file's `.virtkit/` directory. The disk is created from the image on first use and
     /// re-materialized when the image changes: the whole-disk counterpart of an
     /// `overlay,persist` volume, for a stateful appliance whose state is not confined to a few
-    /// directories. Settled in [`map_service`], the one place that knows both the compose dir
-    /// and the service name.
+    /// directories. [`map_service`] sets the disk path. For CI jobs, [`Unit::keep_root_in`]
+    /// changes the path to point inside the job's directory.
     pub persist_root_backing: Option<PathBuf>,
     /// eth0 on a host tap (compose `x-virtkit.tap`), applied identically primary or sibling:
     /// the guest holds an address on the tap's LAN, its switch ports follow as eth1 upward
@@ -155,6 +155,15 @@ pub struct Unit {
     /// The dependencies this service waits on beyond their start (`depends_on` conditions
     /// `service_healthy` and `service_completed_successfully`).
     pub wait_for: Vec<(String, Condition)>,
+}
+
+impl Unit {
+    /// Set the persistent root path relative to `anchor`. Leave temporary roots unchanged.
+    pub fn keep_root_in(&mut self, anchor: &Path) {
+        if let Some(backing) = &mut self.persist_root_backing {
+            *backing = persist_root_path(anchor, &self.name);
+        }
+    }
 }
 
 /// A compose `healthcheck`.

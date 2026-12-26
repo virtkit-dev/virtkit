@@ -1144,6 +1144,9 @@ fn load_compose_fleet(ctx: &JobCtx, spec: &str) -> Result<ComposeFleet> {
         refuse_job_host_files(unit)?;
         refuse_job_nesting(ctx.cfg.executor.vm.nested, unit)?;
         resolve_job_env_files(&root, unit)?;
+        // The job author controls the checkout. A committed disk or symlink could redirect
+        // reads and writes to files on the node outside the checkout.
+        unit.keep_root_in(&ctx.job_dir);
         if let crate::compose::Source::Build {
             context,
             dockerfiles,
@@ -6375,6 +6378,31 @@ mod tests {
         ctx.cfg.executor.vm.max_mem = Some("2G".into());
         compose("");
         assert_eq!(services_size(&ctx).unwrap(), (2, 2048));
+    }
+
+    /// A job author could commit a disk or symlink at the service's root disk path if
+    /// that path were inside the checkout.
+    #[test]
+    fn a_jobs_persistent_roots_stay_out_of_its_checkout() {
+        let dir = crate::testtmp::Scratch::dir("vk-job-roots");
+        let ctx = pipeline_job(&dir, "11");
+        let checkout = ctx.host_checkout_dir();
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(
+            checkout.join("c.yaml"),
+            "services:\n  job:\n    image: alpine:3.21\n    depends_on: [db]\n    \
+             x-virtkit: { persist_root: true }\n  db:\n    image: alpine:3.21\n    \
+             x-virtkit: { persist_root: true }\n",
+        )
+        .unwrap();
+        let fleet = load_compose_fleet(&ctx, "c.yaml#job").unwrap();
+        assert_eq!(fleet.enabled, [true, true]);
+        for unit in &fleet.units {
+            let root = ctx.job_dir.join(format!("roots/{}.qcow2", unit.name));
+            assert_eq!(unit.persist_root_backing, Some(root), "{}", unit.name);
+        }
+        assert!(!ctx.job_dir.starts_with(&checkout));
+        assert!(!checkout.starts_with(&ctx.job_dir));
     }
 
     /// Prepare waits for provisioning to succeed or report why it failed, the supervisor to

@@ -210,9 +210,9 @@ job's plain GitLab `image:` is read the same way):
   `x-virtkit: { kernel_args: [...] }` adds guest kernel arguments. Each token follows the
   `vk run --kernel-arg` rules. Compose skips blank entries after interpolation. The job VM
   takes its primary's arguments followed by `MICROVM_KERNEL_ARGS`.
-  With `x-virtkit: { persist_root: true }`, a service keeps its root under `.virtkit/`
-  beside the compose file (see the README's *Volumes and persistent state*). The
-  root survives service restarts within the job. The next job cleans the checkout.
+  With `x-virtkit: { persist_root: true }`, a service keeps its root disk across restarts
+  within the job (see the README's *Volumes and persistent state*). The node stores the disk
+  in the job's directory, outside the checkout. The node removes the disk when the job ends.
   The executor rejects `overlay,persist` volumes along with other compose volumes.
   The job's script runs commands in its services with `vk-agent exec --service NAME [-b]
   [-t] [--user U] [--dir D] [--env K=V] [--clear-env] -- CMD…`, with `vk exec`'s flags:
@@ -1542,7 +1542,9 @@ interleaved in both, and interleaving is not what the comparison is testing.
 ### Keeping the job dirs' disk from filling
 
 Each job's dir under `<state_dir>/jobs` holds its rootfs overlay — every write the guest makes
-outside its checkout lands there — along with the checkout packed for the guest and the logs.
+outside the checkout goes to that overlay. The directory also holds the service disks, the
+checkout packed for the guest and the logs. With `persist_root`, each service gets a full copy
+of its image.
 Overlays grow while jobs run, so a filesystem that fits every job at boot can be full an hour
 later, and then every job on it fails.
 
