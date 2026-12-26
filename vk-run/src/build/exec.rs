@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
+use vk_core::dockerignore::{Patterns, View};
 use vk_ro_img::ChunkDirs;
 
 use super::Ns;
@@ -140,9 +141,8 @@ pub trait Executor {
     /// Materialize the named build context `name` (`--build-context <name>=<dir>`) as a
     /// read-only source labelled `context/<name>`, so `COPY --from=<name>` /
     /// `RUN --mount=…,from=<name>` read the host directory `dir` — files outside the
-    /// stage's own build context. Under the microVM backend a `COPY` from it honours the
-    /// directory's own `.dockerignore`, as a context COPY does; a `RUN --mount=type=bind` from
-    /// it sees the unfiltered tree, as it does for the stage's own context. Default: unsupported.
+    /// stage's own build context. Under the microVM backend, the directory's own `.dockerignore`
+    /// applies, as it does for the stage's context. Default: unsupported.
     fn context_source(&mut self, _name: &str, _dir: &Path) -> Result<Rootfs> {
         bail!("this backend does not support named build contexts")
     }
@@ -1349,7 +1349,7 @@ pub fn image_source_label(image: &str) -> String {
 }
 
 /// Label prefix marking a source as a named build context, so a COPY from one can be told from
-/// a stage's (bare label) or an image's ([`image_source_label`]) — see [`is_context_source`].
+/// a stage's (bare label) or an image's ([`image_source_label`]).
 const CONTEXT_LABEL_PREFIX: &str = "context/";
 
 /// The label a named build context is attached under, as a `--from=<name>` source. Collision-free
@@ -1357,13 +1357,6 @@ const CONTEXT_LABEL_PREFIX: &str = "context/";
 /// source because the two differ in their first path component.
 pub fn context_source_label(name: &str) -> String {
     format!("{CONTEXT_LABEL_PREFIX}{name}")
-}
-
-/// Is this source a named build context — a host directory attached read-only — rather than a
-/// build stage (bare label) or an external image? A COPY from one is a context COPY, so it
-/// honours the directory's `.dockerignore`.
-fn is_context_source(fs: &Rootfs) -> bool {
-    fs.label.starts_with(CONTEXT_LABEL_PREFIX)
 }
 
 /// A filesystem-safe name for a rootfs label — path separators and `:` flattened to `_`, plus
@@ -2666,12 +2659,16 @@ impl Executor for MicroVm {
         // `run::context_share`). A context staged by `ADD` already has its final modes:
         // `add::store` hid these bits on plain files, and unpacked files keep the modes of their
         // archive.
-        let hidden_mode = if super::add::is_staged(name) {
-            0
+        // A staged context holds exactly what the `ADD` copies, so it has no patterns either, even if
+        // one of its files is named `.dockerignore`.
+        let (hidden_mode, patterns) = if super::add::is_staged(name) {
+            (0, Patterns::default())
         } else {
-            crate::run::CONTEXT_HIDDEN_MODE as u16
+            (crate::run::CONTEXT_HIDDEN_MODE as u16, Patterns::load(dir)?)
         };
-        crate::ext4::build_from_dir_root_owned(dir, hidden_mode, &ext4)
+        let view = View::new(patterns);
+        let shows = |path: &Path, is_dir| view.shows(path, is_dir);
+        crate::ext4::build_from_dir_root_owned(dir, hidden_mode, shows, &ext4)
             .with_context(|| format!("packing build context {name} ({})", dir.display()))?;
         self.images.lock().unwrap().insert(label.clone(), ext4);
         Ok(Rootfs { label })
@@ -2929,23 +2926,15 @@ impl Executor for MicroVm {
             None => (crate::run::CONTEXT_MOUNT.to_string(), None),
         };
         let session = self.session.as_ref().expect("session booted");
-        // agent copy --root R [--chown u:g] [--chmod OCTAL] [--ignore-root R] -- <src>... <dst>:
-        // the agent cleans each source beneath R, and only the source is a pattern.
+        // agent copy --root R [--chown u:g] [--chmod OCTAL] -- <src>... <dst>: the agent cleans
+        // each source beneath R, and only the source is a pattern. A context, the stage's own or a
+        // named one, already lacks what its .dockerignore excludes.
         let mut argv = vec![
             GUEST_AGENT.to_string(),
             "copy".to_string(),
             "--root".to_string(),
-            root.clone(),
+            root,
         ];
-        // context COPY: apply the context's .dockerignore — for the stage's own context and
-        // for a named build context alike (its directory is packed with its .dockerignore, and
-        // the cache key already hashes only the files it does *not* ignore, so the copy must
-        // match). A stage or image source is a committed rootfs, not a context: nothing is
-        // ignored there.
-        if from.is_none_or(is_context_source) {
-            argv.push("--ignore-root".into());
-            argv.push(root.clone());
-        }
         if let Some(c) = &op.chown {
             argv.push("--chown".into());
             argv.push(c.clone());
@@ -4109,7 +4098,7 @@ mod tests {
         std::fs::write(files.join("f"), content).unwrap();
         // The marker of a stage saved before its end.
         std::fs::create_dir(files.join(".virtkit-ephemeral")).unwrap();
-        crate::ext4::build_from_dir_root_owned(&files, 0, &ext4).unwrap();
+        crate::ext4::build_from_dir_root_owned(&files, 0, |_, _| true, &ext4).unwrap();
         let bytes = std::fs::read(&ext4).unwrap();
         let last = bytes.len() - 4096;
         let (root, away) = (dir.join("store"), dir.join("away"));
@@ -4401,28 +4390,19 @@ mod tests {
         );
     }
 
-    // Which sources a COPY filters through a `.dockerignore` rides entirely on this predicate:
-    // read a stage or an image as a context and the copy would drop files the key counted, read
-    // a context as a stage and it would copy files the key never saw.
+    /// All sources of a build share one map, keyed by label.
     #[test]
-    fn is_context_source_only_matches_a_named_context_label() {
-        let fs = |label: &str| Rootfs {
-            label: label.to_string(),
-        };
-        assert!(is_context_source(&fs(&context_source_label("shared"))));
-        // A stage — bare, or prefixed by its build unit — is a committed rootfs, not a context.
-        assert!(!is_context_source(&fs("build")));
-        assert!(!is_context_source(&fs("web:build")));
-        // Nor is one of two stages of one name, whatever the name.
+    fn only_a_named_context_has_a_context_label() {
+        let is_context = |label: &str| label.starts_with(CONTEXT_LABEL_PREFIX);
+        assert!(is_context(&context_source_label("shared")));
+        // Whatever the name of a stage, and even if two stages have the same.
         let twice = "FROM scratch AS context\nFROM scratch AS context\n";
         let plan = plan_one(twice, &Default::default());
         for idx in 0..2 {
-            assert!(!is_context_source(&fs(&stage_label(&plan, idx))));
+            assert!(!is_context(&stage_label(&plan, idx)));
         }
-        // Nor is an external image, even one whose ref itself starts with `context/`.
-        assert!(!is_context_source(&fs(&image_source_label(
-            "context/shared:16"
-        ))));
+        // An image reference can itself start with `context/`.
+        assert!(!is_context(&image_source_label("context/shared:16")));
     }
 
     #[test]

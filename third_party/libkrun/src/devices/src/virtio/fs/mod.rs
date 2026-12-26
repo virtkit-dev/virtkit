@@ -1,5 +1,7 @@
 mod augment_fs;
 mod device;
+// Hidden entries of read-only shares (local patch, see VENDOR.md).
+mod entry_filter;
 // Descriptor starvation and its reclaimer (local patch, see VENDOR.md).
 pub mod fd_pressure;
 #[allow(dead_code)]
@@ -43,7 +45,8 @@ use super::descriptor_utils;
 
 pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
 pub use self::device::Fs;
-// Local patch, see VENDOR.md.
+// Local patches, see VENDOR.md.
+pub use self::entry_filter::EntryFilter;
 pub use self::filesystem::ExportTable;
 pub use self::worker::nested_poll_window;
 

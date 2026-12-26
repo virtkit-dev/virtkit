@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use vk_core::dockerignore::{Ignore, State};
-
 /// Tmpfs file (never persisted to the image) recording the mountpoints and bind-target
 /// stubs the agent creates during a build — and only those that did not already exist in
 /// the base. `cleanup` removes the empty ones before the stage image is committed, so the
@@ -680,48 +678,33 @@ pub fn copy_spec(
     dst: &str,
     chown: Option<(u32, u32)>,
     chmod: Option<u32>,
-    ignore: Option<&Ignore>,
 ) -> Result<()> {
     let dst_path = Path::new(dst);
-    // Each source, with its `.dockerignore` state.
-    let mut expanded: Vec<(PathBuf, State)> = Vec::new();
+    let mut expanded: Vec<PathBuf> = Vec::new();
     for src in srcs {
         let rel = vk_core::copyglob::clean(src);
         if !vk_core::copyglob::has_wildcards(&rel) {
             // A literal source must exist. Resolve directory symlinks beneath the root,
             // including the final link in `x/` or `x/.`. Preserve the slash so a file
-            // spelled that way fails. Literal sources ignore their parent's exclusion.
+            // spelled that way fails.
             let mut path = vk_core::copyglob::resolve_source(root, src)
                 .with_context(|| format!("resolving {src}"))?
                 .into_os_string();
             if !rel.is_empty() && (src.ends_with('/') || src.ends_with("/.")) {
                 path.push("/");
             }
-            let path = PathBuf::from(path);
-            let is_dir = fs::symlink_metadata(&path)
-                .with_context(|| format!("stat {}", path.display()))?
-                .is_dir();
-            if let Some(state) = visible(ignore, &path, &State::default(), is_dir) {
-                expanded.push((path, state));
-            }
+            expanded.push(PathBuf::from(path));
             continue;
         }
-        // BuildKit's AllowEmptyWildcard permits zero matches. Each match inherits its
-        // ancestors' exclusions. Filter before counting matches for the destination
-        // directory decision, as the build cache does.
+        // BuildKit's AllowEmptyWildcard permits zero matches.
         let matches = vk_core::copyglob::expand_under(root, &rel)
             .with_context(|| format!("matching {src}"))?;
-        for m in matches {
-            if let Some(state) = ignore.map_or_else(|| Some(State::default()), |ig| ig.find(&m)) {
-                expanded.push((m, state));
-            }
-        }
+        expanded.extend(matches);
     }
     // Several sources, given or matched, need a directory destination: the Dockerfile
     // reference then requires `dst` to end with `/`. vk makes it a directory rather than fail.
     let into_dir = dst.ends_with('/') || srcs.len() > 1 || expanded.len() > 1 || dst_path.is_dir();
-    for (src, state) in &expanded {
-        let src = src.as_path();
+    for src in &expanded {
         let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
         if meta.is_dir() {
             // The COPY *target* directory is not copied content, so it is never stamped
@@ -730,7 +713,7 @@ pub fn copy_spec(
             // is left untouched, a created one (and any created parents) gets --chown
             // else root at --chmod else 0755.
             ensure_copy_dir(dst_path, chown, chmod)?;
-            copy_tree(src, dst_path, chown, chmod, ignore, state)?;
+            copy_tree(src, dst_path, chown, chmod)?;
         } else {
             let target = if into_dir {
                 ensure_copy_dir(dst_path, chown, chmod)?;
@@ -747,16 +730,7 @@ pub fn copy_spec(
     Ok(())
 }
 
-/// [`Ignore::visible`] of `path`; without `ignore`, every path is visible.
-fn visible(ignore: Option<&Ignore>, path: &Path, parent: &State, is_dir: bool) -> Option<State> {
-    match ignore {
-        Some(ignore) => ignore.visible(path, parent, is_dir),
-        None => Some(State::default()),
-    }
-}
-
-/// Copy the contents of `src_dir` into `dst_dir` (already created), recursively,
-/// applying `.dockerignore`. `state` is the `.dockerignore` state of `src_dir`.
+/// Copy the contents of `src_dir` into `dst_dir` (already created), recursively.
 ///
 /// `dst_dir`'s own owner/mode is the caller's concern, not this function's. A *nested*
 /// directory is copied content, so it is stamped with the source's metadata here as it
@@ -767,21 +741,16 @@ fn copy_tree(
     dst_dir: &Path,
     chown: Option<(u32, u32)>,
     chmod: Option<u32>,
-    ignore: Option<&Ignore>,
-    state: &State,
 ) -> Result<()> {
     for entry in fs::read_dir(src_dir).with_context(|| format!("reading {}", src_dir.display()))? {
         let entry = entry?;
         let from = entry.path();
         let to = dst_dir.join(entry.file_name());
         let m = fs::symlink_metadata(&from)?;
-        let Some(state) = visible(ignore, &from, state, m.is_dir()) else {
-            continue;
-        };
         if m.is_dir() {
             fs::create_dir_all(&to)?;
             apply_meta(&to, &m, chown, chmod)?;
-            copy_tree(&from, &to, chown, chmod, ignore, &state)?;
+            copy_tree(&from, &to, chown, chmod)?;
         } else {
             copy_entry(&from, &to, &m, chown, chmod)?;
         }
@@ -1126,11 +1095,10 @@ fn virtiofs_backend_gone(e: &anyhow::Error) -> bool {
     })
 }
 
-/// `copy [--root DIR] [--chown u:g] [--chmod OCTAL] [--ignore-root DIR] [--] <src>... <dst>`.
-/// Each `src` is relative to `--root` (default `/`). With `--ignore-root`, that directory's
-/// `.dockerignore` filters the copy (context COPY).
+/// `copy [--root DIR] [--chown u:g] [--chmod OCTAL] [--] <src>... <dst>`.
+/// Each `src` is relative to `--root` (default `/`).
 fn copy_cmd(mut args: &[String]) -> Result<()> {
-    let (mut root, mut chown, mut chmod, mut ignore) = (PathBuf::from("/"), None, None, None);
+    let (mut root, mut chown, mut chmod) = (PathBuf::from("/"), None, None);
     while let [flag, value, rest @ ..] = args {
         match flag.as_str() {
             "--" => {
@@ -1141,7 +1109,6 @@ fn copy_cmd(mut args: &[String]) -> Result<()> {
             "--chmod" => {
                 chmod = Some(u32::from_str_radix(value, 8).context("invalid --chmod (octal)")?)
             }
-            "--ignore-root" => ignore = Some(Ignore::load(Path::new(value))?),
             "--root" => root = PathBuf::from(value),
             _ => break,
         }
@@ -1149,12 +1116,11 @@ fn copy_cmd(mut args: &[String]) -> Result<()> {
     }
     if args.len() < 2 {
         bail!(
-            "usage: vk-agent copy [--root DIR] [--chown u:g] [--chmod OCTAL] [--ignore-root DIR] \
-             [--] <src>... <dst>"
+            "usage: vk-agent copy [--root DIR] [--chown u:g] [--chmod OCTAL] [--] <src>... <dst>"
         );
     }
     let (srcs, dst) = args.split_at(args.len() - 1);
-    copy_spec(&root, srcs, &dst[0], chown, chmod, ignore.as_ref())
+    copy_spec(&root, srcs, &dst[0], chown, chmod)
 }
 
 /// The `--chown` value, if any, and the directory of `mkdir [--chown u:g] <dir>`.
@@ -1178,7 +1144,6 @@ mod tests {
         recorded_paths, seed_volume, tmpfs_mount_data, unescape_octal,
     };
     use std::path::Path;
-    use vk_core::dockerignore::Ignore;
 
     /// Init reads the covered directory through its descriptor. Only an empty volume
     /// inherits the directory's contents, owner and mode.
@@ -1514,65 +1479,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_spec_dockerignore_negation() {
-        let base = std::env::temp_dir().join(format!("dm-neg-{}", std::process::id()));
-        let (ctx, dst) = (base.join("ctx"), base.join("dst"));
-        std::fs::create_dir_all(ctx.join("build")).unwrap();
-        std::fs::create_dir_all(ctx.join("src")).unwrap();
-        // exclude *.log but keep keep.log; exclude build/ but re-include build/important.
-        std::fs::write(
-            ctx.join(".dockerignore"),
-            "*.log\n!keep.log\nbuild\n!build/important\n",
-        )
-        .unwrap();
-        std::fs::write(ctx.join("a.log"), "a").unwrap();
-        std::fs::write(ctx.join("keep.log"), "k").unwrap();
-        std::fs::write(ctx.join("src/main.rs"), "m").unwrap();
-        std::fs::write(ctx.join("build/junk"), "j").unwrap();
-        std::fs::write(ctx.join("build/important"), "i").unwrap();
-
-        let ig = Ignore::load(&ctx).unwrap();
-        copy_spec(
-            Path::new("/"),
-            &[ctx.to_string_lossy().into_owned()],
-            &dst.to_string_lossy(),
-            None,
-            None,
-            Some(&ig),
-        )
-        .unwrap();
-
-        assert!(dst.join("keep.log").exists(), "!keep.log should re-include");
-        assert!(dst.join("src/main.rs").exists());
-        assert!(
-            dst.join("build/important").exists(),
-            "!build/important should re-include into an excluded dir"
-        );
-        assert!(!dst.join("a.log").exists(), "*.log excluded");
-        assert!(!dst.join("build/junk").exists(), "build/* excluded");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn copy_spec_of_the_context_copies_what_an_exclude_all_re_includes() {
-        let base = std::env::temp_dir().join(format!("dm-only-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (ctx, dst) = (base.join("ctx"), base.join("dst"));
-        std::fs::create_dir_all(&ctx).unwrap();
-        std::fs::write(ctx.join(".dockerignore"), "*\n!conf\n").unwrap();
-        std::fs::write(ctx.join("conf"), "c").unwrap();
-        std::fs::write(ctx.join("other"), "o").unwrap();
-        let ig = Ignore::load(&ctx).unwrap();
-        let to = dst.to_string_lossy();
-        copy_spec(&ctx, &[".".to_string()], &to, None, None, Some(&ig)).unwrap();
-        let copied: Vec<_> = (std::fs::read_dir(&dst).unwrap())
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(copied, ["conf"]);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn copy_spec_expands_wildcards() {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("dm-glob-{}", std::process::id()));
@@ -1584,10 +1490,7 @@ mod tests {
         std::fs::write(ssh.join("ssh_host_rsa_key"), "k").unwrap();
         std::fs::write(ssh.join("ssh_host_rsa_key.pub"), "p").unwrap();
         std::fs::write(ssh.join("ssh_host_dir/inner"), "i").unwrap();
-        std::fs::write(ssh.join("ssh_host_ed25519_key.secret"), "s").unwrap();
         std::fs::write(ssh.join("sshd_config"), "c").unwrap();
-        std::fs::write(ctx.join(".dockerignore"), "**/*.secret\n").unwrap();
-        let ig = Ignore::load(&ctx).unwrap();
         let s = |p: &Path| p.to_string_lossy().into_owned();
         let one_src = |p: &str| [p.to_string()];
 
@@ -1596,7 +1499,7 @@ mod tests {
         let dst = base.join("etc-ssh/");
         std::fs::create_dir_all(&dst).unwrap();
         let src = one_src("debian-krb/etc/ssh/ssh_host_*");
-        copy_spec(&ctx, &src, &s(&dst), None, Some(0o600), Some(&ig)).unwrap();
+        copy_spec(&ctx, &src, &s(&dst), None, Some(0o600)).unwrap();
         let key = dst.join("ssh_host_rsa_key");
         assert_eq!(std::fs::read_to_string(&key).unwrap(), "k");
         assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
@@ -1606,56 +1509,28 @@ mod tests {
             "a matched directory copies its contents"
         );
         assert!(!dst.join("sshd_config").exists());
-        assert!(
-            !dst.join("ssh_host_ed25519_key.secret").exists(),
-            ".dockerignore applies"
-        );
 
         // Several matches make the destination a directory even without a trailing `/`.
         let many = base.join("many");
         let src = one_src("debian-krb/etc/ssh/ssh_host_rsa_key*");
-        copy_spec(&ctx, &src, &s(&many), None, None, None).unwrap();
+        copy_spec(&ctx, &src, &s(&many), None, None).unwrap();
         assert!(many.join("ssh_host_rsa_key.pub").exists());
         // A single match to a destination without `/` is that file.
         let one = base.join("one");
         let src = one_src("debian-krb/etc/ssh/ssh_host_rsa_key.p?b");
-        copy_spec(&ctx, &src, &s(&one), None, None, None).unwrap();
+        copy_spec(&ctx, &src, &s(&one), None, None).unwrap();
         assert_eq!(std::fs::read_to_string(&one).unwrap(), "p");
         // `..` never leaves the root: `../*` matches the root's entries.
         let up = base.join("up/");
-        copy_spec(&ctx, &one_src("../../*"), &s(&up), None, None, None).unwrap();
+        copy_spec(&ctx, &one_src("../../*"), &s(&up), None, None).unwrap();
         assert!(up.join("etc/ssh/sshd_config").exists());
         assert!(!up.join("ctx[1]*").exists(), "nothing from above the root");
 
         // A wildcard matching nothing copies nothing; a missing literal source still fails.
         let none = base.join("none/");
-        copy_spec(&ctx, &one_src("nothing*"), &s(&none), None, None, None).unwrap();
+        copy_spec(&ctx, &one_src("nothing*"), &s(&none), None, None).unwrap();
         assert!(!none.exists());
-        assert!(copy_spec(&ctx, &one_src("nothing"), &s(&none), None, None, None).is_err());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// A match below an ignored directory is ignored too, and does not count towards making
-    /// the destination a directory.
-    #[test]
-    fn copy_spec_wildcards_honor_ignored_ancestors() {
-        let base = std::env::temp_dir().join(format!("dm-glob-ig-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let ctx = base.join("ctx");
-        for f in ["secrets/key", "open/key"] {
-            std::fs::create_dir_all(ctx.join(f).parent().unwrap()).unwrap();
-            std::fs::write(ctx.join(f), f).unwrap();
-        }
-        std::fs::write(ctx.join(".dockerignore"), "secrets\n").unwrap();
-        let ig = Ignore::load(&ctx).unwrap();
-        let dst = base.join("key");
-        let dst_s = dst.to_string_lossy().into_owned();
-        copy_spec(&ctx, &["*/key".into()], &dst_s, None, None, Some(&ig)).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&dst).unwrap(),
-            "open/key",
-            "the one match left is copied as the file `dst` names"
-        );
+        assert!(copy_spec(&ctx, &one_src("nothing"), &s(&none), None, None).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1670,11 +1545,11 @@ mod tests {
         std::fs::write(ctx.join("xfile"), "f").unwrap();
         let dst = base.join("d");
         let dst_s = dst.to_string_lossy().into_owned();
-        copy_spec(&ctx, &["x*".into()], &dst_s, None, None, None).unwrap();
+        copy_spec(&ctx, &["x*".into()], &dst_s, None, None).unwrap();
         assert_eq!(std::fs::read_to_string(dst.join("xfile")).unwrap(), "f");
         let none = base.join("none");
         let none_s = none.to_string_lossy().into_owned();
-        copy_spec(&ctx, &["nodir/x*".into()], &none_s, None, None, None).unwrap();
+        copy_spec(&ctx, &["nodir/x*".into()], &none_s, None, None).unwrap();
         assert!(!none.join("xfile").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1702,7 +1577,6 @@ mod tests {
                 &format!("{}/", dst.display()),
                 None,
                 None,
-                None,
             )
             .unwrap();
             assert_eq!(
@@ -1714,57 +1588,8 @@ mod tests {
         // The host path the link names does not exist under the root.
         std::os::unix::fs::symlink(base.join("real"), ctx.join("host")).unwrap();
         let dst = base.join("host-out/");
-        assert!(
-            copy_spec(
-                &ctx,
-                &["host/f".into()],
-                &dst.to_string_lossy(),
-                None,
-                None,
-                None
-            )
-            .is_err()
-        );
+        assert!(copy_spec(&ctx, &["host/f".into()], &dst.to_string_lossy(), None, None).is_err());
         assert!(!dst.join("f").exists());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn copy_spec_applies_dockerignore() {
-        let base = std::env::temp_dir().join(format!("dm-cp-{}", std::process::id()));
-        let (ctx, dst) = (base.join("ctx"), base.join("dst"));
-        std::fs::create_dir_all(ctx.join("build")).unwrap();
-        std::fs::create_dir_all(ctx.join("task")).unwrap();
-        std::fs::write(
-            ctx.join(".dockerignore"),
-            "*.secret\nbuild\ntask/**/*_test.go\n",
-        )
-        .unwrap();
-        std::fs::write(ctx.join("keep.txt"), "k").unwrap();
-        std::fs::write(ctx.join("app.secret"), "s").unwrap();
-        std::fs::write(ctx.join("build/junk"), "j").unwrap();
-        std::fs::write(ctx.join("task/main.go"), "m").unwrap();
-        std::fs::write(ctx.join("task/main_test.go"), "t").unwrap();
-
-        let ig = Ignore::load(&ctx).unwrap();
-        copy_spec(
-            Path::new("/"),
-            &[ctx.to_string_lossy().into_owned()],
-            &dst.to_string_lossy(),
-            None,
-            None,
-            Some(&ig),
-        )
-        .unwrap();
-
-        assert!(dst.join("keep.txt").exists());
-        assert!(dst.join("task/main.go").exists());
-        assert!(!dst.join("app.secret").exists(), "*.secret not excluded");
-        assert!(!dst.join("build").exists(), "build/ not excluded");
-        assert!(
-            !dst.join("task/main_test.go").exists(),
-            "**/*_test.go not excluded"
-        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1789,7 +1614,6 @@ mod tests {
                 Path::new("/"),
                 &[src.to_string_lossy().into_owned()],
                 &dst.to_string_lossy(),
-                None,
                 None,
                 None,
             )
@@ -1850,7 +1674,6 @@ mod tests {
             &format!("{}/", deep.to_string_lossy()),
             None,
             Some(0o700),
-            None,
         )
         .unwrap();
         for lvl in [base.join("d1"), base.join("d1/d2"), deep.clone()] {
@@ -1869,7 +1692,6 @@ mod tests {
             Path::new("/"),
             &[src.join("file").to_string_lossy().into_owned()],
             &format!("{}/", fdir.to_string_lossy()),
-            None,
             None,
             None,
         )
@@ -1915,7 +1737,6 @@ mod tests {
             &[src.to_string_lossy().into_owned()],
             &format!("{}/", deep.to_string_lossy()),
             Some((want_uid, want_gid)),
-            None,
             None,
         )
         .unwrap();
@@ -2035,7 +1856,6 @@ mod tests {
             &format!("{}/", leaf.to_string_lossy()),
             None,
             Some(0o700),
-            None,
         )
         .unwrap();
         assert_eq!(

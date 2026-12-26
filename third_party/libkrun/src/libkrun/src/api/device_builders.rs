@@ -730,6 +730,21 @@ impl<'a> FsDevice<'a> {
         self.inner.lock().unwrap().set_hidden_mode(bits);
     }
 
+    /// Hide entries of the share from the guest: `filter` gets the path of an entry relative to
+    /// the shared directory and whether it is a directory, and returns false to hide it. A
+    /// hidden entry is neither listed nor found by name, and neither is anything below it.
+    /// [`FsOverlay`] entries are always shown. A device with a filter that is not a read-only
+    /// share of a directory fails to activate.
+    pub fn set_entry_filter(
+        &mut self,
+        filter: impl Fn(&std::path::Path, bool) -> bool + Send + Sync + 'static,
+    ) {
+        self.inner
+            .lock()
+            .unwrap()
+            .set_entry_filter(Arc::new(filter));
+    }
+
     /// How long the guest may cache data, entries, attributes and failed lookups.
     /// `negative_timeout` zero (the default) caches no miss; it applies on Linux hosts only
     /// and is ignored elsewhere.

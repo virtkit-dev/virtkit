@@ -3422,6 +3422,7 @@ async fn build_and_boot(
             uid_map,
             gid_map,
             hidden_mode: 0,
+            ignore: Default::default(),
             cache: args.workdir_cache,
         });
     }
@@ -3540,6 +3541,7 @@ async fn build_and_boot(
             uid_map,
             gid_map,
             hidden_mode: 0,
+            ignore: Default::default(),
             cache: vol.cache(),
         });
     }
@@ -3596,6 +3598,7 @@ async fn build_and_boot(
                 uid_map: Vec::new(),
                 gid_map: Vec::new(),
                 hidden_mode: 0,
+                ignore: Default::default(),
                 cache: crate::vmm::ShareCache::Auto,
             });
             push_knob(&mut cmdline, &vk_core::atop::cmdline_knob(secs));
@@ -7055,9 +7058,10 @@ const CONTEXT_OWNERS: &str = "squash-host:0:0:4294967295";
 /// layer with the modes of another checkout.
 pub const CONTEXT_HIDDEN_MODE: u32 = 0o022;
 
-/// The read-only virtio-fs share of a build stage's context.
-fn context_share(ctx: &Path) -> crate::vmm::FsShare {
-    crate::vmm::FsShare {
+/// The read-only virtio-fs share of a build stage's context, without what its `.dockerignore`
+/// excludes.
+fn context_share(ctx: &Path) -> Result<crate::vmm::FsShare> {
+    Ok(crate::vmm::FsShare {
         tag: "context".into(),
         host_dir: ctx.to_path_buf(),
         read_only: true,
@@ -7067,8 +7071,9 @@ fn context_share(ctx: &Path) -> crate::vmm::FsShare {
         uid_map: vec![CONTEXT_OWNERS.into()],
         gid_map: vec![CONTEXT_OWNERS.into()],
         hidden_mode: CONTEXT_HIDDEN_MODE,
+        ignore: vk_core::dockerignore::Patterns::load(ctx)?,
         cache: crate::vmm::ShareCache::Auto,
-    }
+    })
 }
 
 /// A run switch's egress policy, as [`spawn_vm_switch`] takes it. With `file` set, the
@@ -7454,7 +7459,7 @@ pub async fn boot_session(
     let mut shares: Vec<crate::vmm::FsShare> = Vec::new();
     if let Some(ctx) = context {
         cmdline.push_str(&format!(" VIRTKIT_VIRTIOFS=context:{CONTEXT_MOUNT}"));
-        shares.push(context_share(ctx));
+        shares.push(context_share(ctx)?);
     }
 
     let mut switch: Option<Child> = None;
@@ -8929,6 +8934,7 @@ mod tests {
             uid_map: Vec::new(),
             gid_map: Vec::new(),
             hidden_mode: 0,
+            ignore: Default::default(),
             cache: crate::vmm::ShareCache::Auto,
         };
         let shares = [

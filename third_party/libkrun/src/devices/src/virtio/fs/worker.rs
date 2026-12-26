@@ -22,6 +22,7 @@ use super::super::{FsError, Queue};
 use super::augment_fs::AugmentFs;
 use super::defs::{HPQ_INDEX, NUM_QUEUES, REQ_INDEX};
 use super::descriptor_utils::{Reader, Writer};
+use super::entry_filter::EntryFilter;
 use super::fd_pressure;
 use super::idmap::{IdMap, IdMapFs, IdTable};
 use super::inode_alloc::InodeAllocator;
@@ -350,6 +351,13 @@ fn needs_wrap(mapped: bool, hidden_mode: u32) -> bool {
     mapped || hidden_mode != 0
 }
 
+/// Whether the share can hide entries: only `PassthroughFsRo` applies a filter.
+fn can_hide(read_only: bool, share: Option<&passthrough::Config>) -> bool {
+    let is_dir =
+        |cfg: &passthrough::Config| std::fs::metadata(&cfg.root_dir).is_ok_and(|m| m.is_dir());
+    read_only && share.is_some_and(is_dir)
+}
+
 impl FsWorker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -364,6 +372,7 @@ impl FsWorker {
         uid_map: Vec<String>,
         gid_map: Vec<String>,
         hidden_mode: u32,
+        entry_filter: Option<EntryFilter>,
         virtual_entries: Vec<VirtualDirEntry<'static>>,
         stop_fd: EventFd,
         exit_code: Arc<AtomicI32>,
@@ -390,6 +399,11 @@ impl FsWorker {
             .as_ref()
             .map_or_else(|| "(no share)".to_string(), |cfg| cfg.root_dir.clone());
         let inode_alloc = Arc::new(InodeAllocator::new());
+        if entry_filter.is_some() && !can_hide(read_only, passthrough_cfg.as_ref()) {
+            return Err(io::Error::other(format!(
+                "{label}: only a read-only share of a directory can hide entries"
+            )));
+        }
         let server = match passthrough_cfg {
             // A share rooted at a regular file → serve just that file (single-file bind),
             // never opening or exposing its parent directory. The single-file server does
@@ -406,7 +420,7 @@ impl FsWorker {
                 FsServer::SingleFile(Server::new(fs))
             }
             Some(cfg) if read_only && wrapped => {
-                let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
+                let inner = PassthroughFsRo::new(cfg, inode_alloc.clone(), entry_filter)?;
                 let inner = IdMapFs::new(inner, uid_table, gid_table, hidden_mode);
                 FsServer::ReadOnlyMapped(Server::new(AugmentFs::new(
                     inner,
@@ -424,7 +438,7 @@ impl FsWorker {
                 )))
             }
             Some(cfg) if read_only => {
-                let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
+                let inner = PassthroughFsRo::new(cfg, inode_alloc.clone(), entry_filter)?;
                 FsServer::ReadOnly(Server::new(AugmentFs::new(
                     inner,
                     &inode_alloc,
@@ -939,6 +953,20 @@ mod tests {
             PollWindow::new(Duration::from_secs(1)).max,
             PollWindow::LIMIT
         );
+    }
+
+    #[test]
+    fn only_a_read_only_directory_share_takes_a_filter() {
+        let share = |root_dir: &std::path::Path| super::passthrough::Config {
+            root_dir: root_dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let dir = share(&std::env::temp_dir());
+        let file = share(&std::env::current_exe().unwrap());
+        assert!(super::can_hide(true, Some(&dir)));
+        assert!(!super::can_hide(false, Some(&dir)));
+        assert!(!super::can_hide(true, Some(&file)));
+        assert!(!super::can_hide(true, None));
     }
 
     #[test]

@@ -845,6 +845,7 @@ pub fn boot_unit(
             uid_map,
             gid_map,
             hidden_mode: 0,
+            ignore: Default::default(),
             cache: vol.cache(),
         });
     }
