@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use vk_core::dockerignore::Ignore;
+use vk_core::dockerignore::{Ignore, State};
 
 /// Tmpfs file (never persisted to the image) recording the mountpoints and bind-target
 /// stubs the agent creates during a build — and only those that did not already exist in
@@ -683,8 +683,8 @@ pub fn copy_spec(
     ignore: Option<&Ignore>,
 ) -> Result<()> {
     let dst_path = Path::new(dst);
-    // Each source, with the exclude state of its parent directory.
-    let mut expanded: Vec<(PathBuf, bool)> = Vec::new();
+    // Each source, with its `.dockerignore` state.
+    let mut expanded: Vec<(PathBuf, State)> = Vec::new();
     for src in srcs {
         let rel = vk_core::copyglob::clean(src);
         if !vk_core::copyglob::has_wildcards(&rel) {
@@ -697,7 +697,13 @@ pub fn copy_spec(
             if !rel.is_empty() && (src.ends_with('/') || src.ends_with("/.")) {
                 path.push("/");
             }
-            expanded.push((PathBuf::from(path), false));
+            let path = PathBuf::from(path);
+            let is_dir = fs::symlink_metadata(&path)
+                .with_context(|| format!("stat {}", path.display()))?
+                .is_dir();
+            if let Some(state) = visible(ignore, &path, &State::default(), is_dir) {
+                expanded.push((path, state));
+            }
             continue;
         }
         // BuildKit's AllowEmptyWildcard permits zero matches. Each match inherits its
@@ -706,32 +712,25 @@ pub fn copy_spec(
         let matches = vk_core::copyglob::expand_under(root, &rel)
             .with_context(|| format!("matching {src}"))?;
         for m in matches {
-            let parent = ignore.is_some_and(|ig| ig.parent_excluded(&m));
-            if ignore.is_none_or(|ig| ig.keeps_match(&m, parent)) {
-                expanded.push((m, parent));
+            if let Some(state) = ignore.map_or_else(|| Some(State::default()), |ig| ig.find(&m)) {
+                expanded.push((m, state));
             }
         }
     }
     // Several sources, given or matched, need a directory destination: the Dockerfile
     // reference then requires `dst` to end with `/`. vk makes it a directory rather than fail.
     let into_dir = dst.ends_with('/') || srcs.len() > 1 || expanded.len() > 1 || dst_path.is_dir();
-    for (src, parent_excluded) in &expanded {
+    for (src, state) in &expanded {
         let src = src.as_path();
-        let ex = ignore.is_some_and(|ig| ig.excluded(src, *parent_excluded));
         let meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
         if meta.is_dir() {
-            if ex && !ignore.is_some_and(|ig| ig.could_reinclude_under(src)) {
-                continue; // excluded dir with no possible re-include: prune
-            }
             // The COPY *target* directory is not copied content, so it is never stamped
             // with the source dir's own owner/mode (that is what copy_tree does to the
             // contents). ensure_copy_dir applies the target rules: a pre-existing target
             // is left untouched, a created one (and any created parents) gets --chown
             // else root at --chmod else 0755.
             ensure_copy_dir(dst_path, chown, chmod)?;
-            copy_tree(src, dst_path, chown, chmod, ignore, ex)?;
-        } else if ex {
-            continue;
+            copy_tree(src, dst_path, chown, chmod, ignore, state)?;
         } else {
             let target = if into_dir {
                 ensure_copy_dir(dst_path, chown, chmod)?;
@@ -748,9 +747,16 @@ pub fn copy_spec(
     Ok(())
 }
 
+/// [`Ignore::visible`] of `path`; without `ignore`, every path is visible.
+fn visible(ignore: Option<&Ignore>, path: &Path, parent: &State, is_dir: bool) -> Option<State> {
+    match ignore {
+        Some(ignore) => ignore.visible(path, parent, is_dir),
+        None => Some(State::default()),
+    }
+}
+
 /// Copy the contents of `src_dir` into `dst_dir` (already created), recursively,
-/// applying `.dockerignore`. `parent_excluded` is whether `src_dir` itself is excluded;
-/// each entry inherits it and patterns matching the entry override it (last wins).
+/// applying `.dockerignore`. `state` is the `.dockerignore` state of `src_dir`.
 ///
 /// `dst_dir`'s own owner/mode is the caller's concern, not this function's. A *nested*
 /// directory is copied content, so it is stamped with the source's metadata here as it
@@ -762,24 +768,21 @@ fn copy_tree(
     chown: Option<(u32, u32)>,
     chmod: Option<u32>,
     ignore: Option<&Ignore>,
-    parent_excluded: bool,
+    state: &State,
 ) -> Result<()> {
     for entry in fs::read_dir(src_dir).with_context(|| format!("reading {}", src_dir.display()))? {
         let entry = entry?;
         let from = entry.path();
-        let ex = ignore.is_some_and(|ig| ig.excluded(&from, parent_excluded));
         let to = dst_dir.join(entry.file_name());
         let m = fs::symlink_metadata(&from)?;
+        let Some(state) = visible(ignore, &from, state, m.is_dir()) else {
+            continue;
+        };
         if m.is_dir() {
-            // descend into an excluded dir only if a `!` could re-include something
-            // under it; otherwise prune the whole subtree.
-            if ex && !ignore.is_some_and(|ig| ig.could_reinclude_under(&from)) {
-                continue;
-            }
             fs::create_dir_all(&to)?;
             apply_meta(&to, &m, chown, chmod)?;
-            copy_tree(&from, &to, chown, chmod, ignore, ex)?;
-        } else if !ex {
+            copy_tree(&from, &to, chown, chmod, ignore, &state)?;
+        } else {
             copy_entry(&from, &to, &m, chown, chmod)?;
         }
     }

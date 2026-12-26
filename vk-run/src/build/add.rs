@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+use vk_core::dockerignore::{Ignore, State};
 use vk_fs::Dir;
 
 use super::parser::{Copy, StageEgress, is_url};
@@ -225,7 +226,7 @@ pub fn key(
         return Ok(None);
     };
     super::parser::check_add_sources(&c.sources, add.checksum.as_deref())?;
-    let ign = vk_core::dockerignore::Ignore::load(context)?;
+    let ign = Ignore::load(context)?;
     let mut sources = Vec::new();
     for src in &c.sources {
         let source = if is_url(src) {
@@ -307,7 +308,7 @@ pub fn key(
 fn classify(
     fetch: &Fetch,
     context: &Path,
-    ign: &vk_core::dockerignore::Ignore,
+    ign: &Ignore,
     src: &str,
     unpack: bool,
 ) -> Result<Source> {
@@ -358,14 +359,14 @@ fn classify(
 /// Match a literal path or a source with wildcards, as the guest's copy does. Enforce the
 /// context boundary and `.dockerignore`, keeping what the copy keeps: a literal path by the
 /// rule for a wildcard match whose parent is not excluded.
-fn matches(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Result<Vec<PathBuf>> {
+fn matches(context: &Path, ign: &Ignore, src: &str) -> Result<Vec<PathBuf>> {
     let rel = vk_core::copyglob::clean(src);
     if vk_core::copyglob::has_wildcards(&rel) {
         // The matches stay below the context: their directories resolve under it, and a
         // matched symlink is the link. Their ancestors' exclusion is folded in.
         return Ok(super::glob_matches(context, &rel)?
             .into_iter()
-            .filter(|p| ign.keeps_match(p, ign.parent_excluded(p)))
+            .filter(|p| ign.find(p).is_some())
             .collect());
     }
     // A symlink loop matches nothing; the copy fails on it.
@@ -386,7 +387,8 @@ fn matches(context: &Path, ign: &vk_core::dockerignore::Ignore, src: &str) -> Re
     } else {
         within(&start)
     };
-    Ok(if inside && ign.keeps_match(&start, false) {
+    let kept = ign.visible(&start, &State::default(), meta.is_dir());
+    Ok(if inside && kept.is_some() {
         vec![start]
     } else {
         Vec::new()

@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
+use vk_core::dockerignore::{Ignore, State};
 
 use exec::{DryRun, Executor, Host, MicroVm, ResolvedMount, Rootfs, ShellState};
 pub use exec::{Exported, ImageFormat};
@@ -4179,7 +4180,7 @@ fn context_files_hash(
     spelling: Sources,
 ) -> Result<String> {
     use sha2::{Digest, Sha256};
-    let ign = vk_core::dockerignore::Ignore::load(context)?;
+    let ign = Ignore::load(context)?;
     let mut matched: Vec<PathBuf> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
     for src in sources {
@@ -4301,7 +4302,7 @@ struct SourceRefs {
 /// these, and every one is read on the host to be hashed.
 fn copy_src_files(
     context: &Path,
-    ign: &vk_core::dockerignore::Ignore,
+    ign: &Ignore,
     src: &str,
     spelling: Sources,
 ) -> Result<SourceRefs> {
@@ -4312,10 +4313,10 @@ fn copy_src_files(
     if spelling == Sources::Patterns && vk_core::copyglob::has_wildcards(&rel) {
         let mut refs = SourceRefs::default();
         for m in glob_matches(context, &rel)? {
-            let parent = ign.parent_excluded(&m);
-            if ign.keeps_match(&m, parent) {
+            if ign.find(&m).is_some() {
+                let parent = m.parent().and_then(|dir| ign.find(dir)).unwrap_or_default();
                 refs.entries
-                    .extend(ign.included_entries_below(&m, false, parent));
+                    .extend(ign.included_entries(&m, false, &parent));
                 refs.matches.push(m);
             }
         }
@@ -4340,11 +4341,11 @@ fn copy_src_files(
         && std::fs::symlink_metadata(&start).is_ok_and(|m| m.file_type().is_symlink())
     {
         match start.parent() {
-            Some(dir) if within(dir) => ign.included_entries(&start, false),
+            Some(dir) if within(dir) => ign.included_entries(&start, false, &State::default()),
             _ => Vec::new(),
         }
     } else if start.exists() && within(&start) {
-        ign.included_entries(&start, follow)
+        ign.included_entries(&start, follow, &State::default())
     } else {
         Vec::new()
     };
