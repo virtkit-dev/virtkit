@@ -182,6 +182,19 @@ to hide the group and other write bits of the files in a build context. Covered 
 `idmap::tests::{hidden_mode_bits,a_share_without_maps_hides_mode_bits}` and
 `a_share_is_wrapped_for_a_map_or_hidden_bits`.
 
+### Hide entries in a read-only directory share
+
+`src/devices/src/virtio/fs/{entry_filter.rs (new),read_only.rs,mod.rs,worker.rs,device.rs}`,
+`src/libkrun/src/api/device_builders.rs` — `Fs::set_entry_filter` selects which entries the guest
+can see. Only read-only directory shares accept a filter. Other shares fail to activate with one.
+`PassthroughFsRo` returns ENOENT for hidden entries and omits them from directory listings.
+Requests identify directories by inode, so `PassthroughFsRo` keeps each directory's path for the
+filter while the guest holds the directory. virtkit uses the filter to hide files excluded by
+`.dockerignore`. Neither the 1.19 tree nor upstream provides this filter. Covered by
+`read_only::tests::{a_filter_hides_entries_from_lookups_and_listings,
+a_run_of_hidden_entries_does_not_end_the_listing}` and
+`worker::tests::only_a_read_only_directory_share_takes_a_filter`.
+
 ### Share-option setters
 
 `src/devices/src/virtio/fs/device.rs` — `Fs::passthrough_config_mut` lets the API configure

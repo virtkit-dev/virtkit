@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
-use vk_core::dockerignore::{Ignore, State};
+use vk_core::dockerignore::Ignore;
 
 use exec::{DryRun, Executor, Host, MicroVm, ResolvedMount, Rootfs, ShellState};
 pub use exec::{Exported, ImageFormat};
@@ -4191,6 +4191,11 @@ fn context_files_hash(
     files.sort();
     files.dedup();
     let mut h = Sha256::new();
+    // Bind mounts exposed excluded files through vk 0.144. Change the cache key so builds
+    // cannot reuse layers that may contain excluded files.
+    if spelling == Sources::Literal && ign.has_patterns() {
+        h.update(b"excluded files hidden\0");
+    }
     // Every match counts towards making the destination a directory, even one that holds
     // nothing to copy.
     for m in &matched {
@@ -4307,16 +4312,13 @@ fn copy_src_files(
     spelling: Sources,
 ) -> Result<SourceRefs> {
     let rel = vk_core::copyglob::clean(src);
-    // Match the guest's inherited .dockerignore state even when expansion skips the
-    // ancestors. Prefix symlinks resolve under the context. Match a final symlink as
+    // Prefix symlinks resolve under the context. Match a final symlink as
     // the link itself (BuildKit follows it).
     if spelling == Sources::Patterns && vk_core::copyglob::has_wildcards(&rel) {
         let mut refs = SourceRefs::default();
         for m in glob_matches(context, &rel)? {
             if ign.find(&m).is_some() {
-                let parent = m.parent().and_then(|dir| ign.find(dir)).unwrap_or_default();
-                refs.entries
-                    .extend(ign.included_entries(&m, false, &parent));
+                refs.entries.extend(ign.included_entries(&m, false));
                 refs.matches.push(m);
             }
         }
@@ -4329,6 +4331,18 @@ fn copy_src_files(
     let Ok(start) = vk_core::copyglob::resolve_source(context, src) else {
         return Ok(SourceRefs::default());
     };
+    // Name the .dockerignore file here. The guest can only report a missing source.
+    let check_shown = |path: &Path| {
+        if std::fs::symlink_metadata(path).is_ok() && ign.find(path).is_none() {
+            bail!(
+                "{}: {} excludes this source",
+                add::shown_source(src),
+                context.join(".dockerignore").display()
+            );
+        }
+        Ok(())
+    };
+    check_shown(&start)?;
     let root = context.canonicalize().ok();
     let within = |p: &Path| match (&root, p.canonicalize()) {
         (Some(root), Ok(p)) => p.starts_with(root),
@@ -4336,19 +4350,30 @@ fn copy_src_files(
     };
     // Without a trailing `/` or `/.`, a top-level symlink is copied as the link itself: key
     // it on its target, wherever that points. BuildKit's copy follows it (FollowSymlinks).
-    let entries = if !follow
+    let mut entries = if !follow
         && !rel.is_empty()
         && std::fs::symlink_metadata(&start).is_ok_and(|m| m.file_type().is_symlink())
     {
         match start.parent() {
-            Some(dir) if within(dir) => ign.included_entries(&start, false, &State::default()),
+            Some(dir) if within(dir) => ign.included_entries(&start, false),
             _ => Vec::new(),
         }
     } else if start.exists() && within(&start) {
-        ign.included_entries(&start, follow, &State::default())
+        ign.included_entries(&start, follow)
     } else {
         Vec::new()
     };
+    // A bind mount follows the final symlink, so hash the target too.
+    if spelling == Sources::Literal
+        && !follow
+        && let Ok(target) = vk_core::copyglob::resolve_source(context, &format!("{src}/"))
+        && target != start
+    {
+        check_shown(&target)?;
+        if target.exists() && within(&target) {
+            entries.extend(ign.included_entries(&target, false));
+        }
+    }
     Ok(SourceRefs {
         matches: Vec::new(),
         entries,
@@ -7024,6 +7049,78 @@ mod tests {
         assert_eq!(before, bind(), "not the pattern's match");
         std::fs::write(ctx.join("d[1]/f"), "b").unwrap();
         assert_ne!(before, bind(), "the directory it names");
+        let _ = std::fs::remove_dir_all(&ctx);
+    }
+
+    /// Reject hidden sources before booting the build guest.
+    #[test]
+    fn an_excluded_source_is_an_error() {
+        let ctx = tmpdir("ctx-excluded");
+        for f in ["secrets/key", "secrets/public/key", "open"] {
+            std::fs::create_dir_all(ctx.join(f).parent().unwrap()).unwrap();
+            std::fs::write(ctx.join(f), f).unwrap();
+        }
+        std::fs::write(ctx.join(".dockerignore"), "secrets\n!secrets/public\n").unwrap();
+        for spelling in [Sources::Patterns, Sources::Literal] {
+            let hash =
+                |src: &str| context_files_hash(&ctx, &[src.to_string()], SourceMeta::ALL, spelling);
+            let err = hash("secrets/key").unwrap_err().to_string();
+            let file = ctx.join(".dockerignore");
+            let want = format!("secrets/key: {} excludes this source", file.display());
+            assert_eq!(err, want);
+            for shown in ["open", "secrets", "secrets/public/key", "/"] {
+                hash(shown).unwrap();
+            }
+        }
+        // A wildcard matches only what the build sees.
+        let any = |src: &str| {
+            context_files_hash(&ctx, &[src.into()], SourceMeta::ALL, Sources::Patterns).unwrap()
+        };
+        assert_eq!(any("secrets/k*"), any("nothing*"));
+        let _ = std::fs::remove_dir_all(&ctx);
+    }
+
+    /// A bind mount follows the final symlink. `COPY` copies the symlink itself.
+    #[test]
+    fn a_bind_mount_follows_a_final_link() {
+        let ctx = tmpdir("ctx-bind-link");
+        for (file, link) in [("real", "link"), ("dir/f", "up"), ("secret", "hidden")] {
+            std::fs::create_dir_all(ctx.join(file).parent().unwrap()).unwrap();
+            std::fs::write(ctx.join(file), "a").unwrap();
+            let target = file.strip_suffix("/f").unwrap_or(file);
+            std::os::unix::fs::symlink(target, ctx.join(link)).unwrap();
+        }
+        std::fs::write(ctx.join(".dockerignore"), "secret\n").unwrap();
+        let hash = |src: &str, spelling| {
+            context_files_hash(&ctx, &[src.into()], SourceMeta::ALL, spelling)
+        };
+        for (file, link) in [("real", "link"), ("dir/f", "up")] {
+            let both = || [Sources::Literal, Sources::Patterns].map(|s| hash(link, s).unwrap());
+            let before = both();
+            std::fs::write(ctx.join(file), "b").unwrap();
+            let after = both();
+            assert_ne!(before[0], after[0], "{link}");
+            assert_eq!(before[1], after[1], "{link}");
+        }
+        let err = hash("hidden", Sources::Literal).unwrap_err().to_string();
+        assert!(err.ends_with("excludes this source"), "{err}");
+        hash("hidden", Sources::Patterns).unwrap();
+        let _ = std::fs::remove_dir_all(&ctx);
+    }
+
+    /// A `.dockerignore` pattern changes the bind mount's cache key even if all files remain
+    /// visible. Older layers may contain excluded files.
+    #[test]
+    fn patterns_change_the_key_of_a_bind_mount_only() {
+        let ctx = tmpdir("ctx-bind-hidden");
+        std::fs::write(ctx.join("f"), "f").unwrap();
+        let hash =
+            |spelling| context_files_hash(&ctx, &["f".into()], SourceMeta::ALL, spelling).unwrap();
+        let before = [Sources::Patterns, Sources::Literal].map(hash);
+        std::fs::write(ctx.join(".dockerignore"), "other\n").unwrap();
+        let after = [Sources::Patterns, Sources::Literal].map(hash);
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1], after[1]);
         let _ = std::fs::remove_dir_all(&ctx);
     }
 

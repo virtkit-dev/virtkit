@@ -1,20 +1,22 @@
-//! `.dockerignore` matching, shared by the host builder (to content-hash the files a
-//! `COPY` references for its cache key) and the guest `copy` syscall (to filter what it
-//! copies). It follows moby's `patternmatcher`: patterns apply in order and the last one that
+//! The host uses `.dockerignore` to hide excluded files from the guest and to select the files
+//! to hash for each build step. `vk-agent build` uses the same rules to filter the context sent
+//! to the host. As in moby's `patternmatcher`, patterns apply in order and the last one that
 //! applies decides, so a `!pattern` re-includes. [`Patterns::state`] tells when a pattern applies.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::copyglob::get_esc;
 
 /// Patterns in the order they appear in `.dockerignore`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Patterns(Vec<Pattern>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Pattern {
     /// `!…`: the pattern re-includes what it matches.
     negated: bool,
@@ -38,6 +40,18 @@ impl State {
 }
 
 impl Patterns {
+    /// Load `<context>/.dockerignore`. A missing file means no patterns. Fail on read errors or
+    /// invalid patterns so the build cannot see files that should be excluded.
+    pub fn load(context: &Path) -> Result<Self> {
+        let path = context.join(".dockerignore");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Self::parse(&text).with_context(|| path.display().to_string())
+    }
+
     /// Parse the text of a `.dockerignore` as Docker does. A `#` starts a comment only at the
     /// start of a line. Each pattern is cleaned like a path, so `./conf/`, `/conf` and `a/../conf`
     /// all mean `conf`.
@@ -104,6 +118,38 @@ impl Patterns {
     }
 }
 
+/// Check path visibility when the caller does not track each directory's matching state.
+pub struct View {
+    patterns: Patterns,
+    /// Cache the last parent directory's state for consecutive lookups of sibling entries.
+    last: Mutex<(String, State)>,
+}
+
+impl View {
+    pub fn new(patterns: Patterns) -> Self {
+        View {
+            patterns,
+            last: Mutex::default(),
+        }
+    }
+
+    /// Check whether the build can see `rel`. The path must be relative to the context root,
+    /// and its parent directory must be visible.
+    pub fn shows(&self, rel: &Path, is_dir: bool) -> bool {
+        let dir = rel.parent().unwrap_or(rel).to_string_lossy();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.0 != dir {
+            let ends = dir.match_indices('/').map(|(i, _)| i).chain([dir.len()]);
+            let state = ends.fold(State::default(), |parent, end| {
+                self.patterns.state(&dir[..end], &parent)
+            });
+            *last = (dir.into_owned(), state);
+        }
+        let rel = rel.to_string_lossy();
+        self.patterns.visible(&rel, &last.1, is_dir).is_some()
+    }
+}
+
 /// A loaded `.dockerignore` and the context root that its patterns are relative to.
 pub struct Ignore {
     root: PathBuf,
@@ -111,19 +157,16 @@ pub struct Ignore {
 }
 
 impl Ignore {
-    /// Load `<root>/.dockerignore`. Without that file, there are no patterns. If the file cannot be
-    /// read or holds an invalid pattern, return an error rather than copy what it excludes.
+    /// See [`Patterns::load`].
     pub fn load(root: &Path) -> Result<Self> {
-        let path = root.join(".dockerignore");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
         Ok(Ignore {
             root: root.to_path_buf(),
-            patterns: Patterns::parse(&text).with_context(|| path.display().to_string())?,
+            patterns: Patterns::load(root)?,
         })
+    }
+
+    pub fn has_patterns(&self) -> bool {
+        !self.patterns.is_empty()
     }
 
     /// The path relative to the context root, or `None` for the root and paths outside it.
@@ -163,16 +206,16 @@ impl Ignore {
     /// targets and directory modes as well as file contents. List nested symlinks without
     /// following them. For a directory, list only its contents. `COPY` never sets its mode
     /// or owner on the target. `follow_start` resolves `start` itself when it is a symlink, as
-    /// the copy does for a source spelled `link/`. `parent` is the state of the directory that
-    /// holds `start`.
-    pub fn included_entries(
-        &self,
-        start: &Path,
-        follow_start: bool,
-        parent: &State,
-    ) -> Vec<PathBuf> {
+    /// the copy does for a source spelled `link/`.
+    pub fn included_entries(&self, start: &Path, follow_start: bool) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        self.collect(start, parent, Some(follow_start), &mut out);
+        let parent = match start.parent() {
+            Some(parent) => self.find(parent),
+            None => Some(State::default()),
+        };
+        if let Some(parent) = parent {
+            self.collect(start, &parent, Some(follow_start), &mut out);
+        }
         out.sort();
         out
     }
@@ -225,14 +268,14 @@ fn clean(pattern: &str) -> String {
 }
 
 /// A pattern matched against a whole path relative to the context root.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum Glob {
     /// Without wildcards, one path.
     Path(String),
     Wild(Vec<Token>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum Token {
     Char(char),
     /// `?`: one character, except `/`.
@@ -456,10 +499,9 @@ mod tests {
                 std::fs::write(root.join(".dockerignore"), format!("{all}\n{rest}")).unwrap();
                 let ig = Ignore::load(&root).unwrap();
                 assert!(ig.find(&root).is_some_and(|s| !s.excluded()), "{all}");
-                (ig.included_entries(&root, false, &State::default())
-                    .into_iter())
-                .map(|p| p.strip_prefix(&root).unwrap().to_path_buf())
-                .collect::<Vec<_>>()
+                (ig.included_entries(&root, false).into_iter())
+                    .map(|p| p.strip_prefix(&root).unwrap().to_path_buf())
+                    .collect::<Vec<_>>()
             };
             assert_eq!(entries(""), Vec::<std::path::PathBuf>::new(), "{all}");
             assert_eq!(entries("!conf\n"), [Path::new("conf")], "{all}");
@@ -480,6 +522,31 @@ mod tests {
             patterns.state(&path[..end], &parent)
         })
         .excluded()
+    }
+
+    /// A path's visibility must not depend on the order of lookups.
+    #[test]
+    fn a_view_shows_what_the_patterns_leave() {
+        let patterns = Patterns::parse("**\n!dir\ndir/*.log\n!a/b/c").unwrap();
+        // The VMM gets the patterns of the context share as JSON.
+        let json = serde_json::to_string(&patterns).unwrap();
+        let view = super::View::new(serde_json::from_str(&json).unwrap());
+        for _ in 0..2 {
+            for (path, is_dir, shown) in [
+                ("dir", true, true),
+                ("dir/x", false, true),
+                ("dir/sub/x.log", false, true),
+                ("dir/x.log", false, false),
+                ("other", false, false),
+                ("a", true, true),
+                ("a", false, false),
+                ("a/b", true, true),
+                ("a/x", true, false),
+                ("a/b/c", false, true),
+            ] {
+                assert_eq!(view.shows(Path::new(path), is_dir), shown, "{path}");
+            }
+        }
     }
 
     /// Re-including a directory also re-includes its contents, even when an earlier

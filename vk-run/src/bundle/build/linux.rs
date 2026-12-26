@@ -637,8 +637,8 @@ mod tests {
             let want = [("/etc/app/app.conf", app), ("/etc/app/base.conf", "base")];
             assert_eq!(copied(&ctx, line), pairs(&want), "{line}");
         }
-        // Two sources go into a directory even if one is ignored.
-        assert_eq!(copied(&ctx, "COPY a b /dest"), pairs(&[("/dest/a", "a")]));
+        let err = plan(&ctx, "COPY a b /dest").unwrap_err().to_string();
+        assert_eq!(err, "COPY b: .dockerignore excludes this source");
     }
 
     #[test]
@@ -699,7 +699,7 @@ mod tests {
         );
         for line in ["COPY result /srv/", "COPY conf/.env /srv/"] {
             let err = plan(&ctx, line).unwrap_err().to_string();
-            assert!(err.contains("no file to copy"), "{line}: {err}");
+            assert!(err.contains("excludes this source"), "{line}: {err}");
         }
         std::fs::write(ctx.join(".dockerignore"), "*\n!conf\n").unwrap();
         // `.dockerignore` includes the link but excludes its target.

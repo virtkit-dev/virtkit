@@ -19,6 +19,7 @@ use super::super::{
     VirtioShmRegion,
 };
 use super::ExportTable;
+use super::entry_filter::EntryFilter;
 use super::passthrough;
 use super::virtual_entry::VirtualDirEntry;
 use super::worker::FsWorker;
@@ -56,6 +57,7 @@ pub struct Fs {
     uid_map: Vec<String>,
     gid_map: Vec<String>,
     hidden_mode: u32,
+    entry_filter: Option<EntryFilter>,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
@@ -109,6 +111,7 @@ impl Fs {
             uid_map: Vec::new(),
             gid_map: Vec::new(),
             hidden_mode: 0,
+            entry_filter: None,
             virtual_entries,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
@@ -136,6 +139,13 @@ impl Fs {
     /// see VENDOR.md.
     pub fn set_hidden_mode(&mut self, bits: u32) {
         self.hidden_mode = bits;
+    }
+
+    /// Hide the entries for which `filter` returns false: the guest neither lists them nor finds
+    /// them by name. Virtual entries are always shown. Only a read-only share of a directory can
+    /// hide entries: activating any other share with a filter fails. Local patch, see VENDOR.md.
+    pub fn set_entry_filter(&mut self, filter: EntryFilter) {
+        self.entry_filter = Some(filter);
     }
 
     /// The passthrough options of a share backed by a host path (`None` for a null share),
@@ -259,6 +269,7 @@ impl VirtioDevice for Fs {
             self.uid_map.clone(),
             self.gid_map.clone(),
             self.hidden_mode,
+            self.entry_filter.clone(),
             virtual_entries,
             self.worker_stopfd.try_clone().unwrap(),
             self.exit_code.clone(),

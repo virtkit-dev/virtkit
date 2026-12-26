@@ -4,8 +4,21 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Build steps can no longer see files excluded by `.dockerignore`.** This also applies to
+  `--build-context` directories. `RUN --mount=type=bind` used to expose excluded files even though
+  changing those files did not rerun the step. After the update, a step that bind-mounts a context
+  with at least one `.dockerignore` pattern runs again, along with the steps that follow it.
+- **`COPY`, `ADD` and `RUN --mount=type=bind` now fail if `.dockerignore` hides a source named
+  explicitly**, as in Docker. When `secrets` was excluded, `COPY secrets` could silently copy
+  nothing and `COPY secrets/key` could still copy the key. Wildcards still skip excluded files.
+  When building a bootable Linux image, `COPY a b /dest/` now fails if either source is excluded.
+
 ### Fixed
 
+- **`RUN --mount=type=bind,source=link` runs again when the target of the symlink `link` changes.**
+  The cache already tracked the symlink, but missed changes to the target's contents.
 - **`.dockerignore` patterns now work as in Docker.** After `**`, `!dir` re-includes `dir` and
   all its contents. Previously, the files stayed excluded. Paths are normalised, so `!./conf`
   means the same as `!conf`. `dir/**` excludes the contents of `dir` and leaves `dir` in place.

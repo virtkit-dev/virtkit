@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use vk_core::dockerignore::{Ignore, State};
+use vk_core::dockerignore::Ignore;
 use vk_fs::Dir;
 
 use super::parser::{Copy, StageEgress, is_url};
@@ -357,8 +357,7 @@ fn classify(
 }
 
 /// Match a literal path or a source with wildcards, as the guest's copy does. Enforce the
-/// context boundary and `.dockerignore`, keeping what the copy keeps: a literal path by the
-/// rule for a wildcard match whose parent is not excluded.
+/// context boundary and `.dockerignore` rules so the matches agree with the guest's.
 fn matches(context: &Path, ign: &Ignore, src: &str) -> Result<Vec<PathBuf>> {
     let rel = vk_core::copyglob::clean(src);
     if vk_core::copyglob::has_wildcards(&rel) {
@@ -387,8 +386,7 @@ fn matches(context: &Path, ign: &Ignore, src: &str) -> Result<Vec<PathBuf>> {
     } else {
         within(&start)
     };
-    let kept = ign.visible(&start, &State::default(), meta.is_dir());
-    Ok(if inside && kept.is_some() {
+    Ok(if inside && ign.find(&start).is_some() {
         vec![start]
     } else {
         Vec::new()

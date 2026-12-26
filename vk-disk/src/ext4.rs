@@ -142,18 +142,34 @@ pub fn build_from_dir(src_dir: &Path, out: &Path) -> Result<()> {
 }
 
 /// Like [`build_from_dir`], but root owns every entry, and the permission bits set in
-/// `hidden_mode` are cleared. Symlinks keep their modes.
-pub fn build_from_dir_root_owned(src_dir: &Path, hidden_mode: u16, out: &Path) -> Result<()> {
-    let mut b = walk_dir(src_dir)?;
+/// `hidden_mode` are cleared. Symlinks keep their modes. `shows` receives each entry's path
+/// relative to `src_dir` and a flag indicating whether the entry is a directory. Returning
+/// false skips the entry and all its descendants.
+pub fn build_from_dir_root_owned(
+    src_dir: &Path,
+    hidden_mode: u16,
+    shows: impl Fn(&Path, bool) -> bool,
+    out: &Path,
+) -> Result<()> {
+    let mut b = walk_shown(src_dir, &|path, is_dir| {
+        shows(path.strip_prefix(src_dir).unwrap_or(path), is_dir)
+    })?;
     b.own_by_root();
     b.hide_mode(hidden_mode);
     b.write_into(0, |size| raw_image_file(out, size)).map(drop)
 }
 
 fn walk_dir(src_dir: &Path) -> Result<Tree> {
+    walk_shown(src_dir, &|_, _| true)
+}
+
+/// Whether to add an entry, given its path and whether it is a directory.
+type Shows<'a> = &'a dyn Fn(&Path, bool) -> bool;
+
+fn walk_shown(src_dir: &Path, shows: Shows) -> Result<Tree> {
     let mut b = Tree::default();
     b.add_reserved();
-    let root = b.walk(src_dir)?;
+    let root = b.add_dir(src_dir, ROOT_INO, ROOT_INO, shows)?;
     debug_assert_eq!(root, ROOT_INO);
     Ok(b)
 }
@@ -1048,12 +1064,8 @@ impl Tree {
         }
     }
 
-    fn walk(&mut self, dir: &Path) -> Result<u32> {
-        self.add_dir(dir, ROOT_INO, ROOT_INO)
-    }
-
-    /// Add `dir` with inode `ino` whose parent is `parent_ino`; recurse.
-    fn add_dir(&mut self, dir: &Path, ino: u32, parent_ino: u32) -> Result<u32> {
+    /// Add `dir` with inode `ino` and parent `parent_ino`. Recurse only into visible directories.
+    fn add_dir(&mut self, dir: &Path, ino: u32, parent_ino: u32, shows: Shows) -> Result<u32> {
         let md =
             std::fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
         let mut entries: Vec<(String, u32, u8)> = Vec::new();
@@ -1074,9 +1086,12 @@ impl Tree {
             let cmd = std::fs::symlink_metadata(&path)
                 .with_context(|| format!("stat {}", path.display()))?;
             let ft = cmd.file_type();
+            if !shows(&path, ft.is_dir()) {
+                continue;
+            }
             let cino = self.alloc_ino();
             if ft.is_dir() {
-                self.add_dir(&path, cino, ino)?;
+                self.add_dir(&path, cino, ino, shows)?;
                 entries.push((name, cino, FT_DIR));
                 links += 1; // child's ".." references us
             } else if ft.is_symlink() {
@@ -2171,6 +2186,28 @@ mod tests {
         assert!(has(super::S_IFDIR | 0o755) && has(super::S_IFREG | 0o644));
         assert!(has(super::S_IFLNK | 0o777), "a symlink");
         assert!(!has(super::S_IFDIR | 0o775) && !has(super::S_IFREG | 0o664));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hidden_entry_is_left_out_with_everything_below_it() {
+        let dir = crate::testtmp::root().join(format!("ext4-shows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in ["keep/f", "keep/drop", "drop/f"] {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let shows = |path: &Path, is_dir: bool| !(is_dir && path == dir.join("drop"));
+        let t = super::walk_shown(&dir, &shows).unwrap();
+        let mut names: Vec<_> = (t.nodes.iter())
+            .filter_map(|n| match &n.kind {
+                Kind::Dir { entries } => Some(entries.iter().map(|(name, ..)| name.as_str())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        names.sort();
+        assert_eq!(names, ["drop", "f", "keep", "lost+found"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

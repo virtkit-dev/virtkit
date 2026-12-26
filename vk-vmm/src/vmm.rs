@@ -430,6 +430,10 @@ pub struct FsShare {
     /// the guest reads the modes of the host. A share of a single file ignores this setting.
     #[serde(default)]
     pub hidden_mode: u32,
+    /// Apply `.dockerignore` patterns relative to `host_dir` to hide entries from the guest.
+    /// The guest cannot boot with patterns on a share unless the share is a read-only directory.
+    #[serde(default)]
+    pub ignore: vk_core::dockerignore::Patterns,
     /// The share's cache policy: see [`ShareCache`].
     #[serde(default)]
     pub cache: ShareCache,
@@ -1708,6 +1712,7 @@ mod tests {
             uid_map: Vec::new(),
             gid_map: Vec::new(),
             hidden_mode: 0,
+            ignore: Default::default(),
             cache: ShareCache::Auto,
         }
     }

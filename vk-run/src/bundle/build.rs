@@ -1095,7 +1095,7 @@ fn copy_sources(
         }
         let named = relative.components().filter(|c| *c != Component::CurDir);
         if !keeps(ignored, &context.join(named.collect::<PathBuf>())) {
-            continue;
+            bail!("COPY {source}: .dockerignore excludes this source");
         }
         let real = inside(&context, &path).with_context(|| format!("COPY {source}"))?;
         if !keeps(ignored, &real) {
