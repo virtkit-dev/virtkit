@@ -382,7 +382,7 @@ fn match_chunk<'a>(chunk: &[char], s: &'a [char]) -> Option<Option<&'a [char]>> 
 
 /// One possibly escaped character of a `[...]` class, and the rest of the chunk; `None` for
 /// a malformed class (empty, an unescaped `-` or `]` in that place, or unterminated).
-fn get_esc(chunk: &[char]) -> Option<(char, &[char])> {
+pub(crate) fn get_esc(chunk: &[char]) -> Option<(char, &[char])> {
     let mut chunk = chunk;
     match chunk.first()? {
         '-' | ']' => return None,

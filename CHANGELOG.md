@@ -4,6 +4,15 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`.dockerignore` patterns now work as in Docker.** After `**`, `!dir` re-includes `dir` and
+  everything in it: before, the files in `dir` stayed excluded. Patterns are cleaned like paths, so
+  `!./conf` means the same as `!conf`. `dir/**` excludes what `dir` contains, but not `dir`
+  itself. Classes such as `[a-z]` and `\` escapes are supported, so write `\[` for a literal `[`.
+  A `#` starts a comment only at the start of a line. A malformed pattern, such as `a[`, fails the
+  build.
+
 ## [0.144.0] - 2026-12-25
 
 ### Added

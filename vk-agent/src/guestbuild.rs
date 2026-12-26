@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use vk_core::dockerignore::Ignore;
+use vk_core::dockerignore::{Ignore, State};
 use vk_core::guest_build::{CONTEXT, DOCKERFILE};
 
 /// What `vk-agent build` sends, with the context it reads.
@@ -63,7 +63,7 @@ pub fn entries(context: &Path) -> Result<Vec<Entry>> {
     }
     let ignore = Ignore::load(context)?;
     let mut out = Vec::new();
-    walk(&ignore, context, Path::new(""), false, &mut out)?;
+    walk(&ignore, context, Path::new(""), &State::default(), &mut out)?;
     for e in &out {
         header(
             tar::EntryType::Regular,
@@ -79,7 +79,7 @@ fn walk(
     ignore: &Ignore,
     root: &Path,
     rel: &Path,
-    parent_excluded: bool,
+    parent: &State,
     out: &mut Vec<Entry>,
 ) -> Result<()> {
     let dir = root.join(rel);
@@ -95,19 +95,16 @@ fn walk(
         let path = root.join(&rel);
         let meta = std::fs::symlink_metadata(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let excluded = ignore.excluded(&path, parent_excluded);
         let kind = meta.file_type();
+        let Some(state) = ignore.visible(&path, parent, kind.is_dir()) else {
+            continue;
+        };
         if kind.is_dir() {
-            if excluded && !ignore.could_reinclude_under(&path) {
-                continue;
-            }
             out.push(Entry {
                 rel: rel.clone(),
                 dir: true,
             });
-            walk(ignore, root, &rel, excluded, out)?;
-        } else if excluded {
-            continue;
+            walk(ignore, root, &rel, &state, out)?;
         } else if kind.is_file() {
             out.push(Entry { rel, dir: false });
         } else {

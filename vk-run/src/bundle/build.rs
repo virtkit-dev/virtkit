@@ -22,7 +22,7 @@ use crate::build::parser::{self, Instruction};
 use crate::build::{hex, interp};
 use crate::bundle::cache::Lookup;
 use crate::bundle::install::Installer;
-use vk_core::dockerignore::Ignore;
+use vk_core::dockerignore::{Ignore, State};
 use vk_ro_img::ChunkDirs;
 
 pub use linux::DEFAULT_SHELL as LINUX_SHELL;
@@ -1118,7 +1118,7 @@ fn copy_sources(
 
 /// Whether to keep `path`: it is included, or a directory that may contain re-included files.
 fn keeps(ignored: Option<&Ignore>, path: &Path) -> bool {
-    ignored.is_none_or(|ignored| ignored.keeps_match(path, ignored.parent_excluded(path)))
+    ignored.is_none_or(|ignored| ignored.find(path).is_some())
 }
 
 /// `path` past any symlink, refused unless it stays inside `context` (canonical).
@@ -1141,23 +1141,24 @@ fn walk(
     ignored: Option<&Ignore>,
     files: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
-    let excludes = |path: &Path, parent| ignored.is_some_and(|i| i.excluded(path, parent));
-    let above = ignored.is_some_and(|i| i.parent_excluded(root));
-    let top = excludes(root, above);
+    let Some(top) = ignored.map_or_else(|| Some(State::default()), |i| i.find(root)) else {
+        return Ok(());
+    };
     let mut stack = vec![(root.to_path_buf(), top)];
     while let Some((dir, parent)) = stack.pop() {
         for entry in std::fs::read_dir(&dir).with_context(|| format!("{}", dir.display()))? {
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
-            let excluded = excludes(&path, parent);
-            if kind.is_dir() {
-                if !excluded || ignored.is_some_and(|i| i.could_reinclude_under(&path)) {
-                    stack.push((path, excluded));
-                }
+            let state = match ignored {
+                Some(ignored) => ignored.visible(&path, &parent, kind.is_dir()),
+                None => Some(State::default()),
+            };
+            let Some(state) = state else {
                 continue;
-            }
-            if excluded {
+            };
+            if kind.is_dir() {
+                stack.push((path, state));
                 continue;
             }
             let rel = path
