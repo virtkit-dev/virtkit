@@ -4566,6 +4566,7 @@ name = "vk-testtmp"
 version = "0.145.0"
 dependencies = [
  "libc",
+ "vk-testchild",
 ]
 
 [[package]]

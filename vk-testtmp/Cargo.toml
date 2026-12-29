@@ -9,3 +9,6 @@ publish = false
 
 [dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+vk-testchild = { path = "../vk-testchild" }

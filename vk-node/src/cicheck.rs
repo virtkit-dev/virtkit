@@ -317,7 +317,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vk-check-tools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let real = root.join("tools.d");
-        std::fs::create_dir_all(real.join("bin")).unwrap();
+        crate::testtmp::create_dir_all(real.join("bin")).unwrap();
         let link = root.join("tools");
         symlink(&real, &link).unwrap();
         // A runner the node manages is one of the host's own, whatever is on PATH.
@@ -344,7 +344,7 @@ mod tests {
         let out = gitlab_with(&external(), &[]);
         assert_eq!(out.status, Status::Ok, "{}", out.detail);
         let host_bin = root.join("host-bin");
-        std::fs::create_dir_all(&host_bin).unwrap();
+        crate::testtmp::create_dir_all(&host_bin).unwrap();
         std::fs::write(host_bin.join("gitlab-runner"), "").unwrap();
         let out = gitlab_with(&external(), &[host_bin.to_str().unwrap()]);
         assert_eq!(out.status, Status::Fail);
@@ -458,7 +458,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (real, open, work) = (root.join("real"), root.join("open"), root.join("work"));
         for d in [&real, &open, &work] {
-            std::fs::create_dir_all(d).unwrap();
+            crate::testtmp::create_dir_all(d).unwrap();
         }
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         let runner = real.join("gitlab-runner");
