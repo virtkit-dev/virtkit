@@ -6521,8 +6521,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vk-share-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (a, b) = (dir.join("a"), dir.join("b"));
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
+        crate::testtmp::create_dir_all(&a).unwrap();
+        crate::testtmp::create_dir_all(&b).unwrap();
         let cfg = Config::default();
         let root = |p: &Path| share_root(&cfg, p, ShareRoot::Tools);
         let link = dir.join("tools");
@@ -6551,8 +6551,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vk-share-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (real, shared) = (dir.join("real"), dir.join("shared"));
-        std::fs::create_dir_all(&real).unwrap();
-        std::fs::create_dir_all(&shared).unwrap();
+        crate::testtmp::create_dir_all(&real).unwrap();
+        crate::testtmp::create_dir_all(&shared).unwrap();
         let real = std::fs::canonicalize(&real).unwrap();
         let mode = |m| std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(m));
         let resolve = |p: &Path| resolve_root(p, &[]).map(|(root, _)| root);
@@ -6581,7 +6581,7 @@ mod tests {
         assert_eq!(resolve(&first).unwrap(), real);
 
         // A relative target is taken from the directory the link is in, `..` included.
-        std::fs::create_dir_all(dir.join("links")).unwrap();
+        crate::testtmp::create_dir_all(dir.join("links")).unwrap();
         let up = dir.join("links/up");
         symlink("../real", &up).unwrap();
         assert_eq!(resolve(&up).unwrap(), real);
@@ -6600,7 +6600,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let dir = std::env::temp_dir().join(format!("vk-share-chain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("real")).unwrap();
+        crate::testtmp::create_dir_all(dir.join("real")).unwrap();
         // Canonical, as the hops are named from the directories the links are read in.
         let dir = std::fs::canonicalize(&dir).unwrap();
         let real = dir.join("real");
@@ -6646,8 +6646,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vk-share-rw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (work, tools) = (dir.join("work"), dir.join("tools.d"));
-        std::fs::create_dir_all(work.join("tools")).unwrap();
-        std::fs::create_dir_all(&tools).unwrap();
+        crate::testtmp::create_dir_all(work.join("tools")).unwrap();
+        crate::testtmp::create_dir_all(&tools).unwrap();
         let cfg = |readonly, host_checkout, checkout_overlay| Config {
             state_dir: Some(dir.clone()),
             executor: Executor {
@@ -6687,11 +6687,11 @@ mod tests {
         // A directory part-way up: planted by the guest to lead out of the share, or a trusted
         // link that leads into it.
         let elsewhere = dir.join("elsewhere");
-        std::fs::create_dir_all(elsewhere.join("tools")).unwrap();
+        crate::testtmp::create_dir_all(elsewhere.join("tools")).unwrap();
         symlink(&elsewhere, work.join("sub")).unwrap();
         let err = refused(tools_root(&rw, &work.join("sub/tools")));
         assert!(err.contains("which job guests can write"), "{err}");
-        std::fs::create_dir_all(work.join("real/tools")).unwrap();
+        crate::testtmp::create_dir_all(work.join("real/tools")).unwrap();
         let via = dir.join("via");
         symlink(work.join("real"), &via).unwrap();
         let err = refused(tools_root(&rw, &via.join("tools")));
@@ -6708,7 +6708,7 @@ mod tests {
 
         // The atop archive, while recording is on.
         let archive = crate::atop::archive_root(&rw);
-        std::fs::create_dir_all(archive.join("tools")).unwrap();
+        crate::testtmp::create_dir_all(archive.join("tools")).unwrap();
         let err = refused(tools_root(&cfg(true, false, true), &archive.join("tools")));
         assert!(err.contains("which job guests can write"), "{err}");
         let mut quiet = cfg(true, false, true);
@@ -6723,7 +6723,7 @@ mod tests {
 
         // The host checkouts, whether or not the guest sees them through an overlay.
         let checkouts = dir.join("checkouts");
-        std::fs::create_dir_all(checkouts.join("tools")).unwrap();
+        crate::testtmp::create_dir_all(checkouts.join("tools")).unwrap();
         let inside = checkouts.join("tools");
         assert!(tools_root(&cfg(true, false, false), &inside).is_ok());
         // With the overlay too: the job's author picks what the checkout holds.
@@ -6747,7 +6747,7 @@ mod tests {
     fn a_share_root_under_a_guest_tree_by_identity_is_refused() {
         let dir = std::env::temp_dir().join(format!("vk-share-id-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("mount/tools")).unwrap();
+        crate::testtmp::create_dir_all(dir.join("mount/tools")).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let tree = GuestTree {
             configured: PathBuf::from("/nonexistent/tree"),
@@ -6774,11 +6774,11 @@ mod tests {
         use std::os::unix::fs::symlink;
         let dir = std::env::temp_dir().join(format!("vk-share-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::testtmp::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let (work, somewhere, opt) = (dir.join("work"), dir.join("somewhere"), dir.join("opt"));
         for d in [&work, &somewhere.join("tools"), &opt] {
-            std::fs::create_dir_all(d).unwrap();
+            crate::testtmp::create_dir_all(d).unwrap();
         }
         let rw = Config {
             state_dir: Some(dir.clone()),
@@ -6827,10 +6827,10 @@ mod tests {
         use std::os::unix::fs::symlink;
         let dir = std::env::temp_dir().join(format!("vk-share-dots-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::testtmp::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let real = dir.join("real");
-        std::fs::create_dir_all(real.join("sub")).unwrap();
+        crate::testtmp::create_dir_all(real.join("sub")).unwrap();
         let resolve = |p: &Path| resolve_root(p, &[]).map(|(root, _)| root);
 
         assert_eq!(resolve(&real.join("sub/..")).unwrap(), real);
@@ -6866,7 +6866,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("vk-share-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("mid/tools")).unwrap();
+        crate::testtmp::create_dir_all(dir.join("mid/tools")).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let mode =
             |m| std::fs::set_permissions(dir.join("mid"), std::fs::Permissions::from_mode(m));
@@ -6907,8 +6907,8 @@ mod tests {
         use crate::config::{Executor, Share};
         let dir = std::env::temp_dir().join(format!("vk-share-up-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("work/sub")).unwrap();
-        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        crate::testtmp::create_dir_all(dir.join("work/sub")).unwrap();
+        crate::testtmp::create_dir_all(dir.join("tools")).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let work = dir.join("work");
         let rw = Config {
@@ -6953,7 +6953,7 @@ mod tests {
         use std::os::fd::AsFd;
         let dir = std::env::temp_dir().join(format!("vk-share-gone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::testtmp::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let fd = vk_fs::open_dir(&dir).unwrap();
         assert_eq!(fd_dir(fd.as_fd()).unwrap().0, dir);

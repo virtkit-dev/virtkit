@@ -2,6 +2,7 @@
 //! drop. The process cleans up its scratch directory on normal exit, even after test failures.
 
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -42,16 +43,26 @@ extern "C" fn remove_root() {
     }
 }
 
+/// Create `path` and any missing parents. Request mode `0755` so even umask `0002` leaves
+/// group write access off. The code under test can reject group-writable directories.
+pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(path)
+}
+
 /// Remove this path and its contents on drop.
 #[derive(Debug)]
 pub struct Scratch(PathBuf);
 
 impl Scratch {
-    /// Create an empty directory under [`root`]. Panics if the name already exists.
+    /// Create an empty directory under [`root`] with mode `0755` subject to the umask.
+    /// Panics if the name already exists.
     pub fn dir(name: impl AsRef<Path>) -> Scratch {
         // Create the guard only after creation succeeds so a collision leaves the existing tree alone.
         let dir = root().join(name);
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::DirBuilder::new().mode(0o755).create(&dir).unwrap();
         Scratch(dir)
     }
 
@@ -99,5 +110,16 @@ mod tests {
         std::fs::write(first.join("sentinel"), b"").unwrap();
         assert!(std::panic::catch_unwind(|| Scratch::dir("taken")).is_err());
         assert!(first.join("sentinel").exists());
+    }
+
+    #[test]
+    fn only_the_owner_can_write_the_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Scratch::dir("modes");
+        create_dir_all(dir.join("a/b")).unwrap();
+        for made in [dir.to_path_buf(), dir.join("a"), dir.join("a/b")] {
+            let mode = std::fs::metadata(&made).unwrap().permissions().mode();
+            assert_eq!(mode & 0o022, 0, "{}", made.display());
+        }
     }
 }
