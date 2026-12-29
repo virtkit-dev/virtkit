@@ -125,7 +125,8 @@ impl Kind {
     /// durations are known.
     pub(crate) fn ended_ms(&self) -> Option<(f64, u64)> {
         let n = self.ended_count();
-        (n > 0 && self.exact == n).then(|| (self.exact_ms as f64 / n as f64, self.longest_ended_ms))
+        (n > 0 && self.exact == n)
+            .then_some((self.exact_ms as f64 / n as f64, self.longest_ended_ms))
     }
 
     /// Milliseconds waited for any reason.

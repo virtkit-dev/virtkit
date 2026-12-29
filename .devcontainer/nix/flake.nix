@@ -43,13 +43,10 @@
           overlays = [ rust-overlay.overlays.default ];
         };
 
-        # Exact toolchain: channel 1.98.0, musl target, clippy + rustfmt. Kept in sync
-        # with ../rust-toolchain.toml by hand. Reading that file directly (rust-overlay's
-        # fromRustupToolchainFile) would require the flake at the repo ROOT — a flake
-        # cannot read `..` outside its own dir in pure eval — so with the flake under
-        # .devcontainer/nix/ the channel is inline. Moving flake.nix to the repo root would
-        # let it be single-sourced from rust-toolchain.toml.
-        rustToolchain = pkgs.rust-bin.stable."1.100.1".default.override {
+        # ./update.sh keeps this Rust version the same as the one in rust-toolchain.toml, at the
+        # repository root. The version is repeated here because rust-toolchain.toml is outside
+        # the build context, which the flake cannot read past.
+        rustToolchain = pkgs.rust-bin.stable."1.101.0".default.override {
           extensions = [ "clippy" "rustfmt" ];
           targets = [ muslTarget ];
         };
