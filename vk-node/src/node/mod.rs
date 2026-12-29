@@ -46,6 +46,7 @@ pub mod hub_settings;
 mod inventory;
 pub mod jobs;
 pub mod layer;
+mod pressure;
 mod reset;
 mod runner;
 pub mod service;
@@ -817,28 +818,44 @@ async fn hold_sessions(
 /// Reclaim the staging dirs of builds and pulls that died with their job — a job killed with
 /// the node service, cancelled, or on a node taken out of its pool runs no cleanup — and the
 /// built and pulled images no job has used for `image_cache_idle_secs`, now and every
-/// [`SWEEP_EVERY`] until `stop`. Both sit on the jobs' filesystem, whose free space the hub
-/// places by. This frees space even when every job hits the cache. Also sweep the Windows
+/// [`SWEEP_EVERY`] until `stop`. This frees space even when every job hits the cache. Also sweep the Windows
 /// cache of the node's user for entries idle for `windows_cache_idle_secs`, even if no
 /// further Windows build succeeds for a job. Only the first sweep names leftover staging
 /// dirs. Report each image eviction failure and suppress repeated Windows cache warnings.
+/// Every [`pressure::CHECK_EVERY`], check each cache filesystem against `[gc] min_free`.
+/// Free space between regular sweeps if the filesystem is below that target.
 async fn sweep_node_caches(cfg: Arc<Config>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let mut tick = tokio::time::interval(SWEEP_EVERY);
+    let mut tick = tokio::time::interval(pressure::CHECK_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut leftovers = crate::image::Leftovers::Name;
+    let mut next_sweep = None;
+    let mut watch = pressure::Watch::default();
     loop {
-        tokio::select! {
-            _ = tick.tick() => {}
+        // Schedule the next sweep from the tick's due time, even if the tick runs late.
+        let at = tokio::select! {
+            at = tick.tick() => at,
             () = session::stopped(&mut stop) => return,
+        };
+        let sweep = next_sweep.is_none_or(|due| at >= due);
+        if sweep {
+            next_sweep = Some(at + SWEEP_EVERY);
         }
         let cfg = cfg.clone();
+        let mut watching = std::mem::take(&mut watch);
         // Off the runtime: it walks and removes trees.
         let swept = tokio::task::spawn_blocking(move || {
-            sweep_caches(&cfg, crate::run::located_windows_cache(), leftovers);
+            let windows = crate::run::located_windows_cache();
+            let root = windows.as_ref().ok().cloned();
+            if sweep {
+                sweep_caches(&cfg, windows, leftovers);
+            }
+            watching.check(&cfg, root.as_deref());
+            watching
         });
         leftovers = crate::image::Leftovers::Quiet;
-        if let Err(e) = swept.await {
-            say!("sweeping the caches failed: {e}");
+        match swept.await {
+            Ok(watching) => watch = watching,
+            Err(e) => say!("sweeping the caches failed: {e}"),
         }
     }
 }

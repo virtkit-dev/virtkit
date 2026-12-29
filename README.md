@@ -1284,11 +1284,13 @@ sharing images built from it.
   compose services and stages built `FROM` the bundle warn with less than 30 days left on
   an evaluation or less than 3 days left to activate.
 - `vk build --reinstall` installs each `FROM winiso:` stage again under new cache keys and
-  rebuilds every step on it. The old install and its layers stay cached (tens of GB): bundles
-  built on them keep working until they are rebuilt, except on a CI host: there they are
-  reclaimed once no build or job has used them for `[executor] windows_cache_idle_secs` (7
-  days by default), and a bundle built on them, which holds no reference once its build ends,
-  stops booting once its layers are reclaimed. Elsewhere nothing removes them: once no bundle
+  rebuilds every step on it. The old install and its layers stay cached (tens of GB).
+  Outside CI, bundles built on those layers keep working until you rebuild the bundles.
+  A CI host removes the old install and its layers once no build or job has used them for
+  `[executor] windows_cache_idle_secs` (7 days by default). A fleet node can remove them
+  sooner when the cache disk has less free space than `[gc] min_free`. A bundle holds no
+  references to its layers after the build ends. If a layer is removed, the bundle stops
+  booting. Outside CI, nothing removes the layers automatically. Once no bundle
   uses the Windows build cache, emptying `~/.cache/virtkit/windows`
   (`$XDG_CACHE_HOME/virtkit/windows` when that is set) frees it all, and the next build
   installs from the ISO again.

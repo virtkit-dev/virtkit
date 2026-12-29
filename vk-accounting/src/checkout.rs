@@ -394,7 +394,13 @@ fn tree_at(dest: &Path, id: &Path) -> Tree {
 /// `checkout_dir` also puts this whole root in a private namespace, outside sibling trees
 /// belonging to another GitLab executor.
 pub fn gc_idle(root: &Path, idle: Duration) {
-    sweep(root, idle, Sweep::Evict);
+    gc_idle_in(root, idle, &|_| true);
+}
+
+/// Like [`gc_idle`], but remove a checkout only if `wanted` accepts its open directory.
+/// The sweep removes the same directory it checked.
+pub fn gc_idle_in(root: &Path, idle: Duration, wanted: &dyn Fn(&vk_fs::Dir) -> bool) {
+    sweep(root, idle, Sweep::Evict, wanted);
 }
 
 /// What [`collect_idle`] reclaimed: trees and the disk space they held.
@@ -417,6 +423,7 @@ pub fn collect_idle(root: &Path, idle: Duration, dry_run: bool) -> Reclaimed {
         } else {
             Sweep::Collect
         },
+        &|_| true,
     )
 }
 
@@ -431,7 +438,12 @@ enum Sweep {
     Count,
 }
 
-fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
+fn sweep(
+    root: &Path,
+    idle: Duration,
+    how: Sweep,
+    wanted: &dyn Fn(&vk_fs::Dir) -> bool,
+) -> Reclaimed {
     let now = SystemTime::now();
     let mut done = Reclaimed::default();
     for (dest, s) in checkouts(root) {
@@ -453,6 +465,11 @@ fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
                 }
                 Tree::Same(tree) => tree,
             };
+            let open =
+                (tree.dir.try_clone()).and_then(|dir| vk_fs::Dir::from_fd(dir, dest.clone()));
+            if !open.is_ok_and(|dir| wanted(&dir)) {
+                return;
+            }
             // Measured once the lock is let go.
             if how == Sweep::Count {
                 counted = true;
@@ -1460,6 +1477,22 @@ mod tests {
         let sweepable = trees.each_ref().map(|tree| sweepable(tree));
         vk_testchild::with_full_output(|| gc_idle(&root, Duration::ZERO));
         assert_eq!(trees.each_ref().map(|tree| !tree.exists()), sweepable);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A sweep limited to some checkouts leaves the others alone.
+    #[test]
+    fn gc_reclaims_only_the_checkouts_asked_for() {
+        let root = root("gc-wanted");
+        let [asked, other] = ["0", "1"].map(|slot| root.join(slot).join("project"));
+        for tree in [&asked, &other] {
+            drop(acquire_use_lock(tree).unwrap());
+            claim(tree).unwrap();
+        }
+        let sweepable = sweepable(&asked);
+        gc_idle_in(&root, Duration::ZERO, &|dir| dir.shown() == asked);
+        assert_eq!(!asked.exists(), sweepable);
+        assert!(other.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -275,14 +275,24 @@ refused. A `--reinstall` never pulls the install: its keys count this host's rei
 another host's count may match, so it installs again and pushes over what that host pushed.
 
 **Reclaiming.** A CI host sweeps this cache after each successful CI build from an ISO.
-Fleet nodes also sweep their user's cache at startup and every 10 minutes. An entry nobody
-references and nobody used for `[executor] windows_cache_idle_secs` (7 days by default; `0` is
-refused, as a build drops its reference to the install under a layer it is publishing) goes
-(layers, installs, media, fetched ISOs), never one a kept layer stands on, then the chunks no
-remaining pulled layer reads, and what a process that is gone left half made and has not
-touched for as long. The sweep locks the idle entries nobody references, a batch at a time when they
-are many, and keeps the chain of every other one. If listing layers, settled bases or installs fails, the sweep warns
-and skips that cache. A dangling symlink can hide a layer on an unmounted disk. An empty mount
+Fleet nodes also sweep the node user's cache at startup and every 10 minutes. A regular
+sweep removes unreferenced layers, installs, media and fetched ISOs after
+`[executor] windows_cache_idle_secs` of inactivity (7 days by default). The setting cannot
+be `0` because a build releases its reference to the underlying install when publishing a
+layer. The sweep keeps every layer and install that a remaining layer depends on. It locks
+unused entries before removing them, in batches when there are many.
+
+The sweep then removes chunks that no remaining pulled layer reads. It also removes
+unfinished builds left by processes that have exited. In both cases the last modification
+must be at least as old as the idle time for that sweep.
+
+When a filesystem holding part of the cache has less free space than `[gc] min_free`,
+fleet nodes [can shorten the idle time for that filesystem](fleet-prototype.md). The sweep
+can also remove idle layers on another filesystem if they depend on an install, layer or
+chunk store on the filesystem short of space.
+
+If listing layers, settled bases or installs fails, the sweep warns and skips that cache.
+A dangling symlink can hide a layer on an unmounted disk. An empty mount
 point looks like an empty cache, so link to a directory inside the mount when storing part of
 the cache on another disk. Only `layers`, `winiso`, a directory in `winiso`, `registry`,
 `scopes` and a scope's own directory can be such links, and one may lead through further links

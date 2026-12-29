@@ -1178,16 +1178,60 @@ fn hold_chunks_in(root: Dir) -> Result<HeldChunks> {
 
 /// [`gc`] on the host's Windows cache at `root`.
 pub fn gc_all(root: &Path, idle: std::time::Duration) {
-    let opened = look(root).and_then(|there| match there {
+    gc_all_in(root, idle, &|_| true);
+}
+
+/// Like [`gc_all`], but target the directories from [`each_directory`] that `wanted` accepts.
+/// The sweep can also remove idle layers elsewhere that depend on a selected base or chunk store.
+pub fn gc_all_in(root: &Path, idle: std::time::Duration, wanted: &dyn Fn(&Dir) -> bool) {
+    match open_root(root) {
+        Ok(Some(root)) => gc(&root, idle, wanted),
+        Ok(None) => {}
+        Err(e) => warn(&format!("not swept: {e:#}")),
+    }
+}
+
+/// Open the host's Windows cache at `root`. Return `None` if the cache does not exist.
+fn open_root(root: &Path) -> Result<Option<Dir>> {
+    match look(root)? {
         Some(_) => {
             (Dir::open(root).map(Some)).with_context(|| format!("opening {}", root.display()))
         }
         None => Ok(None),
+    }
+}
+
+/// Call `visit` for each directory holding entries or chunks in the Windows cache at `root`
+/// and its local scopes. Links can place these directories on different filesystems.
+/// Warn and skip directories that cannot be opened. Open one directory at a time because
+/// the number of scopes can exceed the process's file descriptor limit.
+pub fn each_directory(root: &Path, visit: &mut dyn FnMut(Arc<Dir>)) {
+    let unseen = |e: anyhow::Error| warn(&format!("free space not checked: {e:#}"));
+    let root = match open_root(root) {
+        Ok(Some(root)) => root,
+        Ok(None) => return,
+        Err(e) => return unseen(e),
+    };
+    let caches = all_caches(&root).unwrap_or_else(|e| {
+        unseen(e);
+        vec![None]
     });
-    match opened {
-        Ok(Some(root)) => gc(&root, idle),
-        Ok(None) => {}
-        Err(e) => warn(&format!("not swept: {e:#}")),
+    for scope in caches {
+        let cache = match open_cache(&root, scope.as_deref()) {
+            Ok(Some(cache)) => cache,
+            Ok(None) => continue,
+            Err(e) => {
+                unseen(e);
+                continue;
+            }
+        };
+        for name in ENTRY_KINDS.into_iter().chain([TIER]) {
+            match part(&cache, name) {
+                Ok(Some(dir)) => visit(dir),
+                Ok(None) => {}
+                Err(e) => unseen(e),
+            }
+        }
     }
 }
 
@@ -1239,7 +1283,12 @@ fn open_cache(root: &Dir, scope: Option<&str>) -> Result<Option<Dir>> {
 /// cache because a hidden entry may depend on any base. An empty mount point looks empty
 /// even when its filesystem is unmounted. All of it is in the directories opened, whatever
 /// their paths name by then.
-fn gc(root: &Dir, idle: std::time::Duration) {
+///
+/// Target the directories that `wanted` accepts. The sweep can also remove an idle layer
+/// elsewhere if it depends on a base in a selected directory and no entry in use needs
+/// that base. An idle pulled layer can also be removed if `wanted` selects its chunk store.
+/// Chunks that another layer still reads stay in the store.
+fn gc(root: &Dir, idle: std::time::Duration, wanted: &dyn Fn(&Dir) -> bool) {
     let now = std::time::SystemTime::now();
     let (mut freed, mut chunks) = (0usize, 0usize);
     // What keeps every chunk: a cache not looked at may read them from any store.
@@ -1263,13 +1312,14 @@ fn gc(root: &Dir, idle: std::time::Duration) {
             unseen = Some(format!("{e:#}"));
             None
         });
-        let swept = sweep_cache(&cache, idle, now, locked_at_once(), &mut freed);
+        let swept = sweep_cache(&cache, idle, now, locked_at_once(), wanted, &mut freed);
         if let Err(e) = &swept {
             warn(&format!("{e:#}"));
         }
         if let Some(id) = store {
             let store = stores.entry(id).or_default();
             store.kept |= swept.is_err();
+            store.wanted |= matches!(part(&cache, TIER), Ok(Some(tier)) if wanted(&tier));
             store.caches.push(scope);
         }
     }
@@ -1280,7 +1330,7 @@ fn gc(root: &Dir, idle: std::time::Duration) {
         stores.clear();
     }
     for (id, store) in stores {
-        if !store.kept {
+        if !store.kept && store.wanted {
             chunks = chunks.saturating_add(sweep_chunks(root, id, &store.caches, idle, now));
         }
     }
@@ -1312,6 +1362,8 @@ struct Store {
     caches: Vec<Option<String>>,
     /// The entries of one could not all be read, so nothing goes.
     kept: bool,
+    /// Whether [`gc`] should free space in this chunk store.
+    wanted: bool,
 }
 
 /// What tells the chunk store of the cache open as `cache` from another's; `None` if it has none.
@@ -1335,13 +1387,14 @@ fn sweep_cache(
     idle: std::time::Duration,
     now: std::time::SystemTime,
     most: usize,
+    wanted: &dyn Fn(&Dir) -> bool,
     freed: &mut usize,
 ) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     let mut before = *freed;
     loop {
         let whole = seen.is_empty();
-        if sweep_entries(root, idle, now, most, &mut seen, freed)? {
+        if sweep_entries(root, idle, now, most, wanted, &mut seen, freed)? {
             continue;
         }
         if whole || *freed == before {
@@ -1360,6 +1413,7 @@ fn sweep_entries(
     idle: std::time::Duration,
     now: std::time::SystemTime,
     most: usize,
+    wanted: &dyn Fn(&Dir) -> bool,
     seen: &mut std::collections::HashSet<PathBuf>,
     freed: &mut usize,
 ) -> Result<bool> {
@@ -1373,15 +1427,28 @@ fn sweep_entries(
             Err(e) => warn(&format!("{} alone not swept: {e:#}", root.at(*kind))),
         }
     }
+    let store_wanted = matches!(part(root, TIER), Ok(Some(tier)) if wanted(&tier));
+    let wanted: std::collections::HashSet<&Path> = (kinds.iter())
+        .filter(|(kind, _)| wanted(kind))
+        .map(|(kind, _)| kind.shown())
+        .collect();
+    let in_wanted = |dir: &Path| dir.parent().is_some_and(|kind| wanted.contains(kind));
     // First the idle entries nobody holds are locked, up to `most`, and stay locked to the end:
     // a build waits for the sweep before it references one, then finds it kept or gone. Every
     // other entry — held, used lately, undated or of another batch — keeps what it stands on.
     let mut more = false;
     let mut candidates = Vec::new();
+    // Distinguish entries in use from idle entries kept for now.
     let mut standing = Vec::new();
     for (n, (kind, entries)) in kinds.iter().enumerate() {
-        *freed = freed.saturating_add(clear_dead_scratch_in(kind, None, idle, now));
+        let clean = wanted.contains(kind.shown());
+        if clean {
+            *freed = freed.saturating_add(clear_dead_scratch_in(kind, None, idle, now));
+        }
         for (name, is_dir) in entries {
+            if !clean && (!is_dir || name.contains('.')) {
+                continue;
+            }
             if !is_dir {
                 // A reference to an entry that was never made (a layer that stayed in the
                 // registry) leaves its sidecars alone: they go once idle.
@@ -1427,6 +1494,7 @@ fn sweep_entries(
                 continue;
             }
             let entry = kind.shown().join(name);
+            let mut in_use = true;
             if !kind.at(used.as_str()).exists().unwrap_or(false) {
                 // Undated: dated now, and kept this time with what it stands on.
                 crate::cachelock::stamp_in(kind, &lock, &used);
@@ -1434,15 +1502,20 @@ fn sweep_entries(
                 // Judged under the lock: a user dates its entry before it lets go.
                 && crate::cachelock::is_idle_in(kind, &used, idle, now)
             {
-                if seen.contains(&entry) {
-                    // Of an earlier batch.
+                let chain = if n < chained {
+                    chain_of(&ids, &entry)
+                } else {
+                    Some(Vec::new())
+                };
+                in_use = false;
+                let frees = in_wanted(&entry)
+                    || chain.iter().flatten().any(|dir| in_wanted(dir))
+                    || (store_wanted && n < chained && is_pulled(kind, name));
+                if seen.contains(&entry) || !frees {
+                    // An earlier batch considered this entry, or removal would not help
+                    // free space in a selected directory.
                 } else if candidates.len() < most {
-                    seen.insert(entry.clone());
-                    let chain = if n < chained {
-                        chain_of(&ids, &entry)
-                    } else {
-                        Some(Vec::new())
-                    };
+                    seen.insert(entry);
                     candidates.push((kind, name, held, chain));
                     continue;
                 } else {
@@ -1450,12 +1523,13 @@ fn sweep_entries(
                 }
             }
             if n < chained {
-                standing.push(entry);
+                standing.push((entry, in_use));
             }
         }
     }
     let mut kept = std::collections::HashSet::new();
-    for dir in &standing {
+    let mut used = std::collections::HashSet::new();
+    for (dir, in_use) in &standing {
         let mut chain = Vec::new();
         let disk = layer_disk(dir);
         match disk.and_then(|disk| walk_chain(&ids, &disk, &mut chain, |_| Ok(()))) {
@@ -1473,8 +1547,22 @@ fn sweep_entries(
                 return Err(e.context(format!("no entry reclaimed: {}", dir.display())));
             }
         }
+        if *in_use {
+            used.extend(chain.iter().cloned());
+        }
         kept.extend(chain);
     }
+    // Removing an idle layer cannot free a base that another entry still uses.
+    candidates.retain(|(kind, key, _, chain)| {
+        let entry = kind.shown().join(key);
+        let frees = in_wanted(&entry)
+            || (chain.iter().flatten()).any(|dir| in_wanted(dir) && !used.contains(dir))
+            || (store_wanted && is_pulled(kind, key));
+        if !frees {
+            kept.extend(chain.iter().flatten().cloned());
+        }
+        frees
+    });
     still_the_cache(root, &kinds).context("no entry reclaimed")?;
     // Remove layers before their bases so a failed removal can still protect the base.
     candidates.sort_by_key(|(_, _, _, chain)| {
@@ -1525,6 +1613,12 @@ fn chain_of(kinds: &[KindId], dir: &Path) -> Option<Vec<PathBuf>> {
         Err(e) if !crate::cachelock::is_not_found(&e) => None,
         _ => Some(chain),
     }
+}
+
+/// Check whether entry `key` in `kind` has a pulled disk that reads from the chunk store.
+/// Return false if the check fails.
+fn is_pulled(kind: &Dir, key: &str) -> bool {
+    kind.at(key).join(PULLED_DISK).exists().unwrap_or(false)
 }
 
 /// True only if a lookup confirms that `key` is absent from `kind`.
@@ -2021,7 +2115,7 @@ mod tests {
     const SIZE: u64 = 8 << 20;
 
     fn gc(root: &Path, idle: std::time::Duration) {
-        super::gc(&Dir::open(root).unwrap(), idle);
+        super::gc(&Dir::open(root).unwrap(), idle, &|_| true);
     }
 
     fn sweep_chunks(root: &Path, idle: std::time::Duration, now: std::time::SystemTime) -> usize {
@@ -2722,6 +2816,107 @@ mod tests {
         (install, step)
     }
 
+    /// The sweep skips unrelated directories. To remove an idle install, it can also
+    /// remove an idle layer in another directory that depends on the install.
+    #[test]
+    fn a_sweep_frees_space_only_where_asked() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-wanted");
+        let root = tmp.join("root");
+        let only = |name: &str| {
+            let dir = root.join(name);
+            gc_all_in(&root, IDLE, &|d| d.shown() == dir);
+        };
+        let (install, step) = install_and_step(&root);
+        let iso = root.join("winiso/iso").join(key(4));
+        std::fs::create_dir_all(&iso).unwrap();
+        drop(reference(&iso).unwrap());
+        age(&iso);
+        let mut names = Vec::new();
+        each_directory(&root, &mut |d| {
+            names.push(d.shown().strip_prefix(&root).unwrap().to_path_buf());
+        });
+        assert_eq!(
+            names,
+            ["layers", "winiso/install", "winiso/iso"].map(PathBuf::from)
+        );
+
+        only("layers");
+        assert!(!step.exists());
+        assert!(install.exists() && iso.exists());
+
+        let (install, step) = install_and_step(&root);
+        only("winiso/install");
+        assert!(!install.exists() && !step.exists());
+        assert!(iso.exists());
+        only("winiso/iso");
+        assert!(!iso.exists());
+
+        // An install in use stays, and so does the idle layer over it.
+        let (install, step) = install_and_step(&root);
+        let held = reference(&install).unwrap();
+        only("winiso/install");
+        assert!(install.exists() && step.exists());
+        drop(held);
+
+        // Finish a dead process's interrupted removal only if the sweep selects that directory.
+        let scratch = root
+            .join("winiso/install")
+            .join(format!("{}.doomed", key(9)));
+        std::fs::create_dir(&scratch).unwrap();
+        only("winiso/iso");
+        assert!(scratch.exists());
+        only("winiso/install");
+        assert!(!scratch.exists());
+    }
+
+    /// Selecting only the chunk store also removes idle pulled layers and their idle
+    /// chunks that no remaining layer reads.
+    #[test]
+    fn a_sweep_of_the_chunk_store_takes_the_idle_layers_that_read_it() {
+        let tmp = crate::testtmp::Scratch::dir("wincache-store-wanted");
+        let root = tmp.join("root");
+        let (install, step) = install_and_step(&root);
+        let [read, unread] = read_and_unread(&root);
+        let pulled = root.join("layers").join(key(4));
+        let store = root.join(TIER);
+        let sweep = || gc_all_in(&root, IDLE, &|d| d.shown() == store);
+
+        drop(reference(&pulled).unwrap());
+        sweep();
+        assert!(pulled.exists() && read.exists() && !unread.exists());
+
+        age(&pulled);
+        sweep();
+        assert!(!pulled.exists() && !read.exists());
+        assert!(install.exists() && step.exists());
+    }
+
+    /// Visit every scope even when the number of scopes exceeds the file descriptor limit.
+    #[test]
+    fn more_scopes_than_descriptors_are_visited() {
+        let test = "bundle::cache::tests::more_scopes_than_descriptors_are_visited";
+        if vk_testchild::rerun_alone(test) {
+            return;
+        }
+        let tmp = crate::testtmp::Scratch::dir("wincache-scopes");
+        let root = tmp.join("root");
+        for n in 0..200 {
+            let scope = root
+                .join(crate::bundle::build::SCOPES)
+                .join(format!("s{n}"));
+            std::fs::create_dir_all(scope.join("layers")).unwrap();
+        }
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: `limit` is a fully initialized, live `rlimit`. This test runs in its own process.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut visited = 0;
+        each_directory(&root, &mut |_| visited += 1);
+        assert_eq!(visited, 200);
+    }
+
     /// A layer a build or job holds keeps what it stands on, however idle and unheld that is.
     #[test]
     fn a_held_layer_keeps_its_idle_install() {
@@ -2892,7 +3087,15 @@ mod tests {
         }
         let root = Dir::open(&root).unwrap();
         let sweep = |freed: &mut usize| {
-            sweep_cache(&root, IDLE, std::time::SystemTime::now(), 1, freed).unwrap();
+            sweep_cache(
+                &root,
+                IDLE,
+                std::time::SystemTime::now(),
+                1,
+                &|_| true,
+                freed,
+            )
+            .unwrap();
         };
         // One in use keeps those under it, and the sweep ends.
         let used = reference(&listed[4]).unwrap();
@@ -4070,7 +4273,7 @@ mod tests {
             std::fs::rename(&decoy, &from)
         });
         let pin = Dir::open(&root).unwrap().with_hooks(hooks);
-        super::gc(&pin, std::time::Duration::from_secs(60));
+        super::gc(&pin, std::time::Duration::from_secs(60), &|_| true);
         for entry in [&install, &step] {
             assert!(entry.join(BUILT_DISK).exists() && sidecars(entry).1.exists());
             let opened = away.join(entry.strip_prefix(&root).unwrap());

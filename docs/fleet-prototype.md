@@ -1359,8 +1359,8 @@ before it exits.
 **Idle images.** At startup, every ten minutes and on each `vk gitlab cleanup`, the node
 sweeps dead builds' staging dirs and evicts unreferenced built and pulled images under
 `<state_dir>/{registry,docker,build}` after `image_cache_idle_secs` (30 minutes by default),
-as `vk gc` does. This frees old images from the jobs' filesystem even when every job hits
-the cache. A job, its VM and its services hold references to their images for as long as
+as `vk gc` does. This frees old images even when every job hits the cache.
+A job, its VM and its services hold references to their images for as long as
 they run; the idle window starts when the last reference is released. One line per tier
 reports the number of evicted images and the space they held. At startup and every ten minutes,
 the node also sweeps its user's [Windows build cache](windows.md) for entries idle for
@@ -1383,6 +1383,22 @@ freed. A job admitted on the node evicts the same way while it waits for disk, k
 images its last run booted, its services' included. Only a job's own images are kept: past the
 grace, one job's admission can evict the images of a job admitted before it that has yet to
 resolve them.
+
+**Caches under disk pressure.** Every 30 seconds, the node checks the free space of each
+filesystem that holds images, host checkouts or the node user's Windows build cache. The job
+directories can be on another filesystem. The default for `[gc] min_free` is 10% of the
+filesystem, capped at 20 GiB. Below that free space target, the node removes unused images
+first, then host checkouts, then Windows builds. To free space on the affected filesystem,
+the node can also remove idle Windows layers on another filesystem that depend on a base
+or chunk store on the affected filesystem.
+
+The node keeps entries in use. For each cache, a first pass removes the entries that have
+reached the configured idle time. While free space stays below `min_free`, the node halves the
+idle time and makes another pass, down to 10 minutes. If the configured idle time is 10 minutes
+or less, the node makes only one pass. If the filesystem is still short of space, the node
+logs the shortage once and waits 2 minutes after each sweep before trying that filesystem
+again. The node still accepts jobs during the wait, so jobs can fill the disk.
+Set `min_free = "none"` to disable early cache eviction.
 
 **Stages.** gitlab-runner's order and words: `prepare_executor`, `prepare_script`,
 `get_sources` (`GET_SOURCES_ATTEMPTS`), `restore_cache` (`RESTORE_CACHE_ATTEMPTS`),

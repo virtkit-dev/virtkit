@@ -365,6 +365,7 @@ FROM iso:pipeline/iso/product.iso --kernel=/install.amd/vmlinuz --initrd=/instal
 - Pipeline files need no approval in `[executor] windows_media`.
 - The node downloads files of at most 32 GiB. It keeps them in the media cache it shares between
   jobs, until no build has used them for `[executor] windows_cache_idle_secs` (7 days by default).
+  The node can remove unused files sooner when the disk has less free space than `[gc] min_free`.
 - Only the compose services of jobs placed by a hub can use pipeline files. The hub needs an
   [artifact registry](registry-hub.md#tokens).
 
@@ -1599,8 +1600,10 @@ Its trace says what went; a job expecting 25.0 GiB, with
 virtkit: evicted 3 unused image(s) and 41 unreferenced cache chunk file(s) under /var/lib/virtkit for room in /var/lib/virtkit/jobs: 12.9 GiB freed of the 12.3 GiB needed
 ```
 
-Host checkouts and the Windows build cache are not evicted this way;
-`checkout_cache_idle_secs` and `windows_cache_idle_secs` alone bound them.
+Job admission never evicts host checkouts or Windows builds. `checkout_cache_idle_secs` and
+`windows_cache_idle_secs` set how long unused checkouts and Windows builds stay.
+[Fleet nodes](fleet-prototype.md) can remove them sooner when the cache disk has less free
+space than `[gc] min_free`.
 
 A `disk_default` set larger than the filesystem can never be admitted, and fails every job
 without a history at once. Left unset it is capped at the filesystem's size, as an expectation
@@ -2199,8 +2202,9 @@ ad-tests:
   check through.
 - Its layers, installs and media are reclaimed once no build or job used them for
   `[executor] windows_cache_idle_secs` (7 days by default, at least 1 second, also a
-  [hub setting](fleet-design.md#hub-settings)). Reclaiming an install can force a reinstall
-  if no shared copy remains.
+  [hub setting](fleet-design.md#hub-settings)). Fleet nodes can reclaim them sooner when
+  the disk has less free space than `[gc] min_free`. Reclaiming an install can force a
+  reinstall if no shared copy remains.
 - `winiso:`, `iso:`, `--drivers` and `--serial-rng-drivers` accept HTTP(S) URLs or paths
   inside the build context. vk rejects absolute paths, `..` and symlinks leading outside.
   The service stage must start from `winiso:`, `iso:` or an earlier stage based on one of

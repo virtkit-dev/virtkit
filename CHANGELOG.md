@@ -10,6 +10,12 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **Fleet nodes free cache space early when a disk that holds a cache is nearly full**, even if
+  the job directories are on another disk or in RAM. Below `[gc] min_free` (by default 10% of
+  the filesystem, at most 20 GiB), the node removes unused images first, then host checkouts,
+  then Windows and ISO builds. It keeps entries in use, and entries used within the last
+  10 minutes or within the configured idle time if that is shorter. Set `min_free = "none"` to
+  turn this off.
 - **`vk` continues removing idle images and host checkouts even when it cannot write to its
   log**, for example because the log and the cache share a full disk.
 - **`vk dev` and `vk run --shared-cache` no longer suggest running
