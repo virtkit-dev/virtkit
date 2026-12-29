@@ -42,6 +42,7 @@ pub enum ControlOperation {
 }
 
 bitflags! {
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct EventSet: u32 {
         const IN = 0b00000001;
         const OUT = 0b00000010;

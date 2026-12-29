@@ -1754,6 +1754,69 @@ mod tests {
         got
     }
 
+    /// A 64 KiB cluster of repeated text, compressed as raw deflate by zlib.
+    const DEFLATED: &[u8] =
+        b"\xed\xc9\xc1\x0d\x80\x20\x10\x00\xb0\x55\x98\xc0\x9d\x0c\x5e\x0c\x89\x04\xc3\xc9\
+          \xfe\x7e\xdc\xc2\xf6\xdb\xd6\xf7\x73\x94\x3a\xfa\x3d\x23\x33\x8e\x52\xaf\x95\x4f\
+          \xcc\xed\xd3\xbc\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\
+          \xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\
+          \xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\
+          \xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\
+          \xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\
+          \xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\
+          \xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\
+          \xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\xde\x7b\xef\xbd\xf7\
+          \xde\xff\xe2\x5f";
+
+    /// A qcow2 image of one 64 KiB guest cluster, stored as `deflated` in one sector whose other
+    /// bytes are 0xaa. The L2 entry covers the whole sector.
+    fn compressed_qcow2(deflated: &[u8]) -> Vec<u8> {
+        const CLUSTER: usize = 64 * 1024;
+        assert!(deflated.len() < 512);
+        let mut image = vec![0u8; 4 * CLUSTER + 512];
+        let entry = |flag: u32, at: usize| ((1u64 << flag) | at as u64).to_be_bytes();
+        let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"QFI\xfb");
+        put(4, &3u32.to_be_bytes()); // version
+        put(20, &16u32.to_be_bytes()); // cluster_bits
+        put(24, &(CLUSTER as u64).to_be_bytes()); // virtual size
+        put(36, &1u32.to_be_bytes()); // l1_size
+        put(40, &(2 * CLUSTER as u64).to_be_bytes()); // l1_table_offset
+        put(48, &(CLUSTER as u64).to_be_bytes()); // refcount_table_offset, a table left empty
+        put(56, &1u32.to_be_bytes()); // refcount_table_clusters
+        put(96, &4u32.to_be_bytes()); // refcount_order
+        put(100, &104u32.to_be_bytes()); // header_length
+        put(2 * CLUSTER, &entry(63, 3 * CLUSTER)); // L1: the L2 table is allocated
+        put(3 * CLUSTER, &entry(62, 4 * CLUSTER)); // L2: one compressed sector
+        put(4 * CLUSTER, &[0xaa; 512]);
+        put(4 * CLUSTER, deflated);
+        image
+    }
+
+    /// A compressed cluster reads back whole despite the bytes after the compressed data. The read
+    /// fails when only the first ten compressed bytes are left.
+    #[test]
+    fn a_compressed_cluster_is_read_or_refused() {
+        use imago::io_buffers::IoVectorMut;
+        use std::io::IoSliceMut;
+
+        let dir = vk_testtmp::Scratch::dir("compressed");
+        let image = dir.join("image.qcow2");
+        std::fs::write(&image, compressed_qcow2(DEFLATED)).unwrap();
+        let want = b"imago compressed cluster........".repeat(2048);
+        assert!(read_chain(&image, want.len(), false) == want);
+
+        let mut cut = DEFLATED[..10].to_vec();
+        cut.resize(DEFLATED.len(), 0);
+        std::fs::write(&image, compressed_qcow2(&cut)).unwrap();
+        let file = ImagoFile::open(StorageOpenOptions::new().filename(&image)).unwrap();
+        let chain = open_qcow2_chain(Box::new(file), false, ChunkDirs::default()).unwrap();
+        let mut got = vec![0u8; want.len()];
+        FormatAccess::new(chain)
+            .readv(IoVectorMut::from(vec![IoSliceMut::new(&mut got)]), 0)
+            .unwrap_err();
+    }
+
     /// A cached build-stage image restored as a `.vk_ro_img` manifest sits at the BOTTOM of a
     /// backing chain — a stage that forks it is a qcow2 over the restored stage's own qcow2 over
     /// the manifest — so resolving the manifest only when it is the top image's direct backing
