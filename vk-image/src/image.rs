@@ -661,15 +661,31 @@ fn remove_base(base: &Base) -> Result<u64> {
 /// Run [`gc_idle`] on the job image tiers under `state_dir`: pulled `virtkit/` bundles,
 /// pulled docker images and built stages. Also remove chunks no bundle references.
 pub fn evict_idle_images(state_dir: &Path, idle: std::time::Duration) {
-    if let Ok(registry) = Dir::open(&state_dir.join("registry")).map(Arc::new) {
+    evict_idle_images_in(state_dir, idle, |_| true);
+}
+
+/// Like [`evict_idle_images`], but only in the [`cache_tiers`] that `wanted` accepts.
+/// Unreferenced chunks are removed only if `wanted` accepts the registry tier. Each tier is
+/// opened once, so the directory `wanted` accepted is the one swept.
+pub fn evict_idle_images_in(
+    state_dir: &Path,
+    idle: std::time::Duration,
+    wanted: impl Fn(&Dir) -> bool,
+) {
+    let [registry, docker, build] = cache_tiers(state_dir);
+    // Best effort: a tier that cannot be opened is tried again at the next sweep.
+    let open = |tier: &Path| Dir::open(tier).ok().filter(|tier| wanted(tier));
+    if let Some(registry) = open(&registry).map(Arc::new) {
         let chunks = chunks_to_sweep(&registry);
         gc_idle_in(&registry, idle);
         if let Some(chunks) = chunks {
             sweep_chunks(&chunks);
         }
     }
-    for tier in ["docker", "build"] {
-        gc_idle(&state_dir.join(tier), idle);
+    for tier in [docker, build] {
+        if let Some(tier) = open(&tier) {
+            gc_idle_in(&tier, idle);
+        }
     }
 }
 
@@ -2665,7 +2681,57 @@ mod tests {
         assert!(busy.exists(), "a base in use must stay");
         assert!(outside.exists(), "a base behind a symlink must stay");
         drop(guard);
+
+        // Only the selected tiers are swept. Unreferenced chunks go only if the registry tier is
+        // selected.
+        let docker = base(state.join("docker").join("img").join("d3"), hour);
+        let build = base(state.join("build").join("fp"), hour);
+        let bundle = base(state.join("registry").join("ref").join("d4"), hour);
+        let chunk = state.join("registry").join("chunks").join("dead");
+        std::fs::create_dir_all(chunk.parent().unwrap()).unwrap();
+        std::fs::write(&chunk, b"x").unwrap();
+        let only = |tier: &str| {
+            let tier = state.join(tier);
+            evict_idle_images_in(&state, Duration::from_secs(1800), |t| t.shown() == tier);
+        };
+        only("build");
+        assert!(!build.exists());
+        assert!(docker.exists() && bundle.exists() && chunk.exists());
+        only("registry");
+        assert!(!bundle.exists() && !chunk.exists());
+        assert!(docker.exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The test replaces the registry directory as soon as `wanted` selects it.
+    /// The sweep must clean the original directory and leave the replacement untouched.
+    #[test]
+    fn evict_idle_images_in_sweeps_the_directory_it_selected() {
+        use std::time::Duration;
+        let state = crate::testtmp::Scratch::dir("evict-replaced");
+        let fill = |tier: &Path| {
+            let bundle = tier.join("ref").join("d1");
+            std::fs::create_dir_all(&bundle).unwrap();
+            std::fs::write(bundle.join("runner.ext4"), b"x").unwrap();
+            mark_used(&bundle);
+            let chunk = tier.join("chunks").join("dead");
+            std::fs::create_dir_all(chunk.parent().unwrap()).unwrap();
+            std::fs::write(&chunk, b"x").unwrap();
+        };
+        let (tier, moved) = (state.join("registry"), state.join("moved"));
+        fill(&tier);
+        evict_idle_images_in(&state, Duration::ZERO, |dir| {
+            if dir.shown() != tier {
+                return false;
+            }
+            std::fs::rename(&tier, &moved).unwrap();
+            fill(&tier);
+            true
+        });
+        for left in ["ref/d1", "chunks/dead"] {
+            assert!(tier.join(left).exists(), "{left}");
+            assert!(!moved.join(left).exists(), "{left}");
+        }
     }
 
     // Under pressure: unreferenced chunks first, then unused bases oldest first, whatever the
