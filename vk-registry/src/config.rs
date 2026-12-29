@@ -115,6 +115,9 @@ pub struct ServerConfig {
     /// store if any, are sharded. Releases 0.43.0 to 0.141.x refuse the key itself, so a
     /// config carrying it keeps such a release from serving a store it would misread.
     pub require_sharded: bool,
+    /// Set when another program manages the store. Skip the migration hint because
+    /// users of that program may not have `vk-registry` installed.
+    pub embedded: bool,
     /// The config file this was loaded from, which an update reads again before it hands
     /// over: the release it starts reads the file as it is then.
     pub source: Option<Source>,
@@ -1093,6 +1096,7 @@ impl ServerConfig {
             import: ImportFrom::default(),
             stored_frames: crate::StoredFrames::Local,
             require_sharded: false,
+            embedded: false,
             source: None,
         }
     }
@@ -1641,6 +1645,7 @@ impl ServerConfig {
                     crate::layout::SHARDED_V1
                 ),
             },
+            embedded: false,
             source: Some(source),
         };
         cfg.check_connection_limits()?;
@@ -1973,7 +1978,7 @@ impl ServerConfig {
         if self.require_sharded && !store.is_sharded() {
             return Err(unsharded(store.root.shown()));
         }
-        crate::layout::note_unsharded(&store);
+        crate::layout::note_unsharded(&store, self.embedded);
         store.set_prefix_windows(
             self.gc_prefixes
                 .iter()
@@ -1992,7 +1997,7 @@ impl ServerConfig {
             if self.require_sharded && !artifacts.is_sharded() {
                 return Err(unsharded(artifacts.root()));
             }
-            crate::layout::note_unsharded(artifacts.store());
+            crate::layout::note_unsharded(artifacts.store(), self.embedded);
             store.bind_artifacts(Arc::new(artifacts))?;
         }
 
