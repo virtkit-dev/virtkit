@@ -4,6 +4,12 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`vk dev` and `vk run --shared-cache` no longer suggest running
+  `vk-registry migrate-layout` for older shared caches.** You can keep using caches
+  created before `vk` 0.142.0 without migrating them.
+
 ## [0.145.0] - 2026-12-26
 
 ### Security
