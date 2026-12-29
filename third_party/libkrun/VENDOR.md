@@ -35,6 +35,11 @@ as a known cfg; nothing enables them, and enabling them no longer builds. `crate
 
 `src/libkrun/build.rs` — drop the `cdylib` soname link arguments (no cdylib is built).
 
+`src/{devices,hvf,libkrun,utils}/Cargo.toml` — `bitflags` 2, `libloading` 0.9 and `nix` 0.32, where
+upstream has `bitflags` 1, `libloading` 0.8 and `nix` 0.30. The flag types derive what `bitflags` 1
+derived for them. The vsock proxies keep the `OwnedFd` that `accept` now returns. Dependencies that
+only the features vk does not build use (SEV, TDX, Nitro, vhost-user) keep upstream's versions.
+
 `src/devices/src/virtio/fs/linux/passthrough.rs` — `statx` through the raw syscall
 (`mod statx_compat`): libc no longer exports its musl `statx` struct, function and `STATX_*`
 constants, and virtkit builds for `x86_64-unknown-linux-musl`. This tree's own `Cargo.lock`

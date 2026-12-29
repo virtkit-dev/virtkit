@@ -81,6 +81,7 @@ bitflags! {
     /// Bit values are intentionally identical to the macOS implementation so
     /// that device code using these constants is portable across all three
     /// supported platforms.
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct EventSet: u32 {
         /// The handle is ready for reading.
         const IN = 0b00000001;

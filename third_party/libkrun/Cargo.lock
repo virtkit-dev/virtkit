@@ -308,7 +308,7 @@ checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
 dependencies = [
  "glob",
  "libc",
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -576,7 +576,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
 dependencies = [
  "crc32fast",
- "miniz_oxide 0.9.1",
+ "miniz_oxide",
  "sirocco",
  "zlib-rs",
 ]
@@ -705,8 +705,8 @@ dependencies = [
  "cfg-if",
  "libc",
  "maybe-async",
- "miniz_oxide 0.8.9",
- "nix 0.30.1",
+ "miniz_oxide",
+ "nix 0.32.0",
  "page_size",
  "rustc_version",
  "tracing",
@@ -873,7 +873,7 @@ dependencies = [
 name = "krun-devices"
 version = "0.1.0-2.0.0-dev"
 dependencies = [
- "bitflags 1.3.2",
+ "bitflags 2.13.3",
  "caps",
  "crossbeam-channel",
  "imago",
@@ -887,11 +887,11 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
- "libloading",
+ "libloading 0.9.1",
  "log",
  "lru",
  "maybe-async",
- "nix 0.30.1",
+ "nix 0.32.0",
  "rand 0.10.5",
  "rutabaga_gfx",
  "serde",
@@ -930,7 +930,7 @@ version = "0.1.0-2.0.0-dev"
 dependencies = [
  "crossbeam-channel",
  "krun-arch",
- "libloading",
+ "libloading 0.9.1",
  "log",
 ]
 
@@ -973,12 +973,12 @@ dependencies = [
 name = "krun-utils"
 version = "0.1.0-2.0.0-dev"
 dependencies = [
- "bitflags 1.3.2",
+ "bitflags 2.13.3",
  "crossbeam-channel",
  "kvm-bindings",
  "libc",
  "log",
- "nix 0.30.1",
+ "nix 0.32.0",
  "vmm-sys-util",
  "windows-sys 0.61.2",
 ]
@@ -1053,11 +1053,11 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
- "libloading",
+ "libloading 0.9.1",
  "linux-loader",
  "log",
  "nitro-enclaves 0.5.0",
- "nix 0.30.1",
+ "nix 0.32.0",
  "once_cell",
  "serde",
  "serde_json",
@@ -1074,6 +1074,16 @@ name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
 dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
@@ -1174,20 +1184,12 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
-dependencies = [
- "adler2",
-]
-
-[[package]]
-name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
+ "serde",
  "simd-adler32",
 ]
 
@@ -1239,7 +1241,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
- "memoffset 0.9.1",
 ]
 
 [[package]]
@@ -1247,6 +1248,19 @@ name = "nix"
 version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.3",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset 0.9.1",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.3",
  "cfg-if",

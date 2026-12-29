@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::num::Wrapping;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 
@@ -686,10 +686,8 @@ pub(crate) fn process_acceptor_event(
         return update;
     }
     if evset.contains(EventSet::IN) {
-        match accept(proxy.fd.as_raw_fd()) {
-            Ok(accept_fd) => {
-                // Safe because we've just obtained the FD from the `accept` call above.
-                let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
+        match accept(&proxy.fd) {
+            Ok(new_fd) => {
                 update.new_proxy = Some((
                     proxy.peer_port,
                     new_fd,

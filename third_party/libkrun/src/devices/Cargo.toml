@@ -31,10 +31,10 @@ tpm = ["dep:vk-tpm", "dep:zeroize"]
 uefi-vars = ["dep:vk-uefi-vars"]
 
 [dependencies]
-bitflags = "1.2.0"
+bitflags = "2.10.0"
 crossbeam-channel = ">=0.5.15"
 libc = ">=0.2.39"
-libloading = "0.8"
+libloading = "0.9"
 log = "0.4.0"
 rand = "0.10.2"
 thiserror = { version = "2.0", optional = true }
@@ -74,7 +74,7 @@ vk-ro-img = { path = "../../../../vk-ro-img", features = ["test-util"] }
 zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.30.1", features = ["ioctl", "net", "poll", "socket", "fs", "uio"] }
+nix = { version = "0.32", features = ["ioctl", "net", "poll", "socket", "fs", "uio"] }
 vm-memory = { version = "0.18", default-features = false, features = ["backend-mmap", "rawfd"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

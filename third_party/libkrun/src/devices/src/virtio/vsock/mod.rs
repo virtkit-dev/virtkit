@@ -37,6 +37,7 @@ mod defs {
         /// TSI (Transparent Socket Impersonation) feature flags.
         ///
         /// These flags control which socket families are hijacked by TSI.
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub struct TsiFlags: u32 {
             /// Hijack AF_INET and AF_INET6 sockets
             const HIJACK_INET = 1 << 0;

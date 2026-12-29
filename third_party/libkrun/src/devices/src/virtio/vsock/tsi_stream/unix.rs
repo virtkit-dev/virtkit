@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
 use std::num::Wrapping;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
@@ -590,10 +590,8 @@ pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) 
         } else if proxy.status == ProxyStatus::Listening
             || proxy.status == ProxyStatus::WaitingOnAccept
         {
-            match accept(proxy.fd.as_raw_fd()) {
-                Ok(accept_fd) => {
-                    // Safe because we've just obtained the FD from the `accept` call above.
-                    let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
+            match accept(&proxy.fd) {
+                Ok(new_fd) => {
                     update.new_proxy =
                         Some((proxy.peer_port, new_fd, proxy.family, NewProxyType::Tcp));
                 }

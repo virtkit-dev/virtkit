@@ -32,6 +32,7 @@ const FATTR_CTIME: u32 = 1024;
 const FATTR_KILL_SUIDGID: u32 = 2048;
 
 bitflags! {
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct SetattrValid: u32 {
         const MODE = FATTR_MODE;
         const UID = FATTR_UID;
@@ -66,6 +67,7 @@ const FOPEN_NOFLUSH: u32 = 32;
 bitflags! {
     /// Options controlling the behavior of files opened by the server in response
     /// to an open or create request.
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct OpenOptions: u32 {
         const DIRECT_IO = FOPEN_DIRECT_IO;
         const KEEP_CACHE = FOPEN_KEEP_CACHE;
@@ -191,6 +193,7 @@ const ALLOW_IDMAP: u64 = 1 << 40;
 bitflags! {
     /// A bitfield passed in as a parameter to and returned from the `init` method of the
     /// `FileSystem` trait.
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct FsOptions: u64 {
         /// Indicates that the filesystem supports asynchronous read requests.
         ///
@@ -492,6 +495,7 @@ const IOCTL_COMPAT_X32: u32 = 32;
 const IOCTL_MAX_IOV: u32 = 256;
 
 bitflags! {
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct IoctlFlags: u32 {
         /// 32bit compat ioctl on 64bit machine
         const IOCTL_COMPAT = IOCTL_COMPAT;
@@ -1285,6 +1289,7 @@ pub struct CopyfilerangeIn {
 unsafe impl ByteValued for CopyfilerangeIn {}
 
 bitflags! {
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct SetupmappingFlags: u64 {
     const WRITE = 0x1;
     const READ = 0x2;

@@ -47,6 +47,10 @@ narrowing stays so no future pin can do that again.
 `raw.rs` calls `AtomicU64::try_update` (a local patch) where upstream calls `fetch_update`, which
 Rust 1.99 deprecates under that new name; the workspace's clippy denies the warning.
 
+`Cargo.toml` requires `nix` 0.32 and `miniz_oxide` 0.9 (local patches) where upstream requires 0.30
+and 0.8, for the root workspace's updates. `bincode` stays at 2: its 3.0.0 release only holds a
+`compile_error!`.
+
 ## Local patches
 
 **Bug:** `ensure_data_mapping()` allocates (or COWs) a cluster and commits it to the L2 table
