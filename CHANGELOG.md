@@ -10,6 +10,12 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **Fleet nodes reclaim cache space even when job directories are on another disk or in RAM.**
+  Previously, unused entries could stay until their idle time expired even if the disk filled
+  up. Below `[gc] min_free` (10% by default, capped at 20 GiB), the node removes older entries
+  in batches, starting with images, then checkouts, then Windows and ISO builds. It skips
+  entries in use and keeps those used within the last 10 minutes or the configured idle time,
+  whichever is shorter. Set `min_free = "none"` to disable this cleanup.
 - **`vk dev` and `vk run --shared-cache` no longer suggest running
   `vk-registry migrate-layout` for older shared caches.** You can keep using caches
   created before `vk` 0.142.0 without migrating them.

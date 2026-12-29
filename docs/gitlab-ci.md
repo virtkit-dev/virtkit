@@ -1599,8 +1599,10 @@ Its trace says what went; a job expecting 25.0 GiB, with
 virtkit: evicted 3 unused image(s) and 41 unreferenced cache chunk file(s) under /var/lib/virtkit for room in /var/lib/virtkit/jobs: 12.9 GiB freed of the 12.3 GiB needed
 ```
 
-Host checkouts and the Windows build cache are not evicted this way;
-`checkout_cache_idle_secs` and `windows_cache_idle_secs` alone bound them.
+Job admission leaves host checkouts and Windows builds alone. Outside the fleet, their idle
+times are set by `checkout_cache_idle_secs` and `windows_cache_idle_secs`, respectively.
+[Fleet nodes](fleet-prototype.md) can also remove unused entries early when free space at
+the cache root falls below `[gc] min_free`.
 
 A `disk_default` set larger than the filesystem can never be admitted, and fails every job
 without a history at once. Left unset it is capped at the filesystem's size, as an expectation

@@ -1384,6 +1384,19 @@ images its last run booted, its services' included. Only a job's own images are 
 grace, one job's admission can evict the images of a job admitted before it that has yet to
 resolve them.
 
+**Caches under disk pressure.** Every 30 seconds, the node checks free space at each image
+cache root, the host checkout root and the node user's Windows build cache root. The job
+directories can be on a different filesystem. If free space falls below `[gc] min_free`
+(10% of the filesystem by default, capped at 20 GiB), the node tries to reclaim space from
+images first, then host checkouts, then Windows builds.
+
+For each cache, the node skips entries in use and starts with the configured idle time.
+While free space remains below `min_free`, it halves the idle time between passes down to
+10 minutes. If the configured time is shorter, it uses that time alone. If any filesystem
+still falls short, the node logs the shortage once and retries every 2 minutes.
+Set `min_free = "none"` to disable this cleanup. The check never refuses jobs, so jobs
+can still fill the disk.
+
 **Stages.** gitlab-runner's order and words: `prepare_executor`, `prepare_script`,
 `get_sources` (`GET_SOURCES_ATTEMPTS`), `restore_cache` (`RESTORE_CACHE_ATTEMPTS`),
 `download_artifacts` (`ARTIFACT_DOWNLOAD_ATTEMPTS`), each `step_<name>` (under

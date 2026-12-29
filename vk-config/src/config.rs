@@ -317,7 +317,9 @@ pub struct Gc {
     /// past the idle windows to images unused for 10 minutes, the build cache's least recently
     /// used entries and run images unused for a day, until this much is free again: a share
     /// of the filesystem (`"10%"`), a size (`"20G"`), or `"none"`. Default: 10% of the
-    /// filesystem, at most 20G. A category turned off stays off.
+    /// filesystem, at most 20G. A category turned off stays off. Even with `auto` disabled,
+    /// fleet nodes use this threshold to reclaim space at the roots of the image caches,
+    /// host checkouts and Windows build cache.
     pub min_free: Option<Limit>,
     /// Drop a build-cache entry unused for this many days; `0` drops none for its age.
     /// Default 14.

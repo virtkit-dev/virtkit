@@ -46,6 +46,7 @@ pub mod hub_settings;
 mod inventory;
 pub mod jobs;
 pub mod layer;
+mod pressure;
 mod reset;
 mod runner;
 pub mod service;
@@ -822,23 +823,39 @@ async fn hold_sessions(
 /// cache of the node's user for entries idle for `windows_cache_idle_secs`, even if no
 /// further Windows build succeeds for a job. Only the first sweep names leftover staging
 /// dirs. Report each image eviction failure and suppress repeated Windows cache warnings.
+/// Every [`pressure::CHECK_EVERY`], ask the watcher to reclaim space on cache filesystems
+/// below `[gc] min_free`, even between regular sweeps.
 async fn sweep_node_caches(cfg: Arc<Config>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let mut tick = tokio::time::interval(SWEEP_EVERY);
+    let mut tick = tokio::time::interval(pressure::CHECK_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut leftovers = crate::image::Leftovers::Name;
+    let mut swept_at: Option<Instant> = None;
+    let mut watch = pressure::Watch::default();
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             () = session::stopped(&mut stop) => return,
         }
+        let sweep = swept_at.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
+        if sweep {
+            swept_at = Some(Instant::now());
+        }
         let cfg = cfg.clone();
+        let mut watching = std::mem::take(&mut watch);
         // Off the runtime: it walks and removes trees.
         let swept = tokio::task::spawn_blocking(move || {
-            sweep_caches(&cfg, crate::run::located_windows_cache(), leftovers);
+            let windows = crate::run::located_windows_cache();
+            let root = windows.as_ref().ok().cloned();
+            if sweep {
+                sweep_caches(&cfg, windows, leftovers);
+            }
+            watching.check(&cfg, root.as_deref());
+            watching
         });
         leftovers = crate::image::Leftovers::Quiet;
-        if let Err(e) = swept.await {
-            say!("sweeping the caches failed: {e}");
+        match swept.await {
+            Ok(watching) => watch = watching,
+            Err(e) => say!("sweeping the caches failed: {e}"),
         }
     }
 }
