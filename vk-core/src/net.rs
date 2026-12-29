@@ -460,11 +460,8 @@ mod tests {
         );
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("vk-net-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> vk_testtmp::Scratch {
+        vk_testtmp::Scratch::dir(format!("net-{name}"))
     }
 
     /// `dup` stands in for fork: the address remains bound while ownership changes.
@@ -541,7 +538,7 @@ mod tests {
         let binding = Arc::new(AtomicBool::new(true));
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let writer = std::thread::spawn({
-            let (dir, binding, barrier) = (dir.clone(), binding.clone(), barrier.clone());
+            let (dir, binding, barrier) = (dir.to_path_buf(), binding.clone(), barrier.clone());
             let writes = writes.clone();
             move || {
                 let mut wrong = Vec::new();
@@ -619,7 +616,6 @@ mod tests {
             "staging left behind, or the decoy cleared"
         );
         assert!(dir.join(".decoy/keep").exists(), "the decoy was emptied");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// vsock-auto dials the dedicated per-port socket: the listener sees the raw payload
@@ -639,7 +635,6 @@ mod tests {
         served.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"raw-bytes");
         drop(decoy);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With no per-port socket, vsock-auto fails naming it rather than dialing the base path.
@@ -653,7 +648,6 @@ mod tests {
             err.contains(&hybrid_socket(&base, 4444).display().to_string()),
             "{err}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A VM's per-port socket remains reachable beyond the `sun_path` limit.
@@ -671,7 +665,6 @@ mod tests {
         let mut buf = [0u8; 9];
         served.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"raw-bytes");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
