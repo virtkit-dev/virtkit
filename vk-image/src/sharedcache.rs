@@ -228,6 +228,8 @@ fn state(root: vk_fs::Dir, token: String, aliases: &[String]) -> Result<vk_regis
     let root = cfg.root.clone();
     cfg.s3 = true;
     cfg.flat = flat;
+    // vk can use older shared caches without migrating them.
+    cfg.embedded = true;
     let mut state = cfg
         .into_state()
         .with_context(|| format!("opening the shared cache store {}", root.display()))?;
@@ -583,6 +585,38 @@ mod tests {
         .unwrap();
         let (status, ping) = ask(&socket, request("GET", "/v2/", "", "")).await;
         assert_eq!(status, 200, "{ping}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serves_older_shared_caches_without_a_migration_hint() {
+        const CHILD: &str = "VK_TEST_SHAREDCACHE_UNSHARDED";
+        const NAME: &str =
+            "sharedcache::tests::serves_older_shared_caches_without_a_migration_hint";
+        let Some(dir) = vk_testchild::child_marker(CHILD).map(PathBuf::from) else {
+            let dir = crate::testtmp::Scratch::dir("sharedcache-unsharded");
+            let output = {
+                let _guard = vk_testchild::env_guard();
+                vk_testchild::child_test(NAME)
+                    .env(CHILD, &*dir)
+                    .output()
+                    .unwrap()
+            };
+            vk_testchild::ran_alone(NAME, &output);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("migrate-layout"), "{stderr}");
+            return;
+        };
+        let _ = vk_tls::install_default();
+        let root = dir.join("shared-cache");
+        open_store(&root, Missing::Create).unwrap();
+        std::fs::create_dir_all(root.join("blobs/sha256")).unwrap();
+        let socket = crate::regproxy::spawn(serve(&root, &["task-cache".into()]).await.unwrap())
+            .await
+            .unwrap();
+        let (status, ping) = ask(&socket, request("GET", "/v2/", "", "")).await;
+        assert_eq!(status, 200, "{ping}");
+        let layout = root.join(vk_registry::layout::LAYOUT_FILE);
+        assert!(!layout.try_exists().unwrap());
     }
 
     /// What a run with areas sets up, short of a guest: two of them over one store, each its

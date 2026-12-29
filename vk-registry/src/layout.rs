@@ -153,17 +153,24 @@ fn selector(root: &Path) -> String {
     }
 }
 
-/// Say once that `store`, being served, is unsharded and how to shard it, unless it is vk's own
-/// local cache, which stays so.
-pub(crate) fn note_unsharded(store: &crate::Store) {
-    if store.is_sharded() || is_builtin(store.root.shown()) {
-        return;
+/// Print the migration hint when the registry opens the store.
+pub(crate) fn note_unsharded(store: &crate::Store, embedded: bool) {
+    if let Some(note) = unsharded_note(store, embedded) {
+        eprintln!("vk-registry: {note}");
     }
-    eprintln!(
-        "vk-registry: the store at {} is unsharded; offline, `vk-registry migrate-layout` shards \
-         it for good, once every vk-registry and vk using it is of this release or later",
+}
+
+/// Skip stores managed by `vk` or another program.
+fn unsharded_note(store: &crate::Store, embedded: bool) -> Option<String> {
+    if embedded || store.is_sharded() || is_builtin(store.root.shown()) {
+        return None;
+    }
+    Some(format!(
+        "the store at {} is unsharded. `vk-registry migrate-layout` enables sharding permanently. \
+         First upgrade all copies of vk and vk-registry that use this store to {SHARDED_SINCE} \
+         or later. Back up the store and stop those programs before migrating.",
         store.root.shown().display()
-    );
+    ))
 }
 
 /// Whether the store at `root` is `vk`'s own local cache, which `migrate-layout` refuses.
@@ -670,6 +677,22 @@ mod tests {
             drop(store);
             assert!(!Store::open(&root).unwrap().unwrap().is_sharded(), "{d}");
         }
+    }
+
+    #[test]
+    fn migration_hint_only_for_standalone_unsharded_stores() {
+        let root = area("note-old");
+        std::fs::create_dir_all(root.join(STORE_DIRS[0])).unwrap();
+        let old = Store::new(root.clone()).unwrap();
+        assert!(!old.is_sharded());
+        let note = unsharded_note(&old, false).expect("missing migration hint");
+        assert!(note.contains("`vk-registry migrate-layout`"), "{note}");
+        assert!(note.contains(&root.display().to_string()), "{note}");
+        assert_eq!(unsharded_note(&old, true), None);
+
+        let new = Store::new(area("note-new")).unwrap();
+        assert!(new.is_sharded());
+        assert_eq!(unsharded_note(&new, false), None);
     }
 
     /// Only a regular file holding exactly a layout this binary knows names one.
