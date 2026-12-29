@@ -1,18 +1,18 @@
 # Vendored ipstack
 
 Source: https://github.com/virtkit-dev/ipstack
-Revision: `db1e7a201ee5a0059c06a53ed0feddf97a86c3e0`
+Revision: `35cdc7dd3232b52feb586256ed85c94fe850ff3a`
 
-Our fork of [narrowlink/ipstack](https://github.com/narrowlink/ipstack), branched from
-upstream `e1d8506`. Every fix the switch needs lives there as its own commit, written to go
-upstream as a pull request; nothing is patched here, so `git log` in the fork is the patch
-list.
+Our fork of [narrowlink/ipstack](https://github.com/narrowlink/ipstack), based on upstream
+`3ebb250` (1.1.1). Each fix the switch needs is a commit of the fork, written to go upstream as a
+pull request. Nothing is patched here: `git log 3ebb250..HEAD` in the fork lists the fixes.
 
 Refresh it with `third_party/ipstack/vendor.sh <fork checkout> [rev]`, which copies the
 sources, trims the manifest down to what a patched crate outside the workspace can carry
 (see the script's header) and regenerates `Cargo.lock`.
 
 The root workspace's `[patch.crates-io]` points the `ipstack` dependency here, so the
-switch (`vk-driver/src/switch.rs`) builds against this copy. Its requirement spells out the
-fork's pre-release version, because a plain requirement matches none; keep the two in step
-when the fork's version moves. Run the tests with `./dev.sh test -p ipstack`.
+switch (`vk-switch/src/switch.rs`) builds against this copy. When the fork's version changes,
+change the ipstack requirement in the root `Cargo.toml` too: cargo ignores a patch that does not
+match it. Run the tests in the fork, with `cargo test --lib`: this copy has no dev-dependencies,
+which the tests need.

@@ -181,6 +181,8 @@ const TCP_MAX_RETRANSMITS: usize = 8;
 /// interactive connection is idle for minutes at a time, and resetting one is a worse failure
 /// than holding a socket longer — fifteen minutes is well past any real idle. A guest that has
 /// stopped answering is reset by retransmission exhaustion ([`TCP_MAX_RETRANSMITS`]) first.
+/// Once the guest closes its write side, the stack stops applying this timeout.
+/// [`splice`] then ends the flow after 15 minutes without data from the server.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The window the switch advertises to a guest, and the ceiling on what one flow holds
 /// unacknowledged in the other direction. Scaling lets a guest that offers it use the full
@@ -2673,10 +2675,11 @@ fn flood(inner: &Inner, from: PortId, frame: &[u8]) {
 fn ip_stack_config() -> IpStackConfig {
     let mut config = IpStackConfig::default();
     config.mtu_unchecked(MTU);
-    // The default of 3 retransmissions abandons a segment after 3 s at the measured
-    // timeout's floor. Allow a busy guest longer to answer before resetting its flow.
+    // At the minimum retransmission timeout of 200 ms, the stack's default of 7 transmissions
+    // abandons a segment after 25.4 s. Allow a busy guest longer before resetting its flow.
     let mut tcp = ipstack::TcpConfig::default();
-    tcp.max_retransmit_count = TCP_MAX_RETRANSMITS;
+    // The stack's limit includes the first transmission.
+    tcp.max_retransmit_count = TCP_MAX_RETRANSMITS + 1;
     tcp.timeout = TCP_IDLE_TIMEOUT;
     tcp.read_buffer_size = TCP_WINDOW;
     tcp.max_unacked_bytes = TCP_WINDOW as u32;
@@ -3081,6 +3084,9 @@ where
 /// `a` is a guest that no longer exists. Replies are discarded until host EOF to avoid
 /// resetting the socket with unread input. After [`DRAIN_SETTLE`] without guest bytes,
 /// the host writer is shut down; the caller bounds the drain with [`DRAIN_DEADLINE`].
+///
+/// Once `a` closes its write side, return an error if `b` sends no data for [`TCP_IDLE_TIMEOUT`].
+/// Without this timeout, a silent server could keep the flow open indefinitely.
 async fn splice<A, B>(
     a: &mut A,
     b: &mut B,
@@ -3103,6 +3109,7 @@ where
     let mut draining = drain.is_some_and(Drain::started);
     let mut settle: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut discard = tokio::io::sink();
+    let mut reply_idle: Option<Pin<Box<tokio::time::Sleep>>> = None;
     std::future::poll_fn(|cx| {
         if !draining && let Some(wake) = wake.as_mut() {
             draining = wake.as_mut().poll(cx).is_ready();
@@ -3136,6 +3143,27 @@ where
             return Poll::Pending;
         }
         let b_to_a_done = transfer_one_direction(cx, &mut b_to_a, b, a)?;
+        if a_to_b_done.is_ready()
+            && let TransferState::Running(buf) = &mut b_to_a
+        {
+            // While replies are buffered, the switch is waiting for the guest (`a`) to
+            // accept them. Restart the server idle timer. The stack resets the flow if
+            // the guest stops answering.
+            if std::mem::take(&mut buf.read_progress) || buf.pending() {
+                reply_idle = None;
+            }
+            let idle =
+                reply_idle.get_or_insert_with(|| Box::pin(tokio::time::sleep(TCP_IDLE_TIMEOUT)));
+            if idle.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "no data from the server for {} minutes after the guest closed its side",
+                        TCP_IDLE_TIMEOUT.as_secs() / 60
+                    ),
+                )));
+            }
+        }
         // An early return is not a problem: the other direction keeps reporting Done on the
         // polls that follow.
         std::task::ready!(a_to_b_done);
@@ -4324,10 +4352,9 @@ struct TcpSyn {
 }
 
 /// Parse `ip` (an IPv4 packet, no ethernet header) as a connection-opening TCP
-/// segment: `Some` for any segment with SYN set, whatever else is. ipstack opens a session —
-/// and the host dials — for any SYN it sees, ACK or not, and nothing beyond the gateway ever
-/// sends the guest a SYN for it to answer, so a SYN-ACK from the guest is an opening too and
-/// must meet the same policy. Mid-flow segments return `None`.
+/// segment. Return `Some` for every segment with SYN set, including SYN-ACK, so the same
+/// egress policy applies to all of them. ipstack rejects a SYN-ACK outside an existing
+/// session, but the policy does not rely on that check. A segment without SYN returns `None`.
 fn parse_tcp_syn(ip: &[u8]) -> Option<TcpSyn> {
     let v4 = etherparse::Ipv4Slice::from_slice(ip).ok()?;
     if v4.header().protocol() != etherparse::IpNumber::TCP {
@@ -5436,6 +5463,28 @@ mod tests {
         .unwrap();
     }
 
+    /// A flow whose guest has closed its side stays open while the server keeps sending, and ends
+    /// once the server has been silent for [`TCP_IDLE_TIMEOUT`].
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_flow_ends_when_the_server_goes_silent() {
+        let (mut guest, mut guest_peer) = tokio::io::duplex(64);
+        let (mut host, mut host_peer) = tokio::io::duplex(64);
+        let proxy = tokio::spawn(async move { splice(&mut guest, &mut host, 64, 64, None).await });
+        guest_peer.shutdown().await.unwrap();
+        assert_eq!(host_peer.read(&mut [0]).await.unwrap(), 0);
+        for byte in 1..=3 {
+            tokio::time::sleep(TCP_IDLE_TIMEOUT * 3 / 4).await;
+            host_peer.write_all(&[byte]).await.unwrap();
+            let mut got = [0];
+            guest_peer.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, [byte]);
+        }
+        let silent_since = tokio::time::Instant::now();
+        let err = proxy.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(silent_since.elapsed() >= TCP_IDLE_TIMEOUT);
+    }
+
     /// A registry that answers one request with the body `registry`, for a proxy lending the
     /// Basic pair `robot:s3cret`: the listener, and the proxy's configuration.
     async fn registry_behind_a_proxy() -> (tokio::net::TcpListener, crate::regproxy::ProxyCfg) {
@@ -5637,7 +5686,7 @@ mod tests {
         let a = Ipv4Addr::new(192, 168, 231, 2);
         let b = Ipv4Addr::new(10, 10, 140, 49);
 
-        // ipstack accepts SYN with ACK set, so SYN-ACKs need the same gate as SYNs.
+        // The policy applies to every segment with SYN set, whatever ipstack does with it.
         let mut synack = Vec::new();
         etherparse::PacketBuilder::ipv4(a.octets(), b.octets(), 64)
             .tcp(44444, 443, 1, 64240)
@@ -5645,7 +5694,10 @@ mod tests {
             .ack(99)
             .write(&mut synack, &[])
             .unwrap();
-        assert!(parse_tcp_syn(&synack).is_some(), "SYN-ACK is an opening");
+        assert!(
+            parse_tcp_syn(&synack).is_some(),
+            "the policy must see a SYN-ACK"
+        );
 
         // A plain ACK (mid-flow segment) is ignored.
         let mut ack = Vec::new();

@@ -7,6 +7,9 @@ All notable changes to virtkit will be documented in this file.
 ### Changed
 
 - Rust toolchain upgraded to 1.101.0.
+- Guest TCP uploads use less host CPU.
+- After a guest closes its side of a TCP connection, the server now has 15 minutes to send more
+  data before the connection ends, instead of one minute or less.
 
 ### Fixed
 
