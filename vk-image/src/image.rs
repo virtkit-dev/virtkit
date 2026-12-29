@@ -661,15 +661,29 @@ fn remove_base(base: &Base) -> Result<u64> {
 /// Run [`gc_idle`] on the job image tiers under `state_dir`: pulled `virtkit/` bundles,
 /// pulled docker images and built stages. Also remove chunks no bundle references.
 pub fn evict_idle_images(state_dir: &Path, idle: std::time::Duration) {
-    if let Ok(registry) = Dir::open(&state_dir.join("registry")).map(Arc::new) {
+    evict_idle_images_in(state_dir, idle, |_| true);
+}
+
+/// Like [`evict_idle_images`], but skip any path from [`cache_tiers`] that `wanted` rejects.
+pub fn evict_idle_images_in(
+    state_dir: &Path,
+    idle: std::time::Duration,
+    wanted: impl Fn(&Path) -> bool,
+) {
+    let [registry, docker, build] = cache_tiers(state_dir);
+    if wanted(&registry)
+        && let Ok(registry) = Dir::open(&registry).map(Arc::new)
+    {
         let chunks = chunks_to_sweep(&registry);
         gc_idle_in(&registry, idle);
         if let Some(chunks) = chunks {
             sweep_chunks(&chunks);
         }
     }
-    for tier in ["docker", "build"] {
-        gc_idle(&state_dir.join(tier), idle);
+    for tier in [docker, build] {
+        if wanted(&tier) {
+            gc_idle(&tier, idle);
+        }
     }
 }
 
@@ -2665,6 +2679,13 @@ mod tests {
         assert!(busy.exists(), "a base in use must stay");
         assert!(outside.exists(), "a base behind a symlink must stay");
         drop(guard);
+
+        // Evicting idle build images must leave idle Docker images in place.
+        let kept = base(state.join("docker").join("img").join("d3"), hour);
+        let taken = base(state.join("build").join("fp"), hour);
+        let build = state.join("build");
+        evict_idle_images_in(&state, Duration::from_secs(1800), |t| t == build);
+        assert!(kept.exists() && !taken.exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
