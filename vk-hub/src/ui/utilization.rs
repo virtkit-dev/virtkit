@@ -735,7 +735,7 @@ fn usage(h: &mut Html, v: &View) {
     let reported = [Line::from("Reporting coverage", "s1", &indices, |&i| {
         let (s, span) = &fleet.points[i];
         span.as_ref()?;
-        (s.enrolled_ms > 0).then(|| s.reported_ms as f64 / s.enrolled_ms as f64 * 100.0)
+        (s.enrolled_ms > 0).then_some(s.reported_ms as f64 / s.enrolled_ms as f64 * 100.0)
     })];
     let chart = Chart::new(
         "Node reporting",

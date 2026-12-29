@@ -198,6 +198,138 @@ pub struct CmdResult {
     pub signal: Option<i32>,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Fd {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+impl fmt::Display for Fd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}",
+            match &self {
+                Fd::Stdin => "<stdin>",
+                Fd::Stdout => "<stdout>",
+                Fd::Stderr => "<stderr>",
+            }
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug)]
+pub struct Status {
+    pid: u32,
+    timestamp_sec: u64,
+    timestamp_nano: u32,
+    version: String,
+    /// PROTOCOL_VERSION of the virtkit-agent that produced this Status. Appended after the
+    /// original fields, in this order, and serde(default) so a Status from a pre-protocol
+    /// virtkit-agent still decodes
+    /// (as 0) — letting the host report a clear skew error rather than failing to
+    /// parse the status at all. See [`PROTOCOL_VERSION`].
+    #[serde(default)]
+    protocol: u32,
+    /// Where the guest's `init: image` handoff stands; `None` on a guest that hands no
+    /// PID 1 to its image's init. Appended after `protocol`, and serde(default) for the same
+    /// reason.
+    #[serde(default)]
+    handoff: Option<HandoffState>,
+    /// The guest has begun to shut down for a reboot. Omitted when false, so that a peer without
+    /// this field can still read the status. Keep this field last: a field added after it would be
+    /// read as `rebooting` whenever `rebooting` is omitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rebooting: bool,
+}
+
+/// Where the agent's handoff of PID 1 to the image's own init stands.
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug)]
+pub enum HandoffState {
+    /// The agent still holds PID 1: its setup, the `prepare` command or the read-only
+    /// remount is under way.
+    Pending,
+    /// The image's init holds PID 1.
+    Done,
+    /// It never will, and why: the agent holds PID 1 for inspection.
+    Failed(String),
+}
+
+impl Status {
+    /// Wire protocol version reported by this virtkit-agent (0 = predates versioning).
+    pub fn protocol(&self) -> u32 {
+        self.protocol
+    }
+
+    /// Whether the agent supports raw frames ([`RAW_DATA_PROTOCOL`]).
+    pub fn serves_raw(&self) -> bool {
+        self.protocol >= RAW_DATA_PROTOCOL
+    }
+
+    pub fn handoff(&self) -> Option<&HandoffState> {
+        self.handoff.as_ref()
+    }
+
+    pub fn with_handoff(self, handoff: Option<HandoffState>) -> Self {
+        Status { handoff, ..self }
+    }
+
+    /// Whether the guest is shutting down for a reboot, which ends the commands it runs.
+    pub fn rebooting(&self) -> bool {
+        self.rebooting
+    }
+
+    pub fn with_rebooting(self, rebooting: bool) -> Self {
+        Status { rebooting, ..self }
+    }
+
+    /// Whether `other` comes from the same server process as this: everything but the
+    /// handoff state and the `rebooting` flag, which change while the server runs.
+    pub fn is_same_server(&self, other: &Status) -> bool {
+        let fixed = |s: &Status| s.clone().with_handoff(None).with_rebooting(false);
+        fixed(self) == fixed(other)
+    }
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        let pid = std::process::id();
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let timestamp_sec = timestamp.as_secs();
+        let timestamp_nano = timestamp.subsec_nanos();
+        Status {
+            pid,
+            timestamp_sec,
+            timestamp_nano,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol: PROTOCOL_VERSION,
+            handoff: None,
+            rebooting: false,
+        }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(pid:{}, version:{}, protocol:{}, timestamp_sec:{}, timestamp_nano:{}",
+            self.pid, self.version, self.protocol, self.timestamp_sec, self.timestamp_nano
+        )?;
+        match &self.handoff {
+            None => {}
+            Some(HandoffState::Pending) => write!(f, ", handoff:pending")?,
+            Some(HandoffState::Done) => write!(f, ", handoff:done")?,
+            Some(HandoffState::Failed(why)) => write!(f, ", handoff:failed ({why})")?,
+        }
+        if self.rebooting {
+            f.write_str(", rebooting")?;
+        }
+        f.write_str(")")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CmdExec, Fd, HandoffState, Message, PROTOCOL_VERSION, RunMode, SHOWN_MAX, Status};
@@ -382,137 +514,5 @@ mod tests {
         assert!(back.rebooting());
         assert!(back.is_same_server(&status));
         assert!(back.to_string().ends_with(", rebooting)"));
-    }
-}
-
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Debug)]
-pub enum Fd {
-    Stdin,
-    Stdout,
-    Stderr,
-}
-
-impl fmt::Display for Fd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}",
-            match &self {
-                Fd::Stdin => "<stdin>",
-                Fd::Stdout => "<stdout>",
-                Fd::Stderr => "<stderr>",
-            }
-        )
-    }
-}
-
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug)]
-pub struct Status {
-    pid: u32,
-    timestamp_sec: u64,
-    timestamp_nano: u32,
-    version: String,
-    /// PROTOCOL_VERSION of the virtkit-agent that produced this Status. Appended after the
-    /// original fields, in this order, and serde(default) so a Status from a pre-protocol
-    /// virtkit-agent still decodes
-    /// (as 0) — letting the host report a clear skew error rather than failing to
-    /// parse the status at all. See [`PROTOCOL_VERSION`].
-    #[serde(default)]
-    protocol: u32,
-    /// Where the guest's `init: image` handoff stands; `None` on a guest that hands no
-    /// PID 1 to its image's init. Appended after `protocol`, and serde(default) for the same
-    /// reason.
-    #[serde(default)]
-    handoff: Option<HandoffState>,
-    /// The guest has begun to shut down for a reboot. Omitted when false, so that a peer without
-    /// this field can still read the status. Keep this field last: a field added after it would be
-    /// read as `rebooting` whenever `rebooting` is omitted.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    rebooting: bool,
-}
-
-/// Where the agent's handoff of PID 1 to the image's own init stands.
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug)]
-pub enum HandoffState {
-    /// The agent still holds PID 1: its setup, the `prepare` command or the read-only
-    /// remount is under way.
-    Pending,
-    /// The image's init holds PID 1.
-    Done,
-    /// It never will, and why: the agent holds PID 1 for inspection.
-    Failed(String),
-}
-
-impl Status {
-    /// Wire protocol version reported by this virtkit-agent (0 = predates versioning).
-    pub fn protocol(&self) -> u32 {
-        self.protocol
-    }
-
-    /// Whether the agent supports raw frames ([`RAW_DATA_PROTOCOL`]).
-    pub fn serves_raw(&self) -> bool {
-        self.protocol >= RAW_DATA_PROTOCOL
-    }
-
-    pub fn handoff(&self) -> Option<&HandoffState> {
-        self.handoff.as_ref()
-    }
-
-    pub fn with_handoff(self, handoff: Option<HandoffState>) -> Self {
-        Status { handoff, ..self }
-    }
-
-    /// Whether the guest is shutting down for a reboot, which ends the commands it runs.
-    pub fn rebooting(&self) -> bool {
-        self.rebooting
-    }
-
-    pub fn with_rebooting(self, rebooting: bool) -> Self {
-        Status { rebooting, ..self }
-    }
-
-    /// Whether `other` comes from the same server process as this: everything but the
-    /// handoff state and the `rebooting` flag, which change while the server runs.
-    pub fn is_same_server(&self, other: &Status) -> bool {
-        let fixed = |s: &Status| s.clone().with_handoff(None).with_rebooting(false);
-        fixed(self) == fixed(other)
-    }
-}
-
-impl Default for Status {
-    fn default() -> Self {
-        let pid = std::process::id();
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let timestamp_sec = timestamp.as_secs();
-        let timestamp_nano = timestamp.subsec_nanos();
-        Status {
-            pid,
-            timestamp_sec,
-            timestamp_nano,
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            protocol: PROTOCOL_VERSION,
-            handoff: None,
-            rebooting: false,
-        }
-    }
-}
-
-impl fmt::Display for Status {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "(pid:{}, version:{}, protocol:{}, timestamp_sec:{}, timestamp_nano:{}",
-            self.pid, self.version, self.protocol, self.timestamp_sec, self.timestamp_nano
-        )?;
-        match &self.handoff {
-            None => {}
-            Some(HandoffState::Pending) => write!(f, ", handoff:pending")?,
-            Some(HandoffState::Done) => write!(f, ", handoff:done")?,
-            Some(HandoffState::Failed(why)) => write!(f, ", handoff:failed ({why})")?,
-        }
-        if self.rebooting {
-            f.write_str(", rebooting")?;
-        }
-        f.write_str(")")
     }
 }

@@ -4,6 +4,10 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Rust toolchain upgraded to 1.101.0.
+
 ### Fixed
 
 - **`vk dev` and `vk run --shared-cache` no longer suggest running

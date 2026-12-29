@@ -646,7 +646,7 @@ fn charts(h: &mut Html, v: &View) {
             Line::from("Mean pass time", "s1", &points, |b| {
                 let hl = health(b)?;
                 let n: u64 = hl.passes.iter().sum();
-                (n > 0).then(|| hl.pass_us as f64 / n as f64 / 1000.0)
+                (n > 0).then_some(hl.pass_us as f64 / n as f64 / 1000.0)
             }),
             Line::bounded("95th-percentile bound", "s2", &points, |b| {
                 quantile(&health(b)?.passes, &PASS_MS, 0.95).map(|(ms, above)| (ms as f64, above))

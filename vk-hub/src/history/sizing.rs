@@ -209,7 +209,7 @@ impl Sizes {
 
     /// The share of the jobs' run time their measurements cover; `None` with no time.
     pub(crate) fn coverage(&self) -> Option<f64> {
-        (self.ms > 0).then(|| self.covered_ms as f64 / self.ms as f64)
+        (self.ms > 0).then_some(self.covered_ms as f64 / self.ms as f64)
     }
 }
 
