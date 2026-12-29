@@ -7,6 +7,7 @@ All notable changes to virtkit will be documented in this file.
 ### Changed
 
 - Rust toolchain upgraded to 1.101.0.
+- Guest TCP uploads use less CPU now that the switch uses ipstack 1.1.1.
 
 ### Fixed
 

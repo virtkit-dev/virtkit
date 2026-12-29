@@ -223,10 +223,9 @@ rustls = { version = "=0.23.48", default-features = false, features = ["ring", "
 # the `switch` subcommand: a userspace L2 gateway for microVMs. etherparse parses
 # and builds ethernet/ARP/IPv4/UDP (checksums); ipstack terminates arbitrary guest
 # TCP/UDP for transparent egress through the host's sockets (the gvproxy replacement).
-# ipstack names the vendored fork's own pre-release version: a requirement that does not
-# spell one out matches no pre-release, and the patch below would be ignored.
+# ipstack's requirement must match the vendored fork's version, or the patch below is ignored.
 etherparse = "0.21"
-ipstack = "1.0.2-dev"
+ipstack = "1.1.1"
 listenfd = "1"
 log = "0"
 rand = "0.10"

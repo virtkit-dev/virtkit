@@ -2673,10 +2673,11 @@ fn flood(inner: &Inner, from: PortId, frame: &[u8]) {
 fn ip_stack_config() -> IpStackConfig {
     let mut config = IpStackConfig::default();
     config.mtu_unchecked(MTU);
-    // The default of 3 retransmissions abandons a segment after 3 s at the measured
+    // The default of 7 transmissions abandons a segment after 25.4 s at the measured
     // timeout's floor. Allow a busy guest longer to answer before resetting its flow.
     let mut tcp = ipstack::TcpConfig::default();
-    tcp.max_retransmit_count = TCP_MAX_RETRANSMITS;
+    // The stack counts the first transmission too.
+    tcp.max_retransmit_count = TCP_MAX_RETRANSMITS + 1;
     tcp.timeout = TCP_IDLE_TIMEOUT;
     tcp.read_buffer_size = TCP_WINDOW;
     tcp.max_unacked_bytes = TCP_WINDOW as u32;

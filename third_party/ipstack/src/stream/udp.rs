@@ -214,6 +214,9 @@ impl AsyncWrite for IpStackUdpStream {
 
 impl Drop for IpStackUdpStream {
     fn drop(&mut self) {
+        // Cleanup must observe a closed receiver as soon as it is notified.
+        self.stream_receiver.close();
+
         if let Some(messenger) = self.destroy_messenger.take() {
             let _ = messenger.send(());
         }
@@ -223,6 +226,7 @@ impl Drop for IpStackUdpStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
     use tokio::io::AsyncReadExt;
 
     fn stream(first_payload: Vec<u8>) -> IpStackUdpStream {
@@ -238,24 +242,63 @@ mod tests {
         )
     }
 
-    // A datagram larger than the caller's buffer used to panic `put_slice`; it
-    // must now truncate to the buffer instead. Covers both branches of poll_read.
-
     #[tokio::test]
-    async fn poll_read_truncates_oversized_first_payload() {
-        let mut s = stream(vec![7u8; 1250]);
-        let mut small = [0u8; 502];
-        assert_eq!(s.read(&mut small).await.unwrap(), 502);
-        assert!(small.iter().all(|&b| b == 7));
+    async fn receiver_is_closed_before_destroy_notification_wakes_waiter() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CheckClosedOnWake {
+            sender: PacketSender,
+            observed_closed: AtomicBool,
+        }
+
+        impl Wake for CheckClosedOnWake {
+            fn wake(self: Arc<Self>) {
+                // Inspect the channel synchronously inside notification delivery,
+                // before Drop returns and Rust destroys the receiver field.
+                self.observed_closed.store(self.sender.is_closed(), Ordering::SeqCst);
+            }
+        }
+
+        let mut stream = stream(Vec::new());
+        let (destroy_tx, mut destroy_rx) = tokio::sync::oneshot::channel();
+        stream.destroy_messenger = Some(destroy_tx);
+        let check = Arc::new(CheckClosedOnWake {
+            sender: stream.stream_sender(),
+            observed_closed: AtomicBool::new(false),
+        });
+        let waker = Waker::from(check.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::new(&mut destroy_rx).poll(&mut cx), Poll::Pending));
+
+        drop(stream);
+
+        assert!(check.observed_closed.load(Ordering::SeqCst));
+        assert_eq!(destroy_rx.try_recv(), Ok(()));
     }
 
+    // A datagram larger than the caller's buffer used to panic `put_slice`; it
+    // must now truncate to the buffer instead. Covers both branches of poll_read.
+    #[rstest]
+    #[case::first_payload(true, 7)]
+    #[case::relayed_datagram(false, 9)]
     #[tokio::test]
-    async fn poll_read_truncates_oversized_relayed_datagram() {
-        let mut s = stream(Vec::new());
-        s.first_payload = None; // skip to the stream_receiver branch
-        let pkt = s.create_rev_packet(64, vec![9u8; 1250]).unwrap();
-        s.stream_sender().send(pkt).unwrap();
+    async fn poll_read_truncates_oversized_datagram(#[case] is_first_payload: bool, #[case] fill: u8) {
+        let payload = vec![fill; 1250];
+        let mut s = if is_first_payload {
+            stream(payload)
+        } else {
+            let mut s = stream(Vec::new());
+            s.first_payload = None; // skip to the stream_receiver branch
+            let pkt = s.create_rev_packet(64, payload).unwrap();
+            s.stream_sender().send(pkt).unwrap();
+            s
+        };
         let mut small = [0u8; 502];
         assert_eq!(s.read(&mut small).await.unwrap(), 502);
+        assert!(small.iter().all(|&b| b == fill));
     }
 }

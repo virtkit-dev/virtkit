@@ -2,7 +2,7 @@
 authors = ['Narrowlink <opensource@narrowlink.com>']
 description = 'Asynchronous lightweight userspace implementation of TCP/IP stack for Tun device'
 name = "ipstack"
-version = "1.0.2-dev"
+version = "1.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = 'https://github.com/narrowlink/ipstack'
@@ -10,12 +10,18 @@ homepage = 'https://narrowlink.com'
 readme = "README.md"
 
 [dependencies]
-ahash = { version = "0.8", default-features = false, features = ["std"] }
-etherparse = { version = "0.20", default-features = false, features = ["std"] }
-log = { version = "0.4", default-features = false }
-rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
-thiserror = { version = "2.0", default-features = false }
-tokio = { version = "1.52", default-features = false, features = [
+atomic-waker = "1.1.2"
+ahash = { version = "0.8.16", default-features = false, features = ["std"] }
+bitflags = "2.13.2"
+etherparse = { version = "0.21.1", default-features = false, features = [
+    "std",
+] }
+log = { version = "0.4.35", default-features = false }
+rand = { version = "0.10.4", default-features = false, features = [
+    "thread_rng",
+] }
+thiserror = { version = "2.0.21", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = [
     "sync",
     "rt",
     "time",
@@ -25,4 +31,4 @@ tokio = { version = "1.52", default-features = false, features = [
 ] }
 
 [build-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
