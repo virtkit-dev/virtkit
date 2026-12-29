@@ -118,8 +118,11 @@ store by then, and an update whose enrollment was replaced meanwhile fails, leav
 one alone; a release already on trial, its enrollment replaced or removed, serves on past its
 deadline, uninstalled, until the next start. While neither can be told, as a `join --replace`
 that may yet put the enrollment back is under way, the release is not confirmed and its
-deadline holds. The hint naming the `migrate-layout` command to
-run goes by path.
+deadline holds.
+
+For an unsharded store, `vk-registry serve` prints the store path and suggests running
+`vk-registry migrate-layout`. `serve` prints no hint for `vk`'s default local build cache,
+which `migrate-layout` refuses. `vk` prints no hint when it serves shared caches.
 
 `serve` ends, with an error naming the path, once the path of either store names another
 directory than the one it serves, or none, for its supervisor to start it again on what is
