@@ -1,6 +1,6 @@
 # The build image: the pinned toolchain every release build, CI lint, audit and dev VM runs in.
-# build.sh / build-kernel.sh / dev.sh / audit.sh / sweep.sh build this file
-# (docker build, or `vk run --file`) and run their command inside it.
+# build.sh, build-kernel.sh and audit.sh use this image with `docker build` or
+# `vk run --file`. dev.sh uses only `vk run --file`.
 #
 # Two pins freeze the inputs, and both are archival:
 #   - the base: the official nixos/nix image, by manifest-list digest below — a public Docker
@@ -29,8 +29,8 @@ RUN mkdir -p /etc/nix \
 # build context. flake.lock is the archival pin — it is always committed alongside.
 COPY nix /src/nix
 
-# Realize the toolchain closure — rust + musl cross gcc + host gcc + mold + make + git +
-# cargo-audit/-sweep + busybox sh — into /opt/toolchain. The analogue of an `apk add`.
+# Install the toolchain under /opt/toolchain (like `apk add` on Alpine). It includes
+# Rust, musl cross GCC, host GCC, mold, make, Git, cargo-audit and BusyBox sh.
 RUN nix build "path:/src/nix#buildEnv" --out-link /opt/toolchain
 
 # PATH prepends /opt/toolchain/bin to the base image's own (nix's profile dirs, spelled out
