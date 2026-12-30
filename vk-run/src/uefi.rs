@@ -57,7 +57,7 @@ pub const TPM_STATE: &str = "tpm-state";
 /// ([`persistent_disks`]) rather than overlays there.
 pub const PERSISTENT: &str = "persistent";
 /// Records which bundle owns the disks and identity of a compose machine
-/// (`x-virtkit.machine`) in its runtime dir. See [`keep_machine`].
+/// (`x-virtkit.persistent`) in its runtime dir. See [`keep_machine`].
 pub const MACHINE: &str = "machine";
 /// The first of a run directory's overlays ([`overlays`]).
 const DISK0: &str = "disk0.qcow2";

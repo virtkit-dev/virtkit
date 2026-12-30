@@ -22,7 +22,7 @@
 //! On installed Linux systems, `vk-network.service` sets the LAN address before
 //! provisioning through vk-agent ([`linux`]). Only machines can use a tap on these systems.
 //!
-//! A machine service (`x-virtkit.machine`) keeps its overlays, UEFI variables and identity
+//! A machine service (`x-virtkit.persistent`) keeps its overlays, UEFI variables and identity
 //! across starts like `vk run` with `--state-dir`. Persistent bundles use their own disks.
 //! The service skips provisioning and is up when its VMM starts.
 
@@ -100,14 +100,14 @@ pub fn check(unit: &crate::compose::Unit, state: Option<&Path>) -> Result<()> {
     if manifest.persistent && !machine {
         bail!(
             "service {name}: {}: a persistent bundle's disks are its one machine's: give the \
-             service `x-virtkit.machine: true`",
+             service `x-virtkit.persistent: true`",
             dir.display()
         );
     }
     if manifest.snapshot.is_some() && *machine {
         bail!(
             "service {name}: {} is a snapshot, which resumes with its disks as it was taken: it \
-             cannot be a machine (`x-virtkit.machine`), which keeps them",
+             cannot be a machine (`x-virtkit.persistent`), which keeps them",
             dir.display()
         );
     }
@@ -124,11 +124,11 @@ pub fn check(unit: &crate::compose::Unit, state: Option<&Path>) -> Result<()> {
 }
 
 /// Refuse to start a new machine over the one the runtime dir `dir` keeps
-/// (`x-virtkit.machine`): it is its only copy.
+/// (`x-virtkit.persistent`). This directory holds the only copy of the saved machine.
 fn check_new_machine(dir: &Path) -> Result<()> {
     if dir.join(crate::uefi::MACHINE).exists() && crate::uefi::has_machine_state(dir) {
         bail!(
-            "{} keeps the machine the service was (`x-virtkit.machine`), which a new one would \
+            "{} keeps the machine the service was (`x-virtkit.persistent`), which a new one would \
              replace: set it back, or with the run stopped, remove the directory",
             dir.display()
         );
@@ -816,7 +816,7 @@ mod tests {
 
         let tap = |ip: &str| {
             format!(
-                "    x-virtkit:\n      machine: true\n      \
+                "    x-virtkit:\n      persistent: true\n      \
                  tap: {{ name: vktap0, mac: '52:54:00:00:00:01'{ip} }}\n"
             )
         };
@@ -1146,7 +1146,7 @@ mod tests {
         checked(persistent, true, true).unwrap();
         checked(snapshot, false, false).unwrap();
         let err = checked(persistent, false, true).unwrap_err();
-        assert!(err.contains("x-virtkit.machine: true"), "{err}");
+        assert!(err.contains("x-virtkit.persistent: true"), "{err}");
         let err = checked(snapshot, true, true).unwrap_err();
         assert!(err.contains("is a snapshot"), "{err}");
         let err = checked(persistent, true, false).unwrap_err();
@@ -1163,7 +1163,10 @@ mod tests {
         let Err(err) = new_machine(&dir, &img, &ChunkDirs::default()) else {
             panic!("a new machine replaced the one kept");
         };
-        assert!(format!("{err:#}").contains("x-virtkit.machine"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("x-virtkit.persistent"),
+            "{err:#}"
+        );
         assert!(dir.join("disk0.qcow2").exists());
         assert!(dir.join(crate::uefi::SYSTEM_UUID).exists());
     }

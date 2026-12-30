@@ -1307,10 +1307,12 @@ at the address its name resolves to:
 - `healthcheck:` runs through qemu-ga, so `depends_on` conditions work across Windows and
   Linux services, and services start side by side as their dependencies allow.
 
-**Machines in compose.** With `x-virtkit: { machine: true }`, a bundle service keeps the same
-machine across starts, like `vk run ./bundle --state-dir DIR`. It reuses the overlays in
-`svc-<name>/` or a persistent bundle's own disks, along with the machine's UEFI variables,
-TPM state and identity. It skips provisioning and is up when its VMM starts.
+**Machines in compose.** By default, each start creates a fresh VM from the bundle's disks
+or resumes a snapshot. Set `x-virtkit: { persistent: true }` to keep the same VM across starts,
+as with `vk run ./bundle --state-dir DIR`. The old spelling `machine: true` still works.
+vk reuses the overlays in `svc-<name>/` or the persistent bundle's own disks, along with the
+VM's UEFI variables, TPM state and identity. vk skips provisioning and treats the service as
+up as soon as its VMM starts.
 
 A machine accepts `cpus`, `mem`, `reclaim`, `usb`, `depends_on`, `profiles` and these settings.
 
@@ -1332,7 +1334,7 @@ services:
   haos:
     image: ./haos                    # vm.json + disks, "persistent": true
     x-virtkit:
-      machine: true
+      persistent: true
       mem: 4G
       usb: ["10c4:ea60"]             # a Zigbee stick
       tap: { name: vknas0, mac: "02:76:6b:00:00:01" }
@@ -1351,7 +1353,7 @@ A persistent bundle keeps its own disks.
 
 vk checks the saved machine's bundle before reusing its state. A persistent bundle can be
 renamed. Leave any other where it is: the machine's disks are overlays over its path.
-To switch bundles or change `machine` and start fresh, stop the run and remove `svc-<name>/`.
+To switch bundles or change `persistent` and start fresh, stop the run and remove `svc-<name>/`.
 If you copied a persistent bundle or want to keep a previous service's disks, follow the error's
 instructions for recording the bundle path instead.
 
@@ -1400,8 +1402,8 @@ powered off, the disks are as after a power cut.
 run writes the bundle's disks themselves instead of overlays, so they hold what the guest
 wrote and a guest's trims (`fstrim`) give the space back to the host. A run holds each disk
 locked, so no second run of the bundle starts meanwhile. Such a VM cannot be snapshotted
-(`vk snapshot` refuses it). A persistent bundle requires `x-virtkit.machine` in compose.
-Without `x-virtkit.machine`, a bundle service starts fresh or resumes a snapshot.
+(`vk snapshot` refuses it). A persistent bundle requires `x-virtkit.persistent` in compose.
+Without `x-virtkit.persistent`, a bundle service starts fresh or resumes a snapshot.
 
 When a bundle becomes persistent, vk merges any saved `--state-dir` overlay into its disk
 at the next start, then removes the overlay. It writes a new qcow2 or, for a raw disk,

@@ -6,6 +6,8 @@ All notable changes to virtkit will be documented in this file.
 
 ### Changed
 
+- **`x-virtkit.persistent` replaces `x-virtkit.machine`** in compose files. Set it to `true`
+  to keep a bundle service's VM and disks across starts. The old name still works.
 - Rust toolchain upgraded to 1.101.0.
 - Guest TCP uploads use less CPU now that the switch uses ipstack 1.1.1.
 

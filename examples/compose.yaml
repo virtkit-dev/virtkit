@@ -73,7 +73,7 @@ services:
   # ---- a whole machine: a bundle directory (`vm.json` + disks) that keeps its disks ------
   # desktop:
   #   image: ./desktop
-  #   x-virtkit: { machine: true }       # without it, a bundle is a new machine at each start
+  #   x-virtkit: { persistent: true }    # keep the same VM across starts
 
   # ---- a cache whose config is templated from the environment -------------------------
   cache:

@@ -273,7 +273,7 @@ pub enum Source {
         /// `dir` is the service's snapshot (`vk run --compose --from-snapshot`), which resumes
         /// provisioned already
         snapshot: bool,
-        /// `x-virtkit.machine` reuses the disks, UEFI variables and identity without
+        /// `x-virtkit.persistent` reuses the disks, UEFI variables and identity without
         /// provisioning. Other bundle services provision a fresh machine on each boot
         /// or resume an already provisioned snapshot.
         machine: bool,
@@ -281,7 +281,7 @@ pub enum Source {
 }
 
 impl Source {
-    /// Whether it is a bundle's machine (`x-virtkit.machine`), kept from one start to the next.
+    /// Whether this bundle service keeps the same VM across starts (`x-virtkit.persistent`).
     pub fn is_machine(&self) -> bool {
         matches!(self, Source::Bundle { machine: true, .. })
     }
@@ -1746,7 +1746,7 @@ fn map_service(
             x.handoff()?,
             x.login_env()?,
             x.root()?,
-            x.machine()?,
+            x.persistent()?,
         ),
         None => (
             crate::fullvm::InitSource::Default,
@@ -1803,7 +1803,7 @@ fn map_service(
     let secrets = service_secrets(svc.secrets, declared_secrets)?;
     if machine && !matches!(source, Source::Bundle { .. }) {
         bail!(
-            "service {name:?}: x-virtkit.machine boots a bundle's machine: give `image:` a \
+            "service {name:?}: x-virtkit.persistent boots a bundle's machine: give `image:` a \
              bundle directory"
         );
     }
@@ -2979,7 +2979,7 @@ struct ComposeService {
 /// `kernel_args` adds guest kernel arguments. `cpus` and `mem` size the guest. `reclaim` trims
 /// idle page cache, `dax` sizes the shares' DAX window, `nested` enables nested
 /// virtualization, `usb` passes host USB devices through, `nics` sets the NIC count,
-/// `tap` attaches eth0 to a host tap, and `machine` makes a bundle service the bundle's machine.
+/// `tap` attaches eth0 to a host tap, and `persistent` keeps a bundle service's VM.
 /// `persist_root` keeps the root across starts, and `smbios` gives the guest SMBIOS tables with
 /// a system UUID and serial number. With `init: image`, the guest runs `prepare`,
 /// applies the `root` mount mode, then executes `init_argv` (default `/sbin/init`) as PID 1.
@@ -3036,7 +3036,8 @@ struct XVirtkit {
     login_env: Option<serde_json::Value>,
     /// scalar, not bool, for the same reason as `nested`
     #[serde(default)]
-    machine: Option<Scalar>,
+    #[serde(alias = "machine")]
+    persistent: Option<Scalar>,
 }
 
 /// Preserve explicit nulls so they remain distinguishable from missing keys.
@@ -3413,15 +3414,15 @@ impl XVirtkit {
         }))
     }
 
-    /// `machine: true` keeps the bundle's machine across starts. Defaults to false
+    /// `persistent: true` keeps the bundle's machine across starts. Defaults to false
     /// and uses the same case folding as `nested`.
-    fn machine(&self) -> Result<bool> {
-        match self.machine.clone().map(Scalar::into_string) {
+    fn persistent(&self) -> Result<bool> {
+        match self.persistent.clone().map(Scalar::into_string) {
             None => Ok(false),
             Some(s) => match s.to_ascii_lowercase().as_str() {
                 "true" => Ok(true),
                 "false" => Ok(false),
-                _ => bail!("x-virtkit.machine: expected true or false, got {s:?}"),
+                _ => bail!("x-virtkit.persistent: expected true or false, got {s:?}"),
             },
         }
     }
@@ -3938,7 +3939,7 @@ mod tests {
         let base = BundleDir::new("machine");
         let unit = parse(
             "services:\n  haos:\n    image: ./win\n    depends_on: [db]\n    healthcheck:\n\
-             \x20     test: [CMD, 'true']\n    x-virtkit:\n      machine: true\n      mem: 4G\n\
+             \x20     test: [CMD, 'true']\n    x-virtkit:\n      persistent: true\n      mem: 4G\n\
              \x20     cpus: 2\n      reclaim: auto\n      usb: ['10c4:ea60']\n\
              \x20     tap: { name: vknas0, mac: '02:76:6b:00:00:01' }\n\
              \x20 db:\n    image: ./win\n",
@@ -3960,6 +3961,13 @@ mod tests {
         assert_eq!(unit.usb, ["10c4:ea60"]);
         assert_eq!(unit.tap.unwrap().tap, "vknas0");
         assert!(unit.reclaim.is_some() && unit.healthcheck.is_some());
+        // Existing compose files can still use `machine` for `persistent`.
+        let unit = parse(
+            "services:\n  dc:\n    image: ./win\n    x-virtkit: { machine: true }\n",
+            &base.0,
+        )
+        .unwrap();
+        assert!(unit[0].source.is_machine());
         // A bundle service is a new machine at each start unless it says otherwise.
         let unit = parse("services:\n  dc:\n    image: ./win\n", &base.0).unwrap();
         assert!(matches!(
@@ -3983,7 +3991,7 @@ mod tests {
         ] {
             let err = parse(
                 &format!(
-                    "services:\n  m:\n    image: ./win\n    x-virtkit: {{ machine: true }}\n\
+                    "services:\n  m:\n    image: ./win\n    x-virtkit: {{ persistent: true }}\n\
                      {yaml}secrets:\n  pw:\n    file: ./pw\n"
                 ),
                 &base.0,
@@ -3992,15 +4000,15 @@ mod tests {
             assert!(format!("{err:#}").contains(key), "{key}: {err:#}");
         }
         for (key, marker) in [
-            ("x-virtkit.nics", "machine: true, nics: 2"),
-            ("x-virtkit.nested", "machine: true, nested: true"),
-            ("x-virtkit.smbios", "machine: true, smbios: true"),
+            ("x-virtkit.nics", "persistent: true, nics: 2"),
+            ("x-virtkit.nested", "persistent: true, nested: true"),
+            ("x-virtkit.smbios", "persistent: true, smbios: true"),
             (
                 "x-virtkit.persist_root",
-                "machine: true, persist_root: true",
+                "persistent: true, persist_root: true",
             ),
             // Only a machine takes it.
-            ("x-virtkit.reclaim", "machine: false, reclaim: auto"),
+            ("x-virtkit.reclaim", "persistent: false, reclaim: auto"),
         ] {
             let err = parse(
                 &format!("services:\n  m:\n    image: ./win\n    x-virtkit: {{ {marker} }}\n"),
@@ -4010,7 +4018,7 @@ mod tests {
             assert!(format!("{err:#}").contains(key), "{key}: {err:#}");
         }
         let err = parse(
-            "services:\n  m:\n    image: alpine\n    x-virtkit: { machine: true }\n",
+            "services:\n  m:\n    image: alpine\n    x-virtkit: { persistent: true }\n",
             &base.0,
         )
         .unwrap_err();
@@ -4020,7 +4028,10 @@ mod tests {
             &base.0,
         )
         .unwrap_err();
-        assert!(format!("{err:#}").contains("x-virtkit.machine"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("x-virtkit.persistent"),
+            "{err:#}"
+        );
     }
 
     #[test]
