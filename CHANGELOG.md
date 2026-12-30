@@ -32,6 +32,8 @@ All notable changes to virtkit will be documented in this file.
   in batches, starting with images, then checkouts, then Windows and ISO builds. It skips
   entries in use and keeps those used within the last 10 minutes or the configured idle time,
   whichever is shorter. Set `min_free = "none"` to disable this cleanup.
+- **Canceling a job while its VM starts no longer leaves a process behind.** A helper started
+  at the very moment its job was stopped could keep running until the node restarted.
 - **`vk dev` and `vk run --shared-cache` no longer suggest running
   `vk-registry migrate-layout` for older shared caches.** You can keep using caches
   created before `vk` 0.142.0 without migrating them.

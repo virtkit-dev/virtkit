@@ -79,7 +79,7 @@ pub fn spawn_tied(mut cmd: Command) -> std::io::Result<Child> {
     // SAFETY: `tie`'s hook calls only async-signal-safe functions, so it is valid in a
     // pre-exec hook (which runs in the forked child between fork and exec).
     unsafe {
-        cmd.pre_exec(tie(isolate));
+        cmd.pre_exec(tie(isolate, std::process::id()));
     }
     let (rtx, rrx) = std::sync::mpsc::channel();
     spawner()
@@ -100,16 +100,23 @@ pub fn isolate_helpers() {
 
 /// The pre-exec hook of a tied helper: PR_SET_PDEATHSIG, and its own session when `isolate`.
 /// A freshly forked child is never a process-group leader, so `setsid` cannot fail on it.
-fn tie(isolate: bool) -> impl Fn() -> std::io::Result<()> {
+///
+/// The kernel sends nothing for a parent that died before the prctl, so the child then checks
+/// that `owner`, the process spawning it, is still its parent, and exits if not.
+fn tie(isolate: bool, owner: u32) -> impl Fn() -> std::io::Result<()> {
     move || {
-        // SAFETY: setsid(2) and prctl(2) take no pointers and are async-signal-safe.
+        // SAFETY: setsid(2), prctl(2), getppid(2) and _exit(2) take no pointers and are
+        // async-signal-safe.
         if isolate && unsafe { libc::setsid() } < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        match unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        if unsafe { libc::getppid() } as u32 != owner {
+            unsafe { libc::_exit(1) };
+        }
+        Ok(())
     }
 }
 
@@ -196,8 +203,18 @@ mod tests {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null());
         // SAFETY: the hook only calls async-signal-safe functions.
-        unsafe { cmd.pre_exec(tie(isolate)) };
+        unsafe { cmd.pre_exec(tie(isolate, std::process::id())) };
         cmd.spawn().expect("spawning sleep")
+    }
+
+    /// A helper whose owner died before the helper asked for its death signal never runs.
+    #[test]
+    fn a_helper_without_its_owner_does_not_start() {
+        let mut cmd = Command::new("true");
+        // No process has pid 0: the helper's parent is not its owner.
+        // SAFETY: the hook only calls async-signal-safe functions.
+        unsafe { cmd.pre_exec(tie(false, 0)) };
+        assert_eq!(cmd.status().unwrap().code(), Some(1));
     }
 
     #[test]

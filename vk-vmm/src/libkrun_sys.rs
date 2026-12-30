@@ -825,6 +825,7 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
 
         // This boot serves a hard reset that arrived between two boots.
         HARD_RESET.store(false, Ordering::SeqCst);
+        let keeper = std::process::id();
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             let e = std::io::Error::last_os_error();
@@ -840,6 +841,10 @@ pub fn keep(spec: &VmSpec) -> Result<i32> {
                 libc::signal(libc::SIGPWR, libc::SIG_DFL);
                 libc::signal(libc::SIGALRM, libc::SIG_DFL);
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                // The kernel sends nothing for a keeper that died before the prctl.
+                if libc::getppid() as u32 != keeper {
+                    libc::_exit(1);
+                }
                 libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
             }
             let code = match boot(spec, &chunk_dirs, tap_fd.as_ref(), restore) {
