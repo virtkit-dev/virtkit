@@ -4,6 +4,8 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+## [0.146.0] - 2026-12-30
+
 ### Added
 
 - **UEFI bundles can have a display, shown over VNC.** Set `"display": true` in `vm.json` or
@@ -7811,7 +7813,8 @@ All notable changes to virtkit will be documented in this file.
 - Guest kernel build pipeline (`build-kernel.sh`, `update-kernel.sh`; vanilla Linux with vendored config fragment).
 - Reproducible static-musl binaries from a digest-pinned Alpine devcontainer (`build.sh`, `update.sh`).
 
-[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.145.0...HEAD
+[Unreleased]: https://github.com/virtkit-dev/virtkit/compare/v0.146.0...HEAD
+[0.146.0]: https://github.com/virtkit-dev/virtkit/compare/v0.145.0...v0.146.0
 [0.145.0]: https://github.com/virtkit-dev/virtkit/compare/v0.144.0...v0.145.0
 [0.144.0]: https://github.com/virtkit-dev/virtkit/compare/v0.143.0...v0.144.0
 [0.143.0]: https://github.com/virtkit-dev/virtkit/compare/v0.142.1...v0.143.0
