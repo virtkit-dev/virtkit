@@ -24,7 +24,8 @@
 //!
 //! A machine service (`x-virtkit.persistent`) keeps its overlays, UEFI variables and identity
 //! across starts like `vk run` with `--state-dir`. Persistent bundles use their own disks.
-//! The service skips provisioning and is up when its VMM starts.
+//! The bundle or compose file specifies the CD drives. A machine service skips provisioning
+//! and is up when its VMM starts.
 
 mod linux;
 mod windows;
@@ -104,6 +105,10 @@ pub fn check(unit: &crate::compose::Unit, state: Option<&Path>) -> Result<()> {
     if let Some(display) = unit.display {
         bundle.set_display(display).with_context(context)?;
     }
+    bundle
+        .set_cdroms(unit.cdroms.clone(), unit.boot)
+        .and_then(|()| open_cdroms(&bundle, *machine))
+        .with_context(context)?;
     let manifest = &bundle.manifest;
     if manifest.agent == Agent::VkAgent {
         if unit.tap.is_some() && !machine {
@@ -147,6 +152,18 @@ pub fn check(unit: &crate::compose::Unit, state: Option<&Path>) -> Result<()> {
         ),
         None => Ok(()),
     }
+}
+
+/// Open the service's ISO images. Only persistent bundle services can have CD drives.
+fn open_cdroms(bundle: &Bundle, machine: bool) -> Result<Vec<std::fs::File>> {
+    if !bundle.manifest.cdroms.is_empty() && !machine {
+        bail!(
+            "{} lists CD images: set `x-virtkit.persistent: true` on the service to keep its \
+             disks across starts",
+            bundle.dir.join(crate::uefi::MANIFEST).display()
+        );
+    }
+    bundle.open_cdroms()
 }
 
 /// Refuse to overwrite the VM state saved in the runtime dir `dir` when the service starts
@@ -235,6 +252,10 @@ fn boot_as(
         .map(vk_vmm::display::bind_listener)
         .transpose()
         .with_context(|| label.clone())?;
+    let cdroms = bundle
+        .set_cdroms(svc.cdroms.clone(), svc.boot)
+        .and_then(|()| open_cdroms(&bundle, machine))
+        .with_context(|| label.clone())?;
     // Every start, restarts included: the tap may have gone or been taken since the last.
     if let Some(tap) = &svc.tap {
         crate::net::probe_tap(&tap.tap).with_context(|| format!("service {}", svc.name))?;
@@ -305,6 +326,7 @@ fn boot_as(
     spec.chunk_dirs = entries.chunk_dirs.clone();
     crate::uefi::machine_spec(&mut spec, dir, &bundle.manifest, trim.as_deref());
     spec.usb = usb;
+    crate::uefi::apply_cdroms(&mut spec, &bundle, &cdroms).with_context(|| label.clone())?;
     spec.pass_fds = locks.iter().map(AsRawFd::as_raw_fd).collect();
     crate::uefi::apply_display(&mut spec, dir, &bundle.manifest, vnc.as_ref())
         .with_context(|| label.clone())?;
@@ -324,7 +346,7 @@ fn boot_as(
     let health = health_target(svc, dir, gateway).with_context(|| label.clone())?;
     let vmm = crate::vmm::selected();
     let child = crate::run::spawn_vmm(vmm.as_ref(), &spec, crate::prio::Prio::Normal)?;
-    drop(vnc);
+    drop((vnc, cdroms));
     if let Some(trim) = trim {
         let socket = dir.join(crate::uefi::GUEST_AGENT_SOCKET);
         crate::guesttrim::trim_when_up(svc.name.clone(), socket, trim, None, child.id());
@@ -680,6 +702,38 @@ mod tests {
         let snapshot = r#"{"disks": ["d"], "firmware": "uefi", "snapshot": {"addr": null}}"#;
         let err = checked(snapshot, "display: true").unwrap_err();
         assert!(err.contains("contains a memory snapshot"), "{err}");
+    }
+
+    /// Reject CD settings the service cannot use.
+    #[test]
+    fn a_service_has_cd_drives_only_as_a_machine() {
+        let plain = r#"{"disks": ["d"], "firmware": "uefi"}"#;
+        // Use the fixture's disk file `d` as a stand-in for an ISO.
+        let with_cd = r#"{"disks": ["d"], "firmware": "uefi", "cdroms": ["d"], "boot": "cdrom"}"#;
+        checked(with_cd, "persistent: true").unwrap();
+        checked(plain, "persistent: true, cdroms: [./img/d], boot: cdrom").unwrap();
+        // An empty CD list overrides the bundle's CD boot setting and selects disk boot.
+        checked(with_cd, "persistent: true, cdroms: []").unwrap();
+        for (manifest, settings, why) in [
+            (
+                with_cd,
+                "persistent: false",
+                "set `x-virtkit.persistent: true`",
+            ),
+            (
+                plain,
+                "persistent: true, boot: cdrom",
+                "without an ISO image",
+            ),
+            (
+                plain,
+                "persistent: true, cdroms: [./no.iso]",
+                "no.iso: No such file",
+            ),
+        ] {
+            let err = checked(manifest, settings).unwrap_err();
+            assert!(err.contains(why), "{settings}: {err}");
+        }
     }
 
     /// The provisioning of the service `dc` that `compose` declares over a bundle whose image's

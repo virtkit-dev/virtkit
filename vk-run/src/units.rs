@@ -101,6 +101,11 @@ pub struct Provisioned {
     pub smbios: Option<crate::compose::Smbios>,
     /// `x-virtkit.display` overrides the bundle's display. `None` inherits the bundle setting.
     pub display: Option<Option<crate::uefi::Display>>,
+    /// Compose overrides for `x-virtkit.cdroms` and `x-virtkit.boot`. Each absent setting
+    /// inherits the corresponding value from the bundle. An empty `cdroms` list also selects
+    /// disk boot when `boot` is absent.
+    pub cdroms: Option<Vec<PathBuf>>,
+    pub boot: Option<crate::uefi::Boot>,
     /// eth0 on a host tap (its compose `x-virtkit.tap`); the switch ports then follow as eth1
     /// upward. Uniform with the primary path.
     pub tap: Option<crate::net::TapNet>,
@@ -438,6 +443,8 @@ pub fn provisioned(
         persist_root_backing: unit.persist_root_backing.clone(),
         smbios: unit.smbios.clone(),
         display: unit.display,
+        cdroms: unit.cdroms.clone(),
+        boot: unit.boot,
         tap: unit.tap.clone(),
         tap_hosts: Vec::new(),
     })
@@ -1010,6 +1017,7 @@ pub fn boot_unit(
             bios_cdroms_kept: false,
             bios_nt5: false,
             display: None,
+            cdroms: Vec::new(),
         };
         let vmm = crate::vmm::selected();
         // The one VMM spawn shared with `vk run`/`vk build`/the job VM: tied (PDEATHSIG)

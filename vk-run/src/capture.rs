@@ -243,6 +243,20 @@ fn write_pending(
     if let Some(mem) = mem {
         fields.insert("mem".into(), mem.into());
     }
+    // `vm.json` may have changed since the VM started. Keep the running VM's boot setting
+    // and record the original ISO images by absolute path in the new bundle.
+    fields.remove("cdroms");
+    fields.remove("boot");
+    if !bundle.manifest.cdroms.is_empty() {
+        let cdroms: Vec<_> = bundle
+            .manifest
+            .cdroms
+            .iter()
+            .map(|iso| bundle.dir.join(iso))
+            .collect();
+        fields.insert("cdroms".into(), serde_json::to_value(cdroms)?);
+        fields.insert("boot".into(), serde_json::to_value(bundle.manifest.boot)?);
+    }
     // Of a run that began from a memory snapshot.
     fields.remove("snapshot");
     fields.remove("uefi_vars");
@@ -364,6 +378,34 @@ mod tests {
         for gone in ["disk0.qcow2", uefi::UEFI_VARS, uefi::SYSTEM_UUID, REQUEST] {
             assert!(!entry.state_dir.join(gone).exists(), "{gone}");
         }
+    }
+
+    #[test]
+    fn a_captured_bundle_finds_the_cd_images_of_its_source() {
+        let dir = Scratch::dir("capture-cdroms");
+        let manifest = r#"{"firmware": "uefi", "disks": ["d.qcow2"],
+            "cdroms": ["in.iso", "/isos/out.iso"], "boot": "cdrom"}"#;
+        let entry = run_of(&dir, manifest);
+        let source = entry.bundle.as_ref().unwrap();
+        let running = Bundle::open(source).unwrap();
+        // The capture keeps the ISO paths and boot setting the VM started with.
+        let edited = r#"{"firmware": "uefi", "disks": ["d.qcow2"], "cdroms": ["other.iso"]}"#;
+        std::fs::write(source.join(uefi::MANIFEST), edited).unwrap();
+        let out = dir.join("out");
+        capture_with(&entry, &out, || {
+            answer(&entry.state_dir, &running, 2, "4G", Ok(()));
+            Ok(())
+        })
+        .unwrap();
+        let captured = Bundle::open(&out).unwrap();
+        assert_eq!(
+            captured.manifest.cdroms,
+            [
+                Bundle::open(source).unwrap().dir.join("in.iso"),
+                "/isos/out.iso".into()
+            ]
+        );
+        assert_eq!(captured.manifest.boot, uefi::Boot::Cdrom);
     }
 
     /// Each case captures its own run: another test's child may keep a snapshot's lock for a while.

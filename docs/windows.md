@@ -53,6 +53,12 @@ Output Protocol for `bochs-display`. XhciDxe, UsbBusDxe and UsbKbDxe let the fir
 keyboard input. The patch includes `OvmfDisplayPcds.dsc.inc` so PlatformDxe can use the
 `PlatformConfig` variable to set the console resolution at boot.
 
+`.devcontainer/nix/firmware/cloudhv-cdrom.patch` adds IdeControllerDxe so the firmware's
+ATA driver can find the bundle's `"cdroms"` on libkrun's legacy IDE controller. With
+`"boot": "cdrom"`, vk sets `BootNext` at each start to the entry for the first CD drive
+(`PciRoot(0)/Pci(0x1F,0)/Ata(Primary,Master,0)`). vk reuses the CD entry if present.
+Otherwise, vk creates the entry at the first unused number from `Boot0F0D` through `Boot0F1C`.
+
 ## VMM
 
 libkrun is vendored under `third_party/libkrun`; its `VENDOR.md` lists every local patch with

@@ -1472,7 +1472,7 @@ primary ATAPI master (1F0h–1F7h, 3F6h, ISA IRQ 14). The optional second CD is 
 master (170h–177h, 376h, IRQ 15). Each drive uses an irqfd. An empty channel's ports read 0.
 
 The configuration-only PCI function uses PIIX3 IDs (QEMU's `piix3-ide`) and class 01/01/80.
-It follows the virtio devices to preserve their slots. Both IDETIM decode bits (41h, 43h)
+It is device 31, after the virtio devices' slots. Both IDETIM decode bits (41h, 43h)
 start enabled as a BIOS would leave them. Windows' `intelide.sys` skips disabled channels.
 Windows also needs I/O windows for both channels in the host bridge's `_CRS` to assign them
 resources (`arch/src/x86_64/acpi.rs`, `PciHostInfo::legacy_ide`). Each control block gets
@@ -1610,3 +1610,16 @@ wheel movement, the tablet queues only the last position. When the queue is full
 report replaces the last queued report. A nonzero `SET_IDLE` duration makes the device repeat
 unchanged reports. A duration of zero disables repetition. Both devices stall unsupported
 requests. The `usb::hid` tests cover both devices.
+
+### Attaching IDE CD drives
+
+`src/libkrun/src/{api/{vmm_builder.rs,payload.rs,mod.rs},vmm/{builder.rs,resources.rs,
+device_manager/kvm/pci.rs}}` — `VmmBuilder::cdroms` attaches up to two read-only ISO images. The
+first drive is the primary IDE master. The second is the secondary IDE master. The paravirtual
+BIOS boots from disk unless the caller uses `Payload::pv_bios_cdroms`. That method boots the first
+ISO and accepts an optional second ISO. Do not combine the two methods. Both require x86_64 Linux
+with ACPI and PCI enabled.
+
+The IDE controller always occupies PCI device 31 (`CDROM_PCI_DEVICE`), so firmware boot entries
+such as `PciRoot(0)/Pci(0x1F,0)/Ata(Primary,Master,0)` remain valid when other devices change. edk2
+drives the CDs through IdeControllerDxe and AtaAtapiPassThru.

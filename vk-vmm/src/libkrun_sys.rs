@@ -101,6 +101,9 @@ fn mem_mib(mem: &str) -> Result<u32> {
 /// The guest's vsock CID: 3, the one vk's guests have always had.
 const GUEST_CID: u64 = 3;
 
+/// PCI device number of the IDE controller on bus 0, used in the firmware's CD boot path.
+pub const CDROM_PCI_DEVICE: u8 = krun::CDROM_PCI_DEVICE;
+
 /// How long the guest gets to act on the power button before the boot child ends the VM
 /// itself, disks flushed: a backstop for a guest that ignores it after `vk` is gone. Each
 /// outlasts the longest grace `vk` gives that kind of guest, so that `vk` ends the VM itself
@@ -368,10 +371,17 @@ fn boot(
     let cmdline = console_cmdline(&spec.cmdline, keep_serial);
     let initramfs = spec.initramfs.as_deref().map(path_str).transpose()?;
     if !spec.bios && !spec.bios_cdroms.is_empty() {
-        bail!("CD drives need the paravirtual BIOS (`bios`)");
+        bail!("`bios_cdroms` requires `bios`. For a UEFI guest, use `cdroms`");
     }
     if !spec.bios && spec.bios_nt5 {
         bail!("Windows NT 5's platform needs the paravirtual BIOS (`bios`)");
+    }
+    // A BIOS CD boot supplies its own drive list and cannot take additional drives.
+    if !spec.bios_cdroms.is_empty() && !spec.cdroms.is_empty() {
+        bail!("cannot combine `bios_cdroms` and `cdroms`: specify the ISO images in only one list");
+    }
+    if spec.cdroms.len() > 2 {
+        bail!("too many CD drives: specify at most two ISO images in `cdroms`");
     }
     let payload = if spec.bios && !spec.bios_cdroms.is_empty() {
         let cdroms = spec
@@ -412,6 +422,7 @@ fn boot(
         .ram_mib(mem_mib(&spec.mem)?)
         .map_err(krun("memory"))?
         .payload(payload)
+        .cdroms(&spec.cdroms)
         // `vk run --pmu` (trusted guests only) and `--nested`; the host was checked for
         // nesting before this spec was handed over.
         .pmu(spec.pmu)
@@ -617,6 +628,11 @@ fn no_snapshot(spec: &VmSpec) -> Option<&'static str> {
         Some(
             "the memory of a VM with a display cannot be saved. To save its memory, start the VM \
              without a display",
+        )
+    } else if !spec.cdroms.is_empty() || !spec.bios_cdroms.is_empty() {
+        Some(
+            "the memory of a VM with CD drives cannot be saved. To save its memory, start the VM \
+             without `cdroms` and `boot`",
         )
     } else if !spec.usb.is_empty() {
         Some(

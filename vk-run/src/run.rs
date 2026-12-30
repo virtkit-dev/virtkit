@@ -3790,6 +3790,7 @@ async fn build_and_boot(
         bios_cdroms_kept: false,
         bios_nt5: false,
         display: None,
+        cdroms: Vec::new(),
     };
     // Control server on the primary's per-port control socket — only the
     // primary's guest can reach it, so the control plane is scoped to this run —
@@ -6774,6 +6775,7 @@ pub fn spawn_vmm(
     fds.extend(
         std::iter::once(&spec.kernel)
             .chain(&spec.bios_cdroms)
+            .chain(&spec.cdroms)
             .filter_map(|p| {
                 p.to_str()?
                     .strip_prefix("/proc/self/fd/")?
@@ -7568,6 +7570,7 @@ pub async fn boot_session(
         bios_cdroms_kept: false,
         bios_nt5: false,
         display: None,
+        cdroms: Vec::new(),
     };
     let vmm = crate::vmm::selected();
     let addr = crate::vmm::exec_addr(&vsock, VSOCK_PORT);
@@ -11009,6 +11012,7 @@ mod tests {
             bios_cdroms_kept: false,
             bios_nt5: false,
             display: None,
+            cdroms: Vec::new(),
         }
     }
 

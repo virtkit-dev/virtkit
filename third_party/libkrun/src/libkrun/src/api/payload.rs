@@ -166,9 +166,11 @@ impl Payload {
         }
     }
 
-    /// [`Payload::pv_bios`] with the ISO images `cdroms` as IDE CD drives, read-only: the
-    /// primary channel's master, booted (El Torito, no emulation) and served by int 13h as
-    /// drive E0h until the BIOS turns off, then the secondary's. At most two.
+    /// [`Payload::pv_bios`] with up to two ISO images attached as read-only IDE CD drives. The
+    /// first drive is the primary IDE master. The second drive is the secondary IDE master.
+    /// The BIOS boots the first ISO (El Torito, no emulation). Int 13h serves it as drive E0h
+    /// until the BIOS turns off. To attach ISO images without booting them, use
+    /// [`crate::VmmBuilder::cdroms`].
     pub fn pv_bios_cdroms(cdroms: &[impl AsRef<std::path::Path>]) -> Self {
         Payload {
             kind: PayloadKind::PvBios {

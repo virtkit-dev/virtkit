@@ -205,6 +205,7 @@
         # for with a TPM. firmware/cloudhv-display.patch adds the bochs-display and USB
         # keyboard drivers, including the xHCI and USB bus drivers. It lets PlatformDxe set the
         # console resolution from PlatformConfig at boot.
+        # firmware/cloudhv-cdrom.patch adds the IDE controller driver for libkrun's CD drives.
         # Update NOTICE whenever a change to flake.lock changes the edk2 or OpenSSL version.
         packages.firmware =
           ((pkgs.OVMF-cloud-hypervisor.override {
@@ -215,6 +216,7 @@
             patches = (old.patches or [ ]) ++ [
               ./firmware/cloudhv-host-variables.patch
               ./firmware/cloudhv-display.patch
+              ./firmware/cloudhv-cdrom.patch
             ];
           })).fd;
 

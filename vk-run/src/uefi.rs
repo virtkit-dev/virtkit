@@ -19,6 +19,7 @@ use std::fs::File;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -154,6 +155,14 @@ pub struct Manifest {
     /// Windows keeps the resolution [`set_display_resolution`] sets for each boot.
     #[serde(default, deserialize_with = "display")]
     pub display: Option<Display>,
+    /// ISO paths for up to two read-only CD drives. Each path is absolute or relative
+    /// to the bundle directory.
+    #[serde(default)]
+    pub cdroms: Vec<PathBuf>,
+    /// Boot from `"disk"` by default. `"cdrom"` selects the first ISO for one boot at each
+    /// start, so the guest can reboot into the installed system.
+    #[serde(default)]
+    pub boot: Boot,
     /// Set for a snapshot (`vk snapshot`): the bundle also holds the VM's state and memory,
     /// which a run starts from instead of booting.
     #[serde(default)]
@@ -173,6 +182,7 @@ pub enum Agent {
 }
 
 pub use vk_vmm::display::{DEFAULT_RESOLUTION, Display};
+pub use vk_vmm::vmm::Boot;
 
 /// `vm.json`'s `"display"`: a boolean, or an object with an optional `"resolution"`.
 fn display<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Display>, D::Error> {
@@ -223,6 +233,23 @@ fn platform_config(display: Display) -> [u8; 8] {
 /// Update `PlatformConfig` in the variable store `vars` only when the stored resolution or
 /// attributes differ. The firmware reads this variable at boot.
 pub fn set_display_resolution(vars: &Path, display: Display) -> Result<()> {
+    edit_vars(vars, |image| {
+        image
+            .set_plain_variable(
+                &OVMF_PLATFORM_CONFIG,
+                PLATFORM_CONFIG,
+                Some(&platform_config(display)),
+            )
+            .context("setting the display resolution")
+    })
+}
+
+/// Apply `edit` to the variable store file `vars`, and write the file only if `edit` returns
+/// true. A symlink at `vars` is refused.
+fn edit_vars(
+    vars: &Path,
+    edit: impl FnOnce(&mut vk_uefi_vars::edk2::Image) -> Result<bool>,
+) -> Result<()> {
     let (dir, name) = parent_and_name(vars)?;
     let dir = vk_fs::Dir::open(dir).with_context(|| format!("opening {}", dir.display()))?;
     let mut bytes = Vec::new();
@@ -238,14 +265,7 @@ pub fn set_display_resolution(vars: &Path, display: Display) -> Result<()> {
     }
     let mut image = vk_uefi_vars::edk2::Image::parse(bytes)
         .with_context(|| format!("reading {}", vars.display()))?;
-    let changed = image
-        .set_plain_variable(
-            &OVMF_PLATFORM_CONFIG,
-            PLATFORM_CONFIG,
-            Some(&platform_config(display)),
-        )
-        .with_context(|| format!("setting the display resolution in {}", vars.display()))?;
-    if changed {
+    if edit(&mut image).with_context(|| format!("changing {}", vars.display()))? {
         vk_fs::write_atomic_durable_in(dir.as_fd(), name, image.bytes(), 0o600)
             .with_context(|| format!("writing {}", vars.display()))?;
     }
@@ -256,6 +276,111 @@ fn parent_and_name(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
     path.parent()
         .zip(path.file_name())
         .with_context(|| format!("{} does not name a file", path.display()))
+}
+
+/// EFI_GLOBAL_VARIABLE: the boot manager's variables.
+const GLOBAL_VARIABLE: vk_uefi_vars::Guid = vk_uefi_vars::Guid::new(
+    0x8be4_df61,
+    0x93ca,
+    0x11d2,
+    [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c],
+);
+
+/// The boot entry numbers vk may use for the first CD drive. The guest can use some of them
+/// for other devices.
+const CDROM_BOOT_OPTIONS: std::ops::RangeInclusive<u16> = 0x0f0d..=0x0f1c;
+
+/// Build an EFI_LOAD_OPTION for the primary IDE master on libkrun's PCI controller.
+/// The firmware loads `\EFI\BOOT\BOOTX64.EFI` from the CD's El Torito image.
+fn cdrom_load_option() -> Vec<u8> {
+    let mut path = Vec::new();
+    // ACPI(PNP0A03, 0): the PCI root.
+    path.extend_from_slice(&[0x02, 0x01, 12, 0]);
+    path.extend_from_slice(&0x0a03_41d0u32.to_le_bytes());
+    path.extend_from_slice(&0u32.to_le_bytes());
+    // PCI(function 0, device N).
+    path.extend_from_slice(&[0x01, 0x01, 6, 0, 0, vk_vmm::libkrun_sys::CDROM_PCI_DEVICE]);
+    // ATAPI(primary, master, LUN 0).
+    path.extend_from_slice(&[0x03, 0x01, 8, 0, 0, 0, 0, 0]);
+    // End of the device path.
+    path.extend_from_slice(&[0x7f, 0xff, 4, 0]);
+    let mut option = Vec::new();
+    // LOAD_OPTION_ACTIVE
+    option.extend_from_slice(&1u32.to_le_bytes());
+    option.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    for unit in "CD (vk)".encode_utf16().chain([0]) {
+        option.extend_from_slice(&unit.to_le_bytes());
+    }
+    option.extend_from_slice(&path);
+    option
+}
+
+/// With `boot_cdrom`, set `BootNext` to vk's CD entry. The firmware deletes `BootNext`
+/// when it boots the CD. If startup stops before the firmware runs, `BootNext` can remain
+/// set. On a disk boot, clear `BootNext` only if it still selects vk's CD entry.
+pub fn set_cdrom_boot(vars: &Path, boot_cdrom: bool) -> Result<()> {
+    let option = cdrom_load_option();
+    let entry_name = |number: u16| format!("Boot{number:04X}");
+    edit_vars(vars, |image| {
+        let store = image.variables()?;
+        let find = |name: &str| {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            store.find(&GLOBAL_VARIABLE, &name)
+        };
+        let is_cdrom =
+            |number: &u16| find(&entry_name(*number)).is_some_and(|entry| entry.data == option);
+        if !boot_cdrom {
+            let pending = find("BootNext")
+                .and_then(|next| <[u8; 2]>::try_from(next.data.as_slice()).ok())
+                .map(u16::from_le_bytes)
+                .filter(|number| CDROM_BOOT_OPTIONS.contains(number));
+            if !pending.as_ref().is_some_and(is_cdrom) {
+                return Ok(false);
+            }
+            return image
+                .set_plain_variable(&GLOBAL_VARIABLE, "BootNext", None)
+                .context("removing BootNext");
+        }
+        let free = |number: &u16| find(&entry_name(*number)).is_none();
+        let number = CDROM_BOOT_OPTIONS
+            .into_iter()
+            .find(is_cdrom)
+            .or_else(|| CDROM_BOOT_OPTIONS.into_iter().find(free))
+            .context(
+                "cannot boot from CD: all boot entries from Boot0F0D through Boot0F1C are in \
+                 use. Free an entry in the guest or set `boot` to `disk`",
+            )?;
+        let added = image
+            .set_plain_variable(&GLOBAL_VARIABLE, &entry_name(number), Some(&option))
+            .context("adding the CD boot entry")?;
+        let selected = image
+            .set_plain_variable(&GLOBAL_VARIABLE, "BootNext", Some(&number.to_le_bytes()))
+            .context("setting BootNext")?;
+        Ok(added || selected)
+    })
+}
+
+/// Attach the bundle's ISO images `cdroms` ([`Bundle::open_cdroms`]) to the VM `spec`. The
+/// caller keeps these files open until the VMM has inherited them. For a CD boot, UEFI uses
+/// `BootNext` once. The paravirtual BIOS boots the first ISO and drops the drives on reset.
+pub fn apply_cdroms(spec: &mut VmSpec, bundle: &Bundle, cdroms: &[File]) -> Result<()> {
+    let boot_cdrom = bundle.manifest.boot == Boot::Cdrom;
+    // A restored guest resumes with the variables it had.
+    if let Some(vars) = &spec.uefi_vars
+        && bundle.manifest.snapshot.is_none()
+    {
+        set_cdrom_boot(vars, boot_cdrom)?;
+    }
+    let paths = cdroms
+        .iter()
+        .map(|iso| PathBuf::from(format!("/proc/self/fd/{}", iso.as_raw_fd())))
+        .collect();
+    if spec.bios && boot_cdrom {
+        spec.bios_cdroms = paths;
+    } else {
+        spec.cdroms = paths;
+    }
+    Ok(())
 }
 
 /// Configure the display requested in `manifest` and set the firmware's resolution. VNC is
@@ -412,7 +537,7 @@ impl Bundle {
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         if manifest.disks.is_empty() {
             bail!(
-                "{}: `disks` is empty; a UEFI guest boots from a disk",
+                "{} requires at least one disk image in `disks`, even when booting from CD",
                 path.display()
             );
         }
@@ -434,6 +559,25 @@ impl Bundle {
         if manifest.display.is_some() && manifest.snapshot.is_some() {
             bail!(
                 "{}: a memory snapshot cannot restore a display: remove `display`",
+                path.display()
+            );
+        }
+        if manifest.cdroms.len() > 2 {
+            bail!(
+                "{} lists too many ISO images: specify at most two paths in `cdroms`",
+                path.display()
+            );
+        }
+        if manifest.boot == Boot::Cdrom && manifest.cdroms.is_empty() {
+            bail!(
+                "{} requests a CD boot: add an ISO image to `cdroms` or set `boot` to `disk`",
+                path.display()
+            );
+        }
+        if !manifest.cdroms.is_empty() && manifest.snapshot.is_some() {
+            bail!(
+                "{}: a memory snapshot cannot be restored with CD drives: remove `cdroms` and \
+                 `boot`",
                 path.display()
             );
         }
@@ -495,6 +639,62 @@ impl Bundle {
         }
         self.manifest.display = display;
         Ok(())
+    }
+
+    /// Apply the service's `x-virtkit.cdroms` and `x-virtkit.boot` overrides to `vm.json`
+    /// settings in memory.
+    pub fn set_cdroms(&mut self, cdroms: Option<Vec<PathBuf>>, boot: Option<Boot>) -> Result<()> {
+        let manifest = &mut self.manifest;
+        if let Some(cdroms) = cdroms {
+            if manifest.snapshot.is_some() && !cdroms.is_empty() {
+                bail!(
+                    "{} contains a memory snapshot, which cannot be restored with CD drives: \
+                     remove `x-virtkit.cdroms`",
+                    self.dir.display()
+                );
+            }
+            // Clearing the drives also cancels an inherited CD boot.
+            if cdroms.is_empty() {
+                manifest.boot = Boot::Disk;
+            }
+            manifest.cdroms = cdroms;
+        }
+        if let Some(boot) = boot {
+            manifest.boot = boot;
+        }
+        if manifest.boot == Boot::Cdrom && manifest.cdroms.is_empty() {
+            bail!(
+                "cannot boot from CD without an ISO image: add an image to `x-virtkit.cdroms` or \
+                 set `x-virtkit.boot` to `disk`"
+            );
+        }
+        Ok(())
+    }
+
+    /// Open the ISO images. The VMM uses the open files, so replacing an ISO at the same
+    /// path does not change what the guest reads.
+    pub fn open_cdroms(&self) -> Result<Vec<File>> {
+        self.manifest
+            .cdroms
+            .iter()
+            .map(|iso| {
+                let path = if iso.is_absolute() {
+                    iso.clone()
+                } else {
+                    self.file(iso)?
+                };
+                // Nonblocking, as opening a FIFO would otherwise wait for a writer.
+                let file = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                    .with_context(|| format!("cannot open the CD image {}", path.display()))?;
+                if !file.metadata()?.is_file() {
+                    bail!("the CD image {} is not a regular file", path.display());
+                }
+                Ok(file)
+            })
+            .collect()
     }
 
     /// The name the VM goes by: the bundle directory's.
@@ -1272,6 +1472,7 @@ pub fn guest_spec(
         bios_cdroms_kept: false,
         bios_nt5: false,
         display: None,
+        cdroms: Vec::new(),
     })
 }
 
@@ -1842,6 +2043,7 @@ pub async fn run(
         args.tap.as_ref(),
     )?;
     let usb = usb_devices(&bundle.manifest, &args.usb)?;
+    let cdroms = bundle.open_cdroms()?;
     record_tap(work, args.tap.as_ref())?;
     crate::capture::clear(work)?;
     // A snapshot's memory goes with its disks, variable store and TPM state as they were:
@@ -1890,6 +2092,7 @@ pub async fn run(
     spec.chunk_dirs = entries.chunk_dirs.clone();
     spec.pass_fds = disk_locks.iter().map(AsRawFd::as_raw_fd).collect();
     apply_display(&mut spec, work, &bundle.manifest, None)?;
+    apply_cdroms(&mut spec, &bundle, &cdroms)?;
 
     // The run answers the terminal's Ctrl-C with the power button ([`hold`]), so its VMM and
     // switch must not take the same SIGINT and die first.
@@ -1939,6 +2142,7 @@ pub async fn run(
             return Err(e);
         }
     };
+    drop(cdroms);
     // `vk reboot` hard-resets a guest without vk-agent, or one whose agent does not answer.
     crate::run::forward_hard_resets(&ch);
     crate::quiet::note!(
@@ -2013,7 +2217,9 @@ pub async fn run(
         created_by: Some(crate::version::own_version()),
     });
 
-    let agent = vk_agent.then(|| crate::diskagent::addr(work));
+    // An installer booted from CD does not run the agent of the system on the disk.
+    let agent =
+        (vk_agent && bundle.manifest.boot == Boot::Disk).then(|| crate::diskagent::addr(work));
     let result = hold(&mut ch, &console, agent.as_ref(), args).await;
     crate::capture::drop_abandoned(work);
     let mut ended = None;
@@ -3141,7 +3347,10 @@ mod tests {
     fn a_manifest_without_disks_or_with_another_firmware_is_refused() {
         let tmp = Scratch::new("refuse");
         for (body, why) in [
-            (r#"{"firmware": "uefi", "disks": []}"#, "empty"),
+            (
+                r#"{"firmware": "uefi", "disks": []}"#,
+                "requires at least one disk image",
+            ),
             (r#"{"firmware": "efi", "disks": ["d"]}"#, "unknown variant"),
             (
                 r#"{"firmware": "uefi", "disks": ["d"], "gpu": true}"#,
@@ -3281,6 +3490,190 @@ mod tests {
         set_display_resolution(&link, display).unwrap_err();
         assert!(link.is_symlink());
         assert!(holds(&vars, &platform_config(DEFAULT_RESOLUTION)));
+    }
+
+    #[test]
+    fn cd_images_and_the_boot_choice_are_checked() {
+        let m = manifest(
+            r#"{"firmware": "uefi", "disks": ["d"], "cdroms": ["/i/a.iso"], "boot": "cdrom"}"#,
+        )
+        .unwrap();
+        assert_eq!(m.cdroms, [PathBuf::from("/i/a.iso")]);
+        assert_eq!(m.boot, Boot::Cdrom);
+        assert_eq!(
+            manifest(r#"{"firmware": "uefi", "disks": ["d"]}"#)
+                .unwrap()
+                .boot,
+            Boot::Disk
+        );
+        let tmp = Scratch::new("cdroms");
+        for (body, why) in [
+            (
+                r#"{"firmware": "uefi", "disks": ["d"], "cdroms": ["a", "b", "c"]}"#,
+                "at most two paths",
+            ),
+            (
+                r#"{"firmware": "uefi", "disks": ["d"], "boot": "cdrom"}"#,
+                "add an ISO image to `cdroms`",
+            ),
+            // Reject the snapshot before a new run removes the previous run's disks,
+            // variable store and TPM state.
+            (
+                r#"{"firmware": "uefi", "disks": ["d"], "cdroms": ["a"],
+                    "snapshot": {"addr": null}}"#,
+                "cannot be restored with CD drives",
+            ),
+            (
+                r#"{"firmware": "uefi", "disks": ["d"], "boot": "net"}"#,
+                "unknown variant",
+            ),
+        ] {
+            std::fs::write(tmp.path().join(MANIFEST), body).unwrap();
+            let err = Bundle::detect(tmp.path().to_str().unwrap()).unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{body}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn the_cd_boot_entry_names_the_first_drive_and_boot_next_boots_it_once() {
+        let option = cdrom_load_option();
+        // LOAD_OPTION_ACTIVE, the device path's length, "CD (vk)" and its NUL in UCS-2.
+        assert_eq!(option[..4], [1, 0, 0, 0]);
+        let path_len = usize::from(u16::from_le_bytes([option[4], option[5]]));
+        let description = 6 + 2 * "CD (vk)".len() + 2;
+        let path = &option[description..];
+        assert_eq!(path.len(), path_len);
+        assert_eq!(
+            path,
+            [
+                2, 1, 12, 0, 0xd0, 0x41, 0x03, 0x0a, 0, 0, 0, 0, // PciRoot(0)
+                1, 1, 6, 0, 0, 31, // Pci(0x1F, 0)
+                3, 1, 8, 0, 0, 0, 0, 0, // Ata(Primary, Master, 0)
+                0x7f, 0xff, 4, 0,
+            ]
+        );
+
+        let tmp = Scratch::new("cd-boot");
+        let vars = tmp.path().join(UEFI_VARS);
+        write_vars(&vars, &empty_vars()).unwrap();
+        let holds = |name: &str, data: Option<&[u8]>| {
+            let mut image =
+                vk_uefi_vars::edk2::Image::parse(std::fs::read(&vars).unwrap()).unwrap();
+            !image
+                .set_plain_variable(&GLOBAL_VARIABLE, name, data)
+                .unwrap()
+        };
+        let edit = |entries: &[(&str, Option<&[u8]>)]| {
+            let mut image =
+                vk_uefi_vars::edk2::Image::parse(std::fs::read(&vars).unwrap()).unwrap();
+            for (name, data) in entries {
+                image
+                    .set_plain_variable(&GLOBAL_VARIABLE, name, *data)
+                    .unwrap();
+            }
+            write_vars(&vars, image.bytes()).unwrap();
+        };
+        // A disk boot adds nothing.
+        set_cdrom_boot(&vars, false).unwrap();
+        assert!(std::fs::read(&vars).unwrap() == empty_vars());
+        set_cdrom_boot(&vars, true).unwrap();
+        assert!(holds("Boot0F0D", Some(&option)));
+        assert!(holds("BootNext", Some(&[0x0d, 0x0f])));
+        // A disk boot clears a pending CD boot if the previous start stopped before firmware ran.
+        set_cdrom_boot(&vars, false).unwrap();
+        assert!(holds("Boot0F0D", Some(&option)));
+        assert!(holds("BootNext", None));
+        // The guest's own BootNext stays.
+        edit(&[("BootNext", Some(&[1, 0]))]);
+        set_cdrom_boot(&vars, false).unwrap();
+        assert!(holds("BootNext", Some(&[1, 0])));
+        // A disk boot preserves the guest's Boot0F0D and the BootNext that selects it.
+        write_vars(&vars, &empty_vars()).unwrap();
+        edit(&[
+            ("Boot0F0D", Some(b"theirs")),
+            ("BootNext", Some(&[0x0d, 0x0f])),
+        ]);
+        set_cdrom_boot(&vars, false).unwrap();
+        assert!(holds("BootNext", Some(&[0x0d, 0x0f])));
+        set_cdrom_boot(&vars, true).unwrap();
+        assert!(holds("Boot0F0D", Some(b"theirs")));
+        assert!(holds("Boot0F0E", Some(&option)));
+        assert!(holds("BootNext", Some(&[0x0e, 0x0f])));
+        // After the guest deletes Boot0F0D, vk still uses its entry at Boot0F0E.
+        edit(&[("Boot0F0D", None)]);
+        set_cdrom_boot(&vars, true).unwrap();
+        assert!(holds("Boot0F0D", None));
+        assert!(holds("BootNext", Some(&[0x0e, 0x0f])));
+        set_cdrom_boot(&vars, false).unwrap();
+        assert!(holds("BootNext", None));
+        // When the guest uses every number, a disk boot still works.
+        write_vars(&vars, &empty_vars()).unwrap();
+        for number in CDROM_BOOT_OPTIONS {
+            edit(&[(&format!("Boot{number:04X}"), Some(b"theirs"))]);
+        }
+        set_cdrom_boot(&vars, false).unwrap();
+        let err = format!("{:#}", set_cdrom_boot(&vars, true).unwrap_err());
+        assert!(err.contains("Free an entry"), "{err}");
+    }
+
+    #[test]
+    fn cd_drives_follow_the_firmware_and_the_boot_choice() {
+        let tmp = Scratch::new("cd-drives");
+        for iso in ["a.iso", "b.iso"] {
+            std::fs::write(tmp.path().join(iso), iso).unwrap();
+        }
+        let attached = |firmware: &str, boot: &str| {
+            let json = format!(
+                r#"{{"firmware": "{firmware}", "disks": ["d"], "boot": "{boot}",
+                    "cdroms": ["a.iso", "{}"]}}"#,
+                tmp.path().join("b.iso").display()
+            );
+            std::fs::write(tmp.path().join(MANIFEST), json).unwrap();
+            let bundle = Bundle::open(tmp.path()).unwrap();
+            let isos = bundle.open_cdroms().unwrap();
+            // Later changes to the path do not reach the guest.
+            std::fs::rename(tmp.path().join("a.iso"), tmp.path().join("moved")).unwrap();
+            let mut spec = guest_spec(None, tmp.path(), "m", vec![], 1, "1G", None).unwrap();
+            spec.bios = firmware == "bios";
+            apply_cdroms(&mut spec, &bundle, &isos).unwrap();
+            let read = |paths: &[PathBuf]| -> Vec<String> {
+                let text = |path| std::fs::read_to_string(path).unwrap();
+                paths.iter().map(text).collect()
+            };
+            let drives = |spec: &VmSpec| (read(&spec.bios_cdroms), read(&spec.cdroms));
+            let found = (drives(&spec), drives(&spec.after_reset()));
+            std::fs::rename(tmp.path().join("moved"), tmp.path().join("a.iso")).unwrap();
+            found
+        };
+        let both = || vec!["a.iso".to_string(), "b.iso".to_string()];
+        let kept = ((vec![], both()), (vec![], both()));
+        assert_eq!(attached("bios", "disk"), kept);
+        assert_eq!(attached("uefi", "disk"), kept);
+        assert_eq!(attached("uefi", "cdrom"), kept);
+        // After a BIOS CD boot, reset detaches both drives so the guest can boot from disk.
+        assert_eq!(
+            attached("bios", "cdrom"),
+            ((both(), vec![]), (vec![], vec![]))
+        );
+    }
+
+    #[test]
+    fn a_cd_image_must_be_a_regular_file() {
+        let tmp = Scratch::new("cd-files");
+        let fifo = std::ffi::CString::new(tmp.path().join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        for (iso, why) in [
+            ("fifo", "not a regular file"),
+            ("missing", "No such file"),
+            ("../out", "not a path inside the bundle"),
+        ] {
+            let json = format!(r#"{{"firmware": "uefi", "disks": ["d"], "cdroms": ["{iso}"]}}"#);
+            std::fs::write(tmp.path().join(MANIFEST), json).unwrap();
+            let opened = Bundle::open(tmp.path()).unwrap().open_cdroms();
+            let err = format!("{:#}", opened.unwrap_err());
+            assert!(err.contains(why), "{iso}: {err}");
+        }
     }
 
     #[test]

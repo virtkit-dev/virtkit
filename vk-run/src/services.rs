@@ -87,6 +87,8 @@ pub fn to_units(services: Vec<Service>) -> Vec<crate::compose::Unit> {
             persist_root_backing: None,
             smbios: None,
             display: None,
+            cdroms: None,
+            boot: None,
             tap: None,
             handoff: vk_core::runcfg::Handoff::default(),
             login_env: None,

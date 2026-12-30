@@ -1155,7 +1155,7 @@ pub fn build_microvm(
     // Each ISO is opened once, for its drive and the BIOS alike.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let cdrom_files = vm_resources
-        .pv_bios_cdroms
+        .cdroms
         .iter()
         .map(|cdrom| {
             File::open(cdrom).map_err(|e| {
@@ -1638,6 +1638,7 @@ pub fn build_microvm(
         let disks = vmm.bios_disks.take().unwrap_or_default();
         let cdrom = cdrom_files
             .first()
+            .filter(|_| vm_resources.pv_bios_boots_cdrom)
             .map(|file| devices::legacy::IsoImage::new(file.try_clone()?))
             .transpose()
             .map_err(|e| StartMicrovmError::AttachDevice(format!("paravirtual BIOS CD: {e}")))?

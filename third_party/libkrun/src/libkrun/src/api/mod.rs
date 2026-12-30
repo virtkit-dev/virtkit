@@ -22,6 +22,9 @@ pub(crate) use export_bitflags;
 pub use crate::NitroConfig;
 /// The process exit code of a VM whose guest reset itself (local patch, see VENDOR.md).
 pub use crate::vmm::KRUN_EXIT_GUEST_RESET;
+/// The PCI device number (bus 0, function 0) of the CD drives' IDE controller.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use crate::vmm::device_manager::pci::LEGACY_IDE_DEVICE as CDROM_PCI_DEVICE;
 #[cfg(not(feature = "tee"))]
 pub use device_builders::BalloonDevice;
 #[cfg(feature = "blk")]

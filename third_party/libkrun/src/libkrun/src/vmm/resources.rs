@@ -121,9 +121,12 @@ pub struct VmResources {
     /// Boot from the disks through the paravirtual BIOS instead of a kernel or firmware
     /// (local patch, see VENDOR.md).
     pub pv_bios: bool,
-    /// ISO images as IDE CD drives, read-only: the primary channel's master, which the
-    /// paravirtual BIOS boots (El Torito), then the secondary's. At most two.
-    pub pv_bios_cdroms: Vec<std::path::PathBuf>,
+    /// Up to two ISO images, attached as read-only IDE CD drives. The first drive is the primary
+    /// IDE master. The second drive is the secondary IDE master.
+    pub cdroms: Vec<std::path::PathBuf>,
+    /// Whether the paravirtual BIOS boots the first of `cdroms` (El Torito) instead of the disk
+    /// (local patch).
+    pub pv_bios_boots_cdrom: bool,
     /// Whether the paravirtual BIOS's guest also gets the VGA's I/O registers.
     pub pv_bios_vga: bool,
     /// Whether the paravirtual BIOS's guest sees the COM ports under the PCI host bridge.
@@ -297,7 +300,8 @@ mod tests {
             pmu_enabled: false,
             hyperv_enabled: false,
             pv_bios: false,
-            pv_bios_cdroms: Vec::new(),
+            cdroms: Vec::new(),
+            pv_bios_boots_cdrom: false,
             pv_bios_vga: false,
             pv_bios_legacy_isa: false,
             vm_generation_id: None,

@@ -12,6 +12,9 @@ All notable changes to virtkit will be documented in this file.
   `x-virtkit.display` to `{ resolution: 1920x1080, listen: 5901 }`.
 - **`vk vnc` connects a VNC client to a VM's display**, through a local TCP port
   (`--listen 5901`) or through stdin and stdout.
+- **Boot a VM from an ISO image.** Attach up to two read-only CDs with `"cdroms"` in
+  `vm.json` or `x-virtkit.cdroms` on a persistent compose service. Set `boot: cdrom`
+  to boot from the first CD at each start.
 
 ### Changed
 

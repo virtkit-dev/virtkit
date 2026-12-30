@@ -2216,6 +2216,8 @@ ad-tests:
   and `kernel`, and nonempty `kernel_args` and `usb`. It also rejects `root: ro`,
   `persist_root: true`, `nested: true`, `smbios` other than `false`, and `dax` or `reclaim` other
   than `off`.
+- CI jobs cannot use `x-virtkit.display`, `x-virtkit.cdroms` or `x-virtkit.boot`.
+  These settings require a bundle directory as the service's `image:`.
 
 ### Per-service networking
 
