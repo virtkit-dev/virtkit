@@ -135,13 +135,13 @@ const RCODE_NOTIMP: u8 = 4;
 const RCODE_REFUSED: u8 = 5;
 /// First host index handed out by DHCP (.1 is the gateway).
 const FIRST_LEASE: u32 = 2;
-/// Host-side connect timeout for a guest egress flow. ipstack completes the guest's
-/// TCP handshake in userspace *before* we dial the real destination, so the guest's
-/// connect() has already returned OK and it blocks on the first read. Without a bound,
+/// Host-side connect timeout for a guest egress flow. The guest can complete its TCP
+/// handshake with ipstack before the host connects: its connect() has then already
+/// returned OK and it blocks on the first read. Without a bound,
 /// dialing an unreachable destination stalls on the OS default (~127s of SYN retries),
 /// which surfaces in the guest as a multi-minute hang (e.g. a TLS ClientHello with no
-/// ServerHello). Bounding the dial fails the flow in seconds — we drop the guest stream
-/// and ipstack RSTs it — so a dead backend degrades to a fast connection error, not a hang.
+/// ServerHello). Bounding the dial fails the flow in seconds — we reset the guest's
+/// connection — so a dead backend degrades to a fast connection error, not a hang.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the switch keeps writing guest bytes to their host sockets after it is asked to
 /// stop. SIGTERM reaches the switch once the VM it serves is already gone, so what an egress
@@ -1561,9 +1561,8 @@ impl EgressGuard {
     /// If the SYN in `ip` opens a TCP connection this switch will not carry — its source's
     /// policy denies it, or its destination is one no network routes — return the RST frame
     /// refusing it; otherwise `None`, so the packet egresses normally. Rejecting the SYN
-    /// (rather than letting ipstack complete the handshake and then drop the flow) makes the
-    /// guest's connect() fail at once with ECONNREFUSED instead of stalling until a read
-    /// timeout. The source IPv4 comes from the SYN itself, so the right per-source policy
+    /// (rather than letting ipstack complete the handshake and then reset the flow) makes the
+    /// guest's connect() fail at once with ECONNREFUSED. The source IPv4 comes from the SYN itself, so the right per-source policy
     /// applies.
     fn reject_denied_syn(&self, ip: &[u8], client_mac: Mac) -> Option<Vec<u8>> {
         let syn = parse_tcp_syn(ip)?;
@@ -2598,8 +2597,7 @@ impl Switch {
                 {
                     // A new connection the egress policy denies: refuse it with a
                     // RST so the guest's connect() fails immediately, instead of
-                    // ipstack completing the handshake and then black-holing the
-                    // flow (which leaves the guest stalled until a read timeout).
+                    // succeeding and leaving the guest to find a reset on its first read.
                     send(inner, port, &rst);
                 } else {
                     // off-subnet (default route): egress via the shared ipstack
@@ -2675,10 +2673,10 @@ fn flood(inner: &Inner, from: PortId, frame: &[u8]) {
 fn ip_stack_config() -> IpStackConfig {
     let mut config = IpStackConfig::default();
     config.mtu_unchecked(MTU);
-    // At the minimum retransmission timeout of 200 ms, the stack's default of 7 transmissions
-    // abandons a segment after 25.4 s. Allow a busy guest longer before resetting its flow.
+    // At the minimum retransmission timeout of 200 ms, the stack's default limit of 7 timeouts
+    // resets the flow after 25.4 s. Allow a busy guest longer.
     let mut tcp = ipstack::TcpConfig::default();
-    // The stack's limit includes the first transmission.
+    // The stack counts the timeouts of a segment, including the last one, which resets the flow.
     tcp.max_retransmit_count = TCP_MAX_RETRANSMITS + 1;
     tcp.timeout = TCP_IDLE_TIMEOUT;
     tcp.read_buffer_size = TCP_WINDOW;
@@ -2798,7 +2796,9 @@ fn guest_src(local: SocketAddr) -> Option<Ipv4Addr> {
 }
 
 /// Terminate a guest TCP flow and splice it to a host connection to its original
-/// destination (egress through the host's own socket).
+/// destination (egress through the host's own socket). A flow that is refused or fails is reset,
+/// even after the guest has closed its side: the guest would take a FIN for the end of a complete
+/// reply.
 fn proxy_tcp(
     mut guest: ipstack::IpStackTcpStream,
     egress: Arc<EgressGuard>,
@@ -2825,10 +2825,10 @@ fn proxy_tcp(
             // answer a dial.
             match crate::regproxy::connect(socket, egress.proxy_uid, CONNECT_TIMEOUT).await {
                 Ok(host) => carry(&mut guest, host, dst, &egress, &drain).await,
-                // No proxy, one that takes no connection, or a listener that is not ours:
-                // return so the guest stream drops, which resets a flow still open.
+                // The proxy is absent or does not answer, or the listener is not ours.
                 Err(e) => {
-                    eprintln!("switch: registry proxy {socket}: {e} — dropping the guest flow")
+                    eprintln!("switch: registry proxy {socket}: {e} — resetting the guest flow");
+                    guest.abort();
                 }
             }
             return;
@@ -2841,19 +2841,22 @@ fn proxy_tcp(
         let redirected: Option<(Ipv4Addr, SocketAddr)> = None;
         let target = match redirected {
             Some((_, to)) => to,
-            _ if refuse_unroutable("tcp", dst) => return,
+            _ if refuse_unroutable("tcp", dst) => return guest.abort(),
             // Fallback deny path: a denied SYN is normally RST'd earlier in
             // `reject_denied_syn` before ipstack completes the handshake, so a denial here only
             // fires for a flow that slipped through (e.g. a DNS pin expiring between the SYN
             // and here). Per-stage dedup collapses any double-record.
             _ if egress.admit_flow(crate::egress_report::Proto::Tcp, src, dst) => dst,
-            _ => return,
+            _ => return guest.abort(),
         };
         match connect_egress(target, CONNECT_TIMEOUT).await {
             Ok(host) => carry(&mut guest, host, dst, &egress, &drain).await,
-            // Connect refused, failed, or timed out: return so the guest stream drops and
-            // ipstack RSTs it, failing the guest's flow at once instead of leaving it hung.
-            Err(e) => eprintln!("switch: tcp connect {target}: {e} — resetting the guest flow"),
+            // Connect refused, failed, or timed out: fail the guest's flow at once instead of
+            // leaving it hung.
+            Err(e) => {
+                eprintln!("switch: tcp connect {target}: {e} — resetting the guest flow");
+                guest.abort();
+            }
         }
     }
 }
@@ -2876,8 +2879,8 @@ async fn carry<H: AsyncRead + AsyncWrite + Unpin>(
     // The splice errors when a side tears the flow down rather than closing it cleanly. A
     // reset is how a peer routinely closes — an HTTP server without keepalive, a client that
     // aborts — so it is left unlogged; the rarer faults are worth a line: a timeout, a broken
-    // pipe, the upstream gone (see `detect_dead_peer`). Either way the caller then drops
-    // `guest`, which resets a connection still open: all the guest sees.
+    // pipe, a server that stopped answering (see `detect_dead_peer`). The guest sees a reset in
+    // all these cases.
     if let Err(e) = splice(
         guest,
         &mut host,
@@ -2886,9 +2889,11 @@ async fn carry<H: AsyncRead + AsyncWrite + Unpin>(
         Some(drain),
     )
     .await
-        && e.kind() != std::io::ErrorKind::ConnectionReset
     {
-        egress.log_flow_failure(guest.local_addr(), dst, &e);
+        guest.abort();
+        if e.kind() != std::io::ErrorKind::ConnectionReset {
+            egress.log_flow_failure(guest.local_addr(), dst, &e);
+        }
     }
 }
 
@@ -3048,6 +3053,16 @@ enum TransferState {
     Done,
 }
 
+impl TransferState {
+    /// Whether the reader has reported EOF, even if the writer has not taken everything yet.
+    fn read_done(&self) -> bool {
+        match self {
+            TransferState::Running(buf) => buf.read_done,
+            TransferState::ShuttingDown | TransferState::Done => true,
+        }
+    }
+}
+
 fn transfer_one_direction<R, W>(
     cx: &mut TaskCtx<'_>,
     state: &mut TransferState,
@@ -3085,6 +3100,10 @@ where
 /// resetting the socket with unread input. After [`DRAIN_SETTLE`] without guest bytes,
 /// the host writer is shut down; the caller bounds the drain with [`DRAIN_DEADLINE`].
 ///
+/// If writing to `b` fails after `b` has closed its write side, the reply is complete: finish
+/// delivering it to `a` and return `Ok`. Return an error if `a` has not taken it after
+/// [`TCP_IDLE_TIMEOUT`].
+///
 /// Once `a` closes its write side, return an error if `b` sends no data for [`TCP_IDLE_TIMEOUT`].
 /// Without this timeout, a silent server could keep the flow open indefinitely.
 async fn splice<A, B>(
@@ -3110,11 +3129,22 @@ where
     let mut settle: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut discard = tokio::io::sink();
     let mut reply_idle: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    // How long `a` may still take to accept a complete reply after its upload has failed.
+    let mut delivery: Option<Pin<Box<tokio::time::Sleep>>> = None;
     std::future::poll_fn(|cx| {
         if !draining && let Some(wake) = wake.as_mut() {
             draining = wake.as_mut().poll(cx).is_ready();
         }
-        let a_to_b_done = transfer_one_direction(cx, &mut a_to_b, a, b)?;
+        let a_to_b_done = match transfer_one_direction(cx, &mut a_to_b, a, b) {
+            // `b` already ended its reply, so the reply is complete. Deliver the end of it even
+            // though `b` no longer accepts the upload.
+            Poll::Ready(Err(_)) if !draining && b_to_a.read_done() => {
+                a_to_b = TransferState::Done;
+                delivery = Some(Box::pin(tokio::time::sleep(TCP_IDLE_TIMEOUT)));
+                Poll::Ready(())
+            }
+            polled => polled?,
+        };
         if draining {
             // Keep reading replies, but discard them: the guest is gone. Closing a TCP
             // socket with unread input resets it and can discard queued upload bytes.
@@ -3143,6 +3173,18 @@ where
             return Poll::Pending;
         }
         let b_to_a_done = transfer_one_direction(cx, &mut b_to_a, b, a)?;
+        if b_to_a_done.is_pending()
+            && let Some(delivery) = &mut delivery
+            && delivery.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "the guest did not take the end of the reply for {} minutes",
+                    TCP_IDLE_TIMEOUT.as_secs() / 60
+                ),
+            )));
+        }
         if a_to_b_done.is_ready()
             && let TransferState::Running(buf) = &mut b_to_a
         {
@@ -5483,6 +5525,166 @@ mod tests {
         let err = proxy.await.unwrap().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(silent_since.elapsed() >= TCP_IDLE_TIMEOUT);
+    }
+
+    /// The guest has closed its side and acknowledged the start of a reply when the server resets
+    /// its connection. The guest must see a reset, not the end of a complete reply.
+    #[tokio::test]
+    async fn a_reply_cut_short_resets_a_half_closed_flow() {
+        use etherparse::PacketHeaders;
+
+        tokio::time::timeout(DEADLINE, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut flow = GuestFlow::open().await;
+            let guard = EgressGuard::new(Egress::AllowAll, Ipv4Addr::new(192, 168, 127, 1))
+                .with_tcp_redirect(FLOW_REMOTE.into(), listener.local_addr().unwrap());
+            let (drain, _drained) = Drain::new();
+            let proxy = tokio::spawn(proxy_tcp(
+                flow.stream.take().unwrap(),
+                Arc::new(guard),
+                drain,
+            ));
+            let (mut host, _) = listener.accept().await.unwrap();
+            flow.send(b"request");
+            flow.close();
+            let mut request = Vec::new();
+            host.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"request");
+
+            host.write_all(b"half a reply").await.unwrap();
+            let mut reply = Vec::new();
+            while reply.len() < b"half a reply".len() {
+                let packet = flow._replies.recv().await.unwrap();
+                let headers = PacketHeaders::from_ip_slice(reply_ip(&packet)).unwrap();
+                reply.extend_from_slice(headers.payload.slice());
+            }
+            assert_eq!(reply, b"half a reply");
+            // The guest acknowledges the reply. It repeats its FIN, so that the stack answers once it
+            // has processed the acknowledgment.
+            flow.ack = flow.ack.wrapping_add(reply.len() as u32);
+            flow.close();
+            loop {
+                let packet = flow._replies.recv().await.unwrap();
+                let headers = PacketHeaders::from_ip_slice(reply_ip(&packet)).unwrap();
+                let Some(etherparse::TransportHeader::Tcp(tcp)) = headers.transport else {
+                    panic!("expected a TCP packet");
+                };
+                assert!(!tcp.fin && !tcp.rst);
+                // Skip a retransmission of the reply.
+                if headers.payload.slice().is_empty() {
+                    break;
+                }
+            }
+
+            // A zero linger time makes the close send a reset.
+            host.set_zero_linger().unwrap();
+            drop(host);
+            assert!(flow.reset().await.is_empty());
+            proxy.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A guest whose stack holds back the end of the stream until `release` completes.
+    struct SlowShutdown {
+        inner: tokio::io::DuplexStream,
+        release: Pin<Box<dyn Future<Output = ()> + Send>>,
+        released: bool,
+    }
+
+    impl AsyncRead for SlowShutdown {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskCtx<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for SlowShutdown {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskCtx<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskCtx<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.released {
+                std::task::ready!(self.release.as_mut().poll(cx));
+                self.released = true;
+            }
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// The server ends its reply, then stops accepting the upload. The guest must still get the
+    /// whole reply, whether the switch holds the last bytes or only waits for the guest's stack to
+    /// end the stream.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_upload_does_not_cut_a_complete_reply() {
+        const WAIT: Duration = Duration::from_secs(60);
+        for guest_buffer in [2, 64] {
+            let (inner, mut guest_peer) = tokio::io::duplex(guest_buffer);
+            let mut guest = SlowShutdown {
+                inner,
+                release: Box::pin(tokio::time::sleep(WAIT)),
+                released: false,
+            };
+            let (mut host, mut host_peer) = tokio::io::duplex(64);
+            let proxy =
+                tokio::spawn(async move { splice(&mut guest, &mut host, 64, 64, None).await });
+            host_peer.write_all(b"reply").await.unwrap();
+            drop(host_peer);
+            // The paused clock advances once the switch has read the end of the reply.
+            tokio::time::sleep(WAIT / 4).await;
+            guest_peer.write_all(b"up").await.unwrap();
+            tokio::time::sleep(WAIT / 4).await;
+            assert!(!proxy.is_finished());
+            let mut reply = Vec::new();
+            guest_peer.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"reply");
+            proxy.await.unwrap().unwrap();
+        }
+    }
+
+    /// The upload has failed and the guest never takes the end of the reply. The flow must not stay
+    /// open forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_upload_ends_a_flow_whose_reply_is_not_taken() {
+        for guest_buffer in [2, 64] {
+            let (inner, mut guest_peer) = tokio::io::duplex(guest_buffer);
+            let mut guest = SlowShutdown {
+                inner,
+                release: Box::pin(std::future::pending()),
+                released: false,
+            };
+            let (mut host, mut host_peer) = tokio::io::duplex(64);
+            let proxy =
+                tokio::spawn(async move { splice(&mut guest, &mut host, 64, 64, None).await });
+            host_peer.write_all(b"reply").await.unwrap();
+            drop(host_peer);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let failed_at = tokio::time::Instant::now();
+            guest_peer.write_all(b"up").await.unwrap();
+            let err = tokio::time::timeout(TCP_IDLE_TIMEOUT * 2, proxy)
+                .await
+                .expect("the flow is still open")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(failed_at.elapsed() >= TCP_IDLE_TIMEOUT);
+        }
     }
 
     /// A registry that answers one request with the body `registry`, for a proxy lending the

@@ -6,6 +6,9 @@ All notable changes to virtkit will be documented in this file.
 
 ### Fixed
 
+- **A guest no longer mistakes a truncated reply for a complete one.** If the server connection fails
+  after the guest has finished sending, the guest now receives a TCP reset instead of a normal end
+  of stream.
 - **Guest TCP transfers recover faster after packet loss.** The switch resends lost data before new
   data. It also accepts all the data that fits in the receive window it advertised.
 - **Downloads no longer stall** when a guest that has finished sending acknowledges data with
