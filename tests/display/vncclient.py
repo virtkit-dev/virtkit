@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """A minimal RFB 3.8 client for tests/display-e2e.sh: Raw encoding, 32-bit pixels.
 
-  vncclient.py SOCKET shot WIDTHxHEIGHT OUT.png                wait for a screen of this size
+Use ADDRESS:PORT for TCP. A Unix socket path must contain a slash, as in ./vnc.sock.
+
+  vncclient.py SERVER check                                   wait for a whole screen
+  vncclient.py SERVER shot WIDTHxHEIGHT OUT.png                wait for a screen of this size
                                                              and save it as a PNG
-  vncclient.py SOCKET type TEXT                               type TEXT, then Enter
-  vncclient.py SOCKET keys KEYSYM...                          press and release keysyms
+  vncclient.py SERVER type TEXT                               type TEXT, then Enter
+  vncclient.py SERVER keys KEYSYM...                          press and release keysyms
 """
 import socket
 import struct
@@ -16,10 +19,14 @@ RAW, DESKTOP_SIZE, EXT_DESKTOP_SIZE = 0, -223, -308
 
 
 class Client:
-    def __init__(self, path):
-        self.s = socket.socket(socket.AF_UNIX)
-        self.s.settimeout(30)
-        self.s.connect(path)
+    def __init__(self, server):
+        if "/" in server:
+            self.s = socket.socket(socket.AF_UNIX)
+            self.s.settimeout(30)
+            self.s.connect(server)
+        else:
+            address, port = server.rsplit(":", 1)
+            self.s = socket.create_connection((address, int(port)), timeout=30)
         version = self.read(12)
         if not version.startswith(b"RFB 003."):
             raise RuntimeError(f"not a VNC server: {version!r}")
@@ -137,10 +144,12 @@ KEYSYMS = {"\n": 0xFF0D, " ": 0x20}
 
 
 def main():
-    sock, cmd, *args = sys.argv[1:]
-    c = Client(sock)
+    server, cmd, *args = sys.argv[1:]
+    c = Client(server)
     c.update(0)
-    if cmd == "shot":
+    if cmd == "check":
+        c.refresh()
+    elif cmd == "shot":
         want, out = args
         # The server reports 640x480 until the first framebuffer capture, and the guest changes
         # the mode while it boots.
