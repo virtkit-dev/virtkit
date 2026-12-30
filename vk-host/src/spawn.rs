@@ -79,7 +79,7 @@ pub fn spawn_tied(mut cmd: Command) -> std::io::Result<Child> {
     // SAFETY: `tie`'s hook calls only async-signal-safe functions, so it is valid in a
     // pre-exec hook (which runs in the forked child between fork and exec).
     unsafe {
-        cmd.pre_exec(tie(isolate));
+        cmd.pre_exec(tie(isolate, std::process::id()));
     }
     let (rtx, rrx) = std::sync::mpsc::channel();
     spawner()
@@ -98,19 +98,41 @@ pub fn isolate_helpers() {
     ISOLATE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The pre-exec hook of a tied helper: PR_SET_PDEATHSIG, and its own session when `isolate`.
+/// Before exec, call [`die_with_parent`] and give the helper a separate session if `isolate` is set.
 /// A freshly forked child is never a process-group leader, so `setsid` cannot fail on it.
-fn tie(isolate: bool) -> impl Fn() -> std::io::Result<()> {
+fn tie(isolate: bool, owner: u32) -> impl Fn() -> std::io::Result<()> {
     move || {
-        // SAFETY: setsid(2) and prctl(2) take no pointers and are async-signal-safe.
-        if isolate && unsafe { libc::setsid() } < 0 {
+        // Before exec, the parent's SIGTERM handler could catch the signal without exiting.
+        // If the parent ignores or blocks SIGTERM, the helper would still do so after exec.
+        // SAFETY: all of these are async-signal-safe, and `set` is initialized before its use.
+        let ready = unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL) != libc::SIG_ERR
+                && libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) == 0
+                && (!isolate || libc::setsid() >= 0)
+        };
+        if !ready {
             return Err(std::io::Error::last_os_error());
         }
-        match unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        }
+        die_with_parent(owner)
     }
+}
+
+/// Call this in the child just after `parent` forks. Ask the kernel to send the child
+/// SIGTERM when the thread that forked the child exits. Return an error if `parent`
+/// has already died because the kernel sends no signal for an earlier death.
+/// Async-signal-safe.
+pub fn die_with_parent(parent: u32) -> std::io::Result<()> {
+    // SAFETY: prctl(2) with this option and getppid(2) take no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::getppid() } as u32 != parent {
+        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    Ok(())
 }
 
 type Reply = std::sync::mpsc::Sender<std::io::Result<Child>>;
@@ -196,8 +218,72 @@ mod tests {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null());
         // SAFETY: the hook only calls async-signal-safe functions.
-        unsafe { cmd.pre_exec(tie(isolate)) };
+        unsafe { cmd.pre_exec(tie(isolate, std::process::id())) };
         cmd.spawn().expect("spawning sleep")
+    }
+
+    /// The helper must not run if its parent is not the process that spawned it.
+    #[test]
+    fn a_helper_without_its_owner_does_not_start() {
+        let mut cmd = Command::new("true");
+        // Use PID 0 to simulate a dead parent. The spawning process cannot have PID 0.
+        // SAFETY: the hook only calls async-signal-safe functions.
+        unsafe { cmd.pre_exec(tie(false, 0)) };
+        let err = cmd.status().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    /// If the parent dies before the request, the child must detect the loss without a signal.
+    #[test]
+    fn a_parent_that_died_before_the_request_is_noticed() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let (mut answer, to) = std::io::pipe().unwrap();
+        let fd = to.as_raw_fd();
+        // SAFETY: the two forked processes call only async-signal-safe functions, then exit.
+        let parent = unsafe { libc::fork() };
+        assert!(parent >= 0);
+        if parent == 0 {
+            unsafe {
+                let parent = libc::getpid();
+                if libc::fork() == 0 {
+                    while libc::getppid() == parent {
+                        libc::usleep(1000);
+                    }
+                    let noticed = u8::from(die_with_parent(parent as u32).is_err());
+                    libc::write(fd, (&raw const noticed).cast(), 1);
+                }
+                libc::_exit(0);
+            }
+        }
+        drop(to);
+        // SAFETY: `parent` is this test's own child.
+        unsafe { libc::waitpid(parent, std::ptr::null_mut(), 0) };
+        let mut noticed = Vec::new();
+        answer.read_to_end(&mut noticed).unwrap();
+        assert_eq!(noticed, [1]);
+    }
+
+    /// SIGTERM ends a helper even if the process that spawned it ignores and blocks SIGTERM.
+    #[test]
+    fn a_helper_does_not_inherit_how_sigterm_is_handled() {
+        use std::os::unix::process::ExitStatusExt;
+        let test = "spawn::tests::a_helper_does_not_inherit_how_sigterm_is_handled";
+        if vk_testchild::rerun_alone(test) {
+            return;
+        }
+        // SAFETY: This test runs in a separate process.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+        let mut child = sleep_with(false);
+        // SAFETY: The kernel cannot reuse the child's PID until the child is reaped.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
     }
 
     #[test]

@@ -23,6 +23,8 @@ All notable changes to virtkit will be documented in this file.
   turn this off.
 - **`vk` continues removing idle images and host checkouts even when it cannot write to its
   log**, for example because the log and the cache share a full disk.
+- **Canceling a CI job while its VM starts no longer leaves a helper process running
+  indefinitely.**
 - **`vk dev` and `vk run --shared-cache` no longer suggest running
   `vk-registry migrate-layout` for older shared caches.** You can keep using caches
   created before `vk` 0.142.0 without migrating them.
