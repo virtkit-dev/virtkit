@@ -175,7 +175,7 @@ mod tests {
     /// its provisioning.
     #[test]
     fn a_capture_makes_the_same_bundle_on_another_host() {
-        let dir = scratch("capture");
+        let dir = scratch("servicecapture");
         let bytes: Vec<u8> = (0..4u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
         let source = layer_bundle(&dir, linux_layer(), &bytes);
         let rg = crate::registry::testutil::served_store(&dir.join("store"));
