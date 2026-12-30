@@ -638,8 +638,8 @@ enum ServiceCmd {
     ///
     /// Returns once the guest's agent answers again. Fails if the agent does not answer in
     /// time: within one minute plus the run's `--boot-timeout`, or within 48 minutes for a
-    /// service that boots a bundle. For a machine (`x-virtkit.machine`) without vk-agent,
-    /// returns once the VM has restarted. The guest comes back on the same disks, so even a
+    /// service that boots a bundle. If the service has `x-virtkit.persistent` enabled and the
+    /// guest does not run vk-agent, `service reboot` returns as soon as the VM restarts. The guest comes back on the same disks, so even a
     /// throwaway root keeps its changes across a reboot; only a stop or restart starts it over.
     Reboot {
         /// service name
@@ -2486,10 +2486,10 @@ enum Cmd {
         primary: Option<String>,
         /// start each Windows service from its snapshot in this directory
         ///
-        /// A directory `vk snapshot --run-dir` wrote: a Windows service with a bundle there
-        /// resumes from it instead of booting and provisioning, and must get the address, vCPUs
-        /// and memory it was snapshotted with; the others, and any machine
-        /// (`x-virtkit.machine`), boot as usual.
+        /// Use a directory created by `vk snapshot --run-dir`. Each Windows service with a saved
+        /// snapshot resumes without provisioning. Use the same address, tap configuration, vCPU
+        /// count and memory as when the snapshot was taken. Services without a snapshot, and
+        /// services with `x-virtkit.persistent` enabled, boot normally.
         #[arg(
             long,
             value_name = "DIR",
@@ -3183,10 +3183,12 @@ enum Cmd {
     /// The bundle at `--out` holds the VM's memory, its CPU and device state and its disks as
     /// they were; `vk run <bundle>` starts from there instead of booting, as often as wanted,
     /// each time on fresh overlays. Selects the VM whose project is the current directory by
-    /// default; pass a name, a pid or a project directory. With `--run-dir`, every Windows
-    /// service of the compose run with that state directory is paused, then saved into
-    /// `--out/<service>`, for `vk run --compose … --from-snapshot`. A machine
-    /// (`x-virtkit.machine`) is left running: it keeps its own disks.
+    /// default; pass a name, a pid or a project directory.
+    ///
+    /// With `--run-dir`, vk pauses the Windows services of the compose run with that state
+    /// directory, then saves each one into `--out/<service>`. Restore them with
+    /// `vk run --compose … --from-snapshot`. Services with `x-virtkit.persistent` enabled are not
+    /// saved and keep running.
     ///
     /// `--offline` powers the VM off and saves its disks without its memory, for `vk run` to
     /// boot. A Linux guest running vk-agent can only be saved this way. The disks move out of the

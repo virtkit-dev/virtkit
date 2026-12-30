@@ -750,8 +750,9 @@ enum DevServiceAction {
     /// Reboot a running service's guest in place (same VM, no image rebuild)
     ///
     /// Returns once the guest's agent answers again. Fails if the agent does not answer within
-    /// 3 minutes, or within 48 minutes for a service that boots a bundle. For a machine
-    /// (`x-virtkit.machine`) without vk-agent, returns once the VM has restarted.
+    /// 3 minutes, or within 48 minutes for a service that boots a bundle. If the service has
+    /// `x-virtkit.persistent` enabled and the guest does not run vk-agent, `service reboot`
+    /// returns as soon as the VM restarts.
     Reboot {
         /// the service
         name: String,

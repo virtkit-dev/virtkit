@@ -278,7 +278,7 @@ fn service_machine(snapshot: &Path, dir: &Path) -> Result<Machine> {
 type Services = Vec<(String, PathBuf)>;
 
 /// Split `run_dir`'s bundle services into Windows services and machines
-/// (`x-virtkit.machine`), each in name order. Only bundles have a qemu-ga socket.
+/// (`x-virtkit.persistent`), each in name order. Only bundles have a qemu-ga socket.
 /// Keep machines in their own list and skip other Linux services running vk-agent.
 fn run_services(run_dir: &Path) -> Result<(Services, Services)> {
     Ok(crate::vms::service_vms(run_dir)?
@@ -309,12 +309,12 @@ pub fn snapshot_run(run_dir: &Path, out: &Path) -> Result<String> {
     machines.retain(|(_, control)| crate::vms::vm_answers(control));
     if services.is_empty() {
         bail!(
-            "{} runs no Windows service to snapshot{}",
+            "{} has no running Windows service to snapshot{}",
             run_dir.display(),
             if machines.is_empty() {
                 ""
             } else {
-                ": a machine (`x-virtkit.machine`) keeps its own disks"
+                ". Services with `x-virtkit.persistent` enabled are skipped"
             }
         );
     }
