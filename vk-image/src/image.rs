@@ -509,7 +509,7 @@ pub fn gc_idle(root: &Path, idle: std::time::Duration) -> Evicted {
 pub fn gc_idle_in(tier: &Dir, idle: std::time::Duration) -> Evicted {
     let evicted = collect_idle_in(tier, idle, false);
     if evicted.bases > 0 {
-        crate::quiet::note!(
+        crate::quiet::try_note!(
             "virtkit: evicted {} idle image(s) under {}, {}",
             evicted.bases,
             tier.shown().display(),
@@ -614,7 +614,7 @@ fn remove_counted(base: &Base, evicted: &mut Evicted) -> bool {
             true
         }
         Err(e) => {
-            eprintln!("virtkit: evicting {}: {e:#}", base.path().display());
+            crate::quiet::try_eprintln!("virtkit: evicting {}: {e:#}", base.path().display());
             false
         }
     }
@@ -813,7 +813,7 @@ pub fn evict_for_room(
     let _serial = match crate::cachelock::lock_exclusive_within(&lock, wait) {
         Ok(Some(serial)) => Some(serial),
         Ok(None) => {
-            println!(
+            crate::quiet::try_println!(
                 "virtkit: not evicting for room in {}: another eviction under {} held {} for {}s",
                 on.display(),
                 state_dir.display(),
@@ -828,7 +828,7 @@ pub fn evict_for_room(
         // too short, and every base is still taken only under its own exclusive lock.
         Err(e) if denied(&e) => None,
         Err(e) => {
-            eprintln!("virtkit: evicting for room: {e:#}");
+            crate::quiet::try_eprintln!("virtkit: evicting for room: {e:#}");
             return room;
         }
     };
@@ -950,7 +950,7 @@ pub fn evict_for_room(
     .map(|(n, what)| format!("{n} {what}"))
     .collect();
     if !what.is_empty() {
-        crate::quiet::note!(
+        crate::quiet::try_note!(
             "virtkit: evicted {} under {} for room in {}: {} freed of the {} needed",
             what.join(" and "),
             state_dir.display(),
@@ -1172,7 +1172,7 @@ impl Drop for TmpGuard<'_> {
         if !self.keep
             && let Err(e) = std::fs::remove_dir_all(self.path)
         {
-            eprintln!("virtkit: removing {}: {e}", self.path.display());
+            crate::quiet::try_eprintln!("virtkit: removing {}: {e}", self.path.display());
         }
     }
 }
@@ -1227,7 +1227,7 @@ impl Swept {
     /// and, with [`Leftovers::Name`], what it left.
     fn report(&self, root: &Path, leftovers: Leftovers) {
         if self.dirs > 0 {
-            crate::quiet::note!(
+            crate::quiet::try_note!(
                 "virtkit: reclaimed {} dead build dir(s) under {}, {}",
                 self.dirs,
                 root.display(),
@@ -1243,14 +1243,14 @@ impl Swept {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            eprintln!(
+            crate::quiet::try_eprintln!(
                 "virtkit: left {} dead build dir(s) owned by another user: {}",
                 dirs.len(),
                 dirs.join(", ")
             );
         }
         for left in &self.left {
-            eprintln!("virtkit: reclaiming a dead build dir: {left}");
+            crate::quiet::try_eprintln!("virtkit: reclaiming a dead build dir: {left}");
         }
     }
 }
@@ -1568,7 +1568,7 @@ fn chunks_to_sweep(tier: &Arc<Dir>) -> Option<ChunkCache> {
 }
 
 fn not_swept(e: &anyhow::Error) {
-    eprintln!("virtkit: warning: pulled chunks not swept: {e:#}");
+    crate::quiet::try_eprintln!("virtkit: warning: pulled chunks not swept: {e:#}");
 }
 
 /// Drop chunk blobs in `cache` that no cached bundle of its tier references. Each pulled bundle
@@ -1581,7 +1581,7 @@ fn not_swept(e: &anyhow::Error) {
 pub fn sweep_chunks(cache: &ChunkCache) {
     let (dropped, _) = drop_unreferenced_chunks(cache);
     if dropped > 0 {
-        println!("virtkit: swept {dropped} unreferenced cache chunk file(s)");
+        crate::quiet::try_println!("virtkit: swept {dropped} unreferenced cache chunk file(s)");
     }
 }
 
@@ -2732,6 +2732,34 @@ mod tests {
             assert!(tier.join(left).exists(), "{left}");
             assert!(!moved.join(left).exists(), "{left}");
         }
+    }
+
+    /// Eviction must continue when the disk that holds the log is full, even if removing
+    /// an image fails.
+    #[test]
+    fn evict_idle_images_goes_on_when_its_output_is_refused() {
+        use std::time::Duration;
+        if vk_testchild::rerun_alone(
+            "image::tests::evict_idle_images_goes_on_when_its_output_is_refused",
+        ) {
+            return;
+        }
+        let state = crate::testtmp::Scratch::dir("evict-output-refused");
+        let docker = state.join("docker").join("img").join("d1");
+        let build = state.join("build").join("fp");
+        for dir in [&docker, &build] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("runner.ext4"), b"x").unwrap();
+            mark_used(dir);
+        }
+        // An image that is a directory cannot be unlinked, which is an error to report.
+        let stuck = state.join("docker").join("img").join("d2");
+        std::fs::create_dir_all(stuck.join(UNIT_IMAGE)).unwrap();
+        std::fs::write(stuck.join("runner.ext4"), b"x").unwrap();
+        mark_used(&stuck);
+        vk_testchild::with_full_output(|| evict_idle_images(&state, Duration::ZERO));
+        assert!(!docker.exists() && !build.exists());
+        assert!(stuck.join(UNIT_IMAGE).exists());
     }
 
     // Under pressure: unreferenced chunks first, then unused bases oldest first, whatever the

@@ -459,14 +459,19 @@ fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
                 return;
             }
             if how == Sweep::Evict {
-                println!("virtkit: evicting idle host checkout {}", dest.display());
+                vk_host::quiet::try_println!(
+                    "virtkit: evicting idle host checkout {}",
+                    dest.display()
+                );
             }
             let (removed, held) = match remove_tree_counted(&dest, &tree) {
                 Ok(Removal::Done(held)) => (true, held),
                 Ok(Removal::Left(what)) => {
                     let what = format!("{}: left in place: {what}", dest.display());
                     if how == Sweep::Evict {
-                        eprintln!("virtkit: evicting idle host checkout {what}");
+                        vk_host::quiet::try_eprintln!(
+                            "virtkit: evicting idle host checkout {what}"
+                        );
                     }
                     done.left.push(what);
                     (false, 0)
@@ -476,7 +481,9 @@ fn sweep(root: &Path, idle: Duration, how: Sweep) -> Reclaimed {
                 Err(e) => {
                     let what = format!("{}: left in place: {e}", dest.display());
                     if how == Sweep::Evict {
-                        eprintln!("virtkit: evicting idle host checkout {what}");
+                        vk_host::quiet::try_eprintln!(
+                            "virtkit: evicting idle host checkout {what}"
+                        );
                     }
                     done.left.push(what);
                     (false, 0)
@@ -1436,6 +1443,24 @@ mod tests {
             "a shared checkout root may hold another executor's trees"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The sweep must continue when the disk that holds the log is full.
+    #[test]
+    fn gc_goes_on_when_its_output_is_refused() {
+        if vk_testchild::rerun_alone("checkout::tests::gc_goes_on_when_its_output_is_refused") {
+            return;
+        }
+        let root = root("output-refused");
+        let trees = ["0", "1"].map(|slot| root.join(slot).join("project"));
+        for tree in &trees {
+            drop(acquire_use_lock(tree).unwrap());
+            claim(tree).unwrap();
+        }
+        let sweepable = trees.each_ref().map(|tree| sweepable(tree));
+        vk_testchild::with_full_output(|| gc_idle(&root, Duration::ZERO));
+        assert_eq!(trees.each_ref().map(|tree| !tree.exists()), sweepable);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

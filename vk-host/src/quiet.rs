@@ -49,7 +49,37 @@ macro_rules! enote {
     };
 }
 
-pub use crate::{enote, note};
+/// Write a line to stdout and ignore write errors. `println!` panics on a write error.
+/// Use this macro when work must continue even if stdout goes to a log file on a full disk.
+/// For example, cache eviction may need to free space on that same disk.
+#[macro_export]
+macro_rules! try_println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// Write a line to stderr and ignore write errors.
+#[macro_export]
+macro_rules! try_eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// Write a status line to stdout unless quiet mode is on, and ignore write errors.
+#[macro_export]
+macro_rules! try_note {
+    ($($arg:tt)*) => {
+        if !$crate::quiet::on() {
+            $crate::try_println!($($arg)*);
+        }
+    };
+}
+
+pub use crate::{enote, note, try_eprintln, try_note, try_println};
 
 /// Maximum number of recent build log lines to print on failure.
 const HELD_LINES: usize = 1000;

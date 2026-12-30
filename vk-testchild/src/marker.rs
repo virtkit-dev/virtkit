@@ -97,6 +97,44 @@ pub fn rerun_alone(name: &str) -> bool {
     true
 }
 
+/// Redirect stdout and stderr to `/dev/full` while `f` runs, then restore both streams.
+/// `/dev/full` simulates a full disk by refusing every write.
+/// Redirection affects the whole process. Call this only in a child that runs one test
+/// ([`rerun_alone`]).
+pub fn with_full_output<T>(f: impl FnOnce() -> T) -> T {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    /// Puts the streams back, even if `f` panics.
+    struct Saved([(libc::c_int, OwnedFd); 2]);
+    impl Drop for Saved {
+        fn drop(&mut self) {
+            for (fd, saved) in &self.0 {
+                // SAFETY: both descriptors are open.
+                if unsafe { libc::dup2(saved.as_raw_fd(), *fd) } < 0 {
+                    // The rest of the test would run without its output.
+                    std::process::abort();
+                }
+            }
+        }
+    }
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let saved = Saved([libc::STDOUT_FILENO, libc::STDERR_FILENO].map(|fd| {
+        // SAFETY: `fd` is open, and the duplicate is owned here alone.
+        unsafe {
+            let dup = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+            assert!(dup >= 0, "{}", std::io::Error::last_os_error());
+            (fd, OwnedFd::from_raw_fd(dup))
+        }
+    }));
+    for (fd, _) in &saved.0 {
+        // SAFETY: both descriptors are open.
+        assert!(unsafe { libc::dup2(full.as_raw_fd(), *fd) } >= 0);
+    }
+    f()
+}
+
 /// Require a successful run of one test. A filter matching no tests also exits 0.
 pub fn ran_alone(name: &str, output: &std::process::Output) {
     assert!(output.status.success(), "{output:?}");

@@ -16,6 +16,7 @@ mod marker;
 pub use homes::Homes;
 pub use marker::{
     child_marker, child_test, env_guard, in_child, mark_child, ran_alone, rerun_alone, runs_only,
+    with_full_output,
 };
 
 use std::os::unix::process::CommandExt;
