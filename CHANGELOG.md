@@ -4,6 +4,13 @@ All notable changes to virtkit will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Guest TCP transfers recover faster after packet loss.** The switch resends lost data before new
+  data. It also accepts all the data that fits in the receive window it advertised.
+- **Downloads no longer stall** when a guest that has finished sending acknowledges data with
+  additional TCP flags.
+
 ## [0.146.0] - 2026-12-30
 
 ### Added

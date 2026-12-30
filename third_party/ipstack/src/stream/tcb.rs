@@ -21,8 +21,9 @@ pub(super) const MIN_RTO: std::time::Duration = std::time::Duration::from_millis
 /// Ceiling on the backed-off retransmission timeout; RFC 6298 §2.5 permits one of at least 60 seconds
 pub(super) const MAX_RTO: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// R2, the transmission count at which the connection closes. Seven reaches 123 seconds against
-/// RFC 9293 §3.8.3's SHLD-11 of at least 100.
+/// Close the connection when the retransmission timer of one segment expires this many times (R2 in
+/// RFC 9293 §3.8.3). With an initial timeout of one second and a maximum of 60 seconds, seven
+/// expirations take 123 seconds. A shorter measured timeout can reduce this period.
 pub(super) const MAX_RETRANSMIT_COUNT: usize = 7;
 
 /// Maximum window scale shift count, which RFC 7323 §2.3 limits to 14 for a maximum window of 1 GiB
@@ -84,6 +85,8 @@ pub(crate) struct Tcb {
     persist_probe: Option<PersistProbe>,
     time_wait_deadline: Option<tokio::time::Instant>,
     unordered_packets: BTreeMap<SeqNum, Vec<u8>>,
+    /// Start and end of each contiguous range of `unordered_packets`.
+    held_ranges: BTreeMap<SeqNum, SeqNum>,
     unordered_fin_seq: Option<SeqNum>,
     received: VecDeque<u8>,
     /// Last advertised receive window in bytes, as decoded by the peer.
@@ -101,7 +104,8 @@ pub(crate) struct Tcb {
     loss_recovery: Option<LossRecovery>,
     /// The peer offered SACK in its SYN, enabling it in both directions (RFC 2018).
     sack_permitted: bool,
-    /// Contiguous ranges beyond gaps, most recently updated first.
+    /// Ranges to report in selective ACKs: the most recently updated first, then others in sequence
+    /// order.
     sack_blocks: Vec<(SeqNum, SeqNum)>,
     /// A timestamp offer in the peer's SYN enables timestamps in both directions.
     timestamps: Option<Timestamps>,
@@ -163,6 +167,7 @@ impl Tcb {
             persist_probe: None,
             time_wait_deadline: None,
             unordered_packets: BTreeMap::new(),
+            held_ranges: BTreeMap::new(),
             unordered_fin_seq: None,
             received: VecDeque::new(),
             announced_window: Cell::new(0),
@@ -202,45 +207,51 @@ impl Tcb {
         self.sack_permitted
     }
 
-    /// Report the range containing `seq` first if it still lies beyond a gap. Repeat recent ranges
-    /// in case an earlier ACK was lost (RFC 2018 §4).
+    /// Report the range containing `seq` first if a gap still precedes it. Repeat recent ranges in
+    /// case an earlier ACK was lost (RFC 2018 §4). Fill the blocks left with other buffered ranges.
     pub(super) fn update_sack_blocks(&mut self, seq: SeqNum) {
         if !self.sack_permitted {
             return;
         }
         let mut blocks: Vec<(SeqNum, SeqNum)> = Vec::new();
         for start in std::iter::once(seq).chain(self.sack_blocks.iter().map(|block| block.0)) {
-            if let Some(run) = self.held_run_at(start)
+            if let Some(run) = self.held_range_at(start)
                 && !blocks.contains(&run)
             {
                 blocks.push(run);
+            }
+        }
+        for (&start, &end) in &self.held_ranges {
+            if blocks.len() >= MAX_SACK_BLOCKS {
+                break;
+            }
+            if !blocks.contains(&(start, end)) {
+                blocks.push((start, end));
             }
         }
         blocks.truncate(MAX_SACK_BLOCKS);
         self.sack_blocks = blocks;
     }
 
-    /// The run of contiguous data held beyond a gap that includes `seq`.
-    fn held_run_at(&self, seq: SeqNum) -> Option<(SeqNum, SeqNum)> {
-        let end_of = |(&start, data): (&SeqNum, &Vec<u8>)| start + data.len() as u32;
-        let first = self.unordered_packets.range(..=seq).next_back()?;
-        let (mut start, mut end) = (*first.0, end_of(first));
-        if end <= seq {
-            return None;
+    /// The contiguous range of buffered data that includes `seq`.
+    fn held_range_at(&self, seq: SeqNum) -> Option<(SeqNum, SeqNum)> {
+        let (&start, &end) = self.held_ranges.range(..=seq).next_back()?;
+        (seq < end).then_some((start, end))
+    }
+
+    /// Buffers bytes that are not held yet, and joins them to the adjacent ranges.
+    fn hold(&mut self, seq: SeqNum, bytes: Vec<u8>) {
+        let (mut start, mut end) = (seq, seq + bytes.len() as u32);
+        self.unordered_packets.insert(seq, bytes);
+        if let Some((&previous, &previous_end)) = self.held_ranges.range(..seq).next_back()
+            && previous_end == seq
+        {
+            start = previous;
         }
-        for entry in self.unordered_packets.range(..start).rev() {
-            if end_of(entry) != start {
-                break;
-            }
-            start = *entry.0;
+        if let Some(next_end) = self.held_ranges.remove(&end) {
+            end = next_end;
         }
-        for entry in self.unordered_packets.range(end..) {
-            if *entry.0 != end {
-                break;
-            }
-            end = end_of(entry);
-        }
-        Some((start, end))
+        self.held_ranges.insert(start, end);
     }
 
     /// An ACK has room for four SACK blocks, or three with timestamps.
@@ -342,7 +353,7 @@ impl Tcb {
             let received = self.ack.distance(seq) as usize;
             if received >= buf.len() {
                 if received == buf.len() {
-                    return self.get_available_read_buffer_size() > 0;
+                    return self.get_recv_window_size() > 0;
                 }
                 #[rustfmt::skip]
                 log::warn!("{:?}: Received packet seq {seq} < self ack {}, len = {}", self.state, self.ack, buf.len());
@@ -352,54 +363,45 @@ impl Tcb {
             seq = self.ack;
         }
         // A segment starting beyond a closed receive window is dropped for the peer's RTO to resend.
-        if seq != self.ack && self.get_available_read_buffer_size() == 0 {
+        if seq != self.ack && self.get_recv_window_size() == 0 {
             #[rustfmt::skip]
             log::warn!("{:?}: Receive window full, dropping packet seq {seq}, len = {}", self.state, buf.len());
             return false;
         }
         // Bytes past the right edge of the receive window are dropped for the peer to resend.
-        // Bound the sequence-space right edge using bytes already queued for the application.
-        // Out-of-order bytes are accounted for after overlap trimming below; subtracting them
-        // here would incorrectly truncate retransmissions that overlap buffered data.
-        let window = self.read_buffer_size.saturating_sub(self.received.len());
-        let max_len = window.saturating_sub(seq.distance(self.ack) as usize);
+        let max_len = self.get_recv_window_size().saturating_sub(seq.distance(self.ack) as usize);
         let accepted = buf.len() <= max_len && (!buf.is_empty() || max_len > 0);
-        buf.truncate(max_len);
+        if buf.len() > max_len {
+            // Release the memory of the bytes dropped: the rest can stay buffered for a long time.
+            buf.truncate(max_len);
+            buf.shrink_to_fit();
+        }
         if buf.is_empty() {
             return accepted;
         }
-        // Trim against existing disjoint entries so overlapping segments neither overwrite buffered
-        // data nor double-count sequence space in `get_unordered_packets_total_len`.
+        // Keep the bytes already buffered. Store each incoming byte only if it is missing.
         let end = seq + buf.len() as u32;
-        if let Some((&prev_seq, prev_buf)) = self.unordered_packets.range(..seq).next_back() {
-            let prev_end = prev_seq + prev_buf.len() as u32;
-            if prev_end > seq {
-                if prev_end >= end {
-                    return accepted;
-                }
-                let overlap = prev_end.distance(seq) as usize;
-                buf.drain(..overlap);
-                seq = prev_end;
-            }
+        let mut missing_from = match self.unordered_packets.range(..=seq).next_back() {
+            Some((&start, held)) => seq.max(start + held.len() as u32),
+            None => seq,
+        };
+        if missing_from == seq && self.unordered_packets.range(seq..end).next().is_none() {
+            self.hold(seq, buf);
+            return accepted;
         }
-        while let Some((&next_seq, next_buf)) = self.unordered_packets.range(seq..).next() {
-            if next_seq >= end {
-                break;
+        let mut missing = Vec::new();
+        for (&start, held) in self.unordered_packets.range(seq + 1..end) {
+            if missing_from < start {
+                missing.push((missing_from, start));
             }
-            let next_end = next_seq + next_buf.len() as u32;
-            if next_seq > seq {
-                let head_len = next_seq.distance(seq) as usize;
-                self.unordered_packets.insert(seq, buf[..head_len].to_vec());
-            }
-            if next_end >= end {
-                return accepted;
-            }
-            let trim = next_end.distance(seq) as usize;
-            buf.drain(..trim);
-            seq = next_end;
+            missing_from = missing_from.max(start + held.len() as u32);
         }
-        if !buf.is_empty() {
-            self.unordered_packets.insert(seq, buf);
+        if missing_from < end {
+            missing.push((missing_from, end));
+        }
+        for (from, to) in missing {
+            let bytes = buf[from.distance(seq) as usize..to.distance(seq) as usize].to_vec();
+            self.hold(from, bytes);
         }
         accepted
     }
@@ -414,17 +416,19 @@ impl Tcb {
         if self.unordered_fin_seq == Some(self.ack) {
             self.unordered_fin_seq = None;
             self.unordered_packets.clear();
+            self.held_ranges.clear();
             self.increase_ack();
             true
         } else {
             false
         }
     }
-    pub(super) fn get_available_read_buffer_size(&self) -> usize {
-        self.read_buffer_size
-            .saturating_sub(self.get_unordered_packets_total_len() + self.received.len())
+    /// The receive window, counted from the next expected byte. Out-of-order bytes already occupy
+    /// positions inside the window. Subtracting them would move its right edge backward.
+    pub(super) fn get_recv_window_size(&self) -> usize {
+        self.read_buffer_size.saturating_sub(self.received.len())
     }
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn get_unordered_packets_total_len(&self) -> usize {
         self.unordered_packets.values().map(|p| p.len()).sum()
     }
@@ -472,6 +476,15 @@ impl Tcb {
             }
         }
 
+        while let Some((&start, &end)) = self.held_ranges.first_key_value()
+            && start < self.ack
+        {
+            self.held_ranges.remove(&start);
+            if end > self.ack {
+                self.held_ranges.insert(self.ack, end);
+            }
+        }
+
         if data.is_empty() { None } else { Some(data) }
     }
 
@@ -501,6 +514,21 @@ impl Tcb {
         let data = [front, &back[..len - front.len()]].concat();
         self.received.drain(..len);
         Some(data)
+    }
+
+    /// Discards the acknowledged bytes not yet read and releases the receive buffer.
+    pub(super) fn discard_received(&mut self) {
+        self.received = VecDeque::new();
+    }
+
+    /// Discards unread received data, outstanding data to the peer and the recovery state.
+    pub(super) fn discard_data(&mut self) {
+        self.discard_received();
+        self.unordered_packets.clear();
+        self.held_ranges.clear();
+        self.sack_blocks.clear();
+        self.inflight_packets.clear();
+        self.loss_recovery = None;
     }
 
     /// Number of acknowledged bytes still waiting for handoff to the reader.
@@ -583,14 +611,14 @@ impl Tcb {
 
     /// RFC 9293 §3.10.7.4: returns whether `seq` falls within `[RCV.NXT, RCV.NXT + RCV.WND)`.
     pub(super) fn is_seq_in_recv_window(&self, seq: SeqNum) -> bool {
-        let rcv_wnd = self.get_available_read_buffer_size().min(i32::MAX as usize) as u32;
+        let rcv_wnd = self.get_recv_window_size().min(i32::MAX as usize) as u32;
         rcv_wnd > 0 && seq.0.wrapping_sub(self.ack.0) < rcv_wnd
     }
 
     /// RFC 9293 §3.10.7.4 Table 5: checks whether an incoming segment overlaps the receive window
     /// `[RCV.NXT, RCV.NXT + RCV.WND)`.
     pub(super) fn is_segment_acceptable(&self, seq: SeqNum, seg_len: usize) -> bool {
-        let rcv_wnd = self.get_available_read_buffer_size().min(i32::MAX as usize) as u32;
+        let rcv_wnd = self.get_recv_window_size().min(i32::MAX as usize) as u32;
         if seg_len == 0 {
             if rcv_wnd == 0 {
                 seq == self.ack
@@ -609,11 +637,11 @@ impl Tcb {
         self.send_window
     }
     pub(super) fn get_recv_window(&self) -> u16 {
-        self.get_available_read_buffer_size().try_into().unwrap_or(u16::MAX)
+        self.get_recv_window_size().try_into().unwrap_or(u16::MAX)
     }
     pub(super) fn get_scaled_recv_window(&self) -> u16 {
         // RFC 7323 §2.3: SEG.WND = RCV.WND >> Rcv.Wind.Shift
-        let window = self.get_available_read_buffer_size() >> self.recv_window_shift.unwrap_or(0);
+        let window = self.get_recv_window_size() >> self.recv_window_shift.unwrap_or(0);
         window.try_into().unwrap_or(u16::MAX)
     }
     /// Records the advertised window after scaling. SYN segments carry an unscaled window (RFC 7323
@@ -768,15 +796,16 @@ impl Tcb {
         (oldest.seq + oldest.payload.len() as u32 <= ack).then(|| oldest.sent_at.elapsed())
     }
 
-    /// Returns the segment at `seq` for retransmission before its timer expires.
+    /// Returns the segment at `seq` for retransmission before its timer expires, and restarts the
+    /// timer. The retry count does not change.
     pub(crate) fn take_fast_retransmit(&mut self, seq: SeqNum) -> Option<InflightPacket> {
         let packet = self.inflight_packets.get_mut(&seq)?;
         if packet.resent || packet.sacked {
             return None;
         }
-        packet.retransmit_count += 1;
         packet.retransmitted = true;
         packet.resent = true;
+        packet.send_time = tokio::time::Instant::now();
         Some(packet.clone())
     }
 
@@ -821,8 +850,7 @@ impl Tcb {
         let window = self.max_unacked_bytes.min(self.send_window) as usize;
         let window = self.loss_recovery.as_ref().map_or(window, |recovery| recovery.window);
         let window_end = oldest + self.send_window;
-        let on_the_wire = self.inflight_packets.values().filter(|p| !p.sacked && (!p.lost || p.resent));
-        let mut pipe: usize = on_the_wire.map(|p| p.payload.len()).sum();
+        let mut pipe = self.bytes_on_the_wire();
         let mut segments = Vec::new();
         for packet in self.inflight_packets.values_mut().filter(|p| p.lost && !p.resent) {
             pipe += packet.payload.len();
@@ -898,6 +926,7 @@ impl Tcb {
         }
         packet.probed_zero_window = false;
         packet.retransmitted = true;
+        packet.resent = true;
         packet.send_time = tokio::time::Instant::now();
         Some(packet.clone())
     }
@@ -954,7 +983,7 @@ impl Tcb {
     }
 
     /// Returns the unacknowledged SYN|ACK sequence number if its RTO elapsed, or `exhausted = true`
-    /// once R2 transmissions are reached.
+    /// once the timer has expired `max_retransmit_count` times.
     #[must_use]
     pub(crate) fn collect_timed_out_inflight_syn(&mut self) -> (Option<SeqNum>, bool) {
         if self.state != TcpState::SynReceived {
@@ -977,8 +1006,8 @@ impl Tcb {
     }
 
     /// Returns the unacknowledged FIN sequence number if its RTO elapsed, or `exhausted = true`
-    /// once R2 transmissions are reached with an open window (or `max_retransmit_count`
-    /// unanswered zero-window probes pass). Answered zero-window probes never exhaust R2.
+    /// once the timer has expired `max_retransmit_count` times with an open window, or the same
+    /// number of zero-window probes got no answer. Answered probes never reach the limit.
     #[must_use]
     pub(crate) fn collect_timed_out_inflight_fin(&mut self) -> (Option<SeqNum>, bool) {
         if !matches!(self.state, TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck) {
@@ -1029,8 +1058,8 @@ impl Tcb {
     }
 
     #[must_use]
-    /// The earliest segment if its deadline has passed, and whether it reached R2, the transmission
-    /// count RFC 9293 §3.8.3 closes the connection at. At R2 the segment is `None`.
+    /// Returns the oldest outstanding segment when its timer expires, or `(None, true)` when the
+    /// limit that closes the connection is reached.
     pub(crate) fn collect_timed_out_inflight_packet(&mut self) -> (Option<InflightPacket>, bool) {
         let Some(packet) = self.inflight_packets.values_mut().next() else {
             return (None, false);
@@ -1086,11 +1115,27 @@ impl Tcb {
         self.inflight_packets.values().collect::<Vec<_>>()
     }
 
-    /// Bytes that can still be sent before reaching the right edge of the peer window or the cap on
-    /// unacknowledged bytes, whichever is nearer. Simplified version: min(cwnd, rwnd) - in flight.
+    /// Number of new bytes that can be sent, within the peer's window and the cap on unacknowledged
+    /// bytes. After a timeout, it is zero while a lost segment still waits to be resent. It then
+    /// stays within the room left in the recovery window.
     pub(super) fn get_usable_send_window(&self) -> u32 {
         let in_flight = self.seq.distance(self.get_last_received_ack());
-        self.max_unacked_bytes.min(self.get_send_window()).saturating_sub(in_flight)
+        let usable = self.max_unacked_bytes.min(self.get_send_window()).saturating_sub(in_flight);
+        let Some(recovery) = &self.loss_recovery else {
+            return usable;
+        };
+        if self.inflight_packets.values().any(|p| p.lost && !p.resent) {
+            return 0;
+        }
+        let room = recovery.window.saturating_sub(self.bytes_on_the_wire());
+        usable.min(room.try_into().unwrap_or(u32::MAX))
+    }
+
+    /// Counts the bytes in transit, without the bytes selectively acknowledged and the lost bytes
+    /// that still wait to be resent.
+    fn bytes_on_the_wire(&self) -> usize {
+        let on_the_wire = self.inflight_packets.values().filter(|p| !p.sacked && (!p.lost || p.resent));
+        on_the_wire.map(|p| p.payload.len()).sum()
     }
 
     pub fn is_send_buffer_full(&self) -> bool {
@@ -1617,6 +1662,29 @@ mod tests {
         assert_eq!(blocks_after(&mut unnegotiated, 1200, 1300), []);
     }
 
+    /// The ranges stay equal to what the buffered segments cover, whatever the order they arrive in.
+    #[test]
+    fn held_ranges_match_the_buffered_segments() {
+        let mut tcb = window_tcb(u16::MAX, None, 10_000);
+        // A fixed sequence of overlapping segments that leaves and fills gaps.
+        for step in 0..400u32 {
+            let (start, len) = (step * 7919 % 4000, 1 + step * 31 % 90);
+            tcb.add_unordered_packet(SeqNum(1000 + start), vec![1; len as usize]);
+            tcb.acknowledge_unordered_packets();
+
+            let mut covered: Vec<(SeqNum, SeqNum)> = Vec::new();
+            for (&start, bytes) in &tcb.unordered_packets {
+                let end = start + bytes.len() as u32;
+                match covered.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => covered.push((start, end)),
+                }
+            }
+            let held: Vec<_> = tcb.held_ranges.iter().map(|(&start, &end)| (start, end)).collect();
+            assert_eq!(held, covered, "after step {step}");
+        }
+    }
+
     #[test]
     fn only_the_most_recent_blocks_that_fit_are_reported() {
         let mut tcb = sack_tcb();
@@ -1627,6 +1695,23 @@ mod tests {
         assert_eq!(blocks_after(&mut tcb, 2000, 2100), blocks);
         tcb.accept_timestamps(1);
         assert_eq!(blocks_after(&mut tcb, 2000, 2100), blocks[..3]);
+    }
+
+    /// The fifth range displaces the oldest one from the ACK. Merging two recent ranges makes room for
+    /// the oldest range again.
+    #[test]
+    fn a_displaced_range_is_reported_again_once_a_block_is_free() {
+        let mut tcb = sack_tcb();
+        for start in [2000, 1800, 1600, 1400, 1200] {
+            blocks_after(&mut tcb, start, start + 100);
+        }
+        assert!(!tcb.sack_blocks_to_send().contains(&(SeqNum(2000), SeqNum(2100))));
+        assert_eq!(
+            blocks_after(&mut tcb, 1300, 1400),
+            [(1200, 1500), (1600, 1700), (1800, 1900), (2000, 2100)]
+        );
+        blocks_after(&mut tcb, 1500, 1600);
+        assert_eq!(blocks_after(&mut tcb, 1700, 1800), [(1200, 1900), (2000, 2100)]);
     }
 
     /// A connection with `count` segments of 1000 bytes in flight to a peer with that MSS.
@@ -1681,6 +1766,35 @@ mod tests {
         assert_eq!(resent_after(&mut tcb, start, &[(1000, 4000), (5000, 8000)]), [0]);
     }
 
+    /// An early retransmission restarts the timer without reducing the number of timer retries
+    /// available.
+    #[rstest]
+    #[case::duplicate_acks(false)]
+    #[case::selective_acks(true)]
+    #[tokio::test(start_paused = true)]
+    async fn an_early_retransmission_restarts_the_timer_and_uses_no_retry(#[case] selective: bool) {
+        let (mut tcb, start) = sack_tcb_sending(4);
+        tokio::time::advance(RTO - Duration::from_millis(1)).await;
+        if selective {
+            assert_eq!(resent_after(&mut tcb, start, &[(1000, 4000)]), [0]);
+        } else {
+            assert_eq!(tcb.take_fast_retransmit(start).unwrap().seq, start);
+        }
+        tokio::time::advance(RTO - Duration::from_millis(1)).await;
+        assert!(
+            matches!(tcb.collect_timed_out_inflight_packet(), (None, false)),
+            "the timer fired or the limit was reached before the new deadline"
+        );
+        for _ in 1..MAX_RETRANSMIT_COUNT {
+            tokio::time::advance(MAX_RTO).await;
+            let (packet, exhausted) = tcb.collect_timed_out_inflight_packet();
+            assert_eq!(packet.map(|p| p.seq), Some(start));
+            assert!(!exhausted);
+        }
+        tokio::time::advance(MAX_RTO).await;
+        assert!(matches!(tcb.collect_timed_out_inflight_packet(), (None, true)));
+    }
+
     /// Clear SACK marks on timeout because the peer may have discarded the data (RFC 2018 §8).
     #[tokio::test(start_paused = true)]
     async fn a_timeout_forgets_what_the_peer_reported() {
@@ -1693,6 +1807,26 @@ mod tests {
         tcb.acknowledge(start + 1000, None);
         let resent: Vec<_> = tcb.take_lost_segments().iter().map(|packet| packet.seq.distance(start)).collect();
         assert_eq!(resent, [1000, 2000]);
+    }
+
+    /// Segments that the peer reported do not use the recovery window, and each new write does.
+    #[tokio::test(start_paused = true)]
+    async fn new_data_gets_the_recovery_window_that_reported_segments_leave() {
+        let (mut tcb, start) = sack_tcb_sending(4);
+        tokio::time::advance(RTO).await;
+        assert!(tcb.collect_timed_out_inflight_packet().0.is_some());
+        tcb.acknowledge(start + 1000, None);
+        tcb.update_last_received_ack(start + 1000);
+        assert_eq!(tcb.get_usable_send_window(), 0, "lost segments wait to be resent");
+        assert_eq!(resent_after(&mut tcb, start, &[(2000, 4000)]), [1000]);
+
+        // The window of 2000 bytes holds the segment resent.
+        for left in (0..1000).rev() {
+            assert_eq!(tcb.get_usable_send_window(), left + 1);
+            tcb.add_inflight_packet(vec![1]).unwrap();
+            assert_eq!(tcb.get_usable_send_window(), left);
+        }
+        assert!(tcb.is_send_buffer_full());
     }
 
     /// The echo distinguishes the retransmission from the original, so the RTT sample ends backoff
@@ -1939,8 +2073,9 @@ mod tests {
         assert_eq!(usize::from(tcb.get_scaled_recv_window()), buffer >> 5);
         assert!(usize::from(tcb.get_scaled_recv_window()) << 5 < buffer);
 
-        // the advertised window shrinks as the buffer fills
+        // the advertised window shrinks as acknowledged data waits for the reader
         tcb.add_unordered_packet(SeqNum(1000), vec![0; buffer - 1000]);
+        tcb.acknowledge_unordered_packets();
         assert_eq!(usize::from(tcb.get_scaled_recv_window()), 1000 >> 5);
     }
 
@@ -2040,16 +2175,16 @@ mod tests {
         assert!(tcb.add_unordered_packet(SeqNum(1100), long_seg.clone()));
         assert!(tcb.add_unordered_packet(SeqNum(1100), vec![0xAA; 100]));
         assert_eq!(tcb.get_unordered_packets_total_len(), 400);
-        assert_eq!(tcb.get_available_read_buffer_size(), 600);
+        assert_eq!(tcb.get_recv_window_size(), 1000);
 
-        // Overlapping segments at distinct keys never double-count in the receive window.
+        // Overlapping segments at distinct keys do not store duplicate bytes.
         assert!(tcb.add_unordered_packet(SeqNum(1200), vec![0xBB; 200])); // strictly inside [1100, 1500)
         assert_eq!(tcb.get_unordered_packets_total_len(), 400);
         assert!(tcb.add_unordered_packet(SeqNum(1300), vec![0xCC; 300])); // extends to 1600
         assert_eq!(tcb.get_unordered_packets_total_len(), 500);
         assert!(tcb.add_unordered_packet(SeqNum(1050), vec![0xDD; 650])); // spans [1050, 1700)
         assert_eq!(tcb.get_unordered_packets_total_len(), 650);
-        assert_eq!(tcb.get_available_read_buffer_size(), 350);
+        assert_eq!(tcb.get_recv_window_size(), 1000);
 
         // Gap filler [1000, 1050) fits and delivers contiguous data with preserved [1100, 1500).
         assert!(tcb.add_unordered_packet(SeqNum(1000), vec![0xEE; 50]));
@@ -2062,6 +2197,25 @@ mod tests {
         assert_eq!(&data[600..700], &[0xDD; 100]);
         assert_eq!(tcb.ack, SeqNum(1700));
         assert!(tcb.unordered_packets.is_empty());
+    }
+
+    /// A segment that covers many buffered fragments stores exactly the bytes that were missing.
+    #[test]
+    fn a_segment_fills_the_gaps_between_many_fragments() {
+        let mut tcb = window_tcb(u16::MAX, None, 10_000);
+        let data: Vec<u8> = (0..9000).map(|i| (i % 251) as u8).collect();
+        for index in (1..9000).step_by(3) {
+            assert!(tcb.add_unordered_packet(SeqNum(1000 + index as u32), vec![data[index]]));
+        }
+        assert!(tcb.add_unordered_packet(SeqNum(1000), data.clone()));
+        assert_eq!(tcb.get_unordered_packets_total_len(), data.len());
+        assert!(tcb.unordered_packets.values().all(|bytes| bytes.capacity() <= 2));
+        assert_eq!(tcb.consume_unordered_packets(usize::MAX).unwrap(), data);
+
+        // Only the last byte of the window is kept, not the memory of the whole segment.
+        let mut tcb = window_tcb(u16::MAX, None, 10_000);
+        assert!(!tcb.add_unordered_packet(SeqNum(1000 + 9999), vec![1; 1400]));
+        assert!(tcb.unordered_packets[&SeqNum(1000 + 9999)].capacity() < 100);
     }
 
     #[test]

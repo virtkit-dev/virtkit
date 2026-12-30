@@ -1,7 +1,7 @@
 # Vendored ipstack
 
 Source: https://github.com/virtkit-dev/ipstack
-Revision: `35cdc7dd3232b52feb586256ed85c94fe850ff3a`
+Revision: `bd25d4f5ef2a70c8648ee265331c4442cd69b2b1`
 
 Our fork of [narrowlink/ipstack](https://github.com/narrowlink/ipstack), based on upstream
 `3ebb250` (1.1.1). Each fix the switch needs is a commit of the fork, written to go upstream as a

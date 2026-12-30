@@ -517,8 +517,8 @@ async fn process_upstream_recv<Device: AsyncWrite + Unpin + 'static>(
             packet_bytes.extend_from_slice(&TUN_PROTO_IP6);
         }
     }
-    if up_packet.write_to(packet_bytes).is_err() {
-        log::warn!("to_bytes error");
+    if let Err(err) = up_packet.write_to(packet_bytes) {
+        log::warn!("Failed to serialize an outgoing IP packet: {err}");
         return Ok(());
     }
     device.write_all(packet_bytes).await?;
@@ -767,12 +767,8 @@ mod tests {
         }
         drop(stream);
         // No device input or manual table manipulation: only the production event loop runs.
-        for _ in 0..100 {
-            if probe.strong_count() == 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        // Tokio advances the paused clock when no task is ready to run.
+        tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(probe.strong_count(), 1, "closed UDP session remains in the table");
         assert!(!stack.handle.is_finished(), "cleanup must not stop the IP stack");
     }
