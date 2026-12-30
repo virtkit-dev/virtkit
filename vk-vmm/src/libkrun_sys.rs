@@ -101,6 +101,9 @@ fn mem_mib(mem: &str) -> Result<u32> {
 /// The guest's vsock CID: 3, the one vk's guests have always had.
 const GUEST_CID: u64 = 3;
 
+/// PCI device number of the IDE controller on bus 0, used in the firmware's CD boot path.
+pub const CDROM_PCI_DEVICE: u8 = krun::CDROM_PCI_DEVICE;
+
 /// How long the guest gets to act on the power button before the boot child ends the VM
 /// itself, disks flushed: a backstop for a guest that ignores it after `vk` is gone. Each
 /// outlasts the longest grace `vk` gives that kind of guest, so that `vk` ends the VM itself
@@ -373,6 +376,13 @@ fn boot(
     if !spec.bios && spec.bios_nt5 {
         bail!("Windows NT 5's platform needs the paravirtual BIOS (`bios`)");
     }
+    // A BIOS CD boot supplies its own drive list and cannot take additional drives.
+    if !spec.bios_cdroms.is_empty() && !spec.cdroms.is_empty() {
+        bail!("CD drives are either `bios_cdroms` or `cdroms`");
+    }
+    if spec.cdroms.len() > 2 {
+        bail!("at most two CD drives");
+    }
     let payload = if spec.bios && !spec.bios_cdroms.is_empty() {
         let cdroms = spec
             .bios_cdroms
@@ -412,6 +422,7 @@ fn boot(
         .ram_mib(mem_mib(&spec.mem)?)
         .map_err(krun("memory"))?
         .payload(payload)
+        .cdroms(&spec.cdroms)
         // `vk run --pmu` (trusted guests only) and `--nested`; the host was checked for
         // nesting before this spec was handed over.
         .pmu(spec.pmu)

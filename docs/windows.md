@@ -53,6 +53,12 @@ and XhciDxe, UsbBusDxe and UsbKbDxe for the USB keyboard. It includes
 `OvmfDisplayPcds.dsc.inc` to make the video resolution PCDs dynamic. PlatformDxe can then
 set the console resolution from `PlatformConfig` at boot.
 
+`.devcontainer/nix/firmware/cloudhv-cdrom.patch` adds IdeControllerDxe so the firmware's
+ATA driver can find the bundle's `"cdroms"` on libkrun's legacy IDE controller. For the first
+drive (`PciRoot(0)/Pci(0x1F,0)/Ata(Primary,Master,0)`), vk uses the first entry from
+`Boot0F0D` through `Boot0F1C` that is free or already matches the drive's boot option.
+With `"boot": "cdrom"`, vk sets `BootNext` to that entry at each start.
+
 ## VMM
 
 libkrun is vendored under `third_party/libkrun`; its `VENDOR.md` lists every local patch with

@@ -1314,8 +1314,8 @@ vk reuses the overlays in `svc-<name>/` or the persistent bundle's own disks, al
 VM's UEFI variables, TPM state and identity. vk skips provisioning and treats the service as
 up as soon as its VMM starts.
 
-A machine accepts `cpus`, `mem`, `reclaim`, `usb`, [`display`](#windows-guests), `depends_on`,
-`profiles` and these settings.
+A machine accepts `cpus`, `mem`, `reclaim`, `usb`, [`display`, `cdroms`, `boot`](#windows-guests),
+`depends_on`, `profiles` and these settings.
 
 - `tap` makes the switch port a second NIC with a lease but no route. In Windows, vk sets
   a static `ip:` and adds the other services' names to the hosts file. If qemu-ga cannot
@@ -1453,6 +1453,43 @@ can use the console. Without `--listen`, `vk vnc` uses stdin and stdout.
 BIOS bundles and services built from a Dockerfile or run from a container image cannot have
 a display. Snapshots of VMs with a display require `--offline`. A guest reboot disconnects
 VNC clients. Reconnect after the reboot.
+
+**CD images.** A UEFI or BIOS machine can attach up to two read-only ISO images and boot
+from the first. To install a system on an empty disk over VNC, create a UEFI bundle and
+save the compose service below in `compose.yml`.
+
+```sh
+mkdir box
+qemu-img create -f qcow2 box/disk.qcow2 40G
+echo '{"firmware": "uefi", "disks": ["disk.qcow2"], "persistent": true}' > box/vm.json
+```
+
+```yaml
+services:
+  box:
+    image: ./box
+    x-virtkit:
+      persistent: true
+      display: true
+      cdroms: [./installer.iso, /isos/virtio-win.iso]   # ./installer.iso is relative to compose.yml
+      boot: cdrom                                       # default: disk
+```
+
+Start the VM with `vk run --compose compose.yml --name lab --detach`. Run
+`vk vnc lab/box --listen 5901` and connect a VNC client to `127.0.0.1:5901`.
+
+With `boot: cdrom`, vk selects the first CD each time you start the service. When the guest
+reboots, it can boot from disk so the installer can continue. A BIOS machine that booted
+from CD loses its CD drives on guest reboot. After installation, remove `boot` and run
+`vk restart lab`. Restarting only `lab/box` does not reload the compose file.
+
+In compose, `cdroms` and `boot` require `persistent: true` to [keep the VM's disks](#windows-guests)
+across starts. Otherwise the next start would discard the installation.
+
+For `vk run ./bundle`, set `"cdroms": ["/isos/virtio-win.iso"]` and `"boot": "cdrom"` in
+`vm.json`. Use absolute paths or paths inside the bundle. Compose settings override the
+corresponding bundle settings. Use `cdroms: []` to remove the drives and revert to disk boot.
+A VM restored from a snapshot cannot have CD drives.
 
 **Firmware, Secure Boot and TPM.** Released `vk` embeds edk2's CloudHv firmware; a source
 build embeds `dist/CLOUDHV.fd` from `./build-firmware.sh` (`VIRTKIT_UEFI_FIRMWARE` selects

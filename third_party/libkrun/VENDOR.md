@@ -1470,7 +1470,7 @@ primary ATAPI master (1F0h–1F7h, 3F6h, ISA IRQ 14). The optional second CD is 
 master (170h–177h, 376h, IRQ 15). Each drive uses an irqfd. An empty channel's ports read 0.
 
 The configuration-only PCI function uses PIIX3 IDs (QEMU's `piix3-ide`) and class 01/01/80.
-It follows the virtio devices to preserve their slots. Both IDETIM decode bits (41h, 43h)
+It is device 31, after the virtio devices' slots. Both IDETIM decode bits (41h, 43h)
 start enabled as a BIOS would leave them. Windows' `intelide.sys` skips disabled channels.
 Windows also needs I/O windows for both channels in the host bridge's `_CRS` to assign them
 resources (`arch/src/x86_64/acpi.rs`, `PciHostInfo::legacy_ide`). Each control block gets
@@ -1583,3 +1583,13 @@ configuration, HID GET/SET_REPORT, IDLE and PROTOCOL) and completes interrupt IN
 with queued reports from a worker thread of its own, as the `UsbDevice` contract requires.
 Reports wait for the device to be configured; consecutive pointer moves merge into one; at
 most 256 wait. Covered by the `usb::hid` tests.
+
+### CD drives without the paravirtual BIOS
+
+`src/libkrun/src/{api/{vmm_builder.rs,payload.rs,mod.rs},vmm/{builder.rs,resources.rs,
+device_manager/kvm/pci.rs}}` — `VmmBuilder::cdroms` attaches up to two ISOs as the IDE CD
+drives of the paravirtual BIOS's section above, for a kernel or firmware payload, or for the
+paravirtual BIOS without booting them (`Payload::pv_bios_cdroms` boots the first and takes no
+other). edk2 drives them through IdeControllerDxe and AtaAtapiPassThru. The IDE function is
+always device 31 (`CDROM_PCI_DEVICE`), the other functions stopping at 30 then, so that a
+firmware boot entry can name the drives (`PciRoot(0)/Pci(0x1F,0)/Ata(Primary,Master,0)`).

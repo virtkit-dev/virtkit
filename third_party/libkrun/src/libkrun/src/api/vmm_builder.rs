@@ -42,6 +42,7 @@ pub struct VmmBuilder<'a> {
     uefi_vars: Option<std::path::PathBuf>,
     tpm_state: Option<std::path::PathBuf>,
     restore_from: Option<std::path::PathBuf>,
+    cdroms: Vec<std::path::PathBuf>,
     split_irqchip: bool,
     acpi: bool,
     smbios_oem_strings: Vec<String>,
@@ -193,6 +194,16 @@ impl<'a> VmmBuilder<'a> {
     #[cfg(feature = "tpm")]
     pub fn tpm_state(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.tpm_state = Some(path.into());
+        self
+    }
+
+    /// Attach the ISO images `cdroms` as read-only IDE CD drives (local patch, see
+    /// VENDOR.md), the primary channel's master, then the secondary's: at most two, on the
+    /// legacy IDE controller's PCI function, device [`crate::CDROM_PCI_DEVICE`]. The
+    /// paravirtual BIOS does not boot them: [`Payload::pv_bios_cdroms`] does, and then
+    /// takes no others. x86_64 Linux with ACPI and PCI devices only.
+    pub fn cdroms(mut self, cdroms: &[impl AsRef<std::path::Path>]) -> Self {
+        self.cdroms = cdroms.iter().map(|c| c.as_ref().to_path_buf()).collect();
         self
     }
 
@@ -535,6 +546,17 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
             VmmError::InvalidParam()
         })?;
 
+    if !builder_cfg.cdroms.is_empty() {
+        if !cfg!(all(target_arch = "x86_64", target_os = "linux"))
+            || !builder_cfg.acpi
+            || !pci_enabled
+            || builder_cfg.cdroms.len() > 2
+            || matches!(&payload.kind, PayloadKind::PvBios { cdroms, .. } if !cdroms.is_empty())
+        {
+            return Err(VmmError::InvalidParam());
+        }
+        vm_resources.cdroms = builder_cfg.cdroms.clone();
+    }
     match payload.kind {
         PayloadKind::Kernel { bundle } => {
             vm_resources.kernel_bundle = Some(bundle);
@@ -560,7 +582,10 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
                 return Err(VmmError::InvalidParam());
             }
             vm_resources.pv_bios = true;
-            vm_resources.pv_bios_cdroms = cdroms;
+            if !cdroms.is_empty() {
+                vm_resources.pv_bios_boots_cdrom = true;
+                vm_resources.cdroms = cdroms;
+            }
             vm_resources.pv_bios_vga = vga;
             vm_resources.pv_bios_legacy_isa = legacy_isa;
         }

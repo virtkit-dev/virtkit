@@ -69,6 +69,9 @@ impl Display for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// The legacy IDE controller's device number on bus 0: the last (local patch).
+pub const LEGACY_IDE_DEVICE: u8 = 31;
+
 /// Owns the bus-0 PCI functions and their guest address windows.
 pub struct PciHostManager {
     root: devices::pci::SharedPciRoot,
@@ -185,7 +188,7 @@ impl PciHostManager {
         // Bus 0 has 31 device slots. The IOAPIC's GSIs run out sooner, so a device past them
         // gets no INTx and interrupts over MSI-X alone, which every virtio-pci driver uses
         // when offered (local patch, see VENDOR.md).
-        if self.next_device > 31 {
+        if self.next_device > self.last_device() {
             return Err(Error::BusFull);
         }
 
@@ -297,7 +300,7 @@ impl PciHostManager {
         guest_memory: GuestMemoryMmap,
         usb_devices: Vec<Box<dyn UsbDevice>>,
     ) -> Result<()> {
-        if self.next_device > 31 {
+        if self.next_device > self.last_device() {
             return Err(Error::BusFull);
         }
         let intx_gsi = (self.irq <= arch::x86_64::layout::IRQ_MAX).then_some(self.irq);
@@ -372,7 +375,7 @@ impl PciHostManager {
         framebuffer_size: u64,
         edid: &[u8],
     ) -> Result<(Arc<Framebuffer>, Arc<Mutex<Registers>>)> {
-        if self.next_device > 31 {
+        if self.next_device > self.last_device() {
             return Err(Error::BusFull);
         }
         let address = PciAddress::new(PCI_BUS0, self.next_device, 0);
@@ -414,13 +417,22 @@ impl PciHostManager {
         self.legacy_ide = true;
     }
 
-    /// Put the legacy IDE controller's PCI function on the bus (local patch): configuration
-    /// space alone, its channels being on fixed ports and ISA IRQs.
-    pub fn register_legacy_ide(&mut self) -> Result<()> {
-        if self.next_device > 31 {
-            return Err(Error::BusFull);
+    /// The last device number the other functions may take: the legacy IDE controller keeps
+    /// [`LEGACY_IDE_DEVICE`].
+    fn last_device(&self) -> u8 {
+        if self.legacy_ide {
+            LEGACY_IDE_DEVICE - 1
+        } else {
+            LEGACY_IDE_DEVICE
         }
-        let address = PciAddress::new(PCI_BUS0, self.next_device, 0);
+    }
+
+    /// Put the legacy IDE controller's PCI function on the bus (local patch): configuration
+    /// space alone, its channels being on fixed ports and ISA IRQs. Always device
+    /// [`LEGACY_IDE_DEVICE`], so that a firmware boot entry can name its CD drives whatever
+    /// else the VM has.
+    pub fn register_legacy_ide(&mut self) -> Result<()> {
+        let address = PciAddress::new(PCI_BUS0, LEGACY_IDE_DEVICE, 0);
         let function: Arc<Mutex<dyn PciFunction>> =
             Arc::new(Mutex::new(devices::ide::PiixIde::default()));
         self.root
@@ -432,7 +444,6 @@ impl PciHostManager {
         {
             self.has_ide = true;
         }
-        self.next_device += 1;
         Ok(())
     }
 

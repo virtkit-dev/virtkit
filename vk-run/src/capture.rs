@@ -243,6 +243,17 @@ fn write_pending(
     if let Some(mem) = mem {
         fields.insert("mem".into(), mem.into());
     }
+    // The capture depends on the source disks and references the original ISOs in place.
+    // Resolve relative paths against the source bundle and keep absolute paths unchanged.
+    if !bundle.manifest.cdroms.is_empty() {
+        let cdroms: Vec<_> = bundle
+            .manifest
+            .cdroms
+            .iter()
+            .map(|iso| bundle.dir.join(iso))
+            .collect();
+        fields.insert("cdroms".into(), serde_json::to_value(cdroms)?);
+    }
     // Of a run that began from a memory snapshot.
     fields.remove("snapshot");
     fields.remove("uefi_vars");
@@ -364,6 +375,30 @@ mod tests {
         for gone in ["disk0.qcow2", uefi::UEFI_VARS, uefi::SYSTEM_UUID, REQUEST] {
             assert!(!entry.state_dir.join(gone).exists(), "{gone}");
         }
+    }
+
+    #[test]
+    fn a_captured_bundle_finds_the_cd_images_of_its_source() {
+        let dir = Scratch::dir("capture-cdroms");
+        let manifest = r#"{"firmware": "uefi", "disks": ["d.qcow2"],
+            "cdroms": ["in.iso", "/isos/out.iso"], "boot": "cdrom"}"#;
+        let entry = run_of(&dir, manifest);
+        let source = entry.bundle.as_ref().unwrap();
+        let out = dir.join("out");
+        capture_with(&entry, &out, || {
+            answer(&entry.state_dir, &Bundle::open(source)?, 2, "4G", Ok(()));
+            Ok(())
+        })
+        .unwrap();
+        let captured = Bundle::open(&out).unwrap();
+        assert_eq!(
+            captured.manifest.cdroms,
+            [
+                Bundle::open(source).unwrap().dir.join("in.iso"),
+                "/isos/out.iso".into()
+            ]
+        );
+        assert_eq!(captured.manifest.boot, uefi::Boot::Cdrom);
     }
 
     /// Each case captures its own run: another test's child may keep a snapshot's lock for a while.

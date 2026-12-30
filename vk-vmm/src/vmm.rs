@@ -86,6 +86,15 @@ fn default_proc_name() -> String {
     resolve_proc_name("vm")
 }
 
+/// What a bundle's machine boots at each start (`vm.json`'s `boot`, compose `x-virtkit.boot`).
+#[derive(Debug, Default, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Boot {
+    #[default]
+    Disk,
+    Cdrom,
+}
+
 /// A virtio-blk disk image format. Drives `image_type=` and whether a backing chain is
 /// resolved.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1025,6 +1034,10 @@ pub struct VmSpec {
     /// snapshots because they omit the VGA registers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bios_nt5: bool,
+    /// Up to two read-only IDE CDs attached across resets via `VmmBuilder::cdroms`.
+    /// The firmware chooses what to boot. Mutually exclusive with `bios_cdroms`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cdroms: Vec<PathBuf>,
 }
 
 /// A directory of [`VmSpec::chunk_dirs`], inherited by the VMM.

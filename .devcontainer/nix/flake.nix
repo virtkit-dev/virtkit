@@ -208,6 +208,7 @@
         # for with a TPM. firmware/cloudhv-display.patch adds QemuVideoDxe for QEMU's
         # bochs-display, dynamic resolution PCDs for PlatformConfig, and the xHCI,
         # USB bus and keyboard drivers.
+        # firmware/cloudhv-cdrom.patch adds the IDE controller driver for libkrun's CD drives.
         # Update NOTICE whenever a lock bump changes the edk2 or OpenSSL version.
         packages.firmware =
           ((pkgs.OVMF-cloud-hypervisor.override {
@@ -218,6 +219,7 @@
             patches = (old.patches or [ ]) ++ [
               ./firmware/cloudhv-host-variables.patch
               ./firmware/cloudhv-display.patch
+              ./firmware/cloudhv-cdrom.patch
             ];
           })).fd;
 

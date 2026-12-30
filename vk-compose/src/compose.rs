@@ -135,6 +135,10 @@ pub struct Unit {
     /// Compose display override (`x-virtkit.display`). `None` inherits the bundle's
     /// `vm.json` setting and `Some(None)` disables the display.
     pub display: Option<Option<crate::display::Display>>,
+    /// Absolute ISO paths from `x-virtkit.cdroms`. `None` inherits the list in `vm.json`.
+    pub cdroms: Option<Vec<PathBuf>>,
+    /// `x-virtkit.boot` overrides the bundle's boot device. `None` keeps the bundle setting.
+    pub boot: Option<crate::vmm::Boot>,
     /// eth0 on a host tap (compose `x-virtkit.tap`), applied identically primary or sibling:
     /// the guest holds an address on the tap's LAN, its switch ports follow as eth1 upward
     /// and the run's service names are pinned in its `/etc/hosts` (not in a `FROM iso:`
@@ -1727,6 +1731,8 @@ fn map_service(
         persist_root,
         smbios,
         display,
+        cdroms,
+        boot,
         tap,
         handoff,
         login_env,
@@ -1747,6 +1753,8 @@ fn map_service(
             x.persist_root()?,
             x.smbios()?,
             x.display()?,
+            x.cdroms(base)?,
+            x.boot()?,
             x.tap()?,
             x.handoff()?,
             x.login_env()?,
@@ -1765,6 +1773,8 @@ fn map_service(
             Vec::new(),
             1,
             false,
+            None,
+            None,
             None,
             None,
             None,
@@ -1811,6 +1821,16 @@ fn map_service(
         bail!(
             "service {name:?}: x-virtkit.persistent boots a bundle's machine: give `image:` a \
              bundle directory"
+        );
+    }
+    let cd_keys = [
+        (cdroms.is_some(), "x-virtkit.cdroms"),
+        (boot.is_some(), "x-virtkit.boot"),
+    ];
+    if !machine && let Some((_, key)) = cd_keys.iter().find(|(set, _)| *set) {
+        bail!(
+            "service {name:?}: {key} needs a VM that keeps its disks from one start to the next: \
+             set `x-virtkit.persistent: true` and give `image:` a bundle directory"
         );
     }
     if display.is_some() && !matches!(source, Source::Bundle { .. }) {
@@ -1908,6 +1928,8 @@ fn map_service(
         persist_root_backing,
         smbios,
         display,
+        cdroms,
+        boot,
         tap,
         handoff,
         login_env,
@@ -2994,7 +3016,8 @@ struct ComposeService {
 /// virtualization, `usb` passes host USB devices through, `nics` sets the NIC count,
 /// `tap` attaches eth0 to a host tap, and `persistent` keeps a bundle service's VM.
 /// `persist_root` keeps the root across starts, and `smbios` gives the guest SMBIOS tables with
-/// a system UUID and serial number. `display` enables a bundle's screen.
+/// a system UUID and serial number. `display` enables a bundle's screen. For persistent
+/// services, `cdroms` attaches ISO images and `boot` selects the boot device.
 /// With `init: image`, the guest runs `prepare`,
 /// applies the `root` mount mode, then executes `init_argv` (default `/sbin/init`) as PID 1.
 /// `login_env` selects the variables login shells recover, by default all unless the image is
@@ -3034,6 +3057,10 @@ struct XVirtkit {
     smbios: Option<XSmbios>,
     #[serde(default)]
     display: Option<XDisplay>,
+    #[serde(default)]
+    cdroms: Option<Vec<String>>,
+    #[serde(default)]
+    boot: Option<String>,
     #[serde(default)]
     tap: Option<XTap>,
     /// the init `init: image` execs, with its arguments: a list, or a string split like
@@ -3500,6 +3527,45 @@ impl XVirtkit {
             .transpose()
             .context("x-virtkit.display.listen")?;
         Ok(Some(Some(display)))
+    }
+
+    /// Resolve relative paths in `cdroms: [<path>…]` from the compose file's directory.
+    /// Skip entries left blank after interpolation (e.g. `"${ISO:-}"`). An absent key
+    /// inherits the bundle's list.
+    fn cdroms(&self, base: &Path) -> Result<Option<Vec<PathBuf>>> {
+        let Some(entries) = &self.cdroms else {
+            return Ok(None);
+        };
+        let isos = entries
+            .iter()
+            .map(|entry| entry.trim())
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                if entry.starts_with('~') {
+                    bail!("x-virtkit.cdroms {entry:?}: ~ expansion is not supported (use a path)");
+                }
+                absolute(&base.join(entry)).context("x-virtkit.cdroms")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if isos.len() > 2 {
+            bail!(
+                "x-virtkit.cdroms: a machine has two CD drives, got {} images",
+                isos.len()
+            );
+        }
+        Ok(Some(isos))
+    }
+
+    /// Parse `boot: disk|cdrom`. An absent key inherits the bundle's boot device.
+    fn boot(&self) -> Result<Option<crate::vmm::Boot>> {
+        match self.boot.as_deref() {
+            None => Ok(None),
+            Some("disk") => Ok(Some(crate::vmm::Boot::Disk)),
+            Some("cdrom") => Ok(Some(crate::vmm::Boot::Cdrom)),
+            Some(other) => {
+                bail!("x-virtkit.boot: expected \"disk\" or \"cdrom\", got {other:?}")
+            }
+        }
     }
 
     /// `persistent: true` keeps the bundle's machine across starts. Defaults to false
@@ -4129,6 +4195,49 @@ mod tests {
                 format!("services:\n  m:\n    {source}\n    x-virtkit: {{ display: false }}\n");
             let err = format!("{:#}", parse(&yaml, &base.0).unwrap_err());
             assert!(err.contains("x-virtkit.display"), "{source}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_machine_takes_cd_images_and_what_to_boot() {
+        use crate::vmm::Boot;
+        let base = BundleDir::new("cdroms");
+        let dir = std::fs::canonicalize(&base.0).unwrap();
+        let with = |source: &str, settings: &str| {
+            let yaml = format!("services:\n  m:\n    {source}\n    x-virtkit: {{ {settings} }}\n");
+            parse(&yaml, &base.0)
+                .map(|units| (units[0].cdroms.clone(), units[0].boot))
+                .map_err(|e| format!("{e:#}"))
+        };
+        let machine = |settings: &str| with("image: ./win", &format!("persistent: true{settings}"));
+        assert_eq!(machine("").unwrap(), (None, None));
+        assert_eq!(machine(", cdroms: []").unwrap(), (Some(vec![]), None));
+        // Resolve relative paths beside the compose file and skip empty entries.
+        assert_eq!(
+            machine(", cdroms: [./a.iso, '', /isos/b.iso], boot: cdrom").unwrap(),
+            (
+                Some(vec![dir.join("a.iso"), PathBuf::from("/isos/b.iso")]),
+                Some(Boot::Cdrom)
+            )
+        );
+        assert_eq!(machine(", boot: disk").unwrap(), (None, Some(Boot::Disk)));
+        for (settings, why) in [
+            (", cdroms: [a, b, c]", "two CD drives, got 3"),
+            (", cdroms: ['~/a.iso']", "~ expansion"),
+            (", boot: cd", "expected \"disk\" or \"cdrom\""),
+        ] {
+            let err = machine(settings).unwrap_err();
+            assert!(err.contains(why), "{settings}: {err}");
+        }
+        // Any other service would start without the CDs it asks for.
+        for source in ["image: ./win", "image: nginx", "build: ."] {
+            for key in ["cdroms: [./a.iso]", "boot: cdrom"] {
+                let err = with(source, key).unwrap_err();
+                assert!(
+                    err.contains("set `x-virtkit.persistent: true`"),
+                    "{source}, {key}: {err}"
+                );
+            }
         }
     }
 
